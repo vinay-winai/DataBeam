@@ -25,6 +25,9 @@ object TransferRoute {
     /** Croc's direction line describes the payload path; relay configuration does not. */
     fun croc(line:String):String? {
         val clean=line.replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"),"").trim().lowercase()
+        if(clean.startsWith("databeam_route_v1 ")){
+            return clean.removePrefix("databeam_route_v1 ").trim().takeIf{it in listOf("direct","relay")}
+        }
         val body=when {
             clean.startsWith("sending (")->clean.removePrefix("sending (")
             clean.startsWith("receiving (")->clean.removePrefix("receiving (")

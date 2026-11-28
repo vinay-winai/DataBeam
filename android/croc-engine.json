@@ -9,5 +9,6 @@
   "route_patch": "croc-v11.5.5-android-local-route.patch",
   "downloads_patch": "croc-v11.5.5-databeam-downloads.patch",
   "revision_patch": "croc-v11.5.5-databeam-revisions.patch",
-  "source_fd_patch": "croc-v11.5.5-android-source-fds.patch"
+  "source_fd_patch": "croc-v11.5.5-android-source-fds.patch",
+  "tailcat_patch": "croc-v11.5.5-android-tailcat.patch"
 }

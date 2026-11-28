@@ -1,0 +1,1245 @@
+diff --git a/internal/tailcat/netmon_android.go b/internal/tailcat/netmon_android.go
+new file mode 100644
+index 0000000..15e2847
+--- /dev/null
++++ b/internal/tailcat/netmon_android.go
+@@ -0,0 +1,15 @@
++//go:build android
++
++package tailcat
++
++import (
++	"net"
++
++	"tailscale.com/net/netmon"
++)
++
++func init() {
++	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
++		return androidInterfacesOrFallback(net.Interfaces, probeAndroidOutboundIP)
++	})
++}
+diff --git a/internal/tailcat/netmon_fallback.go b/internal/tailcat/netmon_fallback.go
+new file mode 100644
+index 0000000..e95cab1
+--- /dev/null
++++ b/internal/tailcat/netmon_fallback.go
+@@ -0,0 +1,66 @@
++//go:build !js
++
++package tailcat
++
++import (
++	"net"
++	"net/netip"
++	"time"
++
++	"tailscale.com/net/netmon"
++)
++
++func androidInterfacesOrFallback(
++	systemIfaces func() ([]net.Interface, error),
++	probeIP func(network, addr string) (netip.Addr, bool),
++) ([]netmon.Interface, error) {
++	if ifs, err := systemIfaces(); err == nil {
++		wrapped := make([]netmon.Interface, len(ifs))
++		for i := range ifs {
++			wrapped[i].Interface = &ifs[i]
++		}
++		return wrapped, nil
++	}
++	var addrs []net.Addr
++	if ip, ok := probeIP("udp4", "8.8.8.8:53"); ok {
++		addrs = append(addrs, &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(32, 32)})
++	}
++	if ip, ok := probeIP("udp6", "[2001:4860:4860::8888]:53"); ok {
++		addrs = append(addrs, &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(128, 128)})
++	}
++	if len(addrs) == 0 {
++		// Offline or between networks: keep InterfaceState non-nil and empty so
++		// netmon.NewStatic/New do not leave netcheck with a nil *netmon.State.
++		return []netmon.Interface{}, nil
++	}
++	return []netmon.Interface{{
++		Interface: &net.Interface{
++			MTU:   1500,
++			Name:  "android",
++			Flags: net.FlagUp | net.FlagRunning,
++		},
++		AltAddrs: addrs,
++	}}, nil
++}
++
++func probeAndroidOutboundIP(network, addr string) (netip.Addr, bool) {
++	d := net.Dialer{Timeout: 2 * time.Second}
++	c, err := d.Dial(network, addr)
++	if err != nil {
++		return netip.Addr{}, false
++	}
++	defer c.Close()
++	ua, ok := c.LocalAddr().(*net.UDPAddr)
++	if !ok {
++		return netip.Addr{}, false
++	}
++	ip, ok := netip.AddrFromSlice(ua.IP)
++	if !ok {
++		return netip.Addr{}, false
++	}
++	ip = ip.Unmap()
++	if ip.IsLoopback() || ip.IsUnspecified() {
++		return netip.Addr{}, false
++	}
++	return ip, true
++}
+diff --git a/internal/tailcat/netmon_fallback_test.go b/internal/tailcat/netmon_fallback_test.go
+new file mode 100644
+index 0000000..c31b215
+--- /dev/null
++++ b/internal/tailcat/netmon_fallback_test.go
+@@ -0,0 +1,62 @@
++//go:build !js
++
++package tailcat
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"testing"
++
++	"tailscale.com/net/netmon"
++	"tailscale.com/tailcfg"
++)
++
++func TestAndroidInterfacesFallbackBuildsSyntheticRoutes(t *testing.T) {
++	ifaces, err := androidInterfacesOrFallback(
++		func() ([]net.Interface, error) { return nil, errors.New("netlinkrib: permission denied") },
++		func(network, _ string) (netip.Addr, bool) {
++			if network == "udp4" {
++				return netip.MustParseAddr("192.168.1.42"), true
++			}
++			return netip.Addr{}, false
++		},
++	)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if len(ifaces) != 1 || ifaces[0].Name != "android" || len(ifaces[0].AltAddrs) != 1 {
++		t.Fatalf("unexpected synthetic interface: %+v", ifaces)
++	}
++}
++
++func TestAndroidInterfacesFallbackOfflineReturnsNonNilEmptyState(t *testing.T) {
++	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
++	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
++		return androidInterfacesOrFallback(
++			func() ([]net.Interface, error) { return nil, errors.New("netlinkrib: permission denied") },
++			func(string, string) (netip.Addr, bool) { return netip.Addr{}, false },
++		)
++	})
++	m := netmon.NewStatic()
++	st := m.InterfaceState()
++	if st == nil {
++		t.Fatal("expected non-nil InterfaceState when offline")
++	}
++	if st.HaveV4 || st.HaveV6 {
++		t.Fatalf("expected HaveV4=false, HaveV6=false when offline, got %+v", st)
++	}
++}
++
++func TestPickBestRegionSkipsNilInterfaceStateWithoutPanic(t *testing.T) {
++	dm := &tailcfg.DERPMap{
++		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
++			1: {RegionID: 1, Nodes: []*tailcfg.DERPNode{{Name: "1a", RegionID: 1, HostName: "derp.invalid"}}},
++		},
++	}
++	rid, err := pickBestRegionWithNetMon(context.Background(), dm, &netmon.Monitor{})
++	if err != nil || rid != 0 {
++		t.Fatalf("got (%v, %v), want (0, nil)", rid, err)
++	}
++}
+diff --git a/internal/tailcat/pickregion.go b/internal/tailcat/pickregion.go
+index ec08e54..5120a18 100644
+--- a/internal/tailcat/pickregion.go
++++ b/internal/tailcat/pickregion.go
+@@ -22,8 +22,15 @@ import (
+ // nil error) if the netcheck report contained no usable region
+ // latencies.
+ func PickBestRegion(ctx context.Context, dm *tailcfg.DERPMap) (regionID tailcfg.DERPRegionID, err error) {
++	return pickBestRegionWithNetMon(ctx, dm, netmon.NewStatic())
++}
++
++func pickBestRegionWithNetMon(ctx context.Context, dm *tailcfg.DERPMap, netMon *netmon.Monitor) (regionID tailcfg.DERPRegionID, err error) {
++	if netMon == nil || netMon.InterfaceState() == nil {
++		return 0, nil
++	}
+ 	nc := &netcheck.Client{
+-		NetMon:  netmon.NewStatic(),
++		NetMon:  netMon,
+ 		Verbose: Verbose,
+ 		Logf:    logger.Discard,
+ 	}
+diff --git a/internal/tailcat/tailcat.go b/internal/tailcat/tailcat.go
+index 77196ed..0b82e50 100644
+--- a/internal/tailcat/tailcat.go
++++ b/internal/tailcat/tailcat.go
+@@ -53,7 +53,10 @@ import (
+ 	"github.com/fxamacker/cbor/v2"
+ 	go4mem "go4.org/mem"
+ 	"go4.org/netipx"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+ 	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+ 	"tailscale.com/disco"
+ 	"tailscale.com/envknob"
+ 	"tailscale.com/health"
+@@ -439,7 +442,7 @@ func (s *Server) StartContext(ctx context.Context) error {
+ 			if s.OnTCP == nil {
+ 				return nil, true // send RST
+ 			}
+-			return s.OnTCP(dst.Port()), true
++			return wrapTailcatTCPHandler(s.OnTCP(dst.Port())), true
+ 		}
+ 		if s.OnTCPForward == nil {
+ 			return nil, true // send RST
+@@ -460,7 +463,7 @@ func (s *Server) StartContext(ctx context.Context) error {
+ 		return ok
+ 	}
+ 	dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+-		return ns.DialContextTCP(ctx, dst)
++		return dialTailcatTCP(ctx, ns, dst)
+ 	}
+ 	dialer.NetstackDialUDP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+ 		panic("unreachable from tailcat") // but required by Dialer currently
+@@ -470,7 +473,41 @@ func (s *Server) StartContext(ctx context.Context) error {
+ 
+ 	s.lb = lb
+ 	sys.Engine.Get().SetFilter(s.buildFilter())
+-	return lb.Start()
++	if err := lb.Start(); err != nil {
++		_ = lb.Close()
++		s.lb = nil
++		return err
++	}
++	if err := waitForDERP(ctx, lb); err != nil {
++		_ = lb.Close()
++		s.lb = nil
++		return err
++	}
++	return nil
++}
++
++func waitForDERP(ctx context.Context, lb *locoBackend) error {
++	regionID := lb.derpRegionID()
++	if regionID == 0 {
++		return nil
++	}
++	if !lb.sys.HealthTracker.Get().GetDERPRegionReceivedTime(regionID).IsZero() {
++		return nil
++	}
++	started := time.Now()
++	lb.logf("tailcat server waiting for DERP region=%d", regionID)
++	ticker := time.NewTicker(10 * time.Millisecond)
++	defer ticker.Stop()
++	for lb.sys.HealthTracker.Get().GetDERPRegionReceivedTime(regionID).IsZero() {
++		select {
++		case <-ctx.Done():
++			lb.logf("tailcat server DERP wait failed region=%d elapsed=%s err=%v", regionID, time.Since(started).Round(time.Millisecond), ctx.Err())
++			return ctx.Err()
++		case <-ticker.C:
++		}
++	}
++	lb.logf("tailcat server DERP ready region=%d elapsed=%s", regionID, time.Since(started).Round(time.Millisecond))
++	return nil
+ }
+ 
+ var allTCPPorts = filter.PortRange{First: 0, Last: 65535}
+@@ -1328,8 +1365,19 @@ func tcAddrForKey(k key.NodePublic) netip.Addr {
+ 	return netip.AddrFrom16(a)
+ }
+ 
++// tailcatNetworkMTU caps gVisor TCP segment sizing so WireGuard-encapsulated UDP
++// datagrams stay near 1220 bytes (matching QUIC/cellular path MTU headroom) while
++// keeping the TUN interface MTU at 1280 for IPv6 compliance.
++const tailcatNetworkMTU uint32 = 1150
++
++const (
++	tailcatSendBufferMin     = 4 << 10
++	tailcatSendBufferDefault = 512 << 10
++	tailcatSendBufferMax     = 2 << 20
++)
++
+ func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
+-	return netstack.Create(logf,
++	ns, err := netstack.Create(logf,
+ 		sys.Tun.Get(),
+ 		sys.Engine.Get(),
+ 		sys.MagicSock.Get(),
+@@ -1337,6 +1385,79 @@ func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
+ 		sys.DNSManager.Get(),
+ 		sys.ProxyMapper(),
+ 	)
++	if err != nil {
++		return nil, err
++	}
++	configureTailcatNetstack(ns)
++	return ns, nil
++}
++
++func configureTailcatNetstack(ns *netstack.Impl) {
++	if ns == nil {
++		return
++	}
++	s := tcpipStackOf(ns)
++	// Cellular hotspots exhibit 50-150ms RTT swings and mild reordering that make
++	// gVisor's RACK+CUBIC spiral into spurious RTO storms; classic SACK/DupAck
++	// recovery with Reno remains stable across both LAN and cellular links.
++	rec := tcpip.TCPRecovery(0)
++	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rec)
++	cc := tcpip.CongestionControlOption("reno")
++	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &cc)
++	// Cap per-stream send-buffer growth from netstack's 6 MiB default down to
++	// 2 MiB so a single lagging cellular stream cannot trap 5-6 MiB at EOF while
++	// healthy streams wait, while keeping ample WAN/LAN BDP headroom.
++	txBuf := tcpip.TCPSendBufferSizeRangeOption{
++		Min:     tailcatSendBufferMin,
++		Default: tailcatSendBufferDefault,
++		Max:     tailcatSendBufferMax,
++	}
++	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &txBuf)
++}
++
++type tailcatPacketTooBigError struct{ mtu uint32 }
++
++func (*tailcatPacketTooBigError) Origin() tcpip.SockErrOrigin    { return tcpip.SockExtErrorOriginICMP6 }
++func (*tailcatPacketTooBigError) Type() uint8                    { return 2 }
++func (*tailcatPacketTooBigError) Code() uint8                    { return 0 }
++func (e *tailcatPacketTooBigError) Info() uint32                 { return e.mtu }
++func (*tailcatPacketTooBigError) Kind() stack.TransportErrorKind { return stack.PacketTooBigTransportError }
++
++func clampTailcatConnMTU(c net.Conn, mtu uint32) {
++	if mtu == 0 {
++		return
++	}
++	tc, ok := c.(*gonet.TCPConn)
++	if !ok || tc == nil {
++		return
++	}
++	v := reflect.ValueOf(tc).Elem().FieldByName("ep")
++	if !v.IsValid() {
++		return
++	}
++	ep := reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().Interface().(tcpip.Endpoint)
++	if te, ok := ep.(stack.TransportEndpoint); ok {
++		te.HandleError(&tailcatPacketTooBigError{mtu: mtu}, nil)
++	}
++}
++
++func wrapTailcatTCPHandler(h func(net.Conn)) func(net.Conn) {
++	if h == nil {
++		return nil
++	}
++	return func(c net.Conn) {
++		clampTailcatConnMTU(c, tailcatNetworkMTU)
++		h(c)
++	}
++}
++
++func dialTailcatTCP(ctx context.Context, ns *netstack.Impl, dst netip.AddrPort) (net.Conn, error) {
++	conn, err := ns.DialContextTCP(ctx, dst)
++	if err != nil {
++		return nil, err
++	}
++	clampTailcatConnMTU(conn, tailcatNetworkMTU)
++	return conn, nil
+ }
+ 
+ // createEngine creates the wgengine.Engine with userspace networking.
+@@ -1528,7 +1649,7 @@ func (c *Client) initLocked() error {
+ 		return ok
+ 	}
+ 	dialer.NetstackDialTCP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+-		return ns.DialContextTCP(ctx, dst)
++		return dialTailcatTCP(ctx, ns, dst)
+ 	}
+ 	dialer.NetstackDialUDP = func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+ 		panic("unreachable from tailcat") // but required by Dialer currently
+@@ -1637,8 +1758,10 @@ func (c *Client) Ping(ctx context.Context) (PingResult, error) {
+ 	return res, err
+ }
+ 
+-// ping sends a single meow ping and waits for the meowed ack. The
+-// client must be started.
++const meowRetryInterval = 250 * time.Millisecond
++
++// ping sends a meow ping (retrying periodically until acknowledged or ctx
++// expires) and waits for the meowed ack. The client must be started.
+ func (c *Client) ping(ctx context.Context) (PingResult, error) {
+ 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+ 	defer cancel()
+@@ -1650,20 +1773,41 @@ func (c *Client) ping(ctx context.Context) (PingResult, error) {
+ 	dstNode := c.ci.ServerPublic.NodePublic
+ 	derpRegion := c.lb.derpRegionID()
+ 	pkt := EncodeMeowPing(c.lb.pub, mc.DiscoPublicKey())
++	tries := 0
+ 
+-	sent, err := mc.SendDERPPacketTo(dstNode, derpRegion, pkt)
+-	if err != nil {
+-		return zero, fmt.Errorf("sending meow: %w", err)
++	sendPing := func() error {
++		tries++
++		sent, err := mc.SendDERPPacketTo(dstNode, derpRegion, pkt)
++		if err != nil {
++			c.lb.logf("tailcat client meow send error region=%d tries=%d err=%v", derpRegion, tries, err)
++			return fmt.Errorf("sending meow: %w", err)
++		}
++		if !sent {
++			c.lb.logf("tailcat client meow not sent region=%d tries=%d", derpRegion, tries)
++			return fmt.Errorf("meow not sent")
++		}
++		return nil
+ 	}
+-	if !sent {
+-		return zero, fmt.Errorf("meow not sent")
++
++	if err := sendPing(); err != nil {
++		return zero, err
+ 	}
+ 
+-	select {
+-	case <-c.meowWait:
+-		return PingResult{time.Since(t0)}, nil
+-	case <-ctx.Done():
+-		return zero, ctx.Err()
++	ticker := time.NewTicker(meowRetryInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-c.meowWait:
++			c.lb.logf("tailcat client meowed region=%d tries=%d elapsed=%s", derpRegion, tries, time.Since(t0).Round(time.Millisecond))
++			return PingResult{time.Since(t0)}, nil
++		case <-ticker.C:
++			if err := sendPing(); err != nil {
++				return zero, err
++			}
++		case <-ctx.Done():
++			c.lb.logf("tailcat client ping timed out region=%d tries=%d elapsed=%s err=%v", derpRegion, tries, time.Since(t0).Round(time.Millisecond), ctx.Err())
++			return zero, ctx.Err()
++		}
+ 	}
+ }
+ 
+@@ -1759,7 +1903,7 @@ func (c *Client) DialTCP(ctx context.Context, ap netip.AddrPort) (net.Conn, erro
+ 		copy(a[12:], a4[:])
+ 		ap = netip.AddrPortFrom(netip.AddrFrom16(a), ap.Port())
+ 	}
+-	return c.lb.ns.DialContextTCP(ctx, ap)
++	return dialTailcatTCP(ctx, c.lb.ns, ap)
+ }
+ 
+ func pfxOf(a netip.Addr) netip.Prefix {
+diff --git a/internal/tailcat/tailcat_test.go b/internal/tailcat/tailcat_test.go
+index 2910b43..6564f3b 100644
+--- a/internal/tailcat/tailcat_test.go
++++ b/internal/tailcat/tailcat_test.go
+@@ -18,6 +18,8 @@ import (
+ 
+ 	"github.com/google/go-cmp/cmp"
+ 	"go4.org/mem"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+ 	"tailscale.com/tailcfg"
+ 	"tailscale.com/tstest/integration"
+ 	"tailscale.com/types/key"
+@@ -403,3 +405,133 @@ func TestFetchDERPMapMemoryCache(t *testing.T) {
+ 		t.Errorf("fetches = %d; want 1", n)
+ 	}
+ }
++
++func TestServerStartWaitsForDERPReadyAndCleansUpOnTimeout(t *testing.T) {
++	t.Parallel()
++
++	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
++	reg := dm.Regions[1]
++	if reg == nil {
++		t.Fatal("no region 1 in derpmap")
++	}
++
++	srv := &Server{Logf: mkLogger(t, "server"), Region: reg}
++	t.Cleanup(func() { srv.Close() })
++	if err := srv.Start(); err != nil {
++		t.Fatalf("server Start: %v", err)
++	}
++	if srv.lb.sys.HealthTracker.Get().GetDERPRegionReceivedTime(srv.lb.derpRegionID()).IsZero() {
++		t.Fatal("Server.Start returned before DERP connection became ready")
++	}
++
++	cli := &Client{Server: srv.ConnBlob(), Logf: mkLogger(t, "client")}
++	t.Cleanup(func() { cli.Close() })
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if _, err := cli.Ping(ctx); err != nil {
++		t.Fatalf("Ping immediately after Server.Start failed: %v", err)
++	}
++
++	// Verify unreachable region respects ctx deadline and resets s.lb.
++	badReg := &tailcfg.DERPRegion{
++		RegionID: 999,
++		Nodes: []*tailcfg.DERPNode{{
++			Name:     "999a",
++			RegionID: 999,
++			HostName: "127.0.0.1",
++			DERPPort: 1,
++			IPv4:     "127.0.0.1",
++		}},
++	}
++	badSrv := &Server{Logf: mkLogger(t, "bad-server"), Region: badReg}
++	t.Cleanup(func() { badSrv.Close() })
++	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
++	defer timeoutCancel()
++	if err := badSrv.StartContext(timeoutCtx); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("StartContext(unreachable) = %v; want context deadline exceeded", err)
++	}
++	if badSrv.lb != nil {
++		t.Fatal("StartContext failure left non-nil locoBackend")
++	}
++}
++
++func TestClientPingRetriesUntilPeerReady(t *testing.T) {
++	t.Parallel()
++
++	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
++	reg := dm.Regions[1]
++	if reg == nil {
++		t.Fatal("no region 1 in derpmap")
++	}
++
++	srv := &Server{Logf: mkLogger(t, "server"), Region: reg}
++	t.Cleanup(func() { srv.Close() })
++	// Reject initial meow attempts until the client is allowlisted mid-ping.
++	srv.AddAllowedClient(key.NewNode().Public())
++	if err := srv.Start(); err != nil {
++		t.Fatalf("server Start: %v", err)
++	}
++
++	cli := &Client{Server: srv.ConnBlob(), Logf: mkLogger(t, "client")}
++	t.Cleanup(func() { cli.Close() })
++	WaitForDERPForTest(t, srv, cli)
++
++	time.AfterFunc(150*time.Millisecond, func() {
++		srv.AddAllowedClient(cli.PublicKey())
++	})
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if _, err := cli.Ping(ctx); err != nil {
++		t.Fatalf("Ping did not recover after retry: %v", err)
++	}
++}
++
++func TestTailcatNetstackHotspotTCPTuning(t *testing.T) {
++	t.Parallel()
++
++	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
++	reg := dm.Regions[1]
++	if reg == nil {
++		t.Fatal("no region 1 in derpmap")
++	}
++
++	srv := &Server{Logf: mkLogger(t, "server"), Region: reg}
++	t.Cleanup(func() { srv.Close() })
++	srv.OnTCP = func(port uint16) func(net.Conn) {
++		return func(c net.Conn) { _ = c.Close() }
++	}
++	if err := srv.Start(); err != nil {
++		t.Fatalf("server Start: %v", err)
++	}
++
++	s := tcpipStackOf(srv.lb.ns)
++	var rec tcpip.TCPRecovery
++	if err := s.TransportProtocolOption(tcp.ProtocolNumber, &rec); err != nil {
++		t.Fatalf("TCPRecovery option: %v", err)
++	}
++	if rec != 0 {
++		t.Fatalf("TCPRecovery = %v, want 0 (RACK disabled)", rec)
++	}
++	var cc tcpip.CongestionControlOption
++	if err := s.TransportProtocolOption(tcp.ProtocolNumber, &cc); err != nil {
++		t.Fatalf("CongestionControl option: %v", err)
++	}
++	if cc != "reno" {
++		t.Fatalf("CongestionControl = %q, want %q", cc, "reno")
++	}
++	var txBuf tcpip.TCPSendBufferSizeRangeOption
++	if err := s.TransportProtocolOption(tcp.ProtocolNumber, &txBuf); err != nil {
++		t.Fatalf("TCPSendBufferSizeRange option: %v", err)
++	}
++	if txBuf.Min != tailcatSendBufferMin || txBuf.Default != tailcatSendBufferDefault || txBuf.Max != tailcatSendBufferMax {
++		t.Fatalf("TCPSendBufferSizeRange = %+v, want {Min:%d Default:%d Max:%d}", txBuf, tailcatSendBufferMin, tailcatSendBufferDefault, tailcatSendBufferMax)
++	}
++
++	// clampTailcatConnMTU must safely ignore nil/non-gonet conns.
++	clampTailcatConnMTU(nil, tailcatNetworkMTU)
++	left, right := net.Pipe()
++	defer left.Close()
++	defer right.Close()
++	clampTailcatConnMTU(left, tailcatNetworkMTU)
++}
+diff --git a/src/croc/croc.go b/src/croc/croc.go
+index 77320f9..5d30a58 100644
+--- a/src/croc/croc.go
++++ b/src/croc/croc.go
+@@ -2567,6 +2567,7 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
+ 	}
+ 	output, _ := termui.Output(os.Stderr)
+ 	fmt.Fprintf(output, "\nReceiving (%s)\n", c.transferDirection())
++	c.emitTailcatRoute()
+ 
+ 	for i := 0; i < len(c.EmptyFoldersToTransfer); i += 1 {
+ 		root, rootErr := c.receiveFilesystem()
+@@ -3529,6 +3530,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+ 		if !c.firstSend {
+ 			output, _ := termui.Output(os.Stderr)
+ 			fmt.Fprintf(output, "\nSending (%s)\n", c.transferDirection())
++			c.emitTailcatRoute()
+ 			c.firstSend = true
+ 			// if there are empty files, show them as already have been transferred now
+ 			for i := range c.FilesToTransfer {
+diff --git a/src/croc/staged_transport.go b/src/croc/staged_transport.go
+index 1e52682..0dc9df4 100644
+--- a/src/croc/staged_transport.go
++++ b/src/croc/staged_transport.go
+@@ -71,8 +71,24 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 
+ 	var listener tailcatDataListener
+ 	var derpBackup *tailcatDataBundle
++	var directTicker *time.Ticker
++	var directPollC <-chan time.Time
++	stopDirectPoll := func() {
++		if directTicker != nil {
++			directTicker.Stop()
++			directTicker = nil
++		}
++		directPollC = nil
++	}
++	startDirectPoll := func() {
++		if directTicker == nil {
++			directTicker = time.NewTicker(20 * time.Millisecond)
++			directPollC = directTicker.C
++		}
++	}
+ 	defer func() {
+ 		relayTimer.Stop()
++		stopDirectPoll()
+ 		if c.selectedDataTransport.Load() != selectedTransportUnset {
+ 			return
+ 		}
+@@ -231,6 +247,14 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 				return c.commitStagedTailcatSender(result.bundle, listener, cancel, tokenValue, attempt)
+ 			}
+ 			derpBackup = result.bundle
++			startDirectPoll()
++		case <-directPollC:
++			if derpBackup != nil && tailcatBundlePath(derpBackup) != "derp" {
++				bundle := derpBackup
++				derpBackup = nil
++				stopDirectPoll()
++				return c.commitStagedTailcatSender(bundle, listener, cancel, tokenValue, attempt)
++			}
+ 		case <-relayTimerC:
+ 			relayTimerC = nil
+ 			if err := startRelay(); err != nil {
+@@ -239,16 +263,26 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 		case relayErr := <-relayResultC:
+ 			relayResultC = nil
+ 			if relayErr == nil {
++				if derpBackup != nil && tailcatBundlePath(derpBackup) != "derp" {
++					bundle := derpBackup
++					derpBackup = nil
++					stopDirectPoll()
++					return c.commitStagedTailcatSender(bundle, listener, cancel, tokenValue, attempt)
++				}
+ 				if derpBackup != nil {
+ 					_ = derpBackup.Close()
+ 					derpBackup = nil
+ 				}
++				stopDirectPoll()
+ 				return c.commitStagedRelaySender(listener, cancel, tokenValue, attempt)
+ 			}
+ 			relayFailed = true
+ 			relaySetupErr = relayErr
+ 			if derpBackup != nil {
+-				return c.commitStagedTailcatSender(derpBackup, listener, cancel, tokenValue, attempt)
++				bundle := derpBackup
++				derpBackup = nil
++				stopDirectPoll()
++				return c.commitStagedTailcatSender(bundle, listener, cancel, tokenValue, attempt)
+ 			}
+ 			if tailcatFailed {
+ 				return stagedFailure()
+@@ -259,7 +293,10 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 				return c.tailcatError("transport selection", c.stop.ctx.Err(), tokenValue)
+ 			}
+ 			if derpBackup != nil {
+-				return c.commitStagedTailcatSender(derpBackup, listener, cancel, tokenValue, attempt)
++				bundle := derpBackup
++				derpBackup = nil
++				stopDirectPoll()
++				return c.commitStagedTailcatSender(bundle, listener, cancel, tokenValue, attempt)
+ 			}
+ 			if err := failTailcat("transport selection", setupCtx.Err()); err != nil {
+ 				return err
+diff --git a/src/croc/staged_transport_test.go b/src/croc/staged_transport_test.go
+index c20ec86..4715b9d 100644
+--- a/src/croc/staged_transport_test.go
++++ b/src/croc/staged_transport_test.go
+@@ -306,3 +306,54 @@ func TestStagedReceiverRelaySelectionCommitsReadyStandby(t *testing.T) {
+ 		t.Fatal("ready standby relay did not complete activation")
+ 	}
+ }
++
++func TestStagedTransportCommitsUpgradedDirectBundle(t *testing.T) {
++	local, remote := net.Pipe()
++	var path atomic.Value
++	path.Store("derp")
++	bundle := &tailcatDataBundle{
++		connections: []net.Conn{local},
++		stats: func() tailcattransport.BundleStats {
++			return tailcattransport.BundleStats{Path: path.Load().(string), StreamCount: 1}
++		},
++		cleanup: func() error {
++			_ = local.Close()
++			return remote.Close()
++		},
++	}
++	listener := &fakeTailcatListener{
++		offer: "staged-offer",
++		accept: func(context.Context) (*tailcatDataBundle, error) {
++			return bundle, nil
++		},
++	}
++	provider := &fakeTailcatTransport{
++		available: true,
++		listen: func(context.Context, []byte, tailcattransport.PathEvent) (tailcatDataListener, error) {
++			return listener, nil
++		},
++	}
++	client, peer, attempt := stagedTestClientWithTransport(t, provider)
++	defer peer.Close()
++	client.stagedRelayDelayOverride = 200 * time.Millisecond
++	client.stagedSelectionOverride = time.Second
++	client.relayDataOpen = func(*transferAttemptState, []int, bool) error { return nil }
++
++	go func() {
++		time.Sleep(30 * time.Millisecond)
++		path.Store("direct")
++	}()
++
++	messages := readStagedMessages(t, peer, client.Key, 2)
++	if err := client.activateStagedTransportSender(attempt); err != nil {
++		t.Fatal(err)
++	}
++	defer client.closeTailcatBundle()
++	got := <-messages
++	if len(got) != 2 || got[0].Type != message.TypeTailcatOffer || got[1].Type != message.TypeTransportSelect || got[1].Message != string(TransportDERP) {
++		t.Fatalf("messages = %+v", got)
++	}
++	if client.selectedDataTransport.Load() != selectedTransportTailcat {
++		t.Fatal("Tailcat was not selected after direct path upgrade")
++	}
++}
+diff --git a/src/croc/tailcat_negotiation.go b/src/croc/tailcat_negotiation.go
+index 1738ff7..2913e5a 100644
+--- a/src/croc/tailcat_negotiation.go
++++ b/src/croc/tailcat_negotiation.go
+@@ -5,6 +5,8 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"math"
++	"os"
++	"strings"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -23,8 +25,8 @@ const (
+ 	tailcatStatusFallback           = "fallback"
+ 	selectedTransportTailcat        = 1
+ 	autoTailcatThresholdBytes int64 = 128 * 1024 * 1024
+-	stagedRelayDelay                = 350 * time.Millisecond
+-	stagedSelectionTimeout          = 8 * time.Second
++	stagedRelayDelay                = 5 * time.Second
++	stagedSelectionTimeout          = 12 * time.Second
+ )
+ 
+ type tailcatClientState struct {
+@@ -43,6 +45,8 @@ type tailcatClientState struct {
+ 	prepareCancel    context.CancelFunc
+ 	prepared         any
+ 	prepareErr       error
++	diagMu           sync.Mutex
++	diagLog          []string
+ }
+ 
+ type tailcatAttemptState struct {
+@@ -334,11 +338,82 @@ func (c *Client) peerRequiresTailcat() bool {
+ 	return c.tailcat.peerCapable && c.tailcat.peerRequired
+ }
+ 
++func (c *Client) recordTailcatDiag(line string) {
++	if c == nil || line == "" {
++		return
++	}
++	c.tailcat.diagMu.Lock()
++	c.tailcat.diagLog = append(c.tailcat.diagLog, line)
++	if len(c.tailcat.diagLog) > 64 {
++		c.tailcat.diagLog = append([]string(nil), c.tailcat.diagLog[len(c.tailcat.diagLog)-64:]...)
++	}
++	c.tailcat.diagMu.Unlock()
++}
++
++func (c *Client) emitTailcatDiagOnFailure(stage, tokenValue string) {
++	if c == nil {
++		return
++	}
++	c.tailcat.diagMu.Lock()
++	lines := append([]string(nil), c.tailcat.diagLog...)
++	c.tailcat.diagLog = nil
++	c.tailcat.diagMu.Unlock()
++	managed := os.Getenv("DATABEAM_CROC_PROGRESS") == "1"
++	if managed && len(lines) > 0 {
++		fmt.Fprintln(os.Stderr)
++	}
++	for _, line := range lines {
++		safeLine := redact.String(line, tokenValue, c.Options.SharedSecret)
++		log.Debugf("Tailcat diag (%s): %s", stage, safeLine)
++		if managed {
++			fmt.Fprintf(os.Stderr, "Tailcat diag: %s\n", safeLine)
++		}
++	}
++}
++
++func emitDataBeamRoute(route string) {
++	if os.Getenv("DATABEAM_CROC_PROGRESS") != "1" {
++		return
++	}
++	if route == "direct" || route == "relay" {
++		fmt.Fprintf(os.Stderr, "\nDATABEAM_ROUTE_V1 %s\n", route)
++	}
++}
++
++func (c *Client) emitTailcatRoute() {
++	if c == nil || c.selectedDataTransport.Load() != selectedTransportTailcat {
++		return
++	}
++	if c.peerToPeerDataPath() {
++		emitDataBeamRoute("direct")
++		return
++	}
++	emitDataBeamRoute("relay")
++}
++
+ func (c *Client) tailcatPathEvent(status string) {
++	if strings.HasPrefix(status, "trace: ") {
++		c.recordTailcatDiag(strings.TrimPrefix(status, "trace: "))
++		return
++	}
++	if strings.HasPrefix(status, "diag: ") {
++		diag := strings.TrimPrefix(status, "diag: ")
++		c.recordTailcatDiag(diag)
++		log.Debugf("Tailcat diag: %s", diag)
++		return
++	}
++	c.recordTailcatDiag(status)
+ 	log.Debugf("Tailcat transport: %s", status)
++	switch status {
++	case "path=derp":
++		emitDataBeamRoute("relay")
++	case "path=direct":
++		emitDataBeamRoute("direct")
++	}
+ }
+ 
+ func (c *Client) tailcatError(stage string, err error, tokenValue string) error {
++	c.emitTailcatDiagOnFailure(stage, tokenValue)
+ 	safeErr := redact.Error(err, tokenValue, c.Options.SharedSecret)
+ 	log.Debugf("Tailcat %s failed: %v", stage, safeErr)
+ 	return fmt.Errorf("%w: %s: %w", ErrDERPConnection, stage, safeErr)
+@@ -681,6 +756,7 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
+ 				}
+ 			case <-timer.C:
+ 				cancel()
++				drainDialResult(dialResult)
+ 				if finishErr := c.finishTailcatReceiverFailure(context.DeadlineExceeded, tokenValue, attempt); finishErr != nil {
+ 					attempt.report(finishErr)
+ 				}
+@@ -701,6 +777,7 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
+ 		return c.finishTailcatReceiverDial(result.bundle, cancel, tokenValue, attempt)
+ 	case <-timer.C:
+ 		cancel()
++		drainDialResult(dialResult)
+ 		return c.finishTailcatReceiverFailure(context.DeadlineExceeded, tokenValue, attempt)
+ 	case <-c.stop.ctx.Done():
+ 		timer.Stop()
+@@ -709,6 +786,18 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
+ 	}
+ }
+ 
++func drainDialResult(dialResult <-chan tailcatDialResult) {
++	drain := time.NewTimer(300 * time.Millisecond)
++	defer drain.Stop()
++	select {
++	case result := <-dialResult:
++		if result.bundle != nil {
++			_ = result.bundle.Close()
++		}
++	case <-drain.C:
++	}
++}
++
+ func (c *Client) processTransportSelect(m message.Message, attempt *transferAttemptState) error {
+ 	if c.Options.IsSender {
+ 		return errors.New("sender rejected a transport selection from the receiver")
+diff --git a/src/croc/tailcat_negotiation_test.go b/src/croc/tailcat_negotiation_test.go
+index a13f530..5a32e09 100644
+--- a/src/croc/tailcat_negotiation_test.go
++++ b/src/croc/tailcat_negotiation_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"math"
+ 	"net"
++	"os"
+ 	"strings"
+ 	"sync/atomic"
+ 	"testing"
+@@ -522,3 +523,65 @@ func TestTailcatSetupDeadlineCancelsDial(t *testing.T) {
+ 		t.Fatal("timed-out Tailcat dial did not observe cancellation")
+ 	}
+ }
++
++func TestTailcatErrorFlushesRedactedManagedDiagnostics(t *testing.T) {
++	t.Setenv("DATABEAM_CROC_PROGRESS", "1")
++	client := &Client{
++		Options: Options{SharedSecret: "secret-code-123"},
++	}
++	client.tailcatPathEvent("path=derp")
++	client.tailcatPathEvent("diag: dial failed token=secret-offer-xyz secret=secret-code-123")
++
++	oldStderr := os.Stderr
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.Stderr = w
++	returned := client.tailcatError("peer connection", context.DeadlineExceeded, "secret-offer-xyz")
++	_ = w.Close()
++	os.Stderr = oldStderr
++
++	var buf bytes.Buffer
++	if _, err := buf.ReadFrom(r); err != nil {
++		t.Fatal(err)
++	}
++	_ = r.Close()
++	if !errors.Is(returned, ErrDERPConnection) {
++		t.Fatalf("tailcatError = %v, want ErrDERPConnection", returned)
++	}
++	logged := buf.String()
++	if strings.Contains(logged, "secret-offer-xyz") || strings.Contains(logged, "secret-code-123") {
++		t.Fatalf("diag output leaked secret: %q", logged)
++	}
++	if !strings.Contains(logged, "Tailcat diag: path=derp") || !strings.Contains(logged, "Tailcat diag: dial failed token=[REDACTED] secret=[REDACTED]") {
++		t.Fatalf("unexpected diag output: %q", logged)
++	}
++}
++
++func TestTailcatPathEventEmitsManagedRoute(t *testing.T) {
++	t.Setenv("DATABEAM_CROC_PROGRESS", "1")
++	client := &Client{}
++
++	oldStderr := os.Stderr
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.Stderr = w
++	client.tailcatPathEvent("path=derp")
++	client.tailcatPathEvent("path=direct")
++	client.tailcatPathEvent("path=connecting")
++	_ = w.Close()
++	os.Stderr = oldStderr
++
++	var buf bytes.Buffer
++	if _, err := buf.ReadFrom(r); err != nil {
++		t.Fatal(err)
++	}
++	_ = r.Close()
++	got := buf.String()
++	if !strings.Contains(got, "DATABEAM_ROUTE_V1 relay") || !strings.Contains(got, "DATABEAM_ROUTE_V1 direct") {
++		t.Fatalf("managed route events missing from %q", got)
++	}
++}
+diff --git a/src/tailcattransport/bundle_supported.go b/src/tailcattransport/bundle_supported.go
+index 20ea539..453509d 100644
+--- a/src/tailcattransport/bundle_supported.go
++++ b/src/tailcattransport/bundle_supported.go
+@@ -5,6 +5,7 @@ package tailcattransport
+ import (
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net"
+ 	"strings"
+@@ -15,6 +16,11 @@ import (
+ 	"tailscale.com/ipn/ipnstate"
+ )
+ 
++const (
++	maxPathDiagLines     = 32
++	maxPathDiagLineBytes = 220
++)
++
+ type sharedOwner struct {
+ 	closeOnce sync.Once
+ 	closeErr  error
+@@ -25,12 +31,56 @@ type pathTracker struct {
+ 	mu     sync.Mutex
+ 	path   string
+ 	events PathEvent
++	diag   []string
+ }
+ 
+ func newPathTracker(events PathEvent) *pathTracker {
+ 	return &pathTracker{events: events}
+ }
+ 
++func sanitizeDiagLine(line string) string {
++	cleaned := strings.Join(strings.Fields(line), " ")
++	if len(cleaned) > maxPathDiagLineBytes {
++		return cleaned[:maxPathDiagLineBytes] + "..."
++	}
++	return cleaned
++}
++
++func (p *pathTracker) recordDiag(format string, args ...any) {
++	if p == nil {
++		return
++	}
++	line := sanitizeDiagLine(fmt.Sprintf(format, args...))
++	if line == "" {
++		return
++	}
++	p.mu.Lock()
++	events := p.events
++	p.diag = append(p.diag, line)
++	if len(p.diag) > maxPathDiagLines {
++		p.diag = append([]string(nil), p.diag[len(p.diag)-maxPathDiagLines:]...)
++	}
++	p.mu.Unlock()
++	if events != nil {
++		events("trace: " + line)
++	}
++}
++
++func (p *pathTracker) emitDiag(summary string) {
++	if p == nil {
++		return
++	}
++	p.mu.Lock()
++	events := p.events
++	p.mu.Unlock()
++	if events == nil {
++		return
++	}
++	if summary := sanitizeDiagLine(summary); summary != "" {
++		events("diag: " + summary)
++	}
++}
++
+ func (p *pathTracker) set(path string) {
+ 	if p == nil || path == "" {
+ 		return
+diff --git a/src/tailcattransport/endpoint_supported.go b/src/tailcattransport/endpoint_supported.go
+index ad6d67d..136babf 100644
+--- a/src/tailcattransport/endpoint_supported.go
++++ b/src/tailcattransport/endpoint_supported.go
+@@ -102,11 +102,13 @@ func listen(ctx context.Context, sessionKey []byte, config Config, events PathEv
+ 		events("starting Tailcat server")
+ 	}
+ 	if err := server.StartContext(ctx); err != nil {
++		l.path.emitDiag(fmt.Sprintf("listen failed elapsed=%s err=%v", time.Since(l.started).Round(time.Millisecond), err))
+ 		_ = l.owner.Close()
+ 		return nil, fmt.Errorf("start Tailcat server: %w", err)
+ 	}
+ 	l.offer = string(server.ConnBlob())
+ 	if err := validateOfferForSender(l.offer, identities.sender.Public()); err != nil {
++		l.path.emitDiag(fmt.Sprintf("offer validation failed elapsed=%s err=%v", time.Since(l.started).Round(time.Millisecond), err))
+ 		_ = l.owner.Close()
+ 		return nil, err
+ 	}
+@@ -116,6 +118,9 @@ func listen(ctx context.Context, sessionKey []byte, config Config, events PathEv
+ func eventLogger(path *pathTracker) func(string, ...any) {
+ 	return func(format string, args ...any) {
+ 		line := fmt.Sprintf(format, args...)
++		if path != nil {
++			path.recordDiag("%s", line)
++		}
+ 		transition := ""
+ 		switch {
+ 		case strings.Contains(line, "via=direct"):
+@@ -175,8 +180,24 @@ func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
+ 	connections := make([]net.Conn, l.config.StreamCount)
+ 	for i, ch := range l.channels {
+ 		select {
+-		case connections[i] = <-ch:
++		case conn := <-ch:
++			connections[i] = conn
++			l.path.recordDiag("accept stream=%d/%d port=%d ok elapsed=%s", i+1, l.config.StreamCount, FirstTCPPort+i, time.Since(l.started).Round(time.Millisecond))
+ 		case <-ctx.Done():
++			statusPath := ""
++			if l.server != nil {
++				statusPath = pathFromStatus(l.server.Status)
++			}
++			l.path.emitDiag(fmt.Sprintf(
++				"accept stalled stream=%d/%d port=%d trackerPath=%q statusPath=%q elapsed=%s err=%v",
++				i+1,
++				l.config.StreamCount,
++				FirstTCPPort+i,
++				l.path.get(),
++				statusPath,
++				time.Since(l.started).Round(time.Millisecond),
++				ctx.Err(),
++			))
+ 			closeConnections(connections)
+ 			_ = l.owner.Close()
+ 			return nil, ctx.Err()
+@@ -213,28 +234,61 @@ func Dial(ctx context.Context, offer string, sessionKey []byte, config Config, e
+ 	path := newPathTracker(events)
+ 	client.Logf = eventLogger(path)
+ 	owner := &sharedOwner{close: client.Close}
++	path.recordDiag("dial start streams=%d", config.StreamCount)
++	pingStarted := time.Now()
++	if pingRes, pingErr := client.Ping(ctx); pingErr != nil {
++		path.emitDiag(fmt.Sprintf("dial ping failed elapsed=%s path=%q statusPath=%q err=%v", time.Since(pingStarted).Round(time.Millisecond), path.get(), pathFromStatus(client.Status), pingErr))
++		_ = owner.Close()
++		return nil, fmt.Errorf("dial Tailcat ping: %w", pingErr)
++	} else {
++		path.recordDiag("dial ping ok rtt=%s total=%s path=%q statusPath=%q", pingRes.Latency.Round(time.Millisecond), time.Since(pingStarted).Round(time.Millisecond), path.get(), pathFromStatus(client.Status))
++	}
+ 	connections := make([]net.Conn, config.StreamCount)
+-	errs := make(chan error, config.StreamCount)
++	streamErrs := make([]error, config.StreamCount)
+ 	var wg sync.WaitGroup
+ 	for i := range connections {
+ 		wg.Add(1)
+ 		go func(index int) {
+ 			defer wg.Done()
+-			conn, dialErr := client.DialTCPPort(ctx, uint16(FirstTCPPort+index))
++			port := uint16(FirstTCPPort + index)
++			streamStarted := time.Now()
++			conn, dialErr := client.DialTCPPort(ctx, port)
+ 			if dialErr == nil {
+ 				connections[index] = conn
++				path.recordDiag("stream %d/%d port=%d ok elapsed=%s", index+1, config.StreamCount, port, time.Since(streamStarted).Round(time.Millisecond))
++			} else {
++				path.recordDiag("stream %d/%d port=%d err elapsed=%s: %v", index+1, config.StreamCount, port, time.Since(streamStarted).Round(time.Millisecond), dialErr)
+ 			}
+-			errs <- dialErr
++			streamErrs[index] = dialErr
+ 		}(i)
+ 	}
+ 	wg.Wait()
+-	close(errs)
+-	for dialErr := range errs {
++	failedCount := 0
++	firstFailedPort := 0
++	var firstErr error
++	for index, dialErr := range streamErrs {
+ 		if dialErr != nil {
+-			closeConnections(connections)
+-			_ = owner.Close()
+-			return nil, fmt.Errorf("dial Tailcat streams: %w", dialErr)
++			failedCount++
++			if firstErr == nil {
++				firstFailedPort = FirstTCPPort + index
++				firstErr = dialErr
++			}
+ 		}
+ 	}
++	if firstErr != nil {
++		path.emitDiag(fmt.Sprintf(
++			"dial failed streams=%d/%d firstPort=%d trackerPath=%q statusPath=%q elapsed=%s err=%v",
++			failedCount,
++			config.StreamCount,
++			firstFailedPort,
++			path.get(),
++			pathFromStatus(client.Status),
++			time.Since(started).Round(time.Millisecond),
++			firstErr,
++		))
++		closeConnections(connections)
++		_ = owner.Close()
++		return nil, fmt.Errorf("dial Tailcat streams (%d/%d failed, firstPort=%d): %w", failedCount, config.StreamCount, firstFailedPort, firstErr)
++	}
+ 	return newBundle(connections, started, owner, client.Status, path), nil
+ }
+diff --git a/src/tailcattransport/transport_test.go b/src/tailcattransport/transport_test.go
+index 51cda05..d52d708 100644
+--- a/src/tailcattransport/transport_test.go
++++ b/src/tailcattransport/transport_test.go
+@@ -190,3 +190,54 @@ func TestExpectedCloseRecognition(t *testing.T) {
+ 		t.Fatal("unexpected error recognized as a clean close")
+ 	}
+ }
++
++func TestPathTrackerRecordsBoundedSanitizedDiag(t *testing.T) {
++	var traces []string
++	var diags []string
++	tracker := newPathTracker(func(event string) {
++		if strings.HasPrefix(event, "trace: ") {
++			traces = append(traces, event)
++			return
++		}
++		diags = append(diags, event)
++	})
++	for i := range maxPathDiagLines + 5 {
++		tracker.recordDiag("line-%02d\n\t%s", i, strings.Repeat("x", maxPathDiagLineBytes+20))
++	}
++	tracker.emitDiag("summary\nfail")
++	if len(traces) != maxPathDiagLines+5 {
++		t.Fatalf("trace event count = %d, want %d", len(traces), maxPathDiagLines+5)
++	}
++	if len(diags) != 1 || diags[0] != "diag: summary fail" {
++		t.Fatalf("diag events = %v, want [diag: summary fail]", diags)
++	}
++	if !strings.HasPrefix(traces[5], "trace: line-05 ") || !strings.HasSuffix(traces[5], "...") {
++		t.Fatalf("truncated/bounded trace = %q", traces[5])
++	}
++	if strings.ContainsAny(traces[5], "\r\n\t") {
++		t.Fatalf("unsanitized whitespace in %q", traces[5])
++	}
++}
++
++func TestAcceptTimeoutEmitsStreamDiag(t *testing.T) {
++	var events []string
++	listener := &Listener{
++		config:   Config{StreamCount: 2},
++		started:  time.Now(),
++		accepted: make([]bool, 2),
++		channels: []chan net.Conn{make(chan net.Conn, 1), make(chan net.Conn, 1)},
++		events:   func(event string) { events = append(events, event) },
++		path:     newPathTracker(func(event string) { events = append(events, event) }),
++		owner:    &sharedOwner{close: func() error { return nil }},
++	}
++	listener.path.recordDiag("magicsock: via=derp region=17")
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if _, err := listener.Accept(ctx); !errors.Is(err, context.Canceled) {
++		t.Fatalf("Accept error = %v, want context.Canceled", err)
++	}
++	joined := strings.Join(events, "\n")
++	if !strings.Contains(joined, "diag: accept stalled stream=1/2 port=40000") || !strings.Contains(joined, "trace: magicsock: via=derp region=17") {
++		t.Fatalf("missing expected diag lines in:\n%s", joined)
++	}
++}

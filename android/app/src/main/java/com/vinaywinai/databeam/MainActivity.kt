@@ -927,18 +927,31 @@ class MainActivity:ComponentActivity() {
     private fun showCrocHistory(){
         val entries=TransferCleanup.receiveHistory(this)
         if(entries.isEmpty()){alert("Received files and unfinished downloads will appear here.");return}
+        val labels=entries.map { entry ->
+            val names=entry.optJSONArray("payloadNames")
+            val mode=entry.optString("mode")
+            val title=TransferCleanup.receiveWrapper(entry).ifBlank{names?.optString(0).orEmpty().ifBlank{"$mode receive"}}
+            val state=TransferLabels.title(entry)
+            val total=entry.optLong("total")
+            val progress=if(total>0)" · ${ProgressEvents.size(entry.optLong("done"))} of ${ProgressEvents.size(total)}" else ""
+            val details=if(entry.optString("status")=="complete")crocHistoryDetails(entry) else emptyList()
+            listOf(title,"$mode · $state$progress",details.joinToString(" · ")).filter{it.isNotBlank()}.joinToString("\n")
+        }
+        val adapter=object:ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels){
+            override fun getView(position:Int,convertView:View?,parent:ViewGroup):View=super.getView(position,convertView,parent).apply{
+                setPadding(dp(20),dp(12),dp(20),dp(12))
+            }
+        }
         AlertDialog.Builder(this).setTitle("Receive history")
-            .setItems(entries.map { entry ->
-                val names=entry.optJSONArray("payloadNames")
-                val mode=entry.optString("mode")
-                val title=TransferCleanup.receiveWrapper(entry).ifBlank{names?.optString(0).orEmpty().ifBlank{"$mode receive"}}
-                val state=TransferLabels.title(entry)
-                val total=entry.optLong("total")
-                val progress=if(total>0)" · ${ProgressEvents.size(entry.optLong("done"))} of ${ProgressEvents.size(total)}" else ""
-                val details=if(entry.optString("status")=="complete")crocHistoryDetails(entry) else emptyList()
-                listOf(title,"$mode · $state$progress",details.joinToString(" · ")).filter{it.isNotBlank()}.joinToString("\n")
-            }.toTypedArray()){_,index->showCrocHistoryEntry(entries[index])}
-            .setNegativeButton("Close",null).show()
+            .setAdapter(adapter){_,index->showCrocHistoryEntry(entries[index])}
+            .setNegativeButton("Close",null).create().also{dialog->
+                dialog.listView?.apply{
+                    divider=android.graphics.drawable.ColorDrawable(Color.argb(72,160,160,160))
+                    dividerHeight=maxOf(1,dp(1))
+                    setFooterDividersEnabled(false)
+                }
+                dialog.show()
+            }
     }
     private fun crocHistoryDetails(entry:JSONObject):List<String> = buildList {
         entry.optLong("completedAt").takeIf{it>0L}?.let{

@@ -26,6 +26,7 @@ fn prepare_croc_payload() {
         ("receive_patch", "receive_patch_sha256"),
         ("downloads_patch", "downloads_patch_sha256"),
         ("revision_patch", "revision_patch_sha256"),
+        ("tailcat_patch", "tailcat_patch_sha256"),
     ];
     for (key, _) in patches {
         println!("cargo:rerun-if-changed=patches/{}", recipe[key].as_str().expect("Croc patch path"));

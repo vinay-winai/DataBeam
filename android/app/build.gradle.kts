@@ -20,6 +20,7 @@ android {
     sourceSets.getByName("test").resources.srcDir(rootProject.file("../assets/wordlists"))
     defaultConfig {
         applicationId = "com.vinaywinai.databeam"
+        manifestPlaceholders["appLabel"] = "DataBeam"
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = "com.vinaywinai.databeam.SmokeInstrumentation"
@@ -32,12 +33,21 @@ android {
         storeFile=rootProject.file(".tools/signing/databeam-release.jks")
         storePassword=releaseSigning.getProperty("storePassword");keyAlias=releaseSigning.getProperty("keyAlias");keyPassword=releaseSigning.getProperty("keyPassword")
     }
-    buildTypes.getByName("release"){
-        isMinifyEnabled = true
-        isShrinkResources = true
-        proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-        ndk { debugSymbolLevel = "SYMBOL_TABLE" }
-        if(releaseSigningFile.exists())signingConfig=signingConfigs.getByName("publicRelease")
+    buildTypes {
+        getByName("release"){
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            ndk { debugSymbolLevel = "SYMBOL_TABLE" }
+            if(releaseSigningFile.exists())signingConfig=signingConfigs.getByName("publicRelease")
+        }
+        create("tailcatTest") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".tailcattest"
+            versionNameSuffix = "-tailcat"
+            manifestPlaceholders["appLabel"] = "DataBeam Tailcat"
+            matchingFallbacks += listOf("debug")
+        }
     }
     packaging { jniLibs { useLegacyPackaging = true } }
 }

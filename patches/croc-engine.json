@@ -6,5 +6,6 @@
   "receive_patch": "croc-v11.5.5-databeam-receive.patch",
   "go_version": "1.27.2",
   "downloads_patch": "croc-v11.5.5-databeam-downloads.patch",
-  "revision_patch": "croc-v11.5.5-databeam-revisions.patch"
+  "revision_patch": "croc-v11.5.5-databeam-revisions.patch",
+  "tailcat_patch": "croc-v11.5.5-android-tailcat.patch"
 }

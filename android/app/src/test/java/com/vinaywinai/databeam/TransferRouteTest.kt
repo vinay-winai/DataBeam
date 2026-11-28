@@ -28,6 +28,9 @@ class TransferRouteTest {
         assertEquals("relay",TransferRoute.croc("Receiving (<-203.0.113.7)"))
         assertEquals("direct",TransferRoute.croc("Sending (10.0.0.2->169.254.83.107)"))
         assertEquals("direct",TransferRoute.croc("\u001b[32mReceiving (10.0.0.2<-169.254.83.107)\u001b[0m"))
+        assertEquals("relay",TransferRoute.croc("DATABEAM_ROUTE_V1 relay"))
+        assertEquals("direct",TransferRoute.croc("DATABEAM_ROUTE_V1 direct"))
+        assertNull(TransferRoute.croc("DATABEAM_ROUTE_V1 unknown"))
         for(line in listOf("Sending 'file.bin' (1 MB)","relay connection failed","Receiving (<-)","Sending (file)"))assertNull(TransferRoute.croc(line))
     }
     @Test fun simultaneousReceiversDoNotProduceFalseSinglePath(){

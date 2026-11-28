@@ -48,6 +48,13 @@ Desktop DataBeam retains upstream's normal transport settings and automatic Dire
 
 - If transfers are failing check if vpn or dns is causing this.
 
+## Mobile hotspot & cellular transfers
+
+- **Brief speed drops mid-transfer:** Mobile hotspots and cellular links periodically hit carrier radio scheduling pauses or packet-loss bursts (`~2–12 s`). Speed can dip briefly and recover automatically.
+- **Slower phone-to-PC cellular uploads:** Mobile SIM upload speeds are typically much lower than download speeds (often around `0.3–1 MB/s` vs. `8–15 MB/s` down), which limits phone-sending speed on both `Direct` and `Relay`.
+- **`Sendme` / `EasySendMe` starting slowly (`~120 KB/s`) for `15–25 s`:** `Sendme` begins transferring over a public relay immediately while trying UDP NAT hole punching every few seconds. Once the `Direct` path connects on cellular CGNAT, speed ramps up (`10–15 MB/s`).
+- **`Croc` falling back to `Relay` (`~1 MB/s`) or pausing near the end of large files:** Over mobile hotspots, `Croc` waits briefly (`~5 s`) for a direct `Tailcat` connection and switches to the shared public Croc relay if carrier NAT delays UDP hole punching past that window. On multi-file folders, tiny files add a brief per-file handshake pause, and large files can dip briefly near completion while the last stream drains.
+
 ## Croc / EazySendme Transfer Issues
 - If transfer does not start and logs show any errors like (including not limited to) room not found or room unavailable/room full/peer left, sender should **retry with a different Code Phrase**. Avoid using simple codes like 1234567 or aaaaaaa.
 

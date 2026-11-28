@@ -47,6 +47,7 @@ class TransferService : Service() {
     private val sentSuccessfully=AtomicBoolean(false)
     @Volatile private var backgroundTimedOut=false
     private var wake: PowerManager.WakeLock? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var multicast: android.net.wifi.WifiManager.MulticastLock? = null
     private var state = JSONObject()
     private var job: Thread? = null
@@ -177,6 +178,13 @@ class TransferService : Service() {
         state.put("connectionRetained",false);state.remove("phase");state.remove("relayNotice");state.remove("suggestSendme");state.remove("troubleshooting");state.remove("codeRevision")
         state.remove("cacheInfo");state.remove("awaitingCacheChoice");state.remove("cachedReceiveBytes")
         wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"DataBeam:transfer").apply { acquire(6*60*60*1000L) }
+        wifiLock=runCatching {
+            val mode=if(Build.VERSION.SDK_INT>=29) android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else @Suppress("DEPRECATION") android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            (applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager).createWifiLock(mode,"DataBeam:transfer").apply {
+                setReferenceCounted(false); acquire()
+            }
+        }.getOrNull()
         update("running","Preparing…")
         main.post(poll)
         job=Thread {
@@ -354,7 +362,7 @@ class TransferService : Service() {
                         }
                         timing.pause(SystemClock.elapsedRealtime());timing.save(state)
                     }
-                    wake?.let { if(it.isHeld) it.release() };multicast?.let{if(it.isHeld)it.release()}
+                    wake?.let { if(it.isHeld) it.release() };wifiLock?.let { if(it.isHeld) runCatching { it.release() } };wifiLock=null;multicast?.let{if(it.isHeld)it.release()}
                     update(terminal,terminalMessage)
                     busy.set(false)
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -508,6 +516,7 @@ class TransferService : Service() {
         if(writer==null && downloadMap==null)p.outputStream.close()
         val errors=StringBuffer()
         val payloadStarted=AtomicBoolean(false)
+        val explicitRoute=AtomicBoolean(false)
         fun observe(line:String) {
             val managedReceive=action=="receive" && c.optString("mode")=="Croc"
             if(managedReceive && line.startsWith("DATABEAM_REVIEW_V1 ")){
@@ -573,7 +582,11 @@ class TransferService : Service() {
                     if(event.prepared){state.put("preparing",false).put("phase","Waiting for receiver").put("speed",0);state.remove("percent");state.put("progress","")}
                 };persist();return
             }
-            if(c.optString("mode")=="Croc")TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persist()}
+            if(c.optString("mode")=="Croc" && line.startsWith("DATABEAM_ROUTE_V1 ")){
+                TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};explicitRoute.set(true);persist()}
+                return
+            }
+            if(c.optString("mode")=="Croc" && !explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persist()}
             if(c.optString("mode")=="Croc")ProgressEvents.crocPhase(line)?.let{phase->synchronized(this){state.put("phase",phase).put("preparing",false)};persist()}
             val percent=Regex("(\\d{1,3})%.*?\\(([^)]*)\\)").find(line)
             if(percent!=null && c.optString("mode")=="Croc" && !line.trimStart().startsWith("Hashing ")){synchronized(this){if(!state.optBoolean("overallProgress"))state.put("preparing",false).put("phase","Transferring").put("percent",percent.groupValues[1].toInt().coerceIn(0,100)).put("progress",percent.groupValues[2])};persist()}

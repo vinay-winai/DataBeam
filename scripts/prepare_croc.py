@@ -70,6 +70,9 @@ def main():
         run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
             '--directory=' + source.relative_to(ROOT).as_posix(),
             str(ROOT / 'patches' / RECIPE['revision_patch']))
+        run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
+            '--directory=' + source.relative_to(ROOT).as_posix(),
+            str(ROOT / 'patches' / RECIPE['tailcat_patch']))
         test_env = dict(os.environ)
         test_env['GOTOOLCHAIN'] = 'go' + RECIPE['go_version']
         for key in ('GOOS', 'GOARCH', 'CROC_SECRET', 'CROC_RELAY', 'CROC_RELAY6'):
@@ -81,8 +84,8 @@ def main():
             # These upstream cases create symlinks and require Windows developer
             # mode/admin rights. Retain declined-symlink protection coverage.
             test_flags = ['-skip', '^TestReceiveStdinNamedFileCollision/symlink/(approved|overwrite|rename)$']
-        run('go', 'test', './src/croc', './src/tcp', './src/utils', *test_flags, '-run',
-            'Test(DataBeam|ReceiveControlFrame|FormatTransferDirection|LocalRelay|RunWithListener|SendingTextOffer|ReceiveStdinNamedFileCollision)', '-count=1',
+        run('go', 'test', './internal/tailcat', './src/tailcattransport', './src/croc', './src/tcp', './src/utils', *test_flags, '-run',
+            'Test(DataBeam|ReceiveControlFrame|FormatTransferDirection|LocalRelay|RunWithListener|SendingTextOffer|ReceiveStdinNamedFileCollision|StagedTransport|Tailcat|ServerStartWaitsForDERP|ClientPingRetries|PathTracker|AcceptTimeout|ConfigValidation|DerivedRole|ValidateOffer|BundleCounts|ListenerRejects|ExpectedClose)', '-count=1',
             '-timeout', '60s', cwd=source, env=test_env)
         for target in args.target:
             goos, goarch = TARGETS[target]
@@ -100,6 +103,7 @@ def main():
                 receive_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['receive_patch']).read_bytes()).hexdigest(),
                 downloads_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['downloads_patch']).read_bytes()).hexdigest(),
                 revision_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['revision_patch']).read_bytes()).hexdigest(),
+                tailcat_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['tailcat_patch']).read_bytes()).hexdigest(),
                 binary_sha256=hashlib.sha256(data).hexdigest(),
                 gzip_sha256=hashlib.sha256(payload).hexdigest())
             # Publish metadata last; build.rs verifies both identity and bytes.
