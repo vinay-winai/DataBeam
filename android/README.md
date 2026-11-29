@@ -31,7 +31,7 @@ Requires Rust with `aarch64-linux-android`, Go (the recipe selects its toolchain
 - Croc, Sendme and EasySendMe can read seekable, whole-file Android sources using the descriptor granted by the picker, including files whose paths they cannot reopen. This also applies to Share-sheet and folder selections. Pipes, bounded assets and selections beyond the descriptor limit still use private copies. Folder selections preserve their names and empty directories. See [the source-reference investigation](../investigations/android-source-references.md).
 - Embedded Rust Sendme engine from the same vendored source as desktop via JNI.
 - The pinned, SHA-256-verified, patched Croc CLI built as an Android PIE executable, packaged under jniLibs and executed from Android's installed native library directory (never extracted into a writable directory).
-- Android Croc uses upstream's `croc_no_tailcat` build tag: standard LAN Direct and public-relay transfers are available; the optional Tailcat/DERP transport is excluded because its Linux netlink-based probe crashes inside Android's app sandbox.
+- The stable Android Croc build includes Tailcat with the Android network-probe fallback. Settings offers Auto, Prefer Direct, Prefer Relay (keep LAN) and Always Relay for outgoing Croc files. Auto retains the 128 MiB Tailcat threshold for remote files. Prefer Direct tries Tailcat at any size and can fall back to relay. Prefer Relay (keep LAN) keeps LAN Direct and uses the configured TCP relay for remote files. Always Relay skips Direct attempts and uses the configured TCP relay.
 - Croc files/text, Sendme sharing/receiving, and EasySendMe ticket handoff.
 - Fresh CameraX + offline ZXing receiver scanner (full portrait camera frames, rotation/lifecycle handling, tap focus, pinch zoom and torch). Sender QR generation for codes/tickets, with stale QR dialogs closed on relay recovery. Receiver camera scanning is embedded in the app and fills the code field without automatically starting a transfer; camera permission is requested when scanning.
 - EasySendMe is in Quick actions. Shared codes append `esm` without a space so pasting or scanning the code selects EasySendMe automatically. Croc receive history also offers Scan QR when entering a replacement Croc code and shows completion time, elapsed time and connection type when recorded.
@@ -92,7 +92,9 @@ Android Sendme/EasySendMe sender and receiver endpoints temporarily disable UDP 
 
 ## Public Android builds
 
-`assembleRelease` produces the stable v0.8.8 APK. Release signing uses the ignored `.tools/signing/databeam-release.jks` and `.tools/signing/release.properties` (properties: `storePassword`, `keyAlias`, `keyPassword`). Keep a private backup of both files because future public APK updates must use the same key.
+Stage the stable engine with `python scripts/build.py --sdk <SDK path>` from `android/` before running `gradlew.bat assembleRelease bundleRelease`. `gradlew.bat assembleTailcatTest` packages the same staged engine under a separate application ID. `--no-tailcat` stages a classic Croc engine for compatibility tests. Restage the default engine before packaging a release after a classic-engine test.
+
+`assembleRelease` produces the stable v0.9.0 APK with versionCode 810. Release signing uses the ignored `.tools/signing/databeam-release.jks` and `.tools/signing/release.properties` (properties: `storePassword`, `keyAlias`, `keyPassword`). Keep a private backup of both files because future public APK updates must use the same key.
 
 Development APKs installed during USB testing use the development certificate. Install development updates over that installation to preserve its settings and partial data. The public APK uses the same dedicated release certificate as the public beta.
 

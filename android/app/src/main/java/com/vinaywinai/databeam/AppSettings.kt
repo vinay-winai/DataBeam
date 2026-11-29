@@ -4,6 +4,20 @@ import android.content.Context
 import android.net.Uri
 import org.json.JSONArray
 
+enum class CrocRoutePreference(val label:String,val fileArguments:List<String>) {
+    AUTO("Auto",emptyList()),
+    PREFER_DIRECT("Prefer Direct",listOf("--transport","auto","--prefer-direct")),
+    PREFER_RELAY_KEEP_LAN("Prefer Relay (keep LAN)",listOf("--transport","relay")),
+    ALWAYS_RELAY("Always Relay",listOf("--transport","relay","--no-local"));
+
+    companion object {
+        fun fromStored(value:String?)=when(value){
+            "PREFER_RELAY"->ALWAYS_RELAY
+            else->entries.firstOrNull { it.name==value } ?: AUTO
+        }
+    }
+}
+
 /** Defaults for new transfers. A running/paused transfer retains its own destination. */
 object AppSettings {
     private fun prefs(c:Context)=c.getSharedPreferences("settings",Context.MODE_PRIVATE)
@@ -19,6 +33,8 @@ object AppSettings {
     }
     fun relay(c:Context)=prefs(c).getString("relay","")!!
     fun setRelay(c:Context,value:String){prefs(c).edit().putString("relay",value.trim()).apply()}
+    fun crocRoutePreference(c:Context)=CrocRoutePreference.fromStored(prefs(c).getString("crocRoutePreference",null))
+    fun setCrocRoutePreference(c:Context,value:CrocRoutePreference){prefs(c).edit().putString("crocRoutePreference",value.name).apply()}
     fun broadcast(c:Context)=prefs(c).getBoolean("sendmeBroadcast",false)
     fun setBroadcast(c:Context,value:Boolean){prefs(c).edit().putBoolean("sendmeBroadcast",value).apply()}
     fun skipDuplicateFiles(c:Context)=prefs(c).getBoolean("skipDuplicateFiles",false)

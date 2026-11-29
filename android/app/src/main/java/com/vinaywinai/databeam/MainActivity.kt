@@ -77,6 +77,10 @@ class MainActivity:ComponentActivity() {
     private lateinit var ticket:TextView
     private lateinit var relayNotice:TextView
     private lateinit var sendmeFallback:Button
+    private lateinit var crocFallback:Button
+    private lateinit var notificationGate:LinearLayout
+    private var lastSpinnerEngine=""
+    private var programmaticModeSelect=false
     private var lastReplacement=""
     private lateinit var receivedText:TextView
     private lateinit var receivedTextTitle:TextView
@@ -115,7 +119,10 @@ class MainActivity:ComponentActivity() {
     private var clearedPayloadSession=""
     private var retainedCodeSession=""
     private var showedRetainedSelection=false
-    private val notificationPermission=registerForActivityResult(ActivityResultContracts.RequestPermission()){updateBackgroundStatus()}
+    private val notificationPermission=registerForActivityResult(ActivityResultContracts.RequestPermission()){
+        updateBackgroundStatus()
+        if(notificationsAllowed() && !cleanupScanned)showStorageCleanup(false)
+    }
     private lateinit var sharing:LinearLayout
     private lateinit var bar:ProgressBar
     private lateinit var detail:TextView
@@ -161,7 +168,23 @@ class MainActivity:ComponentActivity() {
         screenScroll=scroll
         val screen=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.BLACK)}
         val layout=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(12),dp(20),dp(24))}
-        scroll.addView(layout);screen.addView(scroll,LinearLayout.LayoutParams(-1,0,1f));setContentView(screen)
+        scroll.addView(layout);screen.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
+        notificationGate=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setBackgroundColor(Color.BLACK)
+            setPadding(dp(24),dp(32),dp(24),dp(32));visibility=View.GONE
+            addView(ImageView(this@MainActivity).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(64),dp(64)).apply{bottomMargin=dp(16)})
+            addView(TextView(this@MainActivity).apply{text="Allow notifications to continue";textSize=22f;setTextColor(ink);gravity=Gravity.CENTER;setPadding(0,0,0,dp(10))})
+            addView(TextView(this@MainActivity).apply{
+                text="DataBeam needs notifications enabled to keep transfers running reliably and show progress. Enable notifications to use this app."
+                textSize=14f;setTextColor(Color.LTGRAY);gravity=Gravity.CENTER;setPadding(0,0,0,dp(22))
+            })
+            addView(Button(this@MainActivity).apply{
+                text="Allow notifications";isAllCaps=false;textSize=15f;setTextColor(Color.BLACK);background=rounded(brandAccent)
+                setOnClickListener{requestNotificationsAccess()}
+            },LinearLayout.LayoutParams(-1,dp(48)))
+        }
+        screen.addView(notificationGate,LinearLayout.LayoutParams(-1,0,1f))
+        setContentView(screen)
         screen.setOnApplyWindowInsetsListener{v,insets->
             if(Build.VERSION.SDK_INT>=30){
                 val bars=insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
@@ -225,7 +248,10 @@ class MainActivity:ComponentActivity() {
             enginePicker.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)))
             setOnClickListener{showEngineInfo()}
         }
-        mode.setSelection(engines.indexOf(if(initialMode=="EasySendMe")"Sendme" else initialMode))
+        val selectedEngine=if(initialMode=="EasySendMe")"Sendme" else initialMode
+        lastSpinnerEngine=selectedEngine
+        programmaticModeSelect=true
+        mode.setSelection(engines.indexOf(selectedEngine))
         easyMode=CheckBox(this).apply{
             text="EasySendMe"
             isChecked=initialMode=="EasySendMe"
@@ -298,6 +324,7 @@ class MainActivity:ComponentActivity() {
         newTransfer=button(transfer,"Clear transfer card"){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};getSharedPreferences("transfer",0).edit().remove("state").apply();previous="";renderedSession="";code.setText("");render()}
         clearTransferNote=label(transfer,"Clears this card. Saved files remain.",12f).apply{setTextColor(Color.LTGRAY)}
         sendmeFallback=button(transfer,"Use Sendme instead"){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and press Send.")}
+        crocFallback=button(transfer,"Use Croc instead"){selectMode("Croc");code.setText("");alert("Croc selected. Ask the sender for a Croc code and enter it to receive.")}
         receivedTextTitle=label(transfer,"Received text",12f)
         receivedText=label(transfer,"").apply{setTextIsSelectable(true)}
         copyReceivedText=button(transfer,"Copy text"){
@@ -339,7 +366,18 @@ class MainActivity:ComponentActivity() {
         easyMode.setOnCheckedChangeListener{_,_->updatePanels()}
         mode.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
             override fun onNothingSelected(p:AdapterView<*>?){}
-            override fun onItemSelected(p:AdapterView<*>?,v:View?,position:Int,id:Long){updatePanels()}
+            override fun onItemSelected(p:AdapterView<*>?,v:View?,position:Int,id:Long){
+                val engine=mode.selectedItem?.toString().orEmpty()
+                val wasProgrammatic=programmaticModeSelect
+                programmaticModeSelect=false
+                if(!wasProgrammatic && engine!=lastSpinnerEngine){
+                    lastSpinnerEngine=engine
+                    if(engine=="Sendme" && AppSettings.engineEnabled(this@MainActivity,"EasySendMe")){
+                        easyMode.isChecked=true
+                    }
+                }
+                updatePanels()
+            }
         }
         message.addTextChangedListener(object:android.text.TextWatcher{
             override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
@@ -362,6 +400,7 @@ class MainActivity:ComponentActivity() {
             if(checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
                 notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
+        updateBackgroundStatus()
     }
     private fun updatePrimaryLabel(){
         if(::primary.isInitialized)primary.text=if(tab=="receive")"Receive" else if(selectedMode()=="Croc" && sendKind=="text")"Send text" else "Send files"
@@ -409,8 +448,30 @@ class MainActivity:ComponentActivity() {
         val manager=getSystemService(NotificationManager::class.java)
         return manager.areNotificationsEnabled() && manager.getNotificationChannel(TransferService.CHANNEL)?.importance!=NotificationManager.IMPORTANCE_NONE
     }
+    private fun notificationsAllowed():Boolean {
+        if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return false
+        return notificationsEnabled()
+    }
+    private fun requestNotificationsAccess(){
+        if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
+            val permissions=getSharedPreferences("permissions",0)
+            if(!permissions.getBoolean("notificationsAsked",false) || shouldShowRequestPermissionRationale(android.Manifest.permission.POST_NOTIFICATIONS)){
+                permissions.edit().putBoolean("notificationsAsked",true).apply()
+                notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        val settings=Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName)
+        runCatching{startActivity(settings)}.onFailure{
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
+        }
+    }
     private fun updateBackgroundStatus(){
-        val battery=unrestricted();val notifications=notificationsEnabled()
+        val battery=unrestricted();val notifications=notificationsAllowed()
+        if(::screenScroll.isInitialized && ::notificationGate.isInitialized){
+            screenScroll.visibility=if(notifications)View.VISIBLE else View.GONE
+            notificationGate.visibility=if(notifications)View.GONE else View.VISIBLE
+        }
         settingsBackground?.text="Battery · ${if(battery)"Unrestricted enabled" else "Restricted or optimized"}\nNotifications · ${if(notifications)"Enabled" else "Disabled"}"
         batteryButton?.text=if(battery)"Manage battery settings" else "Allow unrestricted battery use"
         notificationsButton?.text=if(notifications)"Manage notifications" else "Enable transfer notifications"
@@ -480,6 +541,23 @@ class MainActivity:ComponentActivity() {
         }
         sendmeEngineToggle=toggle("Sendme");crocEngineToggle=toggle("Croc")
         label(transfers,"EasySendMe uses both engines.").textSize=12f
+        val crocRouteButton=Button(this).apply{
+            text="Croc file routing · ${AppSettings.crocRoutePreference(this@MainActivity).label}"
+            isAllCaps=false
+            transfers.addView(this)
+            setOnClickListener{
+                val modes=CrocRoutePreference.entries
+                AlertDialog.Builder(this@MainActivity).setTitle("Croc file routing")
+                    .setSingleChoiceItems(modes.map{it.label}.toTypedArray(),AppSettings.crocRoutePreference(this@MainActivity).ordinal){dialog,index->
+                        val mode=modes[index]
+                        AppSettings.setCrocRoutePreference(this@MainActivity,mode)
+                        text="Croc file routing · ${mode.label}"
+                        dialog.dismiss()
+                    }.setNegativeButton("Cancel",null).show()
+            }
+        }
+        settingsConfiguration.add(crocRouteButton)
+        label(transfers,"Prefer Direct tries Tailcat at any size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.").textSize=12f
         settingsConfiguration.add(Switch(this).apply{
             text="Skip identical files when sending"
             isChecked=AppSettings.skipDuplicateFiles(this@MainActivity)
@@ -662,7 +740,13 @@ class MainActivity:ComponentActivity() {
     private fun selectMode(value:String){
         require(value in AppSettings.modes(this)){"Enable ${if(value=="EasySendMe")"both engines" else value} in Settings to use this feature"}
         val engines=EngineOptions.engines(AppSettings.disabledEngine(this))
-        mode.setSelection(engines.indexOf(if(value=="EasySendMe")"Sendme" else value))
+        val target=if(value=="EasySendMe")"Sendme" else value
+        val index=engines.indexOf(target)
+        lastSpinnerEngine=target
+        if(mode.selectedItemPosition!=index){
+            programmaticModeSelect=true
+            mode.setSelection(index)
+        }
         easyMode.isChecked=value=="EasySendMe"
     }
     private fun refreshEngines(){
@@ -764,9 +848,9 @@ class MainActivity:ComponentActivity() {
         quickMenu=PopupMenu(this,quickActions).apply{
             val allowed=EngineOptions.quickActions(AppSettings.disabledEngine(this@MainActivity))
             if(1 in allowed)menu.add(0,1,0,"Send text")
-            if(2 in allowed)menu.add(0,2,1,"Broadcast")
-            if(3 in allowed)menu.add(0,3,2,"Send to browser")
-            if(4 in allowed)menu.add(0,4,3,"EasySendMe")
+            if(4 in allowed)menu.add(0,4,1,"EasySendMe")
+            if(2 in allowed)menu.add(0,2,2,"Broadcast")
+            if(3 in allowed)menu.add(0,3,3,"Send to browser")
             if(EngineOptions.CROC_HISTORY_ACTION in allowed)menu.add(0,EngineOptions.CROC_HISTORY_ACTION,4,"Receive history")
             setOnMenuItemClickListener{item->runCatching{quickAction(item.itemId)}.onFailure{alert(it.message ?: "Cannot change the active transfer")};true}
             setOnDismissListener{quickMenu=null}
@@ -820,6 +904,7 @@ class MainActivity:ComponentActivity() {
     }
     override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putBoolean("browserSend",browserSend);out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
     private fun launch(action:String) {
+        require(notificationsAllowed()){"Enable notifications to use DataBeam"}
         val state=TransferService.state(this)
         require(!configurationLocked()){"Stop or pause the active transfer first"}
         var entered=""
@@ -1116,7 +1201,10 @@ class MainActivity:ComponentActivity() {
     }
     private fun start(c:JSONObject){
         require(c.optString("mode") in AppSettings.modes(this)){"Enable this transfer’s engines in Settings to continue"}
-        if(c.optString("action")=="send" && c.optString("mode")=="Croc")c.put("browserSend",browserSend)
+        if(c.optString("action")=="send" && c.optString("mode")=="Croc"){
+            c.put("browserSend",browserSend)
+            c.put("crocRoutePreference",AppSettings.crocRoutePreference(this).name)
+        }
         val current=TransferService.state(this)
         if(current.optBoolean("connectionRetained") && c.optString("mode")=="Croc" && current.optString("id")==c.optString("id") && current.optString("status")=="paused"){
             require(current.optString("code")==c.optString("code")){"Tap End transfer to close the paused connection, then tap Resume with the new code."}
@@ -1209,6 +1297,7 @@ class MainActivity:ComponentActivity() {
         if(s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
         relayNotice.text=s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(s.optBoolean("suggestSendme") && AppSettings.engineEnabled(this,"Sendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!configurationLocked()
+        crocFallback.visibility=if(s.optBoolean("suggestCroc") && AppSettings.engineEnabled(this,"Croc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!configurationLocked()
         val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();sendCode.setText(replacement);lastReplacement=replacement}
         ticket.text=if(running && !receiving && !s.optBoolean("troubleshooting"))
             QrSharing.sharedCode(s.optString("mode"),if(s.optString("mode")=="Sendme")s.optString("ticket") else s.optString("code")) else ""
@@ -1285,8 +1374,10 @@ class MainActivity:ComponentActivity() {
         updateBackgroundStatus();handler.post(ticker);updateTroubleshootBadge()
         TroubleshootNews.check(applicationContext,force=true){runOnUiThread{if(!isDestroyed)updateTroubleshootBadge()}}
         // The first scan also clears inactive senders and expired transfer data.
-        if(!cleanupScanned)showStorageCleanup(false)
-        else Thread{runCatching{TransferCleanup.clearInactiveSenders(applicationContext);TransferCleanup.clearAgedTransfers(applicationContext)}}.start()
+        if(notificationsAllowed()){
+            if(!cleanupScanned)showStorageCleanup(false)
+            else Thread{runCatching{TransferCleanup.clearInactiveSenders(applicationContext);TransferCleanup.clearAgedTransfers(applicationContext)}}.start()
+        }
     }
     override fun onPause(){handler.removeCallbacks(ticker);super.onPause()}
     override fun onDestroy(){cleanupDialog?.dismiss();quickMenu?.dismiss();quickMenu=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;crocHistoryDialog?.dismiss();crocReviewDialog?.dismiss();super.onDestroy()}

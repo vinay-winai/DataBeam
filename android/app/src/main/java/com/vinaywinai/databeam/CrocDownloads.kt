@@ -3,6 +3,7 @@ package com.vinaywinai.databeam
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore.Downloads as Downloads
 import android.system.Os
@@ -48,6 +49,8 @@ object CrocDownloads {
         c: Context, offer: JSONObject, wrapper: String, rows: JSONObject, stopped: () -> Boolean,
         store: () -> Unit,
     ): JSONObject {
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Downloads.EXTERNAL_CONTENT_URI
+            else error("Direct Croc downloads require Android 10 or later")
         val base = child(root(), wrapper)
         check(base.isDirectory) { "The saved Croc folder is missing" }
         val paths = JSONObject()
@@ -62,7 +65,7 @@ object CrocDownloads {
             val saved = rows.optString(path)
             val previous = saved.takeIf { it.isNotEmpty() }?.let(Uri::parse)
             val uri = if (previous != null && runCatching { lookup(c, previous) }.getOrNull() != null) previous else {
-                val created = c.contentResolver.insert(Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+                val created = c.contentResolver.insert(collection, ContentValues().apply {
                     put(Downloads.DISPLAY_NAME, file.name)
                     put(Downloads.MIME_TYPE, java.net.URLConnection.guessContentTypeFromName(file.name) ?: "application/octet-stream")
                     put(Downloads.RELATIVE_PATH, parent)

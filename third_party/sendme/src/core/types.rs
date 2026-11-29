@@ -52,6 +52,33 @@ pub struct SendOptions {
     pub source_files: Arc<std::collections::HashMap<PathBuf, Arc<std::fs::File>>>,
 }
 
+/// Error returned when available disk space is insufficient for a receive operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoragePreflightError {
+    pub message: String,
+    pub recommend_croc: bool,
+}
+
+impl std::fmt::Display for StoragePreflightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StoragePreflightError {}
+
+/// Callback invoked once payload and local-cache sizes are known, before payload download or export.
+pub type StorageCheckFn = Arc<dyn Fn(u64, u64) -> Result<(), StoragePreflightError> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct StorageCheck(pub Option<StorageCheckFn>);
+
+impl std::fmt::Debug for StorageCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(<storage_check>)" } else { "None" })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ReceiveOptions {
     pub output_dir: Option<PathBuf>,
@@ -63,6 +90,8 @@ pub struct ReceiveOptions {
     pub overwrite: bool,
     /// Stop network work cooperatively, then persist partial data before returning.
     pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Free-space verification invoked after metadata resolves and before payload transfer/export.
+    pub storage_check: StorageCheck,
 }
 
 #[derive(Clone, Debug)]

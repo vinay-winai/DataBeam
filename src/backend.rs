@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use flate2::read::GzDecoder;
 use rand::seq::IndexedRandom;
 use sendme_native::{
-    check_and_export_local_in as native_check_and_export_local_in,
+    check_and_export_local_in_with_check as native_check_and_export_local_in_with_check,
     cleanup_sendme_receive_artifacts_for_ticket_in as native_cleanup_sendme_receive_artifacts_for_ticket_in,
     download as native_sendme_download,
     local_ticket_size_on_disk as native_local_ticket_size_on_disk,
@@ -26,6 +26,7 @@ use sendme_native::{
     AddrInfoOptions as NativeAddrInfoOptions, AppHandle as NativeSendmeAppHandle,
     EventEmitter as NativeSendmeEventEmitter, ReceiveOptions as NativeReceiveOptions,
     RelayModeOption as NativeRelayModeOption, SendOptions as NativeSendOptions,
+    StorageCheck as NativeStorageCheck, StoragePreflightError as NativeStoragePreflightError,
 };
 pub use sendme_native::ticket_to_hex_hash as native_ticket_to_hex_hash;
 use serde::Deserialize;
@@ -914,6 +915,7 @@ pub enum TransferMsg {
     Completed,
     ReceiveOutput { path: PathBuf, wrapped: bool },
     Error(String),
+    SendmeRecommendCroc(String),
     SendmeSenderUnavailable(String),
     Started,
     PeerDisconnected,
@@ -922,6 +924,7 @@ pub enum TransferMsg {
     SenderTransferActivity,
     ActiveTransfers(usize),
     SendmeRoute(Option<SendmeRoute>),
+    CrocRoute(Option<CrocRoute>),
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -957,12 +960,51 @@ impl SendmeRoute {
 
 // ── Transfer Options ───────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrocRoutePreference {
+    #[default]
+    Auto,
+    PreferDirect,
+    PreferRelayKeepLan,
+    #[serde(alias = "prefer_relay")]
+    AlwaysRelay,
+}
+
+impl CrocRoutePreference {
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
+        Self::PreferDirect,
+        Self::PreferRelayKeepLan,
+        Self::AlwaysRelay,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::PreferDirect => "Prefer Direct",
+            Self::PreferRelayKeepLan => "Prefer Relay (keep LAN)",
+            Self::AlwaysRelay => "Always Relay",
+        }
+    }
+
+    pub const fn file_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Auto => &[],
+            Self::PreferDirect => &["--transport", "auto", "--prefer-direct"],
+            Self::PreferRelayKeepLan => &["--transport", "relay"],
+            Self::AlwaysRelay => &["--transport", "relay", "--no-local"],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CrocSendOptions {
     pub paths: Vec<PathBuf>,
     pub custom_code: Option<String>,
     pub text_mode: bool,
     pub text_value: Option<String>,
+    pub route_preference: CrocRoutePreference,
 }
 
 #[derive(Debug, Clone)]
@@ -1223,6 +1265,196 @@ struct SenderRequestRenderState {
     total_bytes: u64,
     done_bytes: u64,
     started_at: Instant,
+}
+
+pub(crate) fn existing_storage_ancestor(path: &Path) -> std::io::Result<PathBuf> {
+    for candidate in path.ancestors() {
+        if candidate.as_os_str().is_empty() {
+            continue;
+        }
+        if fs::symlink_metadata(candidate).is_ok() {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+    std::env::current_dir()
+}
+
+#[cfg(windows)]
+pub(crate) fn available_disk_space(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available_to_caller: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let target = existing_storage_ancestor(path)?;
+    let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(unix)]
+pub(crate) fn available_disk_space(path: &Path) -> std::io::Result<u64> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let target = existing_storage_ancestor(path)?;
+    let c_path = CString::new(target.as_os_str().as_bytes())?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Ok((stat.f_bavail as u64).saturating_mul(block_size))
+}
+
+#[cfg(windows)]
+pub(crate) fn same_storage_volume(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumePathNameW(
+            file_name: *const u16,
+            volume_path_name: *mut u16,
+            buffer_length: u32,
+        ) -> i32;
+    }
+    fn volume_root(path: &Path) -> Option<String> {
+        let target = existing_storage_ancestor(path).ok()?;
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(std::ffi::OsString::from_wide(&buf[..len]).to_string_lossy().to_lowercase());
+        }
+        let canonical = fs::canonicalize(target).ok()?;
+        canonical.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+    }
+    volume_root(a).zip(volume_root(b)).is_some_and(|(va, vb)| va == vb)
+}
+
+#[cfg(unix)]
+pub(crate) fn same_storage_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(ma) = existing_storage_ancestor(a).and_then(|p| fs::metadata(p)) else {
+        return false;
+    };
+    let Ok(mb) = existing_storage_ancestor(b).and_then(|p| fs::metadata(p)) else {
+        return false;
+    };
+    ma.dev() == mb.dev()
+}
+
+pub(crate) fn evaluate_sendme_storage(
+    same_volume: bool,
+    blob_free: u64,
+    output_free: u64,
+    payload_size: u64,
+    local_bytes: u64,
+) -> Result<(), NativeStoragePreflightError> {
+    if payload_size == 0 {
+        return Ok(());
+    }
+    let remaining_blob = payload_size.saturating_sub(local_bytes);
+    if same_volume {
+        let needed = remaining_blob.saturating_add(payload_size);
+        if output_free < needed {
+            let recommend_croc = output_free >= payload_size;
+            let message = if recommend_croc {
+                format!(
+                    "Not enough free space for Sendme (needs {}; {} available). Switch to Croc instead, which only needs {}.",
+                    format_size_unit(needed),
+                    format_size_unit(output_free),
+                    format_size_unit(payload_size),
+                )
+            } else {
+                format!(
+                    "Not enough free space to receive (needs {}; {} available). Free up space and try again.",
+                    format_size_unit(needed),
+                    format_size_unit(output_free),
+                )
+            };
+            return Err(NativeStoragePreflightError {
+                message,
+                recommend_croc,
+            });
+        }
+        return Ok(());
+    }
+
+    if blob_free < remaining_blob {
+        let recommend_croc = output_free >= payload_size;
+        let message = if recommend_croc {
+            format!(
+                "Not enough temporary space for Sendme (needs {}; {} available). Switch to Croc instead, which writes directly to your save folder where {} is available.",
+                format_size_unit(remaining_blob),
+                format_size_unit(blob_free),
+                format_size_unit(output_free),
+            )
+        } else {
+            format!(
+                "Not enough temporary space to receive (needs {}; {} available). Free up space and try again.",
+                format_size_unit(remaining_blob),
+                format_size_unit(blob_free),
+            )
+        };
+        return Err(NativeStoragePreflightError {
+            message,
+            recommend_croc,
+        });
+    }
+
+    if output_free < payload_size {
+        return Err(NativeStoragePreflightError {
+            message: format!(
+                "Not enough free space in your save folder (needs {}; {} available). Free up space and try again.",
+                format_size_unit(payload_size),
+                format_size_unit(output_free),
+            ),
+            recommend_croc: false,
+        });
+    }
+
+    Ok(())
+}
+
+fn desktop_sendme_storage_check(
+    blob_dir: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
+) -> NativeStorageCheck {
+    let resolved_blob = blob_dir.unwrap_or_else(std::env::temp_dir);
+    let resolved_output = output_dir.unwrap_or_else(|| {
+        dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    });
+    NativeStorageCheck(Some(Arc::new(move |payload_size, local_bytes| {
+        let Ok(out_free) = available_disk_space(&resolved_output) else {
+            return Ok(());
+        };
+        let same_vol = same_storage_volume(&resolved_blob, &resolved_output);
+        let blob_free = if same_vol {
+            out_free
+        } else {
+            available_disk_space(&resolved_blob).unwrap_or(out_free)
+        };
+        evaluate_sendme_storage(same_vol, blob_free, out_free, payload_size, local_bytes)
+    })))
 }
 
 pub fn format_size_unit(bytes: u64) -> String {
@@ -1639,13 +1871,16 @@ fn spawn_croc_transfer_with_probe(
     probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<&'static str> + Send + 'static,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     spawn_prepared_croc_transfer(
-        initial_code, announce_code, None, move |_, _| Ok(make_command), resolve_relay, probe_relays,
+        initial_code, announce_code, None, None, move |_, _| Ok(make_command), resolve_relay, probe_relays,
     )
 }
+
+pub(crate) type CrocOfferGate = Option<Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>>;
 
 fn spawn_prepared_croc_transfer<Build>(
     initial_code: Option<String>, announce_code: bool,
     configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
     prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
     resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
     probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<&'static str> + Send + 'static,
@@ -1700,6 +1935,8 @@ where
             // The secret is known immediately, but expose it only after the
             // engine's preparation-ready event (or a legacy final summary).
             let code_announced = Arc::new(AtomicBool::new(false));
+            let gate_rejected = Arc::new(AtomicBool::new(false));
+            let child_stdin = Arc::new(std::sync::Mutex::new(child.stdin.take()));
             let output = Arc::new(std::sync::Mutex::new(CrocAttemptOutput::default()));
             let received_stdout = Arc::new(std::sync::Mutex::new(Vec::new()));
             let readers: Vec<_> = [
@@ -1717,6 +1954,9 @@ where
             .map(|(is_stdout, reader)| {
                 let tx = tx.clone();
                 let cancel = cancel2.clone();
+                let gate_rejected = gate_rejected.clone();
+                let child_stdin = child_stdin.clone();
+                let offer_gate = offer_gate.clone();
                 let output = output.clone();
                 let received_stdout = received_stdout.clone();
                 let sender_code = code.clone();
@@ -1739,6 +1979,35 @@ where
                         reader,
                         tx,
                         move |line, newline, tx, cancel| {
+                            if !is_stdout {
+                                if let Some(route) = parse_croc_route_event(line) {
+                                    let _ = tx.send(TransferMsg::CrocRoute(Some(route)));
+                                    return;
+                                }
+                                if let Some(offer_arg) = line.trim().strip_prefix("DATABEAM_OFFER_V1 ") {
+                                    if let Some(gate) = offer_gate.as_ref() {
+                                        let decision = gate(Path::new(offer_arg.trim()));
+                                        let mut stdin_guard = child_stdin.lock().unwrap_or_else(|e| e.into_inner());
+                                        match decision {
+                                            Ok(()) => {
+                                                if let Some(stdin) = stdin_guard.as_mut() {
+                                                    let _ = stdin.write_all(b"ready\n");
+                                                    let _ = stdin.flush();
+                                                }
+                                            }
+                                            Err(message) => {
+                                                gate_rejected.store(true, Ordering::Relaxed);
+                                                if let Some(mut stdin) = stdin_guard.take() {
+                                                    let _ = stdin.write_all(b"abort\n");
+                                                    let _ = stdin.flush();
+                                                }
+                                                let _ = tx.send(TransferMsg::Error(message));
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let prepared = if let Ok(mut output) = output.lock() {
                                 output.observe(line, is_stdout);
                                 output.preparation_ready(line, newline)
@@ -1771,6 +2040,9 @@ where
             }
             for reader in readers {
                 let _ = reader.join();
+            }
+            if gate_rejected.load(Ordering::Relaxed) {
+                return;
             }
             if cancel2.load(Ordering::Relaxed) {
                 break;
@@ -1831,6 +2103,7 @@ where
                 let _ = tx.send(TransferMsg::Output(
                     "Public relay probes failed; retrying with a fresh random code and croc's normal connection timeout.".to_string()
                 ));
+                let _ = tx.send(TransferMsg::CrocRoute(None));
                 continue;
             }
             if !health_checked && !custom_relay && !output.payload_started
@@ -1854,6 +2127,7 @@ where
                     if let Some(new_code) = replacement_croc_code(old, relay) {
                         let message = format!("Earlier code {old} is temporarily failing due to a Croc public relay connection problem. Generated a replacement for {relay}. Share the new code with the receiver.");
                         let _ = tx.send(TransferMsg::CrocRelayStatus { message, replacement: Some(new_code.clone()), suggest_sendme: false });
+                        let _ = tx.send(TransferMsg::CrocRoute(None));
                         code = Some(new_code); relay_override = None; continue;
                     }
                 }
@@ -1872,6 +2146,7 @@ where
                     let _ = tx.send(TransferMsg::Output(format!(
                         "Relay DNS lookup failed; {detail}."
                     )));
+                    let _ = tx.send(TransferMsg::CrocRoute(None));
                     continue;
                 }
             }
@@ -1905,6 +2180,7 @@ pub fn croc_send_with_duplicate_filter(
         Some(code),
         true,
         relay,
+        None,
         move |tx, cancel| {
             let paths = if skip_duplicates && !opts.text_mode {
                 without_duplicate_send_files(opts.paths, tx, cancel)?
@@ -1919,6 +2195,7 @@ pub fn croc_send_with_duplicate_filter(
                         cmd.arg("--text").arg(text);
                     }
                 } else {
+                    cmd.args(opts.route_preference.file_arguments());
                     cmd.env("DATABEAM_CROC_FILE_DIGEST", "1");
                     // Stop option parsing so a filename beginning with '-' is a path.
                     cmd.arg("--").args(&paths);
@@ -1996,18 +2273,19 @@ pub fn croc_receive(
     opts: CrocReceiveOptions,
     binary_path: &str,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    spawn_croc_receive(opts, binary_path, None, None, None)
+    spawn_croc_receive(opts, binary_path, None, None, None, None)
 }
 
-pub fn croc_receive_working(
+pub(crate) fn croc_receive_working(
     opts: CrocReceiveOptions,
     binary_path: &str,
     offer: PathBuf,
     replacement_code: bool,
     review_changes: bool,
     relay: Option<String>,
+    offer_gate: CrocOfferGate,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    spawn_croc_receive(opts, binary_path, None, Some((offer, replacement_code, review_changes)), relay)
+    spawn_croc_receive(opts, binary_path, None, Some((offer, replacement_code, review_changes)), relay, offer_gate)
 }
 
 /// EasySendMe exchanges its ticket as Croc text. Croc still opens a receive
@@ -2032,6 +2310,7 @@ pub fn croc_receive_ticket(
         Some(directory),
         None,
         relay,
+        None,
     ))
 }
 
@@ -2041,13 +2320,16 @@ fn spawn_croc_receive(
     ticket_directory: Option<tempfile::TempDir>,
     managed: Option<(PathBuf, bool, bool)>,
     configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     let binary = binary_path.to_owned();
     let app_directory = std::env::current_dir().ok();
+    let has_gate = offer_gate.is_some();
     spawn_prepared_croc_transfer(
         Some(opts.code),
         false,
         configured_relay,
+        offer_gate,
         move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
             let mut cmd = croc_transfer_command(&binary, code, relay);
             if let Some(directory) = ticket_directory.as_ref() {
@@ -2062,6 +2344,10 @@ fn spawn_croc_receive(
             }
             if let Some((offer, replacement_code, review_changes)) = &managed {
                 cmd.arg("--overwrite").env("DATABEAM_CROC_RECEIPT", offer);
+                if has_gate {
+                    cmd.env("DATABEAM_CROC_OFFER_GATE", "1");
+                    cmd.stdin(Stdio::piped());
+                }
                 if *replacement_code {
                     cmd.env("DATABEAM_CROC_REPLACEMENT_CODE", "1");
                 }
@@ -2611,6 +2897,7 @@ fn spawn_sendme_receiver(
 
         let (evt_tx, evt_rx) = mpsc::channel::<NativeSendmeEvent>();
         let app_handle: NativeSendmeAppHandle = Some(Arc::new(NativeSendmeEmitter::new(evt_tx)));
+        let storage_check = desktop_sendme_storage_check(opts.blob_dir.clone(), opts.output_dir.clone());
         let task = runtime.spawn(native_sendme_download(
             opts.ticket.clone(),
             NativeReceiveOptions {
@@ -2621,6 +2908,7 @@ fn spawn_sendme_receiver(
                 blob_dir: opts.blob_dir.clone(),
                 overwrite: opts.overwrite,
                 cancel: Some(cancel2.clone()),
+                storage_check,
             },
             app_handle,
         ));
@@ -2741,6 +3029,15 @@ fn spawn_sendme_receiver(
                 let _ = tx.send(TransferMsg::Completed);
             }
             Ok(Err(e)) => {
+                if let Some(storage) = e.downcast_ref::<NativeStoragePreflightError>() {
+                    let msg = if storage.recommend_croc {
+                        TransferMsg::SendmeRecommendCroc(storage.message.clone())
+                    } else {
+                        TransferMsg::Error(storage.message.clone())
+                    };
+                    let _ = tx.send(msg);
+                    return;
+                }
                 let message = format!("{e:#}");
                 let event = if e.is::<sendme_native::core::receive::SenderUnavailable>() {
                     TransferMsg::SendmeSenderUnavailable(message)
@@ -2800,15 +3097,17 @@ pub fn sendme_check_local(
         let output_dir = opts.output_dir.clone();
         let blob_dir = opts.blob_dir.clone();
         let overwrite = opts.overwrite;
+        let storage_check = desktop_sendme_storage_check(blob_dir.clone(), output_dir.clone());
         let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
         let task = runtime.spawn(async move {
-            native_check_and_export_local_in(
+            native_check_and_export_local_in_with_check(
                 &ticket,
                 output_dir,
                 app_handle,
                 blob_dir,
                 overwrite,
                 Some(abort_rx),
+                storage_check,
             )
             .await
         });
@@ -2874,6 +3173,15 @@ pub fn sendme_check_local(
                 let _ = tx.send(TransferMsg::Error("blobs-incomplete".to_string()));
             }
             Ok(Err(e)) => {
+                if let Some(storage) = e.downcast_ref::<NativeStoragePreflightError>() {
+                    let msg = if storage.recommend_croc {
+                        TransferMsg::SendmeRecommendCroc(storage.message.clone())
+                    } else {
+                        TransferMsg::Error(storage.message.clone())
+                    };
+                    let _ = tx.send(msg);
+                    return;
+                }
                 let _ = tx.send(TransferMsg::Error(format!("{e}")));
             }
             Err(e) => {
@@ -3091,9 +3399,17 @@ pub enum CrocRoute {
 impl CrocRoute {
     pub fn label(self) -> &'static str {
         match self {
-            CrocRoute::Relay => "via public relay",
+            CrocRoute::Relay => "via relay",
             CrocRoute::Direct => "direct peer link",
         }
+    }
+}
+
+fn parse_croc_route_event(line: &str) -> Option<CrocRoute> {
+    match strip_ansi(line).trim().strip_prefix("DATABEAM_ROUTE_V1 ")?.trim() {
+        "direct" => Some(CrocRoute::Direct),
+        "relay" => Some(CrocRoute::Relay),
+        _ => None,
     }
 }
 
@@ -3579,6 +3895,7 @@ mod tests {
             Some("original-code".into()),
             true,
             Some(endpoint.into()),
+            None,
             move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
                 assert_eq!(code, Some("original-code"));
                 assert_eq!(relay, Some(endpoint));
@@ -3811,6 +4128,7 @@ mod tests {
                 custom_code: Some(code.clone()),
                 text_mode,
                 text_value: text_mode.then(|| text.to_string()),
+                route_preference: Default::default(),
             };
             let start_receiver = || croc_receive(
                 CrocReceiveOptions { code: code.clone(), output_dir: Some(output.clone()) }, &binary,
@@ -3945,6 +4263,7 @@ mod tests {
         let _receiver = StopOnDrop(receive_handle);
         let (_send_rx, send_handle) = croc_send(CrocSendOptions {
             paths: vec![source], custom_code: Some(code), text_mode: false, text_value: None,
+            route_preference: CrocRoutePreference::Auto,
         }, &binary);
         let _sender = StopOnDrop(send_handle);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -4022,6 +4341,7 @@ mod tests {
         let (send_rx, send_handle) = croc_send(CrocSendOptions {
             paths: vec![], custom_code: Some(code), text_mode: true,
             text_value: Some(ticket.clone()),
+            route_preference: CrocRoutePreference::Auto,
         }, &binary);
         let _send_guard = CancelOnDrop(send_handle);
         let mut received_ticket = None;
@@ -4302,6 +4622,7 @@ mod tests {
                     custom_code: Some(code),
                     text_mode: file.is_none(),
                     text_value: file.is_none().then(|| text.to_owned()),
+                    route_preference: Default::default(),
                 },
                 &binary,
             )
@@ -4651,6 +4972,34 @@ mod tests {
     }
 
     #[test]
+    fn croc_route_preference_file_arguments_cover_all_four_modes() {
+        use super::CrocRoutePreference;
+        assert_eq!(CrocRoutePreference::Auto.file_arguments(), &[] as &[&str]);
+        assert_eq!(
+            CrocRoutePreference::PreferDirect.file_arguments(),
+            &["--transport", "auto", "--prefer-direct"]
+        );
+        assert_eq!(
+            CrocRoutePreference::PreferRelayKeepLan.file_arguments(),
+            &["--transport", "relay"]
+        );
+        assert_eq!(
+            CrocRoutePreference::AlwaysRelay.file_arguments(),
+            &["--transport", "relay", "--no-local"]
+        );
+    }
+
+    #[test]
+    fn croc_route_event_is_separate_from_payload_start() {
+        use super::{parse_croc_direction, parse_croc_route_event, CrocRoute};
+        let line = "\u{1b}[32mDATABEAM_ROUTE_V1 direct\u{1b}[0m";
+        assert_eq!(parse_croc_route_event(line), Some(CrocRoute::Direct));
+        assert_eq!(parse_croc_direction(line), None);
+        assert_eq!(parse_croc_route_event("DATABEAM_ROUTE_V1 relay"), Some(CrocRoute::Relay));
+        assert_eq!(parse_croc_route_event("DATABEAM_ROUTE_V1 direct relay"), None);
+    }
+
+    #[test]
     fn test_parse_croc_direction_shapes() {
         use super::{parse_croc_direction, CrocRoute};
 
@@ -4689,5 +5038,27 @@ mod tests {
         );
         assert_eq!(parse_croc_direction("relay connection failed: nope"), None);
         assert_eq!(parse_croc_direction(""), None);
+    }
+
+    #[test]
+    fn sendme_storage_check_recommends_croc_only_when_1x_fits() {
+        use super::evaluate_sendme_storage;
+
+        let size = 100 * 1024 * 1024;
+        // Same volume needs 2x (200 MB). With 150 MB free, 1x fits -> recommend Croc.
+        let err = evaluate_sendme_storage(true, 150 * 1024 * 1024, 150 * 1024 * 1024, size, 0).unwrap_err();
+        assert!(err.recommend_croc, "{}", err.message);
+        assert!(err.message.contains("Croc"), "{}", err.message);
+
+        // Under 1x (50 MB): neither fits -> do not recommend Croc.
+        let err = evaluate_sendme_storage(true, 50 * 1024 * 1024, 50 * 1024 * 1024, size, 0).unwrap_err();
+        assert!(!err.recommend_croc, "{}", err.message);
+
+        // Resuming with 60 MB already cached needs 40 MB + 100 MB = 140 MB -> passes with 150 MB free.
+        evaluate_sendme_storage(true, 150 * 1024 * 1024, 150 * 1024 * 1024, size, 60 * 1024 * 1024).unwrap();
+
+        // Separate drives: blob drive short (20 MB < 100 MB) while output drive has 1x (120 MB) -> recommend Croc.
+        let err = evaluate_sendme_storage(false, 20 * 1024 * 1024, 120 * 1024 * 1024, size, 0).unwrap_err();
+        assert!(err.recommend_croc, "{}", err.message);
     }
 }

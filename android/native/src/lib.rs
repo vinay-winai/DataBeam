@@ -134,12 +134,23 @@ struct Config {
     output: PathBuf,
     #[serde(default = "root_name")]
     root: String,
+    #[serde(default, rename = "internalFreeBytes")]
+    internal_free_bytes: Option<u64>,
+    #[serde(default, rename = "destFreeBytes")]
+    dest_free_bytes: Option<u64>,
+    #[serde(default = "default_true", rename = "destSameAsInternal")]
+    dest_same_as_internal: bool,
+    #[serde(default = "default_true", rename = "destDirectCroc")]
+    dest_direct_croc: bool,
     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
     #[serde(default, rename = "sourceRoot")]
     source_root: PathBuf,
     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
     #[serde(default, rename = "sourceDescriptors")]
     source_descriptors: std::collections::HashMap<PathBuf, i32>,
+}
+fn default_true() -> bool {
+    true
 }
 fn root_name() -> String {
     "DataBeam_databeam".into()
@@ -171,6 +182,94 @@ fn source_files(config: &Config) -> anyhow::Result<Arc<std::collections::HashMap
         files.insert(path.clone(), Arc::new(file));
     }
     Ok(Arc::new(files))
+}
+
+#[cfg(target_os = "android")]
+fn live_internal_free_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let target = path.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists())?;
+    let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let block_size = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
+    Some((stat.f_bavail as u64).saturating_mul(block_size))
+}
+
+#[cfg(not(target_os = "android"))]
+fn live_internal_free_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
+}
+
+fn format_space_bytes(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 {
+        format!("{:.2} GiB", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} MiB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn evaluate_android_sendme_storage(
+    internal_free: Option<u64>,
+    dest_free: Option<u64>,
+    dest_same_as_internal: bool,
+    dest_direct_croc: bool,
+    payload_size: u64,
+    local_bytes: u64,
+) -> Result<(), sendme::StoragePreflightError> {
+    if payload_size == 0 {
+        return Ok(());
+    }
+    let remaining_blob = payload_size.saturating_sub(local_bytes);
+    let needed_internal = remaining_blob.saturating_add(payload_size);
+    if !dest_same_as_internal {
+        if let Some(d_free) = dest_free {
+            if d_free < payload_size {
+                return Err(sendme::StoragePreflightError {
+                    message: format!(
+                        "Not enough free space in the selected save folder (needs {}; {} available). Free up space and try again.",
+                        format_space_bytes(payload_size),
+                        format_space_bytes(d_free),
+                    ),
+                    recommend_croc: false,
+                });
+            }
+        }
+    }
+    if let Some(i_free) = internal_free {
+        if i_free < needed_internal {
+            let ext_ok = dest_same_as_internal || dest_free.is_none_or(|f| f >= payload_size);
+            let recommend_croc = if dest_same_as_internal {
+                dest_direct_croc && i_free >= payload_size
+            } else {
+                ext_ok && i_free >= payload_size
+            };
+            let message = if recommend_croc {
+                format!(
+                    "Not enough free space for Sendme (needs {}; {} available). Switch to Croc instead, which only needs {}.",
+                    format_space_bytes(needed_internal),
+                    format_space_bytes(i_free),
+                    format_space_bytes(payload_size),
+                )
+            } else {
+                format!(
+                    "Not enough free space to receive (needs {}; {} available). Free up space and try again.",
+                    format_space_bytes(needed_internal),
+                    format_space_bytes(i_free),
+                )
+            };
+            return Err(sendme::StoragePreflightError {
+                message,
+                recommend_croc,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[no_mangle]
@@ -227,19 +326,49 @@ fn run(c: Config) -> anyhow::Result<Value> {
             Ok(json!({"status":"stopped"}))
         } else {
             anyhow::ensure!(c.action == "receive", "Unknown action");
-            let result = sendme::download(
+            let cache_for_check = c.cache.clone();
+            let internal_fallback = c.internal_free_bytes;
+            let dest_free = c.dest_free_bytes;
+            let dest_same = c.dest_same_as_internal;
+            let dest_direct = c.dest_direct_croc;
+            let storage_check = sendme::StorageCheck(Some(Arc::new(move |payload_size, local_bytes| {
+                let live_internal = live_internal_free_bytes(&cache_for_check).or(internal_fallback);
+                let live_dest = if dest_same { live_internal.or(dest_free) } else { dest_free };
+                evaluate_android_sendme_storage(
+                    live_internal,
+                    live_dest,
+                    dest_same,
+                    dest_direct,
+                    payload_size,
+                    local_bytes,
+                )
+            })));
+            match sendme::download(
                 c.ticket,
                 sendme::ReceiveOptions {
                     output_dir: Some(c.output),
                     blob_dir: Some(c.cache),
                     overwrite: false,
                     cancel: Some(cancel),
+                    storage_check,
                     ..Default::default()
                 },
                 app,
             )
-            .await?;
-            Ok(json!({"status":"complete","path":result.file_path,"wrapped":result.wrapped}))
+            .await
+            {
+                Ok(result) => Ok(json!({"status":"complete","path":result.file_path,"wrapped":result.wrapped})),
+                Err(error) => {
+                    if let Some(storage) = error.downcast_ref::<sendme::StoragePreflightError>() {
+                        return Ok(json!({
+                            "status": "error",
+                            "message": storage.message,
+                            "recommendCroc": storage.recommend_croc,
+                        }));
+                    }
+                    Err(error)
+                }
+            }
         }
     })
 }
@@ -333,4 +462,60 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_networkChanged(
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_prepare(_: JNIEnv, _: JClass) {
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     EVENTS.get_or_init(Default::default).lock().unwrap().clear();
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::evaluate_android_sendme_storage;
+
+    #[test]
+    fn android_sendme_needs_2x_and_recommends_croc_when_1x_fits() {
+        let size = 100 * 1024 * 1024;
+        // 150 MiB internal free: Sendme needs 200 MiB (2x), direct Croc needs 100 MiB (1x).
+        let err = evaluate_android_sendme_storage(
+            Some(150 * 1024 * 1024),
+            Some(150 * 1024 * 1024),
+            true,
+            true,
+            size,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.recommend_croc);
+
+        // Under 1x: neither fits.
+        let err = evaluate_android_sendme_storage(
+            Some(80 * 1024 * 1024),
+            Some(80 * 1024 * 1024),
+            true,
+            true,
+            size,
+            0,
+        )
+        .unwrap_err();
+        assert!(!err.recommend_croc);
+
+        // Resuming with 60 MiB cached needs 140 MiB -> passes at 150 MiB.
+        evaluate_android_sendme_storage(
+            Some(150 * 1024 * 1024),
+            Some(150 * 1024 * 1024),
+            true,
+            true,
+            size,
+            60 * 1024 * 1024,
+        )
+        .unwrap();
+
+        // External SD save folder with enough SD space (150 MiB) and 1x internal (150 MiB < 200 MiB) recommends Croc.
+        let err = evaluate_android_sendme_storage(
+            Some(150 * 1024 * 1024),
+            Some(150 * 1024 * 1024),
+            false,
+            false,
+            size,
+            0,
+        )
+        .unwrap_err();
+        assert!(err.recommend_croc);
+    }
 }

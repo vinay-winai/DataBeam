@@ -55,7 +55,7 @@ object TransferLabels {
             "interrupted"->when {
                 raw.startsWith("App restarted") || raw.startsWith("App closed") || raw.isBlank()->interruptedMessage(s)
                 raw.startsWith("Sharing stopped when the app closed.")->interruptedMessage(s)
-                raw.contains("Clear the transfer card",ignoreCase=true)->raw
+                raw.contains("Clear the transfer card",ignoreCase=true) || raw.startsWith("Not enough ",ignoreCase=true)->raw
                 receiving && (raw.contains("invalid ticket",ignoreCase=true) || raw.contains("did not supply",ignoreCase=true))->"$raw\nConfirm both devices use ${s.optString("mode")}. Paste the correct code or ticket, then tap Receive."
                 receiving->"$raw\n${receiveRetry(s)}"
                 else->"$raw\n${senderRetry(s,selectionRetained)}"

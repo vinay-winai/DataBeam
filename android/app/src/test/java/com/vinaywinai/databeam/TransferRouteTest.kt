@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TransferRouteTest {
+    @Test fun crocFilePreferencesPreserveAutoAndPassMutuallyExclusiveEngineOptions(){
+        assertEquals(CrocRoutePreference.AUTO,CrocRoutePreference.fromStored(null))
+        assertEquals(CrocRoutePreference.AUTO,CrocRoutePreference.fromStored("unknown"))
+        assertTrue(CrocRoutePreference.AUTO.fileArguments.isEmpty())
+        assertEquals(listOf("--transport","auto","--prefer-direct"),CrocRoutePreference.fromStored("PREFER_DIRECT").fileArguments)
+        assertEquals(listOf("--transport","relay"),CrocRoutePreference.fromStored("PREFER_RELAY_KEEP_LAN").fileArguments)
+        assertEquals(listOf("--transport","relay","--no-local"),CrocRoutePreference.fromStored("ALWAYS_RELAY").fileArguments)
+        assertEquals(CrocRoutePreference.ALWAYS_RELAY,CrocRoutePreference.fromStored("PREFER_RELAY"))
+    }
+
     @Test fun finishedReceiverKeepsItsActualPathAndNextReceiverReplacesIt(){
         val s=org.json.JSONObject()
         TransferRoute.senderEvent(s,"first","direct");TransferRoute.senderEvent(s,"first","closed")
@@ -28,9 +38,10 @@ class TransferRouteTest {
         assertEquals("relay",TransferRoute.croc("Receiving (<-203.0.113.7)"))
         assertEquals("direct",TransferRoute.croc("Sending (10.0.0.2->169.254.83.107)"))
         assertEquals("direct",TransferRoute.croc("\u001b[32mReceiving (10.0.0.2<-169.254.83.107)\u001b[0m"))
-        assertEquals("relay",TransferRoute.croc("DATABEAM_ROUTE_V1 relay"))
-        assertEquals("direct",TransferRoute.croc("DATABEAM_ROUTE_V1 direct"))
-        assertNull(TransferRoute.croc("DATABEAM_ROUTE_V1 unknown"))
+        assertEquals("relay",TransferRoute.crocEvent("DATABEAM_ROUTE_V1 relay"))
+        assertEquals("direct",TransferRoute.crocEvent("\u001b[32mDATABEAM_ROUTE_V1 direct\u001b[0m"))
+        assertNull(TransferRoute.crocEvent("DATABEAM_ROUTE_V1 unknown"))
+        assertNull(ProgressEvents.crocPhase("DATABEAM_ROUTE_V1 relay"))
         for(line in listOf("Sending 'file.bin' (1 MB)","relay connection failed","Receiving (<-)","Sending (file)"))assertNull(TransferRoute.croc(line))
     }
     @Test fun simultaneousReceiversDoNotProduceFalseSinglePath(){

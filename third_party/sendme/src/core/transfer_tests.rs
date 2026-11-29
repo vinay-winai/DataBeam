@@ -634,3 +634,64 @@ async fn loopback_download_reports_direct_and_sender_rejects_push() -> anyhow::R
     })
     .await?
 }
+
+#[tokio::test]
+async fn storage_check_aborts_before_downloading_payload_bytes() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("big.bin");
+        let bytes = vec![0x5a; 256 * 1024];
+        std::fs::write(&source, &bytes)?;
+        let share = start_share(
+            vec![source],
+            "big".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Disabled,
+                magic_ipv4_addr: Some("127.0.0.1:0".parse()?),
+                blob_dir: Some(dir.path().join("sender")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        let addr = EndpointAddr::new(share.router.endpoint().id()).with_ip_addr(
+            share.router.endpoint().bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let ticket = BlobTicket::new(addr, share.temp_tag.hash(), BlobFormat::HashSeq).to_string();
+        let events = Arc::new(Events::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_check = observed.clone();
+        let output_dir = dir.path().join("received");
+        let err = download(
+            ticket,
+            ReceiveOptions {
+                output_dir: Some(output_dir.clone()),
+                blob_dir: Some(dir.path().join("cache")),
+                relay_mode: RelayModeOption::Disabled,
+                storage_check: StorageCheck(Some(Arc::new(move |payload_size, local_bytes| {
+                    observed_check.lock().unwrap().push((payload_size, local_bytes));
+                    Err(StoragePreflightError {
+                        message: "Not enough free space for Sendme".into(),
+                        recommend_croc: true,
+                    })
+                }))),
+                ..Default::default()
+            },
+            Some(events.clone()),
+        )
+        .await
+        .unwrap_err();
+        let preflight = err
+            .downcast_ref::<StoragePreflightError>()
+            .expect("StoragePreflightError should stay attached");
+        assert!(preflight.recommend_croc);
+        assert_eq!(*observed.lock().unwrap(), vec![(bytes.len() as u64, 0)]);
+        assert!(!output_dir.join("big").exists());
+        let recorded = events.0.lock().unwrap();
+        assert!(!recorded.iter().any(|(kind, _)| kind == "receive-progress" || kind == "receive-export-started"));
+        drop(recorded);
+        share.router.shutdown().await?;
+        anyhow::Ok(())
+    })
+    .await?
+}

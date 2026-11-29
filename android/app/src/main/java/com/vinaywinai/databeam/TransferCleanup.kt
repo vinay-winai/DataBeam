@@ -257,7 +257,7 @@ object TransferCleanup {
         }
         for(entry in records(c).values){
             val savedId=entry.optString("id")
-            if(validId.matches(savedId) && entry.optString("mode")=="Croc" && entry.optString("action")=="receive" && !entry.optBoolean("workingCleaned")){
+            if(validId.matches(savedId) && (entry.optString("mode")=="Croc" || entry.optBoolean("nativeReadyToSave")) && entry.optString("action")=="receive" && !entry.optBoolean("workingCleaned")){
                 result.add("received/$savedId")
             }
         }

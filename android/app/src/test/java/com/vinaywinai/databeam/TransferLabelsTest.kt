@@ -66,5 +66,7 @@ class TransferLabelsTest {
         val invalid=state("receive","interrupted").put("message","Sender did not supply a valid Sendme ticket")
         assertTrue(TransferLabels.message(invalid).contains("tap Receive"))
         assertFalse(TransferLabels.message(invalid).contains("tap Resume"))
+        val space=state("receive","interrupted").put("message","Not enough free space for Sendme (needs 200.0 MiB; 150.0 MiB available). Switch to Croc instead, which only needs 100.0 MiB.")
+        assertEquals("Not enough free space for Sendme (needs 200.0 MiB; 150.0 MiB available). Switch to Croc instead, which only needs 100.0 MiB.",TransferLabels.message(space))
     }
 }

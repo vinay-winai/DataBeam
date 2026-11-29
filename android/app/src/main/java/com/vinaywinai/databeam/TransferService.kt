@@ -175,7 +175,7 @@ class TransferService : Service() {
         state.remove("firstPayloadDone")
         if(state.optString("mode")=="Croc"){for(key in listOf("overallProgress","done","total","filesDone","filesTotal"))state.remove(key)}
         if(state.optString("action")=="send") state.remove("ticket")
-        state.put("connectionRetained",false);state.remove("phase");state.remove("relayNotice");state.remove("suggestSendme");state.remove("troubleshooting");state.remove("codeRevision")
+        state.put("connectionRetained",false);state.remove("phase");state.remove("relayNotice");state.remove("suggestSendme");state.remove("suggestCroc");state.remove("troubleshooting");state.remove("codeRevision")
         state.remove("cacheInfo");state.remove("awaitingCacheChoice");state.remove("cachedReceiveBytes")
         wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"DataBeam:transfer").apply { acquire(6*60*60*1000L) }
         wifiLock=runCatching {
@@ -418,6 +418,13 @@ class TransferService : Service() {
         c.put("output",File(filesDir,"received/${c.getString("id")}").apply{mkdirs()}.absolutePath)
         synchronized(this){state.put("output",c.getString("output")).put("cacheBase",c.getString("cache"))};TransferCleanup.record(this,synchronized(this){JSONObject(state.toString())})
         val nativeConfig=JSONObject(c.toString())
+        if(c.optString("action")=="receive"){
+            StorageSpace.internalFreeBytes(this)?.let{nativeConfig.put("internalFreeBytes",it)}
+            val dest=StorageSpace.inspectDestination(this,c.optString("saveFolder"))
+            dest.freeBytes?.let{nativeConfig.put("destFreeBytes",it)}
+            nativeConfig.put("destSameAsInternal",dest.sameAsInternal)
+            nativeConfig.put("destDirectCroc",dest.directCroc)
+        }
         if(c.optString("action")=="send"){
             val paths=c.getJSONArray("paths")
             val selected=(0 until paths.length()).map{File(paths.getString(it))}
@@ -430,7 +437,10 @@ class TransferService : Service() {
             }
         }
         val result=JSONObject(NativeBridge.run(nativeConfig.toString()))
-        if(result.optString("status")=="error") error(result.optString("message"))
+        if(result.optString("status")=="error"){
+            if(result.optBoolean("recommendCroc"))synchronized(this){state.put("suggestCroc",true)}
+            error(result.optString("message"))
+        }
         if(c.optString("action")=="receive"){
             val root=File(c.getString("output")).canonicalFile
             val saved=File(result.getString("path")).canonicalFile
@@ -441,6 +451,12 @@ class TransferService : Service() {
                 if(wrapped)state.put("nativeWrapper",saved.name) else state.remove("nativeWrapper")
             }
             checkpointCroc()
+            // Remove Sendme blobs once verified export is staged so publishing stays within ~2x peak space.
+            runCatching {
+                val ticketValue=c.optString("ticket")
+                if(NativeBridge.hash(ticketValue).isNotEmpty())ReceiveCache.delete(File(filesDir,"blobs"),ticketValue)
+                TransferCleanup.remove(filesDir,"blobs/${c.getString("id")}")
+            }
         }
     }
     private fun croc(c:JSONObject,action:String,text:String?):String {
@@ -472,6 +488,9 @@ class TransferService : Service() {
             // Croc reads piped stdin before --text, while --text marks it as
             // text for the receiver. Never place unbounded text in argv (E2BIG).
             if(sendText!=null) args.addAll(listOf("--text","-")) else {
+                if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend")) {
+                    args.addAll(CrocRoutePreference.fromStored(c.optString("crocRoutePreference")).fileArguments)
+                }
                 args.add("--");val paths=c.getJSONArray("paths")
                 for(i in 0 until paths.length())args.add(paths.getString(i))
             }
@@ -496,6 +515,7 @@ class TransferService : Service() {
                 val receipt=crocReceipt(c)
                 CrocBatchReview.clearDraft(receipt)
                 builder.environment()["DATABEAM_CROC_RECEIPT"]=receipt.absolutePath
+                builder.environment()["DATABEAM_CROC_OFFER_GATE"]="1"
                 downloadMap?.let{builder.environment()["DATABEAM_CROC_DOWNLOAD_MAP"]=it.absolutePath}
                 if(c.optString("receiveCode")!=code)builder.environment()["DATABEAM_CROC_REPLACEMENT_CODE"]="1"
                 if(reviewCrocChanges)builder.environment()["DATABEAM_CROC_REVIEW"]="1"
@@ -513,10 +533,12 @@ class TransferService : Service() {
             try{p.outputStream.use{it.write(sendText.toByteArray(Charsets.UTF_8))}}
             catch(error:Exception){if(!stopping.get())writeFailure.compareAndSet(null,error)}
         }.apply{start()} else null
-        if(writer==null && downloadMap==null)p.outputStream.close()
+        val managedReceiveJob=action=="receive" && c.optString("mode")=="Croc"
+        if(writer==null && !managedReceiveJob)p.outputStream.close()
         val errors=StringBuffer()
         val payloadStarted=AtomicBoolean(false)
         val explicitRoute=AtomicBoolean(false)
+        val storageError=java.util.concurrent.atomic.AtomicReference<String?>(null)
         fun observe(line:String) {
             val managedReceive=action=="receive" && c.optString("mode")=="Croc"
             if(managedReceive && line.startsWith("DATABEAM_REVIEW_V1 ")){
@@ -547,8 +569,27 @@ class TransferService : Service() {
                     state.put("total",offer.getLong("total")).put("phase","Checking saved files")
                         .put("payloadNames",JSONArray((0 until names.length()).map{names.getJSONObject(it).getString("path")}))
                 }
+                val rows=state.optJSONObject("crocPending") ?: JSONObject()
+                val partialAllocated=if(downloadMap!=null) StorageSpace.pendingAllocatedBytes(this,offer,rows)
+                    else StorageSpace.stagedAllocatedBytes(output,offer)
+                val internalFree=StorageSpace.internalFreeBytes(this)
+                val dest=StorageSpace.inspectDestination(this,c.optString("saveFolder"))
+                val spaceProblem=StorageSpace.evaluateCrocReceive(
+                    total=offer.getLong("total"),
+                    partialAllocated=partialAllocated,
+                    direct=downloadMap!=null,
+                    customFolder=c.optString("saveFolder").isNotEmpty(),
+                    internalFree=internalFree,
+                    destFree=dest.freeBytes,
+                    destSameAsInternal=dest.sameAsInternal,
+                )
+                if(spaceProblem!=null){
+                    storageError.compareAndSet(null,spaceProblem)
+                    runCatching{p.outputStream.write("abort\n".toByteArray());p.outputStream.close()}
+                    p.destroy()
+                    return
+                }
                 if(downloadMap!=null){
-                    val rows=state.optJSONObject("crocPending") ?: JSONObject()
                     val previouslyDirect=state.optBoolean("crocDirect")
                     val paths=try{
                         val wrapper=state.optString("crocWrapper").ifBlank{CrocDownloads.reserve(this,offer.getString("wrapper"))}
@@ -570,6 +611,9 @@ class TransferService : Service() {
                     downloadMap.writeText(paths.toString())
                     p.outputStream.write("ready\n".toByteArray())
                     p.outputStream.flush()
+                } else {
+                    p.outputStream.write("ready\n".toByteArray())
+                    p.outputStream.flush()
                 }
                 persist();return
             }
@@ -582,11 +626,12 @@ class TransferService : Service() {
                     if(event.prepared){state.put("preparing",false).put("phase","Waiting for receiver").put("speed",0);state.remove("percent");state.put("progress","")}
                 };persist();return
             }
-            if(c.optString("mode")=="Croc" && line.startsWith("DATABEAM_ROUTE_V1 ")){
-                TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};explicitRoute.set(true);persist()}
-                return
+            if(c.optString("mode")=="Croc"){
+                TransferRoute.crocEvent(line)?.let{route->
+                    synchronized(this){state.put("route",route)};explicitRoute.set(true);persist();return
+                }
+                if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persist()}
             }
-            if(c.optString("mode")=="Croc" && !explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persist()}
             if(c.optString("mode")=="Croc")ProgressEvents.crocPhase(line)?.let{phase->synchronized(this){state.put("phase",phase).put("preparing",false)};persist()}
             val percent=Regex("(\\d{1,3})%.*?\\(([^)]*)\\)").find(line)
             if(percent!=null && c.optString("mode")=="Croc" && !line.trimStart().startsWith("Hashing ")){synchronized(this){if(!state.optBoolean("overallProgress"))state.put("preparing",false).put("phase","Transferring").put("percent",percent.groupValues[1].toInt().coerceIn(0,100)).put("progress",percent.groupValues[2])};persist()}
@@ -618,6 +663,7 @@ class TransferService : Service() {
             err.join();writer?.join();runCatching{p.outputStream.close()};downloadMap?.delete();process=null;crocPid=null
         }
         check(!stopping.get()){"Stopped"}
+        storageError.get()?.let { error(it) }
         // Croc prints its terminal error to stdout. Successful stdout is
         // payload text; inspect it as an error only after a failed exit.
         if(exit!=0)synchronized(errors){errors.append('\n').append(result.takeLast(16000))}
@@ -647,7 +693,7 @@ class TransferService : Service() {
             val replacement=RelayRecovery.replacement(code,endpoint)
             val notice="Earlier code $code is temporarily failing due to a Croc public relay connection problem. Generated a replacement for $endpoint. Share the new code with the receiver."
             c.put("code",replacement)
-            synchronized(this){state.put("code",replacement).put("codeRevision",replacement).put("relayNotice",notice)}
+            synchronized(this){state.remove("route");state.put("code",replacement).put("codeRevision",replacement).put("relayNotice",notice)}
             log(notice);update("running","Retrying with replacement code…")
             return crocAttempt(c,action,text,false)
         }

@@ -1,4 +1,4 @@
-use crate::core::types::{get_or_create_secret, AppHandle, ReceiveOptions, ReceiveResult};
+use crate::core::types::{get_or_create_secret, AppHandle, ReceiveOptions, ReceiveResult, StorageCheck};
 use anyhow::Context;
 use iroh::{
     address_lookup::dns::DnsAddressLookup,
@@ -196,11 +196,13 @@ pub async fn download(
         }
     };
 
+    let storage_check = options.storage_check.clone();
+
     let fut = async move {
         let hash_and_format = ticket.hash_and_format();
         let local = db.remote().local(hash_and_format).await?;
 
-        let (stats, total_files, payload_size) = if !local.is_complete() {
+        let (stats, total_files, payload_size, checked_storage) = if !local.is_complete() {
             // Emit receive-started event
             emit_event(&app_handle, "receive-started");
 
@@ -281,6 +283,10 @@ pub async fn download(
             // Calculate how much we already successfully downloaded in previous attempts
             let local_size = local.local_bytes();
 
+            if let Some(check) = storage_check.0.as_ref() {
+                check(payload_size, local_size).map_err(anyhow::Error::new)?;
+            }
+
             // Emit initial progress event right away with our resumed progress
             emit_progress_event(&app_handle, local_size.min(payload_size), payload_size, 0.0);
 
@@ -335,7 +341,7 @@ pub async fn download(
             // A successful, verified GET may close before the sender sees
             // the final transport ACK. Confirm that the payload arrived.
             connection.close(super::sender_protocol::PAYLOAD_RECEIVED, b"payload received");
-            (stats, total_files, payload_size)
+            (stats, total_files, payload_size, true)
         } else {
             let total_files = local.children().unwrap() - 1;
             let payload_bytes = 0; // todo local.sizes().skip(2).map(Option::unwrap).sum::<u64>();
@@ -343,7 +349,7 @@ pub async fn download(
             // Emit events for already complete data
             emit_event(&app_handle, "receive-started");
 
-            (Stats::default(), total_files, payload_bytes)
+            (Stats::default(), total_files, payload_bytes, false)
         };
 
         let collection = wrap_unwrapped_collection(
@@ -353,14 +359,12 @@ pub async fn download(
         // If we skipped download (blobs were already complete), calculate the real payload size now
         let mut final_payload_size = payload_size;
         if payload_size == 0 && !collection.is_empty() {
-             use iroh_blobs::api::blobs::BlobStatus;
-             let mut sum = 0;
-             for (_name, hash) in collection.iter() {
-                 if let Ok(BlobStatus::Complete { size }) = db.status(*hash).await {
-                     sum += size;
-                 }
-             }
-             final_payload_size = sum;
+            final_payload_size = collection_payload_size(db.as_ref(), &collection).await;
+        }
+        if !checked_storage {
+            if let Some(check) = storage_check.0.as_ref() {
+                check(final_payload_size, final_payload_size).map_err(anyhow::Error::new)?;
+            }
         }
 
         if payload_size == 0 && final_payload_size > 0 {
@@ -493,6 +497,19 @@ fn collection_root(collection: &Collection) -> Option<&str> {
     let (root, _) = first.split_once('/')?;
     collection.iter().all(|(name, _)| name.split_once('/').is_some_and(|(part, _)| part == root))
         .then_some(root)
+}
+
+async fn collection_payload_size(db: &Store, collection: &Collection) -> u64 {
+    let mut sum = 0u64;
+    for (name, hash) in collection.iter() {
+        if name == super::directories::NAME {
+            continue;
+        }
+        if let Ok(BlobStatus::Complete { size }) = db.status(*hash).await {
+            sum = sum.saturating_add(size);
+        }
+    }
+    sum
 }
 
 async fn wrap_unwrapped_collection(db: &Store, collection: Collection) -> anyhow::Result<Collection> {
@@ -760,6 +777,27 @@ pub async fn check_and_export_local_in(
     overwrite: bool,
     cancel_token: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> anyhow::Result<bool> {
+    check_and_export_local_in_with_check(
+        ticket_str,
+        output_dir,
+        app_handle,
+        blob_dir,
+        overwrite,
+        cancel_token,
+        StorageCheck::default(),
+    )
+    .await
+}
+
+pub async fn check_and_export_local_in_with_check(
+    ticket_str: &str,
+    output_dir: Option<PathBuf>,
+    app_handle: AppHandle,
+    blob_dir: Option<PathBuf>,
+    overwrite: bool,
+    cancel_token: Option<tokio::sync::oneshot::Receiver<()>>,
+    storage_check: StorageCheck,
+) -> anyhow::Result<bool> {
     let ticket = match BlobTicket::from_str(ticket_str) {
         Ok(t) => t,
         Err(_) => return Ok(false), // malformed ticket, need full receive
@@ -805,6 +843,14 @@ pub async fn check_and_export_local_in(
     let collection = wrap_unwrapped_collection(
         db.as_ref(), Collection::load(hash_and_format.hash, db.as_ref()).await?,
     ).await?;
+
+    if let Some(check) = storage_check.0.as_ref() {
+        let payload_size = collection_payload_size(db.as_ref(), &collection).await;
+        if let Err(err) = check(payload_size, payload_size) {
+            let _ = db.shutdown().await;
+            return Err(anyhow::Error::new(err));
+        }
+    }
 
     // Emit file names
     let mut file_names: Vec<String> = Vec::new();

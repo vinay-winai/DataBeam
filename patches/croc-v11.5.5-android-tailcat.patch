@@ -587,34 +587,269 @@ index 2910b43..6564f3b 100644
 +	defer right.Close()
 +	clampTailcatConnMTU(left, tailcatNetworkMTU)
 +}
+diff --git a/src/cli/cli.go b/src/cli/cli.go
+index b861a04..9c32429 100644
+--- a/src/cli/cli.go
++++ b/src/cli/cli.go
+@@ -95,6 +95,7 @@ func newApp() *cli.App {
+ 				&cli.BoolFlag{Name: "zip", Usage: "zip folder before sending"},
+ 				&cli.StringFlag{Name: "code", Aliases: []string{"c"}, Usage: "codephrase used to connect to relay (at least 6 characters)"},
+ 				&cli.StringFlag{Name: "transport", Value: string(croc.TransportAuto), Usage: "sender file data transport (auto, derp, relay)"},
++				&cli.BoolFlag{Name: "prefer-direct", Usage: "try Tailcat for files of any size in auto mode, with relay fallback"},
+ 				&cli.StringFlag{Name: "hash", Value: "xxhash", Usage: "hash algorithm (xxhash, imohash, md5, highway)"},
+ 				&cli.StringFlag{Name: "text", Aliases: []string{"t"}, Usage: "send some text"},
+ 				&cli.BoolFlag{Name: "no-local", Usage: "disable local relay when sending"},
+@@ -678,6 +679,7 @@ func send(c *cli.Context) (err error) {
+ 		DisableClipboard:  c.Bool("disable-clipboard"),
+ 		ExtendedClipboard: c.Bool("extended-clipboard"),
+ 		Transport:         transport,
++		PreferDirect:      c.Bool("prefer-direct"),
+ 	}
+ 	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
+ 		crocOptions.RelayAddress6 = ""
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 77320f9..5d30a58 100644
+index f468d7e..eeb21d2 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -2567,6 +2567,7 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
- 	}
- 	output, _ := termui.Output(os.Stderr)
- 	fmt.Fprintf(output, "\nReceiving (%s)\n", c.transferDirection())
-+	c.emitTailcatRoute()
+@@ -129,6 +129,7 @@ type Options struct {
+ 	DisableClipboard  bool
+ 	ExtendedClipboard bool
+ 	Transport         TransportMode `json:",omitempty"`
++	PreferDirect      bool          `json:",omitempty"`
+ }
  
- 	for i := 0; i < len(c.EmptyFoldersToTransfer); i += 1 {
- 		root, rootErr := c.receiveFilesystem()
-@@ -3529,6 +3530,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
- 		if !c.firstSend {
- 			output, _ := termui.Output(os.Stderr)
- 			fmt.Fprintf(output, "\nSending (%s)\n", c.transferDirection())
-+			c.emitTailcatRoute()
- 			c.firstSend = true
- 			// if there are empty files, show them as already have been transferred now
- 			for i := range c.FilesToTransfer {
+ // TransportMode controls how a sender selects the file-data connection after
+@@ -245,6 +246,7 @@ type Client struct {
+ 	peerProgressiveHash        bool
+ 	peerChunkedFileInfo        bool
+ 	peerStagedTransport        bool
++	peerPairedRelayStandby     bool
+ 	peerImplicitTailcatReady   bool
+ 	incomingFileManifest       *incomingFileManifest
+ 	tailcat                    tailcatClientState
+@@ -301,13 +303,11 @@ type Client struct {
+ 	senderDataFile           *os.File
+ 	senderDataWorkers        map[*comm.Comm]struct{}
+ 	senderWorkerSequence     int
+-	relayStandbyMu           sync.Mutex
+-	relayStandbyReady        bool
+ 	stagedRelayDelayOverride time.Duration
+ 	stagedSelectionOverride  time.Duration
+ 	senderRouteWaitOverride  time.Duration
+ 	localIPLookup            func() ([]string, error)
+-	relayDataOpen            func(*transferAttemptState, []int, bool) error
++	relayDataOpen            func(context.Context, *transferAttemptState, []int, bool) error
+ 
+ 	// ctx.go for graceful shutdown
+ 	*stop
+@@ -560,10 +560,11 @@ func (e pakeHandshakeError) Unwrap() error {
+ }
+ 
+ type transferAttemptState struct {
+-	errc    chan error
+-	control *comm.Comm
+-	once    sync.Once
+-	tailcat tailcatAttemptState
++	errc         chan error
++	control      *comm.Comm
++	once         sync.Once
++	tailcat      tailcatAttemptState
++	relayStandby *relayStandby
+ }
+ 
+ func (a *transferAttemptState) report(err error) {
+@@ -772,6 +773,7 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
+ 	c.peerProgressiveHash = false
+ 	c.peerChunkedFileInfo = false
+ 	c.peerStagedTransport = false
++	c.peerPairedRelayStandby = false
+ 	c.peerImplicitTailcatReady = false
+ 	c.clearIncomingFileManifest()
+ 	c.tailcat.peerCapable = false
+@@ -779,9 +781,6 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
+ 	c.tailcat.offerReceived = false
+ 	c.transportSelectionReceived = false
+ 	c.selectedDataTransport.Store(selectedTransportUnset)
+-	c.relayStandbyMu.Lock()
+-	c.relayStandbyReady = false
+-	c.relayStandbyMu.Unlock()
+ 	c.tailcat.terminal.Store(false)
+ 	c.CurrentFileChunkRanges = nil
+ 	c.CurrentFileChunkCount = 0
+@@ -2230,6 +2229,7 @@ func (c *Client) transfer() (err error) {
+ 	}
+ 	defer attempt.closeTailcatPending()
+ 	defer attempt.cancelTailcatSetup()
++	defer func() { attempt.relayStandby.stop() }()
+ 
+ 	// if recipient, initialize with sending pake information
+ 	log.Debug("ready")
+@@ -2645,6 +2645,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
+ 	c.peerProgressiveHash = supportsFeature(m.Features, progressiveFileHashFeature)
+ 	c.peerChunkedFileInfo = supportsFeature(m.Features, chunkedFileInfoFeature)
+ 	c.peerStagedTransport = supportsFeature(m.Features, stagedTransportFeature)
++	c.peerPairedRelayStandby = supportsFeature(m.Features, pairedRelayStandbyFeature)
+ 	c.peerImplicitTailcatReady = supportsFeature(m.Features, implicitTailcatReadyFeature)
+ 	if c.pakeConfirmationPending || c.Key != nil {
+ 		return pakeHandshakeError{err: fmt.Errorf("unexpected duplicate PAKE payload")}
+@@ -2794,7 +2795,7 @@ func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err e
+ 	return c.finishDataTransportActivation()
+ }
+ 
+-func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []int, startReceive bool) (err error) {
++func (c *Client) openRelayDataChannels(ctx context.Context, attempt *transferAttemptState, indices []int, startReceive, standby bool) (err error) {
+ 	var wg sync.WaitGroup
+ 	relayControlAddress, relayCapability := c.currentRelayControlRoute()
+ 	if relayControlAddress == "" {
+@@ -2820,7 +2821,7 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
+ 			server := net.JoinHostPort(relayHost, c.Options.RelayPorts[j])
+ 			log.Debugf("connecting to %s", server)
+ 			dataConn, _, _, fast, connErr := tcp.ConnectToTCPServerWithCapabilityContext(
+-				c.stop.ctx,
++				ctx,
+ 				server,
+ 				c.Options.RelayPassword,
+ 				fmt.Sprintf("%s-%d", c.Options.RoomName, j),
+@@ -2830,6 +2831,18 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
+ 				errc <- connErr
+ 				return
+ 			}
++			if standby && c.peerPairedRelayStandby {
++				if err := c.confirmRelayStandby(ctx, dataConn); err != nil {
++					dataConn.Close()
++					errc <- err
++					return
++				}
++			}
++			if err := ctx.Err(); err != nil {
++				dataConn.Close()
++				errc <- err
++				return
++			}
+ 			if !c.installRelayDataConnection(j+1, dataConn) {
+ 				return
+ 			}
+@@ -2879,6 +2892,13 @@ func (c *Client) sendExternalIP() error {
+ }
+ 
+ func (c *Client) finishDataTransportActivation() error {
++	if c.selectedDataTransport.Load() == selectedTransportRelay {
++		if c.peerToPeerDataPath() {
++			emitDataBeamRoute("direct")
++		} else {
++			emitDataBeamRoute("relay")
++		}
++	}
+ 	if !c.peerInlineMetadata {
+ 		if !c.Options.IsSender {
+ 			return c.sendExternalIP()
 diff --git a/src/croc/staged_transport.go b/src/croc/staged_transport.go
-index 1e52682..0dc9df4 100644
+index 1e52682..ced209a 100644
 --- a/src/croc/staged_transport.go
 +++ b/src/croc/staged_transport.go
-@@ -71,8 +71,24 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+@@ -1,15 +1,32 @@
+ package croc
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+ 	"time"
+ 
++	"github.com/schollz/croc/v11/src/comm"
+ 	log "github.com/schollz/croc/v11/src/logger"
+ 	"github.com/schollz/croc/v11/src/message"
+ )
+ 
++const pairedRelayStandbyFeature = "paired-relay-standby-v1"
++
++type relayStandby struct {
++	cancel context.CancelFunc
++	done   chan struct{}
++	err    error // read after done closes
++}
++
++func (s *relayStandby) stop() {
++	if s != nil {
++		s.cancel()
++		<-s.done
++	}
++}
++
+ func stagedRelayIndices(portCount int) []int {
+ 	count := min(portCount, 2, 8)
+ 	indices := make([]int, count)
+@@ -53,15 +70,59 @@ func (c *Client) stagedSelectionTimeout() time.Duration {
+ }
+ 
+ func (c *Client) openRelayChannels(attempt *transferAttemptState, indices []int, receive bool) error {
++	return c.openRelayChannelsContext(c.stop.ctx, attempt, indices, receive, false)
++}
++
++func (c *Client) openRelayChannelsContext(ctx context.Context, attempt *transferAttemptState, indices []int, receive, standby bool) error {
+ 	if c.relayDataOpen != nil {
+-		return c.relayDataOpen(attempt, indices, receive)
++		return c.relayDataOpen(ctx, attempt, indices, receive)
++	}
++	return c.openRelayDataChannels(ctx, attempt, indices, receive, standby)
++}
++
++func (c *Client) startRelayStandby(ctx context.Context, cancel context.CancelFunc, attempt *transferAttemptState) *relayStandby {
++	s := &relayStandby{cancel: cancel, done: make(chan struct{})}
++	indices := stagedRelayIndices(len(c.Options.RelayPorts))
++	go func() {
++		defer close(s.done)
++		s.err = c.openRelayChannelsContext(ctx, attempt, indices, false, true)
++	}()
++	return s
++}
++
++// Relay admission can succeed before the other peer joins the room. New peers
++// confirm each standby stream using the authenticated transfer key.
++func (c *Client) confirmRelayStandby(ctx context.Context, connection *comm.Comm) error {
++	stopClose := context.AfterFunc(ctx, connection.Close)
++	defer stopClose()
++	if !c.Options.IsSender {
++		return message.Send(connection, c.Key, message.Message{Type: message.TypeRelayStandby})
++	}
++	deadline, _ := ctx.Deadline()
++	for {
++		payload, err := connection.ReceiveWithDeadline(deadline)
++		if err != nil {
++			return err
++		}
++		if bytes.Equal(payload, []byte{1}) {
++			continue // The relay can send keepalives while the room is waiting.
++		}
++		confirmation, err := message.Decode(c.Key, payload)
++		if err != nil {
++			return err
++		}
++		if confirmation.Type != message.TypeRelayStandby {
++			return errors.New("invalid relay standby confirmation")
++		}
++		return nil
+ 	}
+-	return c.openRelayDataChannels(attempt, indices, receive)
+ }
+ 
+ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) error {
+ 	baseCtx, baseCancel, _ := attempt.beginTailcatSetup(c.stop.ctx)
+-	setupCtx, timeoutCancel := context.WithTimeout(baseCtx, c.stagedSelectionTimeout())
++	selectionCtx, cancelSelection := context.WithTimeout(c.stop.ctx, c.stagedSelectionTimeout())
++	deadline, _ := selectionCtx.Deadline()
++	setupCtx, timeoutCancel := context.WithDeadline(baseCtx, deadline)
+ 	cancel := func() {
+ 		timeoutCancel()
+ 		baseCancel()
+@@ -70,14 +131,33 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 	var relayTimerC <-chan time.Time = relayTimer.C
  
  	var listener tailcatDataListener
- 	var derpBackup *tailcatDataBundle
+-	var derpBackup *tailcatDataBundle
++	var tailcatBackup *tailcatDataBundle
++	var standby *relayStandby
 +	var directTicker *time.Ticker
 +	var directPollC <-chan time.Time
 +	stopDirectPoll := func() {
@@ -633,69 +868,314 @@ index 1e52682..0dc9df4 100644
  	defer func() {
  		relayTimer.Stop()
 +		stopDirectPoll()
++		cancelSelection()
++		standby.stop()
  		if c.selectedDataTransport.Load() != selectedTransportUnset {
  			return
  		}
-@@ -231,6 +247,14 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+-		if derpBackup != nil {
+-			_ = derpBackup.Close()
++		if tailcatBackup != nil {
++			_ = tailcatBackup.Close()
+ 		}
+ 		if listener != nil {
+ 			_ = listener.Close()
+@@ -98,8 +178,7 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 	}()
+ 	var listenResultC <-chan tailcatListenResult = listenResult
+ 	var acceptResultC <-chan tailcatDialResult
+-	var setupDoneC <-chan struct{} = setupCtx.Done()
+-	var relayResultC <-chan error
++	var relayResultC <-chan struct{}
+ 	var tokenValue string
+ 	relayStarted := false
+ 	relayFailed := false
+@@ -128,11 +207,8 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 		if err := message.Send(c.connection(0), c.Key, message.Message{Type: message.TypeRelayStandby}); err != nil {
+ 			return err
+ 		}
+-		relayResult := make(chan error, 1)
+-		relayResultC = relayResult
+-		go func() {
+-			relayResult <- c.openRelayChannels(attempt, stagedRelayIndices(len(c.Options.RelayPorts)), false)
+-		}()
++		standby = c.startRelayStandby(selectionCtx, cancelSelection, attempt)
++		relayResultC = standby.done
+ 		return nil
+ 	}
+ 	failTailcat := func(stage string, setupErr error) error {
+@@ -143,7 +219,6 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 		tailcatSetupErr = c.tailcatError(stage, setupErr, tokenValue)
+ 		listenResultC = nil
+ 		acceptResultC = nil
+-		setupDoneC = nil
+ 		if listener != nil {
+ 			_ = listener.Close()
+ 			listener = nil
+@@ -227,46 +302,68 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 				}
+ 				continue
+ 			}
+-			if tailcatBundlePath(result.bundle) != "derp" || relayFailed {
++			if tailcatBundlePath(result.bundle) == "direct" || relayFailed {
  				return c.commitStagedTailcatSender(result.bundle, listener, cancel, tokenValue, attempt)
  			}
- 			derpBackup = result.bundle
+-			derpBackup = result.bundle
++			tailcatBackup = result.bundle
 +			startDirectPoll()
 +		case <-directPollC:
-+			if derpBackup != nil && tailcatBundlePath(derpBackup) != "derp" {
-+				bundle := derpBackup
-+				derpBackup = nil
++			if tailcatBackup != nil && tailcatBundlePath(tailcatBackup) == "direct" {
++				bundle := tailcatBackup
++				tailcatBackup = nil
 +				stopDirectPoll()
 +				return c.commitStagedTailcatSender(bundle, listener, cancel, tokenValue, attempt)
 +			}
  		case <-relayTimerC:
  			relayTimerC = nil
  			if err := startRelay(); err != nil {
-@@ -239,16 +263,26 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
- 		case relayErr := <-relayResultC:
+ 				return c.tailcatError("relay standby", err, tokenValue)
+ 			}
+-		case relayErr := <-relayResultC:
++		case <-relayResultC:
  			relayResultC = nil
++			relayErr := standby.err
  			if relayErr == nil {
-+				if derpBackup != nil && tailcatBundlePath(derpBackup) != "derp" {
-+					bundle := derpBackup
-+					derpBackup = nil
+-				if derpBackup != nil {
+-					_ = derpBackup.Close()
+-					derpBackup = nil
++				if tailcatBackup != nil && tailcatBundlePath(tailcatBackup) == "direct" {
++					bundle := tailcatBackup
++					tailcatBackup = nil
 +					stopDirectPoll()
 +					return c.commitStagedTailcatSender(bundle, listener, cancel, tokenValue, attempt)
-+				}
- 				if derpBackup != nil {
- 					_ = derpBackup.Close()
- 					derpBackup = nil
  				}
++				if tailcatBackup != nil {
++					_ = tailcatBackup.Close()
++					tailcatBackup = nil
++				}
 +				stopDirectPoll()
  				return c.commitStagedRelaySender(listener, cancel, tokenValue, attempt)
  			}
  			relayFailed = true
  			relaySetupErr = relayErr
- 			if derpBackup != nil {
+-			if derpBackup != nil {
 -				return c.commitStagedTailcatSender(derpBackup, listener, cancel, tokenValue, attempt)
-+				bundle := derpBackup
-+				derpBackup = nil
++			if tailcatBackup != nil {
++				bundle := tailcatBackup
++				tailcatBackup = nil
 +				stopDirectPoll()
 +				return c.commitStagedTailcatSender(bundle, listener, cancel, tokenValue, attempt)
  			}
  			if tailcatFailed {
  				return stagedFailure()
-@@ -259,7 +293,10 @@ func (c *Client) activateStagedTransportSender(attempt *transferAttemptState) er
+ 			}
+-		case <-setupDoneC:
+-			setupDoneC = nil
++		case <-selectionCtx.Done():
+ 			if c.stop.ctx.Err() != nil {
  				return c.tailcatError("transport selection", c.stop.ctx.Err(), tokenValue)
  			}
- 			if derpBackup != nil {
+-			if derpBackup != nil {
 -				return c.commitStagedTailcatSender(derpBackup, listener, cancel, tokenValue, attempt)
-+				bundle := derpBackup
-+				derpBackup = nil
++			if tailcatBackup != nil {
++				bundle := tailcatBackup
++				tailcatBackup = nil
 +				stopDirectPoll()
 +				return c.commitStagedTailcatSender(bundle, listener, cancel, tokenValue, attempt)
  			}
- 			if err := failTailcat("transport selection", setupCtx.Err()); err != nil {
- 				return err
+-			if err := failTailcat("transport selection", setupCtx.Err()); err != nil {
+-				return err
++			if tailcatSetupErr == nil {
++				tailcatSetupErr = c.tailcatError("transport selection", selectionCtx.Err(), tokenValue)
+ 			}
+-			if relayFailed {
+-				return stagedFailure()
++			if relaySetupErr == nil {
++				relaySetupErr = selectionCtx.Err()
+ 			}
++			return stagedFailure()
+ 		case <-c.stop.ctx.Done():
+ 			return c.tailcatError("transport selection", c.stop.ctx.Err(), tokenValue)
+ 		}
+@@ -316,21 +413,14 @@ func (c *Client) processRelayStandby(attempt *transferAttemptState) error {
+ 	if c.Options.IsSender || !c.peerStagedTransport || !c.tailcat.peerCapable {
+ 		return errors.New("unexpected relay standby request")
+ 	}
+-	if err := c.openRelayChannels(attempt, stagedRelayIndices(len(c.Options.RelayPorts)), false); err != nil {
+-		return err
++	if attempt.relayStandby != nil || c.selectedDataTransport.Load() != selectedTransportUnset {
++		return errors.New("duplicate or late relay standby request")
+ 	}
+-	c.relayStandbyMu.Lock()
+-	c.relayStandbyReady = true
+-	c.relayStandbyMu.Unlock()
++	ctx, cancel := context.WithTimeout(c.stop.ctx, c.stagedSelectionTimeout())
++	attempt.relayStandby = c.startRelayStandby(ctx, cancel, attempt)
+ 	return nil
+ }
+ 
+-func (c *Client) relayStandbyIsReady() bool {
+-	c.relayStandbyMu.Lock()
+-	defer c.relayStandbyMu.Unlock()
+-	return c.relayStandbyReady
+-}
+-
+ func (c *Client) processRelayRamp(attempt *transferAttemptState) error {
+ 	if c.Options.IsSender || !c.peerStagedTransport || c.selectedDataTransport.Load() != selectedTransportRelay {
+ 		return errors.New("unexpected relay ramp request")
+@@ -352,8 +442,13 @@ func (c *Client) startRelayRamp(attempt *transferAttemptState) {
+ }
+ 
+ func (c *Client) commitStagedRelayReceiver(attempt *transferAttemptState) error {
+-	if !c.relayStandbyIsReady() {
+-		return errors.New("relay selected without ready standby channels")
++	select {
++	case <-attempt.relayStandby.done:
++		if err := attempt.relayStandby.err; err != nil {
++			return fmt.Errorf("relay standby failed: %w", err)
++		}
++	case <-c.stop.ctx.Done():
++		return c.stop.ctx.Err()
+ 	}
+ 	attempt.closeTailcatPending()
+ 	attempt.cancelTailcatSetup()
 diff --git a/src/croc/staged_transport_test.go b/src/croc/staged_transport_test.go
-index c20ec86..4715b9d 100644
+index c20ec86..139c51d 100644
 --- a/src/croc/staged_transport_test.go
 +++ b/src/croc/staged_transport_test.go
-@@ -306,3 +306,54 @@ func TestStagedReceiverRelaySelectionCommitsReadyStandby(t *testing.T) {
+@@ -45,6 +45,9 @@ func stagedTestClientWithTransport(t *testing.T, provider tailcatDataTransport)
+ 	t.Helper()
+ 	local, remote := net.Pipe()
+ 	control := comm.New(local)
++	if err := local.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
++		t.Fatal(err)
++	}
+ 	client := &Client{
+ 		Options:                  Options{IsSender: true, Transport: TransportAuto, RelayPorts: []string{"1", "2", "3", "4"}},
+ 		Key:                      []byte("0123456789abcdef0123456789abcdef"),
+@@ -54,8 +57,8 @@ func stagedTestClientWithTransport(t *testing.T, provider tailcatDataTransport)
+ 		stop:                     newStop(context.Background()),
+ 		conn:                     []*comm.Comm{control},
+ 		tailcat:                  tailcatClientState{transport: provider, peerCapable: true},
+-		stagedRelayDelayOverride: 5 * time.Millisecond,
+-		stagedSelectionOverride:  40 * time.Millisecond,
++		stagedRelayDelayOverride: 25 * time.Millisecond,
++		stagedSelectionOverride:  250 * time.Millisecond,
+ 	}
+ 	attempt := newTailcatTestAttempt(control)
+ 	return client, comm.New(remote), attempt
+@@ -66,8 +69,9 @@ func readStagedMessages(t *testing.T, control *comm.Comm, key []byte, count int)
+ 	result := make(chan []message.Message, 1)
+ 	go func() {
+ 		messages := make([]message.Message, 0, count)
++		deadline := time.Now().Add(3 * time.Second)
+ 		for range count {
+-			payload, err := control.Receive()
++			payload, err := control.ReceiveWithDeadline(deadline)
+ 			if err != nil {
+ 				result <- messages
+ 				return
+@@ -89,6 +93,8 @@ func TestStagedTransportDirectTailcatWins(t *testing.T) {
+ 		return stagedTestBundle("direct"), nil
+ 	})
+ 	defer peer.Close()
++	client.stagedRelayDelayOverride = time.Hour
++	client.stagedSelectionOverride = time.Second
+ 	messages := readStagedMessages(t, peer, client.Key, 2)
+ 	if err := client.activateStagedTransportSender(attempt); err != nil {
+ 		t.Fatal(err)
+@@ -110,7 +116,7 @@ func TestStagedTransportRelayStandbyWins(t *testing.T) {
+ 	})
+ 	defer peer.Close()
+ 	var opens atomic.Int32
+-	client.relayDataOpen = func(*transferAttemptState, []int, bool) error {
++	client.relayDataOpen = func(context.Context, *transferAttemptState, []int, bool) error {
+ 		opens.Add(1)
+ 		return nil
+ 	}
+@@ -149,7 +155,7 @@ func TestStagedTransportRelayRacesBlockedTailcatPreparation(t *testing.T) {
+ 	client.tailcat.transferBytes.Store(autoTailcatThresholdBytes)
+ 	client.startTailcatPreparation()
+ 	client.stagedSelectionOverride = time.Hour
+-	client.relayDataOpen = func(*transferAttemptState, []int, bool) error { return nil }
++	client.relayDataOpen = func(context.Context, *transferAttemptState, []int, bool) error { return nil }
+ 
+ 	messages := readStagedMessages(t, peer, client.Key, 3)
+ 	result := make(chan error, 1)
+@@ -173,6 +179,27 @@ func TestStagedTransportRelayRacesBlockedTailcatPreparation(t *testing.T) {
+ 	}
+ }
+ 
++func TestStagedTransportConnectingTailcatDoesNotBeatReadyRelay(t *testing.T) {
++	bundle := stagedTestBundle("connecting")
++	t.Cleanup(func() { _ = bundle.Close() })
++	client, listener, peer, attempt := stagedTestClient(t, func(context.Context) (*tailcatDataBundle, error) {
++		return bundle, nil
++	})
++	defer peer.Close()
++	client.relayDataOpen = func(context.Context, *transferAttemptState, []int, bool) error { return nil }
++	messages := readStagedMessages(t, peer, client.Key, 4)
++	if err := client.activateStagedTransportSender(attempt); err != nil {
++		t.Fatal(err)
++	}
++	got := <-messages
++	if len(got) != 4 || got[1].Type != message.TypeRelayStandby || got[2].Message != string(TransportRelay) {
++		t.Fatalf("messages = %+v, want relay when Tailcat is still connecting", got)
++	}
++	if !listener.closed.Load() || client.selectedDataTransport.Load() != selectedTransportRelay {
++		t.Fatal("relay selection did not clean up the unconfirmed Tailcat path")
++	}
++}
++
+ func TestStagedTransportListenerFailureStartsStandbyImmediately(t *testing.T) {
+ 	provider := &fakeTailcatTransport{
+ 		available: true,
+@@ -184,7 +211,7 @@ func TestStagedTransportListenerFailureStartsStandbyImmediately(t *testing.T) {
+ 	defer peer.Close()
+ 	client.stagedRelayDelayOverride = time.Hour
+ 	client.stagedSelectionOverride = time.Hour
+-	client.relayDataOpen = func(*transferAttemptState, []int, bool) error { return nil }
++	client.relayDataOpen = func(context.Context, *transferAttemptState, []int, bool) error { return nil }
+ 
+ 	messages := readStagedMessages(t, peer, client.Key, 3)
+ 	result := make(chan error, 1)
+@@ -208,7 +235,7 @@ func TestStagedTransportUsesDERPWhenRelayFails(t *testing.T) {
+ 		return stagedTestBundle("derp"), nil
+ 	})
+ 	defer peer.Close()
+-	client.relayDataOpen = func(*transferAttemptState, []int, bool) error { return errors.New("relay failed") }
++	client.relayDataOpen = func(context.Context, *transferAttemptState, []int, bool) error { return errors.New("relay failed") }
+ 	messages := readStagedMessages(t, peer, client.Key, 3)
+ 	if err := client.activateStagedTransportSender(attempt); err != nil {
+ 		t.Fatal(err)
+@@ -226,7 +253,7 @@ func TestStagedTransportDeadlineCleansUp(t *testing.T) {
+ 		return nil, ctx.Err()
+ 	})
+ 	defer peer.Close()
+-	client.relayDataOpen = func(*transferAttemptState, []int, bool) error { return errors.New("relay failed") }
++	client.relayDataOpen = func(context.Context, *transferAttemptState, []int, bool) error { return errors.New("relay failed") }
+ 	messages := readStagedMessages(t, peer, client.Key, 2)
+ 	if err := client.activateStagedTransportSender(attempt); err == nil {
+ 		t.Fatal("staged deadline unexpectedly succeeded")
+@@ -249,7 +276,7 @@ func TestStagedReceiverRelaySelectionFallsBackWithoutStandby(t *testing.T) {
+ 	attempt := newTailcatTestAttempt(nil)
+ 	var opened []int
+ 	var receive bool
+-	client.relayDataOpen = func(_ *transferAttemptState, indices []int, startReceive bool) error {
++	client.relayDataOpen = func(_ context.Context, _ *transferAttemptState, indices []int, startReceive bool) error {
+ 		opened = append([]int(nil), indices...)
+ 		receive = startReceive
+ 		return nil
+@@ -285,7 +312,7 @@ func TestStagedReceiverRelaySelectionCommitsReadyStandby(t *testing.T) {
+ 	}
+ 	attempt := newTailcatTestAttempt(nil)
+ 	var opens atomic.Int32
+-	client.relayDataOpen = func(_ *transferAttemptState, indices []int, startReceive bool) error {
++	client.relayDataOpen = func(_ context.Context, _ *transferAttemptState, indices []int, startReceive bool) error {
+ 		if !slices.Equal(indices, []int{0, 1}) || startReceive {
+ 			t.Fatalf("standby relay activation = indices %v, receive %t", indices, startReceive)
+ 		}
+@@ -306,3 +333,195 @@ func TestStagedReceiverRelaySelectionCommitsReadyStandby(t *testing.T) {
  		t.Fatal("ready standby relay did not complete activation")
  	}
  }
@@ -730,7 +1210,7 @@ index c20ec86..4715b9d 100644
 +	defer peer.Close()
 +	client.stagedRelayDelayOverride = 200 * time.Millisecond
 +	client.stagedSelectionOverride = time.Second
-+	client.relayDataOpen = func(*transferAttemptState, []int, bool) error { return nil }
++	client.relayDataOpen = func(context.Context, *transferAttemptState, []int, bool) error { return nil }
 +
 +	go func() {
 +		time.Sleep(30 * time.Millisecond)
@@ -750,8 +1230,169 @@ index c20ec86..4715b9d 100644
 +		t.Fatal("Tailcat was not selected after direct path upgrade")
 +	}
 +}
++
++func TestStagedTransportSelectsTailcatWithUnusableReceiverStandby(t *testing.T) {
++	for _, blocked := range []bool{false, true} {
++		name := "failed"
++		if blocked {
++			name = "blocked"
++		}
++		t.Run(name, func(t *testing.T) {
++			standbyStarted, standbyStopped := make(chan struct{}), make(chan struct{})
++			sender, _, control, senderAttempt := stagedTestClient(t, func(ctx context.Context) (*tailcatDataBundle, error) {
++				select {
++				case <-standbyStarted:
++					return stagedTestBundle("direct"), nil
++				case <-ctx.Done():
++					return nil, ctx.Err()
++				}
++			})
++			defer control.Close()
++			sender.stagedSelectionOverride = time.Second
++			sender.relayDataOpen = func(ctx context.Context, _ *transferAttemptState, _ []int, _ bool) error {
++				<-ctx.Done()
++				return ctx.Err()
++			}
++			receiver := &Client{
++				Options: Options{Transport: TransportAuto, RelayPorts: sender.Options.RelayPorts},
++				Key:     sender.Key, conn: []*comm.Comm{control}, peerInlineMetadata: true,
++				peerStagedTransport: true, stop: newStop(context.Background()),
++				tailcat: tailcatClientState{peerCapable: true},
++			}
++			receiverAttempt := newTailcatTestAttempt(control)
++			defer func() {
++				receiverAttempt.relayStandby.stop()
++				receiver.tailcat.terminal.Store(true)
++				receiver.closeTailcatBundle()
++				receiverAttempt.closeTailcatPending()
++			}()
++			receiver.relayDataOpen = func(ctx context.Context, _ *transferAttemptState, _ []int, _ bool) error {
++				close(standbyStarted)
++				defer close(standbyStopped)
++				if blocked {
++					<-ctx.Done()
++					return ctx.Err()
++				}
++				return errors.New("receiver relay dial refused")
++			}
++			senderDone := make(chan error, 1)
++			go func() { senderDone <- sender.activateStagedTransportSender(senderAttempt) }()
++			defer sender.closeTailcatBundle()
++			for _, kind := range []message.Type{message.TypeTailcatOffer, message.TypeRelayStandby, message.TypeTransportSelect} {
++				payload, err := control.ReceiveWithDeadline(time.Now().Add(2 * time.Second))
++				if err != nil {
++					t.Fatal(err)
++				}
++				m, err := message.Decode(receiver.Key, payload)
++				if err != nil || m.Type != kind {
++					t.Fatalf("control message = %v, %v; want %s", m, err, kind)
++				}
++				if kind == message.TypeTailcatOffer {
++					if err := receiverAttempt.setTailcatPending(stagedTestBundle("direct"), nil); err != nil {
++						t.Fatal(err)
++					}
++					continue
++				}
++				if _, err := receiver.processMessage(payload, receiverAttempt); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if err := <-senderDone; err != nil {
++				t.Fatal(err)
++			}
++			if receiver.selectedDataTransport.Load() != selectedTransportTailcat || !receiver.lifecycleSnapshot().ChannelSecured {
++				t.Fatal("receiver did not activate the viable Tailcat bundle")
++			}
++			select {
++			case <-standbyStopped:
++			case <-time.After(time.Second):
++				t.Fatal("Tailcat selection left the standby dial running")
++			}
++		})
++	}
++}
++
++func TestStagedTransportBoundsStandbyWhenBothPathsStall(t *testing.T) {
++	client, _, peer, attempt := stagedTestClient(t, func(ctx context.Context) (*tailcatDataBundle, error) {
++		<-ctx.Done()
++		return nil, ctx.Err()
++	})
++	defer peer.Close()
++	standbyStopped := make(chan struct{})
++	client.relayDataOpen = func(ctx context.Context, _ *transferAttemptState, _ []int, _ bool) error {
++		<-ctx.Done()
++		close(standbyStopped)
++		return ctx.Err()
++	}
++	messages := readStagedMessages(t, peer, client.Key, 2)
++	if err := client.activateStagedTransportSender(attempt); !errors.Is(err, ErrRelayConnection) {
++		t.Fatalf("staged timeout = %v", err)
++	}
++	<-messages
++	select {
++	case <-standbyStopped:
++	default:
++		t.Fatal("selection timeout left the standby dial running")
++	}
++}
++
++func TestStagedTransportRequiresPeerConfirmationOnStandbyStream(t *testing.T) {
++	for _, paired := range []bool{false, true} {
++		local, remote := net.Pipe()
++		sender := &Client{Options: Options{IsSender: true}, Key: []byte("0123456789abcdef0123456789abcdef")}
++		receiver := &Client{Key: sender.Key}
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		if !paired {
++			cancel()
++			if err := sender.confirmRelayStandby(ctx, comm.New(local)); err == nil {
++				t.Error("unpaired relay admission was accepted")
++			}
++			local.Close()
++			remote.Close()
++			continue
++		}
++		confirmed := make(chan error, 1)
++		go func() {
++			conn := comm.New(remote)
++			if err := conn.Send([]byte{1}); err != nil {
++				confirmed <- err
++				return
++			}
++			confirmed <- receiver.confirmRelayStandby(ctx, conn)
++		}()
++		if err := sender.confirmRelayStandby(ctx, comm.New(local)); err != nil {
++			t.Errorf("paired sender confirmation: %v", err)
++		}
++		if err := <-confirmed; err != nil {
++			t.Errorf("paired receiver confirmation: %v", err)
++		}
++		cancel()
++		local.Close()
++		remote.Close()
++	}
++}
+diff --git a/src/croc/tailcat_data_transport.go b/src/croc/tailcat_data_transport.go
+index 35a957c..6c84a20 100644
+--- a/src/croc/tailcat_data_transport.go
++++ b/src/croc/tailcat_data_transport.go
+@@ -80,6 +80,7 @@ func (c *Client) dataTransport() tailcatDataTransport {
+ type tailcatDataBundle struct {
+ 	connections []net.Conn
+ 	stats       func() tailcattransport.BundleStats
++	observePath func(tailcattransport.PathEvent)
+ 	cleanup     func() error
+ 	closeOnce   sync.Once
+ 	closeErr    error
+@@ -92,6 +93,7 @@ func newTailcatBundle(bundle *tailcattransport.Bundle) *tailcatDataBundle {
+ 	return &tailcatDataBundle{
+ 		connections: bundle.Connections(),
+ 		stats:       bundle.Stats,
++		observePath: bundle.ObservePath,
+ 		cleanup:     bundle.Close,
+ 	}
+ }
 diff --git a/src/croc/tailcat_negotiation.go b/src/croc/tailcat_negotiation.go
-index 1738ff7..2913e5a 100644
+index 1738ff7..5d76fd9 100644
 --- a/src/croc/tailcat_negotiation.go
 +++ b/src/croc/tailcat_negotiation.go
 @@ -5,6 +5,8 @@ import (
@@ -783,7 +1424,65 @@ index 1738ff7..2913e5a 100644
  }
  
  type tailcatAttemptState struct {
-@@ -334,11 +338,82 @@ func (c *Client) peerRequiresTailcat() bool {
+@@ -209,7 +213,7 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
+ }
+ 
+ func (c *Client) pakeFeatures() []string {
+-	features := []string{inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature}
++	features := []string{inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature, pairedRelayStandbyFeature}
+ 	if !c.localTailcatSupported() {
+ 		return features
+ 	}
+@@ -227,6 +231,12 @@ func (c *Client) localTailcatSupported() bool {
+ 	if !c.Options.IsSender || c.Options.Transport == TransportDERP {
+ 		return true
+ 	}
++	// Once local discovery has connected the peers, the LAN sockets are already
++	// direct. Keep them instead of negotiating a second transport over the WAN.
++	address, _ := c.currentRelayControlRoute()
++	if c.relayControlRouteIsPeerToPeer(address) {
++		return false
++	}
+ 	return c.autoTailcatEligible()
+ }
+ 
+@@ -239,16 +249,18 @@ func (c *Client) tailcatFallbackAllowed() bool {
+ 
+ func (c *Client) autoTailcatEligible() bool {
+ 	transferBytes := c.tailcat.transferBytes.Load()
+-	eligible := transferBytes >= autoTailcatThresholdBytes
++	preferDirect := c.Options.PreferDirect && !c.Options.SendingText
++	eligible := preferDirect || transferBytes >= autoTailcatThresholdBytes
+ 	c.tailcat.autoDecisionOnce.Do(func() {
+ 		selected := TransportRelay
+ 		if eligible {
+ 			selected = TransportDERP
+ 		}
+ 		log.Debugf(
+-			"auto transport size decision: bytes=%d threshold=%d selected=%s",
++			"auto transport size decision: bytes=%d threshold=%d prefer_direct=%t selected=%s",
+ 			transferBytes,
+ 			autoTailcatThresholdBytes,
++			preferDirect,
+ 			selected,
+ 		)
+ 	})
+@@ -287,12 +299,8 @@ func (c *Client) listenTailcatData(ctx context.Context) (tailcatDataListener, er
+ }
+ 
+ func (c *Client) startTailcatPreparation() {
+-	dataTransport := c.dataTransport()
+-	transport, ok := dataTransport.(tailcatPreparingTransport)
+-	if !ok || !dataTransport.Available() || c.Options.Transport == TransportRelay || c.Options.OnlyLocal {
+-		return
+-	}
+-	if c.Options.Transport == TransportAuto && c.tailcat.transferBytes.Load() < autoTailcatThresholdBytes {
++	transport, ok := c.dataTransport().(tailcatPreparingTransport)
++	if !ok || !c.localTailcatSupported() {
+ 		return
+ 	}
+ 	c.tailcat.prepareOnce.Do(func() {
+@@ -334,11 +342,65 @@ func (c *Client) peerRequiresTailcat() bool {
  	return c.tailcat.peerCapable && c.tailcat.peerRequired
  }
  
@@ -829,17 +1528,6 @@ index 1738ff7..2913e5a 100644
 +	}
 +}
 +
-+func (c *Client) emitTailcatRoute() {
-+	if c == nil || c.selectedDataTransport.Load() != selectedTransportTailcat {
-+		return
-+	}
-+	if c.peerToPeerDataPath() {
-+		emitDataBeamRoute("direct")
-+		return
-+	}
-+	emitDataBeamRoute("relay")
-+}
-+
  func (c *Client) tailcatPathEvent(status string) {
 +	if strings.HasPrefix(status, "trace: ") {
 +		c.recordTailcatDiag(strings.TrimPrefix(status, "trace: "))
@@ -853,12 +1541,6 @@ index 1738ff7..2913e5a 100644
 +	}
 +	c.recordTailcatDiag(status)
  	log.Debugf("Tailcat transport: %s", status)
-+	switch status {
-+	case "path=derp":
-+		emitDataBeamRoute("relay")
-+	case "path=direct":
-+		emitDataBeamRoute("direct")
-+	}
  }
  
  func (c *Client) tailcatError(stage string, err error, tokenValue string) error {
@@ -866,6 +1548,33 @@ index 1738ff7..2913e5a 100644
  	safeErr := redact.Error(err, tokenValue, c.Options.SharedSecret)
  	log.Debugf("Tailcat %s failed: %v", stage, safeErr)
  	return fmt.Errorf("%w: %s: %w", ErrDERPConnection, stage, safeErr)
+@@ -360,6 +422,16 @@ func (c *Client) installTailcatBundle(bundle *tailcatDataBundle, cleanup func(),
+ 	c.replaceDataConnections(bundle.connections)
+ 	c.tailcat.bundleMu.Lock()
+ 	c.tailcat.bundle = bundle
++	if bundle.observePath != nil && os.Getenv("DATABEAM_CROC_PROGRESS") == "1" {
++		bundle.observePath(func(path string) {
++			switch path {
++			case "direct":
++				emitDataBeamRoute("direct")
++			case "derp":
++				emitDataBeamRoute("relay")
++			}
++		})
++	}
+ 	c.tailcat.bundleMu.Unlock()
+ 	c.tailcat.terminal.Store(false)
+ 	attempt.finishTailcatSetup()
+@@ -374,6 +446,9 @@ func (c *Client) installTailcatBundle(bundle *tailcatDataBundle, cleanup func(),
+ func (c *Client) closeTailcatBundle() {
+ 	c.tailcat.bundleMu.Lock()
+ 	bundle := c.tailcat.bundle
++	if bundle != nil && bundle.observePath != nil {
++		bundle.observePath(nil)
++	}
+ 	c.tailcat.bundle = nil
+ 	c.tailcat.bundleMu.Unlock()
+ 	if bundle != nil {
 @@ -681,6 +756,7 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
  				}
  			case <-timer.C:
@@ -901,8 +1610,27 @@ index 1738ff7..2913e5a 100644
  func (c *Client) processTransportSelect(m message.Message, attempt *transferAttemptState) error {
  	if c.Options.IsSender {
  		return errors.New("sender rejected a transport selection from the receiver")
+@@ -740,6 +829,9 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
+ 			}
+ 			return errors.New("Tailcat selected without a ready connection")
+ 		}
++		if attempt.relayStandby != nil {
++			attempt.relayStandby.cancel()
++		}
+ 		log.Debug("selected Tailcat data transport")
+ 		if err := c.installTailcatBundle(bundle, cancel, attempt); err != nil {
+ 			return err
+@@ -750,7 +842,7 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
+ 			return errors.New("peer selected relay when Tailcat fallback is not allowed")
+ 		}
+ 		log.Debug("selected croc relay data transport after Tailcat fallback")
+-		if c.peerStagedTransport && c.relayStandbyIsReady() {
++		if attempt.relayStandby != nil {
+ 			return c.commitStagedRelayReceiver(attempt)
+ 		}
+ 		attempt.closeTailcatPending()
 diff --git a/src/croc/tailcat_negotiation_test.go b/src/croc/tailcat_negotiation_test.go
-index a13f530..5a32e09 100644
+index a13f530..56279ce 100644
 --- a/src/croc/tailcat_negotiation_test.go
 +++ b/src/croc/tailcat_negotiation_test.go
 @@ -7,6 +7,7 @@ import (
@@ -913,7 +1641,55 @@ index a13f530..5a32e09 100644
  	"strings"
  	"sync/atomic"
  	"testing"
-@@ -522,3 +523,65 @@ func TestTailcatSetupDeadlineCancelsDial(t *testing.T) {
+@@ -98,6 +99,47 @@ func TestTailcatPreparationIsReusedAfterSessionKeyExists(t *testing.T) {
+ 	}
+ }
+ 
++func TestTailcatPreferDirectTriesSmallFilesWithRelayFallback(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		opts     Options
++		localLAN bool
++		want     bool
++	}{
++		{name: "small file", opts: Options{Transport: TransportAuto, PreferDirect: true}, want: true},
++		{name: "default", opts: Options{Transport: TransportAuto}},
++		{name: "text", opts: Options{Transport: TransportAuto, PreferDirect: true, SendingText: true}},
++		{name: "relay", opts: Options{Transport: TransportRelay, PreferDirect: true}},
++		{name: "LAN only", opts: Options{Transport: TransportAuto, PreferDirect: true, OnlyLocal: true}},
++		{name: "discovered LAN", opts: Options{Transport: TransportAuto, PreferDirect: true}, localLAN: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			provider := &preparingTailcatTransport{fakeTailcatTransport: &fakeTailcatTransport{available: true}}
++			tc.opts.IsSender = true
++			client := &Client{Options: tc.opts, stop: newStop(context.Background()), tailcat: tailcatClientState{transport: provider}}
++			client.tailcat.transferBytes.Store(1)
++			if tc.localLAN {
++				client.setRelayControlRoute("127.0.0.1:9009", "", true)
++			}
++			features := client.pakeFeatures()
++			if supportsFeature(features, tailcatFeature) != tc.want || supportsFeature(features, tailcatRequiredFeature) {
++				t.Fatalf("Tailcat features = %v, want optional Tailcat: %t", features, tc.want)
++			}
++			client.startTailcatPreparation()
++			if (client.tailcat.prepareReady != nil) != tc.want {
++				t.Fatalf("prepared Tailcat = %t, want %t", client.tailcat.prepareReady != nil, tc.want)
++			}
++			if tc.want {
++				<-client.tailcat.prepareReady
++				client.cancelTailcatPreparation()
++				if !client.tailcatFallbackAllowed() {
++					t.Fatal("preference disabled relay fallback")
++				}
++			}
++		})
++	}
++}
++
+ func TestInlinePeerMetadataSkipsDedicatedActivationExchange(t *testing.T) {
+ 	fast := &Client{Options: Options{IsSender: true}, peerInlineMetadata: true}
+ 	if err := fast.finishDataTransportActivation(); err != nil {
+@@ -522,3 +564,93 @@ func TestTailcatSetupDeadlineCancelsDial(t *testing.T) {
  		t.Fatal("timed-out Tailcat dial did not observe cancellation")
  	}
  }
@@ -953,9 +1729,19 @@ index a13f530..5a32e09 100644
 +	}
 +}
 +
-+func TestTailcatPathEventEmitsManagedRoute(t *testing.T) {
++func TestTailcatRouteFollowsOnlyInstalledBundle(t *testing.T) {
 +	t.Setenv("DATABEAM_CROC_PROGRESS", "1")
-+	client := &Client{}
++	client := &Client{Options: Options{IsSender: true}, peerInlineMetadata: true}
++	attempt := newTailcatTestAttempt(nil)
++	client.selectedDataTransport.Store(selectedTransportRelay)
++	bundle := stagedTestBundle("derp")
++	var observer tailcattransport.PathEvent
++	bundle.observePath = func(watch tailcattransport.PathEvent) {
++		observer = watch
++		if observer != nil {
++			observer("derp")
++		}
++	}
 +
 +	oldStderr := os.Stderr
 +	r, w, err := os.Pipe()
@@ -963,9 +1749,22 @@ index a13f530..5a32e09 100644
 +		t.Fatal(err)
 +	}
 +	os.Stderr = w
++	defer func() { os.Stderr = oldStderr }()
 +	client.tailcatPathEvent("path=derp")
 +	client.tailcatPathEvent("path=direct")
-+	client.tailcatPathEvent("path=connecting")
++	if err := client.finishDataTransportActivation(); err != nil {
++		t.Fatal(err)
++	}
++	if err := client.installTailcatBundle(bundle, nil, attempt); err != nil {
++		t.Fatal(err)
++	}
++	observer("direct")
++	client.tailcatPathEvent("path=derp")
++	observer("derp")
++	client.closeTailcatBundle()
++	if observer != nil {
++		t.Fatal("closed bundle still owns the route observer")
++	}
 +	_ = w.Close()
 +	os.Stderr = oldStderr
 +
@@ -974,13 +1773,18 @@ index a13f530..5a32e09 100644
 +		t.Fatal(err)
 +	}
 +	_ = r.Close()
-+	got := buf.String()
-+	if !strings.Contains(got, "DATABEAM_ROUTE_V1 relay") || !strings.Contains(got, "DATABEAM_ROUTE_V1 direct") {
-+		t.Fatalf("managed route events missing from %q", got)
++	var got []string
++	for _, line := range strings.Split(buf.String(), "\n") {
++		if route, ok := strings.CutPrefix(line, "DATABEAM_ROUTE_V1 "); ok {
++			got = append(got, route)
++		}
++	}
++	if strings.Join(got, ",") != "relay,relay,direct,relay" {
++		t.Fatalf("managed route events = %v", got)
 +	}
 +}
 diff --git a/src/tailcattransport/bundle_supported.go b/src/tailcattransport/bundle_supported.go
-index 20ea539..453509d 100644
+index 20ea539..35dbd51 100644
 --- a/src/tailcattransport/bundle_supported.go
 +++ b/src/tailcattransport/bundle_supported.go
 @@ -5,6 +5,7 @@ package tailcattransport
@@ -1003,11 +1807,18 @@ index 20ea539..453509d 100644
  type sharedOwner struct {
  	closeOnce sync.Once
  	closeErr  error
-@@ -25,12 +31,56 @@ type pathTracker struct {
- 	mu     sync.Mutex
- 	path   string
- 	events PathEvent
-+	diag   []string
+@@ -22,15 +28,60 @@ type sharedOwner struct {
+ }
+ 
+ type pathTracker struct {
+-	mu     sync.Mutex
+-	path   string
+-	events PathEvent
++	mu       sync.Mutex
++	path     string
++	events   PathEvent
++	diag     []string
++	observer PathEvent
  }
  
  func newPathTracker(events PathEvent) *pathTracker {
@@ -1060,6 +1871,34 @@ index 20ea539..453509d 100644
  func (p *pathTracker) set(path string) {
  	if p == nil || path == "" {
  		return
+@@ -41,6 +92,9 @@ func (p *pathTracker) set(path string) {
+ 		return
+ 	}
+ 	p.path = path
++	if p.observer != nil {
++		p.observer(path)
++	}
+ 	events := p.events
+ 	p.mu.Unlock()
+ 	if events != nil {
+@@ -126,6 +180,17 @@ func (b *Bundle) Connections() []net.Conn {
+ 	return append([]net.Conn(nil), b.connections...)
+ }
+ 
++// ObservePath installs a callback for the current and subsequent paths. The
++// callback must not call back into the bundle. Pass nil to detach it.
++func (b *Bundle) ObservePath(observer PathEvent) {
++	b.path.mu.Lock()
++	defer b.path.mu.Unlock()
++	b.path.observer = observer
++	if observer != nil && b.path.path != "" {
++		observer(b.path.path)
++	}
++}
++
+ func (b *Bundle) watchPath() {
+ 	ticker := time.NewTicker(250 * time.Millisecond)
+ 	defer ticker.Stop()
 diff --git a/src/tailcattransport/endpoint_supported.go b/src/tailcattransport/endpoint_supported.go
 index ad6d67d..136babf 100644
 --- a/src/tailcattransport/endpoint_supported.go
@@ -1243,3 +2082,15 @@ index 51cda05..d52d708 100644
 +		t.Fatalf("missing expected diag lines in:\n%s", joined)
 +	}
 +}
+diff --git a/src/tailcattransport/transport_unsupported.go b/src/tailcattransport/transport_unsupported.go
+index e84220a..dddd6f3 100644
+--- a/src/tailcattransport/transport_unsupported.go
++++ b/src/tailcattransport/transport_unsupported.go
+@@ -40,6 +40,7 @@ func Dial(context.Context, string, []byte, Config, PathEvent) (*Bundle, error) {
+ type Bundle struct{}
+ 
+ func (b *Bundle) Connections() []net.Conn { return nil }
++func (b *Bundle) ObservePath(PathEvent)   {}
+ func (b *Bundle) Stats() BundleStats      { return BundleStats{} }
+ func (b *Bundle) Close() error            { return nil }
+ func IsExpectedClose(error) bool          { return true }

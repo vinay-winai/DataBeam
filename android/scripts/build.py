@@ -66,7 +66,10 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--sdk',type=Path,required=True)
     parser.add_argument('--ndk-version',default='28.2.13676358')
-    parser.add_argument('--tailcat',action='store_true',help='Build libcroc.so with Android Tailcat/DERP enabled instead of croc_no_tailcat')
+    tailcat = parser.add_mutually_exclusive_group()
+    tailcat.add_argument('--tailcat', action='store_true', help='Build libcroc.so with Tailcat/DERP support (default)')
+    tailcat.add_argument('--no-tailcat', dest='tailcat', action='store_false', help='Build a classic Croc engine for compatibility testing')
+    parser.set_defaults(tailcat=True)
     parser.add_argument('--croc-only',action='store_true',help='Rebuild only libcroc.so when libdatabeam_android.so is already staged')
     args=parser.parse_args()
     ndk=args.sdk/'ndk'/args.ndk_version
@@ -113,10 +116,8 @@ def main():
     for key, stamp_name, stale_message in patch_specs:
         apply_croc_patch(source, stamp_name, recipe[key], stale_message)
     env.update(GOOS='android',GOARCH='arm64',CGO_ENABLED='1',CC=str(clang),GOTOOLCHAIN='go'+recipe['go_version'])
-    # Without --tailcat, exclude Tailcat via upstream's croc_no_tailcat build tag.
-    # With --tailcat, Android registers an unprivileged netmon fallback and keeps bionic DNS via cgo.
+    # The stable engine uses Android's unprivileged netmon fallback and bionic DNS via cgo.
     build_tags = [] if args.tailcat else ['-tags', 'croc_no_tailcat']
     run(['go','build',*build_tags,'-buildmode=pie','-trimpath','-buildvcs=false','-ldflags','-s -w -X github.com/schollz/croc/v11/src/cli.Version='+recipe['engine_version'],'-o',output/'libcroc.so','.'],env=env,cwd=source)
-    variant_hint = 'assembleTailcatTest' if args.tailcat else 'assembleDebug'
-    print(f'Native engines built. Open android/ in Android Studio, or run gradlew.bat {variant_hint}.')
+    print('Native engines built. Run gradlew.bat assembleRelease for the stable APK or assembleTailcatTest for the separate test app.')
 if __name__=='__main__':main()

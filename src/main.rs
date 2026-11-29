@@ -216,6 +216,8 @@ struct UserSettings {
     #[serde(default)]
     skip_duplicate_files: bool,
     #[serde(default)]
+    croc_route_preference: CrocRoutePreference,
+    #[serde(default)]
     always_unwrap_croc: bool,
     #[serde(default)]
     always_unwrap_sendme: bool,
@@ -289,6 +291,7 @@ struct DataBeamApp {
     croc_text_mode: bool,
     croc_text_value: String,
     skip_duplicate_files: bool,
+    croc_route_preference: CrocRoutePreference,
 
     // Receive
     receive_code: String,
@@ -306,6 +309,7 @@ struct DataBeamApp {
     transfer_code: Option<String>,
     croc_relay_notice: Option<String>,
     croc_suggest_sendme: bool,
+    sendme_suggest_croc: bool,
     croc_browser_send: bool,
     transfer_log: Vec<String>,
     transfer_rx: Option<mpsc::Receiver<TransferMsg>>,
@@ -484,6 +488,7 @@ impl Default for DataBeamApp {
             croc_text_mode: false,
             croc_text_value: String::new(),
             skip_duplicate_files: false,
+            croc_route_preference: CrocRoutePreference::Auto,
             receive_code: String::new(),
             receive_output_dir: None,
             always_unwrap_croc: false,
@@ -497,6 +502,7 @@ impl Default for DataBeamApp {
             transfer_code: None,
             croc_relay_notice: None,
             croc_suggest_sendme: false,
+            sendme_suggest_croc: false,
             croc_browser_send: false,
             transfer_log: Vec::new(),
             transfer_rx: None,
@@ -874,6 +880,7 @@ impl DataBeamApp {
             .filter(|p| !p.as_os_str().is_empty());
         self.sendme_one_shot = settings.sendme_one_shot;
         self.skip_duplicate_files = settings.skip_duplicate_files;
+        self.croc_route_preference = settings.croc_route_preference;
         self.always_unwrap_croc = settings.always_unwrap_croc;
         self.always_unwrap_sendme = settings.always_unwrap_sendme;
         self.croc_custom_relay = settings.croc_custom_relay;
@@ -917,6 +924,7 @@ impl DataBeamApp {
                 .map(|p| p.to_string_lossy().to_string()),
             sendme_one_shot: self.sendme_one_shot,
             skip_duplicate_files: self.skip_duplicate_files,
+            croc_route_preference: self.croc_route_preference,
             always_unwrap_croc: self.always_unwrap_croc,
             always_unwrap_sendme: self.always_unwrap_sendme,
             croc_custom_relay: self.croc_custom_relay.trim().to_owned(),
@@ -1529,6 +1537,7 @@ impl DataBeamApp {
         self.transfer_log.clear();
         self.croc_relay_notice = None;
         self.croc_suggest_sendme = false;
+        self.sendme_suggest_croc = false;
         self.transfer_rx = None;
         self.transfer_handle = None;
         self.transfer_start_time = None;
@@ -1896,7 +1905,9 @@ impl DataBeamApp {
         if self.selected_tool == SelectedTool::EazySendme
             && self.eazysendme_auto_retry
             && self.eazy_retry_count < 3
+            && !self.sendme_suggest_croc
             && !e.starts_with("Croc public relay")
+            && !e.starts_with("Not enough ")
             && e != "Transfer cancelled"
             && !is_file_exists_error
         {
@@ -2828,12 +2839,17 @@ impl DataBeamApp {
                                     ));
                                 }
                             }
+                            TransferMsg::CrocRoute(route) => {
+                                if self.selected_tool == SelectedTool::Croc && self.croc_route != route {
+                                    self.croc_route = route;
+                                    if let Some(route) = route {
+                                        self.transfer_log.push(format!("Route: {}", route.label()));
+                                    }
+                                }
+                            }
                             TransferMsg::Output(line) => {
                                 let lower = line.to_lowercase();
-                                // Data-path route from croc's `Sending (...)`
-                                // direction line. First wins; Croc mode only
-                                // (the Eazy ticket leg below must not label
-                                // the sendme data leg).
+                                // The direction line supplies the initial route for older engines.
                                 if self.selected_tool == SelectedTool::Croc
                                     && self.croc_route.is_none()
                                 {
@@ -3143,6 +3159,7 @@ impl DataBeamApp {
                                                         .then(|| self.eazysendme_custom_code.trim().to_owned()),
                                                     text_mode: true,
                                                     text_value: Some(code.clone()),
+                                                    route_preference: CrocRoutePreference::Auto,
                                                 };
                                                 let (croc_rx, croc_handle) =
                                                     backend::croc_send_with_duplicate_filter(opts, &binary, false, self.custom_croc_relay());
@@ -3474,6 +3491,13 @@ impl DataBeamApp {
                                 self.transfer_log.push("Trying the saved Sendme ticket to continue this download.".to_string());
                                 self.start_easy_sendme_download(ticket, EasyReceiveAttempt::SavedTicket);
                                 return;
+                            }
+                            TransferMsg::SendmeRecommendCroc(e) => {
+                                self.eazy_local_check_started_at = None;
+                                if self.transfer_state != TransferState::Completed {
+                                    self.sendme_suggest_croc = true;
+                                    self.fail_transfer(e);
+                                }
                             }
                             TransferMsg::Error(e) => {
                                 self.eazy_local_check_started_at = None;
@@ -3844,6 +3868,11 @@ impl DataBeamApp {
                     paths: self.send_paths(),
                     custom_code,
                     text_mode: self.croc_text_mode,
+                    route_preference: if self.croc_browser_send {
+                        CrocRoutePreference::Auto
+                    } else {
+                        self.croc_route_preference
+                    },
                     text_value: if self.croc_text_mode {
                         let t = self.croc_text_value.trim();
                         if t.is_empty() {
@@ -4203,6 +4232,18 @@ impl DataBeamApp {
                 ui.set_min_width(300.0);
                 egui::CollapsingHeader::new("Transfers").default_open(true).show(ui, |ui| {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                        let previous = self.croc_route_preference;
+                        egui::ComboBox::from_label("Croc file routing")
+                            .selected_text(previous.label())
+                            .show_ui(ui, |ui| {
+                                for mode in CrocRoutePreference::ALL {
+                                    ui.selectable_value(&mut self.croc_route_preference, mode, mode.label());
+                                }
+                            })
+                            .response.on_hover_text("Auto uses Tailcat remotely for 128 MiB+. Prefer Direct tries Tailcat at any file size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.");
+                        if previous != self.croc_route_preference {
+                            self.persist_user_settings();
+                        }
                         if ui.checkbox(&mut self.skip_duplicate_files, "Skip identical files when sending")
                             .on_hover_text("Compares the contents of files selected individually. Selected folders keep their contents.")
                             .changed()
@@ -5279,7 +5320,8 @@ impl DataBeamApp {
                     ui, "Sendme", summary, sendme.available,
                     sendme.version.as_deref(), SENDME_COLOR, selected,
                 ).clicked() && sendme.available && !selected {
-                    self.switch_tool(SelectedTool::Sendme);
+                    let croc_available = croc_status.as_ref().is_some_and(|status| status.available);
+                    self.switch_tool(if croc_available { SelectedTool::EazySendme } else { SelectedTool::Sendme });
                 }
                 if selected {
                     self.show_sendme_modes(ui, locked);
@@ -6050,8 +6092,8 @@ impl DataBeamApp {
         ui.add_enabled_ui(!locked, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (mode, label, color, available) in [
-                    (SelectedTool::Sendme, "Ticket", SENDME_COLOR, true),
                     (SelectedTool::EazySendme, "EasySendMe", EAZYSENDME_COLOR, croc_available),
+                    (SelectedTool::Sendme, "Ticket", SENDME_COLOR, true),
                 ] {
                     let selected = self.selected_tool == mode;
                     let button = egui::Button::new(RichText::new(label).color(TEXT_PRIMARY))
@@ -6375,6 +6417,7 @@ impl DataBeamApp {
         let wants_cancel = false;
         let mut wants_show_qr = false;
         let mut wants_sendme = false;
+        let mut wants_croc = false;
 
         card_frame(ui, |ui| {
             match &self.transfer_state {
@@ -6789,6 +6832,12 @@ impl DataBeamApp {
                 ui.label(RichText::new(message).color(WARNING).size(12.0));
                 if self.croc_suggest_sendme && ui.button("Use Sendme instead").clicked() { wants_sendme = true; }
             }
+            if self.sendme_suggest_croc
+                && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
+                && ui.button("Use Croc instead").clicked()
+            {
+                wants_croc = true;
+            }
             // Code/ticket — for Croc sender, only show once past the Preparing phase
             let show_code = self.transfer_code.is_some() && {
                 let sendme_receiver =
@@ -6855,6 +6904,11 @@ impl DataBeamApp {
             self.reset_transfer(); self.selected_tool = SelectedTool::Sendme;
             if self.view == AppView::Receive { self.receive_code.clear(); }
             self.show_toast("Sendme selected. Sender: share a new ticket. Receiver: paste the sender's ticket.".into(), WARNING);
+        }
+        if wants_croc {
+            self.reset_transfer(); self.selected_tool = SelectedTool::Croc;
+            if self.view == AppView::Receive { self.receive_code.clear(); }
+            self.show_toast("Croc selected. Ask the sender to share a Croc code instead.".into(), WARNING);
         }
         if wants_show_qr {
             self.croc_qr_popup_open = true;
@@ -8010,6 +8064,25 @@ mod parse_tests {
     }
 
     #[test]
+    fn croc_route_preference_defaults_to_auto_and_survives_settings_round_trip() {
+        let mut settings: super::UserSettings = serde_json::from_str("{}").unwrap();
+        use super::CrocRoutePreference;
+        assert_eq!(settings.croc_route_preference, CrocRoutePreference::Auto);
+        for mode in CrocRoutePreference::ALL {
+            settings.croc_route_preference = mode;
+            let actual: super::UserSettings = serde_json::from_value(
+                serde_json::to_value(&settings).unwrap(),
+            ).unwrap();
+            assert_eq!(actual.croc_route_preference, mode);
+        }
+        let legacy_alias: super::UserSettings = serde_json::from_value(serde_json::json!({
+            "croc_route_preference": "prefer_relay",
+        }))
+        .unwrap();
+        assert_eq!(legacy_alias.croc_route_preference, CrocRoutePreference::AlwaysRelay);
+    }
+
+    #[test]
     fn transfer_cleanup_defaults_to_one_week_and_preserves_saved_intervals() {
         let missing: super::UserSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(missing.transfer_cleanup_days, 7);
@@ -8974,6 +9047,25 @@ mod parse_tests {
     }
 
     #[test]
+    fn croc_route_events_override_the_initial_direction_and_follow_upgrades() {
+        use super::CrocRoute;
+
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Receive;
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Output("Receiving (<-203.0.113.1)".into())).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.croc_route, Some(CrocRoute::Relay));
+        for route in [Some(CrocRoute::Direct), Some(CrocRoute::Relay), None] {
+            tx.send(TransferMsg::CrocRoute(route)).unwrap();
+            app.poll_transfer();
+            assert_eq!(app.croc_route, route);
+        }
+    }
+
+    #[test]
     fn croc_text_from_output_sequence_parses() {
         // A real message may itself look like the app's route annotation.
         for payload in ["hello popup", "Route: via public relay"] {
@@ -9626,5 +9718,24 @@ mod parse_tests {
         assert!(raw.contains("\"minimize_to_tray\": true"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sendme_recommend_croc_skips_auto_retry_and_sets_fallback() {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::EazySendme;
+        app.view = AppView::Receive;
+        app.eazysendme_auto_retry = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.transfer_rx = Some(rx);
+        app.transfer_state = TransferState::Running;
+        let msg = "Not enough free space for Sendme (needs 200.0 MB; 150.0 MB available). Switch to Croc instead, which only needs 100.0 MB.".to_string();
+        tx.send(TransferMsg::SendmeRecommendCroc(msg.clone())).unwrap();
+        drop(tx);
+        app.poll_transfer();
+        assert!(app.sendme_suggest_croc);
+        assert!(app.eazy_next_retry_time.is_none());
+        assert_eq!(app.eazy_retry_count, 0);
+        assert_eq!(app.transfer_state, TransferState::Failed(msg));
     }
 }

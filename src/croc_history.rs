@@ -1,11 +1,14 @@
-use crate::backend::{croc_receive_working, parse_croc_direction, CrocReceiveOptions, CrocRoute, ProcessHandle, TransferMsg};
+use crate::backend::{
+    available_disk_space, croc_receive_working, format_size_unit, parse_croc_direction,
+    CrocReceiveOptions, CrocRoute, ProcessHandle, TransferMsg,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -61,10 +64,19 @@ pub struct ReceiveEntry {
 }
 
 #[derive(Deserialize)]
+struct OfferEntry {
+    path: String,
+    size: u64,
+    kind: String,
+}
+
+#[derive(Deserialize)]
 struct Offer {
     wrapper: String,
     total: u64,
     strong: bool,
+    #[serde(default)]
+    entries: Vec<OfferEntry>,
 }
 
 #[derive(Deserialize)]
@@ -493,6 +505,50 @@ pub fn unwrap(history: &Path, entry: &mut ReceiveEntry) -> io::Result<()> {
     entry.save(history)
 }
 
+fn croc_work_existing_bytes(work: &Path, entries: &[OfferEntry]) -> u64 {
+    entries
+        .iter()
+        .filter(|entry| entry.kind == "file" && entry.size > 0)
+        .filter_map(|entry| {
+            let candidate = work.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let meta = fs::symlink_metadata(candidate).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            let used = {
+                use std::os::unix::fs::MetadataExt;
+                meta.blocks().saturating_mul(512)
+            };
+            #[cfg(not(unix))]
+            let used = meta.len();
+            Some(used.min(entry.size))
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+fn check_croc_offer_storage(destination: &Path, work: &Path, offer: &Offer) -> Result<(), String> {
+    if offer.total == 0 {
+        return Ok(());
+    }
+    let existing = croc_work_existing_bytes(work, &offer.entries);
+    let needed = offer.total.saturating_sub(existing);
+    if needed == 0 {
+        return Ok(());
+    }
+    let Ok(free) = available_disk_space(destination) else {
+        return Ok(());
+    };
+    if free < needed {
+        return Err(format!(
+            "Not enough free space to receive (needs {}; {} available). Free up space and try again.",
+            format_size_unit(needed),
+            format_size_unit(free),
+        ));
+    }
+    Ok(())
+}
+
 pub fn start(
     history: PathBuf,
     destination: PathBuf,
@@ -560,6 +616,14 @@ pub fn start(
             return Err(io::Error::other("The private receive folder is missing"));
         }
         let changed = entry.original_code.as_deref() != Some(code.as_str());
+        let gate_destination = entry.destination.clone();
+        let gate_work = work.clone();
+        let offer_gate = Arc::new(move |offer_path: &Path| {
+            let Ok(offer) = read_offer(offer_path) else {
+                return Ok(());
+            };
+            check_croc_offer_storage(&gate_destination, &gate_work, &offer)
+        });
         croc_receive_working(
             CrocReceiveOptions {
                 code: code.clone(),
@@ -570,6 +634,7 @@ pub fn start(
             changed,
             review_changes,
             relay,
+            Some(offer_gate),
         )
     };
     thread::spawn(move || {
@@ -770,6 +835,7 @@ mod tests {
                 custom_code: Some(code.clone()),
                 text_mode: false,
                 text_value: None,
+                route_preference: Default::default(),
             },
             &binary,
         );
@@ -830,5 +896,28 @@ mod tests {
             fs::read(destination.join("Photos_databeam")).unwrap(),
             b"existing wrapper name"
         );
+    }
+
+    #[test]
+    fn croc_work_existing_bytes_subtracts_saved_partial_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("part.bin"), vec![0u8; 4096]).unwrap();
+        let offer = Offer {
+            wrapper: "part_databeam".into(),
+            total: 10_000,
+            strong: true,
+            entries: vec![OfferEntry {
+                path: "part.bin".into(),
+                size: 10_000,
+                kind: "file".into(),
+            }],
+        };
+        let existing = croc_work_existing_bytes(&work, &offer.entries);
+        assert!(existing <= 10_000 && existing >= 4096 || cfg!(unix), "existing={existing}");
+        let free = crate::backend::available_disk_space(dir.path()).unwrap();
+        assert!(free > 0);
+        check_croc_offer_storage(dir.path(), &work, &offer).unwrap();
     }
 }

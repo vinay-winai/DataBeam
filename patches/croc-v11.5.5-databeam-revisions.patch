@@ -57,16 +57,24 @@
  			return err
  		}
  	}
-@@ -143,7 +145,7 @@
- 	if mapping == "" {
+@@ -141,10 +143,13 @@
+ 	fmt.Fprintf(os.Stderr, "\nDATABEAM_OFFER_V1 %s\n", file)
+ 	mapping := os.Getenv("DATABEAM_CROC_DOWNLOAD_MAP")
+-	if mapping == "" {
++	if mapping == "" && os.Getenv("DATABEAM_CROC_OFFER_GATE") != "1" {
  		return nil
  	}
 -	reply, err := bufio.NewReader(os.Stdin).ReadString('\n')
 +	reply, err := input.ReadString('\n')
  	if err != nil || reply != "ready\n" {
- 		return errors.New("Android did not prepare the download destination")
+-		return errors.New("Android did not prepare the download destination")
++		return errors.New("Receive destination was not prepared")
++	}
++	if mapping == "" {
++		return nil
  	}
-@@ -184,6 +186,9 @@
+ 	encoded, err := os.ReadFile(mapping)
+@@ -184,6 +189,9 @@
  	}
  	root, err := c.receiveFilesystem()
  	if err != nil {
@@ -384,7 +392,7 @@
 +}
 --- /dev/null
 +++ b/src/croc/databeam_revision_test.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,116 @@
 +package croc
 +
 +import (
@@ -473,5 +481,31 @@
 +	retained, err := os.ReadFile(filepath.Join(destination, "updated.bin"))
 +	if err != nil || string(retained) != "new" {
 +		t.Fatalf("a committed revision was reset again: %q, %v", retained, err)
++	}
++}
++
++func TestDataBeamOfferGate(t *testing.T) {
++	t.Setenv("DATABEAM_CROC_DOWNLOAD_MAP", "")
++	t.Setenv("DATABEAM_CROC_OFFER_GATE", "1")
++	oldStdin := os.Stdin
++	defer func() { os.Stdin = oldStdin }()
++	for _, tc := range []struct {
++		reply   string
++		wantErr bool
++	}{{"ready\n", false}, {"abort\n", true}} {
++		t.Setenv("DATABEAM_CROC_RECEIPT", filepath.Join(t.TempDir(), "receipt"))
++		c := &Client{FilesToTransfer: []FileInfo{{Name: "item.bin", FolderRemote: ".", Size: 128}}}
++		r, w, err := os.Pipe()
++		if err != nil {
++			t.Fatal(err)
++		}
++		os.Stdin = r
++		_, _ = w.WriteString(tc.reply)
++		_ = w.Close()
++		err = c.recordManagedOffer()
++		_ = r.Close()
++		if (err != nil) != tc.wantErr {
++			t.Fatalf("reply %q: got err=%v, wantErr=%v", tc.reply, err, tc.wantErr)
++		}
 +	}
 +}
