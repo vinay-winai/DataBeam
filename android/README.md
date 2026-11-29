@@ -94,7 +94,7 @@ Android Sendme/EasySendMe sender and receiver endpoints temporarily disable UDP 
 
 Stage the stable engine with `python scripts/build.py --sdk <SDK path>` from `android/` before running `gradlew.bat assembleRelease bundleRelease`. `gradlew.bat assembleTailcatTest` packages the same staged engine under a separate application ID. `--no-tailcat` stages a classic Croc engine for compatibility tests. Restage the default engine before packaging a release after a classic-engine test.
 
-`assembleRelease` produces the stable v0.9.0 APK with versionCode 810. Release signing uses the ignored `.tools/signing/databeam-release.jks` and `.tools/signing/release.properties` (properties: `storePassword`, `keyAlias`, `keyPassword`). Keep a private backup of both files because future public APK updates must use the same key.
+`assembleRelease` produces the stable v0.9.1 APK with versionCode 811. Release signing uses the ignored `.tools/signing/databeam-release.jks` and `.tools/signing/release.properties` (properties: `storePassword`, `keyAlias`, `keyPassword`). Keep a private backup of both files because future public APK updates must use the same key.
 
 Development APKs installed during USB testing use the development certificate. Install development updates over that installation to preserve its settings and partial data. The public APK uses the same dedicated release certificate as the public beta.
 

@@ -1897,15 +1897,16 @@ fn spawn_croc_transfer_with_probe(
     )
 }
 
-pub(crate) type CrocOfferGate =
-    Option<Arc<dyn Fn(&Path, &AtomicBool) -> Result<CrocOfferAction, String> + Send + Sync>>;
+pub(crate) type CrocOfferGate = Option<
+    Arc<dyn Fn(&Path, &AtomicBool, &AtomicBool) -> Result<CrocOfferAction, String> + Send + Sync>,
+>;
 
 fn croc_gate_path_arg(path: &Path) -> Result<String, String> {
-    let raw = path.to_string_lossy();
+    let raw = path.to_str().ok_or("Croc working folder path is not valid UTF-8")?;
     let trimmed = if cfg!(windows) && !raw.starts_with(r"\\?\UNC\") {
-        raw.strip_prefix(r"\\?\").unwrap_or(&raw)
+        raw.strip_prefix(r"\\?\").unwrap_or(raw)
     } else {
-        &raw
+        raw
     };
     if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
         return Err("Invalid partial Croc working folder path".into());
@@ -1971,7 +1972,8 @@ where
             // The secret is known immediately, but expose it only after the
             // engine's preparation-ready event (or a legacy final summary).
             let code_announced = Arc::new(AtomicBool::new(false));
-            let gate_rejected = Arc::new(AtomicBool::new(false));
+            let child_exited = Arc::new(AtomicBool::new(false));
+            let gate_abort = Arc::new(std::sync::Mutex::new(None));
             let child_stdin = Arc::new(std::sync::Mutex::new(child.stdin.take()));
             let output = Arc::new(std::sync::Mutex::new(CrocAttemptOutput::default()));
             let received_stdout = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1990,7 +1992,8 @@ where
             .map(|(is_stdout, reader)| {
                 let tx = tx.clone();
                 let cancel = cancel2.clone();
-                let gate_rejected = gate_rejected.clone();
+                let child_exited = child_exited.clone();
+                let gate_abort = gate_abort.clone();
                 let child_stdin = child_stdin.clone();
                 let offer_gate = offer_gate.clone();
                 let output = output.clone();
@@ -2022,51 +2025,34 @@ where
                                 }
                                 if let Some(offer_arg) = line.trim().strip_prefix("DATABEAM_OFFER_V1 ") {
                                     if let Some(gate) = offer_gate.as_ref() {
-                                        let decision = gate(Path::new(offer_arg.trim()), cancel);
-                                        let mut stdin_guard = child_stdin.lock().unwrap_or_else(|e| e.into_inner());
-                                        match decision {
-                                            Ok(CrocOfferAction::Ready) => {
-                                                if let Some(stdin) = stdin_guard.as_mut() {
-                                                    let _ = stdin.write_all(b"ready\n");
-                                                    let _ = stdin.flush();
-                                                }
-                                            }
+                                        let reply = match gate(Path::new(offer_arg.trim()), cancel, &child_exited) {
+                                            Ok(CrocOfferAction::Ready) => Ok(Some("ready\n".to_owned())),
                                             Ok(CrocOfferAction::Switch(target)) => {
-                                                match croc_gate_path_arg(&target) {
-                                                    Ok(dir) => {
-                                                        if let Some(stdin) = stdin_guard.as_mut() {
-                                                            let _ = stdin.write_all(format!("switch {dir}\n").as_bytes());
-                                                            let _ = stdin.flush();
-                                                        }
-                                                    }
-                                                    Err(message) => {
-                                                        gate_rejected.store(true, Ordering::Relaxed);
-                                                        if let Some(mut stdin) = stdin_guard.take() {
-                                                            let _ = stdin.write_all(b"abort\n");
-                                                            let _ = stdin.flush();
-                                                        }
-                                                        let _ = tx.send(TransferMsg::Error(message));
-                                                        return;
-                                                    }
-                                                }
+                                                croc_gate_path_arg(&target).map(|dir| Some(format!("switch {dir}\n")))
                                             }
-                                            Ok(CrocOfferAction::AbortSilent) => {
-                                                gate_rejected.store(true, Ordering::Relaxed);
-                                                if let Some(mut stdin) = stdin_guard.take() {
-                                                    let _ = stdin.write_all(b"abort\n");
-                                                    let _ = stdin.flush();
-                                                }
+                                            Ok(CrocOfferAction::AbortSilent) => Ok(None),
+                                            Err(message) => Err(message),
+                                        };
+                                        if child_exited.load(Ordering::Relaxed) && matches!(&reply, Ok(Some(_))) {
+                                            return;
+                                        }
+                                        let mut stdin = child_stdin.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Ok(Some(reply)) = reply {
+                                            let written = stdin.as_mut().ok_or_else(|| "Croc input pipe is closed".to_owned())
+                                                .and_then(|pipe| pipe.write_all(reply.as_bytes()).and_then(|()| pipe.flush())
+                                                    .map_err(|error| format!("Send Croc receive decision: {error}")));
+                                            if let Err(message) = written {
+                                                stdin.take();
+                                                *gate_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(message));
                                                 return;
                                             }
-                                            Err(message) => {
-                                                gate_rejected.store(true, Ordering::Relaxed);
-                                                if let Some(mut stdin) = stdin_guard.take() {
-                                                    let _ = stdin.write_all(b"abort\n");
-                                                    let _ = stdin.flush();
-                                                }
-                                                let _ = tx.send(TransferMsg::Error(message));
-                                                return;
+                                        } else {
+                                            if let Some(mut pipe) = stdin.take() {
+                                                let _ = pipe.write_all(b"abort\n");
+                                                let _ = pipe.flush();
                                             }
+                                            *gate_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(reply.map(|_| ()));
+                                            return;
                                         }
                                     }
                                 }
@@ -2097,6 +2083,7 @@ where
             })
             .collect();
             let status = child.wait();
+            child_exited.store(true, Ordering::Relaxed);
             untrack_child_pid(child.id());
             if let Ok(mut pid) = pid_handle.lock() {
                 *pid = None;
@@ -2104,7 +2091,10 @@ where
             for reader in readers {
                 let _ = reader.join();
             }
-            if gate_rejected.load(Ordering::Relaxed) {
+            if let Some(result) = gate_abort.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Err(message) = result {
+                    let _ = tx.send(TransferMsg::Error(message));
+                }
                 return;
             }
             if cancel2.load(Ordering::Relaxed) {
@@ -3747,6 +3737,51 @@ mod tests {
     }
 
     #[test]
+    fn croc_offer_gate_can_finish_when_the_child_exits() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use std::time::{Duration, Instant};
+
+        let noticed_exit = Arc::new(AtomicBool::new(false));
+        let gate_noticed_exit = noticed_exit.clone();
+        let gate: super::CrocOfferGate = Some(Arc::new(move |_, _, child_exited| {
+            let start = Instant::now();
+            while !child_exited.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(4) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            gate_noticed_exit.store(child_exited.load(Ordering::Relaxed), Ordering::Relaxed);
+            Ok(super::CrocOfferAction::Ready)
+        }));
+        let (rx, _handle) = super::spawn_prepared_croc_transfer(
+            None, false, None, gate,
+            |_, _| Ok(|_: Option<&str>, _: Option<&str>| {
+                #[cfg(windows)]
+                let mut command = {
+                    let mut command = super::new_hidden_command("powershell.exe");
+                    command.args(["-NoProfile", "-NonInteractive", "-Command",
+                        "[Console]::Error.WriteLine('DATABEAM_OFFER_V1 offer'); Start-Sleep -Milliseconds 250; exit 1"]);
+                    command
+                };
+                #[cfg(not(windows))]
+                let mut command = {
+                    let mut command = super::new_hidden_command("sh");
+                    command.args(["-c", "printf 'DATABEAM_OFFER_V1 offer\\n' >&2; sleep 0.25; exit 1"]);
+                    command
+                };
+                command.stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                command
+            }),
+            |_| None,
+            |_| Vec::new(),
+        );
+        let timeout = Duration::from_secs(10);
+        assert!(matches!(rx.recv_timeout(timeout), Ok(super::TransferMsg::Started)));
+        assert!(matches!(rx.recv_timeout(timeout), Ok(super::TransferMsg::Error(_))));
+        assert!(noticed_exit.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn croc_received_text_preserves_large_multiline_stdout_verbatim() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("message.txt");
@@ -5123,5 +5158,9 @@ mod tests {
         // Separate drives: blob drive short (20 MB < 100 MB) while output drive has 1x (120 MB) -> recommend Croc.
         let err = evaluate_sendme_storage(false, 20 * 1024 * 1024, 120 * 1024 * 1024, size, 0).unwrap_err();
         assert!(err.recommend_croc, "{}", err.message);
+
+        let err = evaluate_sendme_storage(false, 120 * 1024 * 1024, 20 * 1024 * 1024, size, 0).unwrap_err();
+        assert!(!err.recommend_croc, "{}", err.message);
+        assert!(err.message.contains("save folder"), "{}", err.message);
     }
 }

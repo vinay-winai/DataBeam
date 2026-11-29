@@ -41,7 +41,7 @@ class TransferService : Service() {
         getSystemService(android.net.ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
     }
     private val main = Handler(Looper.getMainLooper())
-    private var process: java.lang.Process? = null
+    @Volatile private var process: java.lang.Process? = null
     @Volatile private var crocPid:Int?=null
     private val stopping = AtomicBoolean(false)
     private val sentSuccessfully=AtomicBoolean(false)
@@ -104,7 +104,7 @@ class TransferService : Service() {
                     lastProgressNotice=now
                     synchronized(this@TransferService){
                         timing.checkpoint(now);timing.save(state)
-                        if(state.optString("mode")=="Croc" && state.optString("action")=="receive" && !state.optBoolean("workingCleaned") &&
+                        if(state.optString("mode")=="Croc" && state.optString("action")=="receive" && !cancelledPartialPrompt && !state.optBoolean("workingCleaned") &&
                             (state.optJSONArray("payloadNames")?.length() ?: 0)>0)checkpointCroc()
                         else persist()
                     }
@@ -121,13 +121,16 @@ class TransferService : Service() {
             synchronized(this){timing.resume(SystemClock.elapsedRealtime());timing.save(state);state.put("connectionRetained",false)};update("running","Continuing transfer…");return START_NOT_STICKY
         }
         if(intent?.action=="pause" && state.optString("action")=="receive" && state.optString("mode")=="Croc" &&
-            !state.has("crocReview") && process!=null && crocPid!=null) {
+            !state.has("crocReview") && partialLatch==null && process!=null && crocPid!=null) {
             android.system.Os.kill(crocPid!!,android.system.OsConstants.SIGSTOP)
             synchronized(this){timing.pause(SystemClock.elapsedRealtime());timing.save(state);state.put("connectionRetained",true)};update("paused","Paused · connection retained");return START_NOT_STICKY
         }
         if(intent?.action=="crocPartialDecision") {
-            partialDecision=intent.getStringExtra("decision") ?: "cancel"
-            partialLatch?.countDown()
+            if(!busy.get()){stopSelf();return START_NOT_STICKY}
+            partialLatch?.let{latch->
+                partialDecision=intent.getStringExtra("decision") ?: "cancel"
+                latch.countDown()
+            }
             return START_NOT_STICKY
         }
         if(intent?.action in listOf("stop","pause")) {
@@ -506,7 +509,9 @@ class TransferService : Service() {
         }
         require(code.length>=7){"Code must have at least 7 characters"}
         val relay=c.optString("relay").ifEmpty { RelayRecovery.relay(code) }
-        var output=File(filesDir,"received/${c.getString("id")}").apply{mkdirs()}
+        val attemptId=c.getString("id")
+        val attemptReceipt by lazy { CrocBatchReview.receipt(this,attemptId) }
+        var output=File(filesDir,"received/$attemptId").apply{mkdirs()}
         if(action=="receive"){synchronized(this){state.put("output",output.absolutePath)};persist()}
         val sendText=if(action=="send")text ?: c.optString("text").takeIf{it.isNotEmpty()} else null
         var direct=action=="receive" && c.optString("mode")=="Croc" && android.os.Build.VERSION.SDK_INT>=29 &&
@@ -544,9 +549,8 @@ class TransferService : Service() {
         if(c.optString("mode")=="Croc"){
             if(action=="send" && sendText==null)builder.environment()["DATABEAM_CROC_FILE_DIGEST"]="1"
             if(action=="receive"){
-                val receipt=crocReceipt(c)
-                CrocBatchReview.clearDraft(receipt)
-                builder.environment()["DATABEAM_CROC_RECEIPT"]=receipt.absolutePath
+                CrocBatchReview.clearDraft(attemptReceipt)
+                builder.environment()["DATABEAM_CROC_RECEIPT"]=attemptReceipt.absolutePath
                 builder.environment()["DATABEAM_CROC_OFFER_GATE"]="1"
                 downloadMap?.let{builder.environment()["DATABEAM_CROC_DOWNLOAD_MAP"]=it.absolutePath}
                 if(c.optString("receiveCode")!=code)builder.environment()["DATABEAM_CROC_REPLACEMENT_CODE"]="1"
@@ -572,6 +576,12 @@ class TransferService : Service() {
         val explicitRoute=AtomicBoolean(false)
         val storageError=java.util.concurrent.atomic.AtomicReference<String?>(null)
         val switchedReadyToSave=AtomicBoolean(false)
+        var findPartial=!resumingCroc
+        var discardProbeAfterExit=false
+        fun abortOffer() {
+            runCatching { p.outputStream.use { it.write("abort\n".toByteArray()) } }
+            p.destroy()
+        }
         fun observe(line:String) {
             val managedReceive=action=="receive" && c.optString("mode")=="Croc"
             if(managedReceive && line.startsWith("DATABEAM_REVIEW_V1 ")){
@@ -595,8 +605,7 @@ class TransferService : Service() {
                 return
             }
             if(managedReceive && line.startsWith("DATABEAM_OFFER_V1 ")){
-                val newId=c.getString("id")
-                val offer=JSONObject(crocReceipt(c).readText())
+                val offer=JSONObject(attemptReceipt.readText())
                 val names=offer.getJSONArray("entries")
                 synchronized(this){
                     state.remove("crocReview")
@@ -604,8 +613,9 @@ class TransferService : Service() {
                         .put("payloadNames",JSONArray((0 until names.length()).map{names.getJSONObject(it).getString("path")}))
                 }
                 var gateCommand="ready\n"
-                if(!resumingCroc){
-                    val matched=TransferCleanup.matchingPartialCroc(this,offer,newId)
+                if(findPartial){
+                    findPartial=false
+                    val matched=TransferCleanup.matchingPartialCroc(this,offer,attemptId)
                     if(matched!=null){
                         val (oldEntry,savedBytes)=matched
                         val prompt=JSONObject()
@@ -627,28 +637,35 @@ class TransferService : Service() {
                                 .put("message","")
                         }
                         persist()
-                        while(!stopping.get() && !latch.await(150,java.util.concurrent.TimeUnit.MILLISECONDS)){}
-                        synchronized(this){state.remove("crocPartialPrompt")}
-                        partialLatch=null
-                        persist()
+                        try {
+                            while(!stopping.get() && p.isAlive && !latch.await(150,java.util.concurrent.TimeUnit.MILLISECONDS)){}
+                        } finally {
+                            synchronized(this){state.remove("crocPartialPrompt")}
+                            partialLatch=null
+                            persist()
+                        }
+                        if(!p.isAlive && !stopping.get())return
                         val decision=if(stopping.get())"cancel" else (partialDecision ?: "cancel")
                         if(decision=="cancel"){
                             cancelledPartialPrompt=true
-                            runCatching{p.outputStream.write("abort\n".toByteArray());p.outputStream.close()}
-                            p.destroy()
-                            TransferCleanup.discardProbe(this,newId)
+                            discardProbeAfterExit=true
+                            abortOffer()
                             return
                         }
                         if(decision=="continue"){
                             val oldId=oldEntry.getString("id")
                             val oldOutput=File(filesDir,"received/$oldId").apply{mkdirs()}
-                            TransferCleanup.discardProbe(this,newId)
+                            discardProbeAfterExit=true
                             synchronized(this){
                                 for(key in listOf("saveFolder","saveFolderLabel","crocWrapper","crocDirect","crocStaged","crocPending","crocReadyToSave","crocUnwrapPending","crocMoveTargets","published","publishedDirectories","done")){
                                     c.remove(key);state.remove(key)
                                     if(oldEntry.has(key)){val v=oldEntry.get(key);c.put(key,v);state.put(key,v)}
                                 }
                                 val oldRecvCode=oldEntry.optString("receiveCode",code)
+                                if(oldEntry.optBoolean("crocReadyToSave") && oldEntry.has("unwrapCroc")){
+                                    val unwrap=oldEntry.getBoolean("unwrapCroc")
+                                    c.put("unwrapCroc",unwrap);state.put("unwrapCroc",unwrap)
+                                }
                                 c.put("id",oldId).put("receiveCode",oldRecvCode)
                                 state.put("id",oldId).put("receiveCode",oldRecvCode)
                                     .put("output",oldOutput.absolutePath)
@@ -658,8 +675,7 @@ class TransferService : Service() {
                             checkpointCroc()
                             if(oldEntry.optBoolean("crocReadyToSave")){
                                 switchedReadyToSave.set(true)
-                                runCatching{p.outputStream.write("abort\n".toByteArray());p.outputStream.close()}
-                                p.destroy()
+                                abortOffer()
                                 return
                             }
                             output=oldOutput
@@ -670,25 +686,14 @@ class TransferService : Service() {
                     }
                 }
                 val rows=state.optJSONObject("crocPending") ?: JSONObject()
-                val partialAllocated=if(direct) StorageSpace.pendingAllocatedBytes(this,offer,rows)
-                    else StorageSpace.stagedAllocatedBytes(output,offer)
-                val internalFree=StorageSpace.internalFreeBytes(this)
-                val dest=StorageSpace.inspectDestination(this,c.optString("saveFolder"))
-                val spaceProblem=StorageSpace.evaluateCrocReceive(
-                    total=offer.getLong("total"),
-                    partialAllocated=partialAllocated,
-                    direct=direct,
-                    customFolder=c.optString("saveFolder").isNotEmpty(),
-                    internalFree=internalFree,
-                    destFree=dest.freeBytes,
-                    destSameAsInternal=dest.sameAsInternal,
-                )
-                if(spaceProblem!=null){
-                    storageError.compareAndSet(null,spaceProblem)
-                    runCatching{p.outputStream.write("abort\n".toByteArray());p.outputStream.close()}
-                    p.destroy()
-                    return
+                val saveFolder=c.optString("saveFolder")
+                fun checkStorage(useDirect:Boolean):Boolean {
+                    val problem=StorageSpace.crocReceiveProblem(this,offer,output,rows,saveFolder,useDirect) ?: return true
+                    storageError.compareAndSet(null,problem)
+                    abortOffer()
+                    return false
                 }
+                if(!checkStorage(direct))return
                 if(direct && downloadMap!=null){
                     val previouslyDirect=state.optBoolean("crocDirect")
                     val paths=try{
@@ -705,6 +710,8 @@ class TransferService : Service() {
                             state.remove("crocDirect");state.remove("crocPending");state.remove("crocWrapper")
                         }
                         checkpointCroc()
+                        direct=false
+                        if(!checkStorage(direct))return
                         log("Croc Downloads fallback: ${error.message}")
                         JSONObject()
                     }
@@ -760,6 +767,9 @@ class TransferService : Service() {
         catch(error:Exception){if(!stopping.get())readFailure.compareAndSet(null,error);p.destroy()}
         val exit=try{p.waitFor()}finally{
             err.join();writer?.join();runCatching{p.outputStream.close()};downloadMap?.delete();process=null;crocPid=null
+            // The child owns the probe directory and may read its receipt on reconnect.
+            if(discardProbeAfterExit)runCatching{TransferCleanup.discardProbe(this,attemptId)}
+                .onFailure{log("Could not discard Croc probe: ${it.message}")}
         }
         if(cancelledPartialPrompt || switchedReadyToSave.get())return ""
         check(!stopping.get()){"Stopped"}

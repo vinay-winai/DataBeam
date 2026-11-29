@@ -847,6 +847,7 @@ impl DataBeamApp {
             total,
             complete: false,
             updated: 0,
+            updated_subsec_nanos: 0,
             completed_at: None,
             elapsed_ms: None,
             route: None,
@@ -2000,6 +2001,7 @@ impl DataBeamApp {
     }
 
     fn fail_transfer(&mut self, e: String) {
+        self.croc_partial_prompt = None;
         if let Some(handle) = &self.transfer_handle {
             handle.request_cancel();
         }
@@ -10227,7 +10229,6 @@ mod parse_tests {
             responder: std::sync::Arc::new(std::sync::Mutex::new(Some(resp_tx))),
         })
         .unwrap();
-        drop(tx);
         app.poll_transfer();
         let prompt = app.croc_partial_prompt.as_ref().expect("prompt queued");
         assert_eq!(prompt.summary, "movie.mkv");
@@ -10235,6 +10236,32 @@ mod parse_tests {
         app.cancel_transfer();
         assert!(app.croc_partial_prompt.is_none());
         assert_eq!(resp_rx.recv().unwrap(), super::backend::CrocPartialDecision::Cancel);
+    }
+
+    #[test]
+    fn croc_partial_prompt_closes_after_receive_failure() {
+        let mut app = DataBeamApp::default();
+        app.view = AppView::Receive;
+        app.selected_tool = SelectedTool::Croc;
+        app.transfer_state = TransferState::Running;
+        let (tx, rx) = mpsc::channel();
+        let (responder, response) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::CrocPartialPrompt {
+            summary: "sample.bin".into(),
+            total_bytes: 512,
+            saved_bytes: 64,
+            ready_to_save: false,
+            created_at_epoch_secs: 100,
+            responder: std::sync::Arc::new(std::sync::Mutex::new(Some(responder))),
+        }).unwrap();
+        app.poll_transfer();
+        assert!(app.croc_partial_prompt.is_some());
+        tx.send(TransferMsg::Error("The sender disconnected.".into())).unwrap();
+        app.poll_transfer();
+        assert!(app.croc_partial_prompt.is_none());
+        assert!(matches!(app.transfer_state, TransferState::Failed(_)));
+        assert!(matches!(response.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     }
 
     #[test]

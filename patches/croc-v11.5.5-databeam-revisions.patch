@@ -13,7 +13,17 @@
  func (r *Root) SetManagedFiles(paths map[string]string) {
 --- a/src/croc/databeam_managed_receive.go
 +++ b/src/croc/databeam_managed_receive.go
-@@ -42,6 +42,10 @@
+@@ -13,7 +13,9 @@
+ 	"path/filepath"
+ 	"reflect"
+ 	"sort"
+ 	"strings"
++
++	"github.com/schollz/croc/v11/src/receivefs"
+ )
+ 
+ type managedItem struct {
+@@ -42,6 +44,10 @@
  	if file == "" {
  		return nil
  	}
@@ -24,7 +34,7 @@
  	if c.Options.SendingText {
  		if _, err := os.Stat(file); err == nil {
  			return errors.New("The sender is sharing different files. The saved partial transfer was kept.")
-@@ -116,24 +120,22 @@
+@@ -116,24 +122,22 @@
  		if !r.Strong && (!managedFullHash(r.Algorithm) || os.Getenv("DATABEAM_CROC_REPLACEMENT_CODE") == "1") {
  			return errors.New("Cannot verify this sender's files for resume. Use the original code with a full-hash sender, or start a separate receive.")
  		}
@@ -57,7 +67,7 @@
  			return err
  		}
  	}
-@@ -141,10 +143,27 @@
+@@ -141,10 +145,37 @@
  	fmt.Fprintf(os.Stderr, "\nDATABEAM_OFFER_V1 %s\n", file)
  	mapping := os.Getenv("DATABEAM_CROC_DOWNLOAD_MAP")
 -	if mapping == "" {
@@ -71,16 +81,26 @@
 +	if err != nil {
 +		return err
 +	}
-+	trimmed := strings.TrimSpace(reply)
++	command := strings.TrimSuffix(strings.TrimSuffix(reply, "\n"), "\r")
 +	switch {
-+	case trimmed == "ready":
-+	case strings.HasPrefix(trimmed, "switch "):
-+		target := strings.TrimSpace(strings.TrimPrefix(trimmed, "switch "))
-+		if target == "" {
++	case command == "ready":
++	case strings.HasPrefix(command, "switch "):
++		target := strings.TrimPrefix(command, "switch ")
++		if !filepath.IsAbs(target) {
 +			return errors.New("Invalid partial transfer directory")
 +		}
-+		if err := os.Chdir(target); err != nil {
++		root, err := receivefs.OpenRoot(target)
++		if err != nil {
 +			return err
++		}
++		// Receive normally opens the root before reading offer metadata.
++		// Replace the open handle before processing files in the old session.
++		c.receiveRootMu.Lock()
++		probe := c.receiveRoot
++		c.receiveRoot = root
++		c.receiveRootMu.Unlock()
++		if probe != nil {
++			_ = probe.Close()
 +		}
 +	default:
 +		return errors.New("Receive destination was not prepared")
@@ -89,7 +109,7 @@
 +		return nil
  	}
  	encoded, err := os.ReadFile(mapping)
-@@ -184,6 +189,9 @@
+@@ -184,6 +215,9 @@
  	}
  	root, err := c.receiveFilesystem()
  	if err != nil {
@@ -473,13 +493,14 @@
 +}
 --- /dev/null
 +++ b/src/croc/databeam_revision_test.go
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,152 @@
 +package croc
 +
 +import (
 +	"bufio"
 +	"bytes"
 +	"crypto/sha256"
++	"io"
 +	"os"
 +	"path/filepath"
 +	"reflect"
@@ -570,22 +591,32 @@
 +	t.Setenv("DATABEAM_CROC_OFFER_GATE", "1")
 +	oldStdin := os.Stdin
 +	defer func() { os.Stdin = oldStdin }()
-+	switchDir := t.TempDir()
++	probeDir := t.TempDir()
++	t.Chdir(probeDir)
++	switchDir := filepath.Join(t.TempDir(), "previous partial")
++	if err := os.Mkdir(switchDir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(switchDir, "item.bin"), []byte("partial"), 0600); err != nil {
++		t.Fatal(err)
++	}
 +	for _, tc := range []struct {
 +		reply   string
 +		wantErr bool
++		wantDir string
 +	}{
-+		{"ready\n", false},
-+		{"switch " + switchDir + "\n", false},
-+		{"switch \n", true},
-+		{"abort\n", true},
++		{"ready\n", false, probeDir},
++		{"switch " + switchDir + "\n", false, switchDir},
++		{"switch \n", true, probeDir},
++		{"switch relative\n", true, probeDir},
++		{"abort\n", true, probeDir},
 +	} {
-+		origDir, err := os.Getwd()
-+		if err != nil {
-+			t.Fatal(err)
-+		}
 +		t.Setenv("DATABEAM_CROC_RECEIPT", filepath.Join(t.TempDir(), "receipt"))
 +		c := &Client{FilesToTransfer: []FileInfo{{Name: "item.bin", FolderRemote: ".", Size: 128}}}
++		if _, err := c.receiveFilesystem(); err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(c.closeReceiveFilesystem)
 +		r, w, err := os.Pipe()
 +		if err != nil {
 +			t.Fatal(err)
@@ -595,9 +626,23 @@
 +		_ = w.Close()
 +		err = c.recordManagedOffer()
 +		_ = r.Close()
-+		_ = os.Chdir(origDir)
 +		if (err != nil) != tc.wantErr {
 +			t.Fatalf("reply %q: got err=%v, wantErr=%v", tc.reply, err, tc.wantErr)
++		}
++		root, err := c.receiveFilesystem()
++		if err != nil || root.Name() != tc.wantDir {
++			t.Fatalf("reply %q: wrong receive root, err=%v", tc.reply, err)
++		}
++		if tc.wantDir == switchDir {
++			file, err := root.Open("item.bin")
++			if err != nil {
++				t.Fatal(err)
++			}
++			data, err := io.ReadAll(file)
++			_ = file.Close()
++			if err != nil || string(data) != "partial" {
++				t.Fatalf("reply %q: could not open saved partial: %q, %v", tc.reply, data, err)
++			}
 +		}
 +	}
 +}

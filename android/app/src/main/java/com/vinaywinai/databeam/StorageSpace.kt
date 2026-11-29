@@ -101,6 +101,20 @@ object StorageSpace {
         return total
     }
 
+    fun crocReceiveProblem(c: Context, offer: JSONObject, output: File, rows: JSONObject, saveFolder: String, direct: Boolean): String? {
+        val allocated = if (direct) pendingAllocatedBytes(c, offer, rows) else stagedAllocatedBytes(output, offer)
+        val dest = inspectDestination(c, saveFolder)
+        return evaluateCrocReceive(
+            total = offer.getLong("total"),
+            partialAllocated = allocated,
+            direct = direct,
+            customFolder = saveFolder.isNotEmpty(),
+            internalFree = internalFreeBytes(c),
+            destFree = dest.freeBytes,
+            destSameAsInternal = dest.sameAsInternal,
+        )
+    }
+
     fun evaluateCrocReceive(
         total: Long,
         partialAllocated: Long,

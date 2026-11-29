@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -205,6 +205,8 @@ pub struct SendEntry {
     pub complete: bool,
     pub updated: u64,
     #[serde(default)]
+    pub updated_subsec_nanos: u32,
+    #[serde(default)]
     pub completed_at: Option<u64>,
     #[serde(default)]
     pub elapsed_ms: Option<u64>,
@@ -233,7 +235,9 @@ pub fn save_send(send_dir: &Path, entry: &mut SendEntry) -> io::Result<()> {
     if !valid_id(&entry.id) {
         return Err(io::Error::other("Invalid send record"));
     }
-    entry.updated = now_seconds();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    entry.updated = now.as_secs();
+    entry.updated_subsec_nanos = now.subsec_nanos();
     write_json_atomic(send_dir, &send_dir.join(format!("{}.json", entry.id)), entry)
 }
 
@@ -259,7 +263,9 @@ pub fn send_entries(send_dir: &Path) -> Vec<SendEntry> {
             Some(entry)
         })
         .collect();
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated));
+    entries.sort_by(|a, b| {
+        (b.updated, b.updated_subsec_nanos, &b.id).cmp(&(a.updated, a.updated_subsec_nanos, &a.id))
+    });
     entries
 }
 
@@ -815,22 +821,32 @@ enum SwitchedReceive {
     Resume(ReceiveEntry),
     PublishReady(ReceiveEntry),
     Cancelled,
-    DiscardTempOnError,
 }
 
 fn wait_for_partial_decision(
     rx: &mpsc::Receiver<CrocPartialDecision>,
     cancel: &AtomicBool,
-) -> CrocPartialDecision {
+    child_exited: &AtomicBool,
+) -> Option<CrocPartialDecision> {
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return CrocPartialDecision::Cancel;
+            return Some(CrocPartialDecision::Cancel);
         }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(decision) => return decision,
+        if child_exited.load(Ordering::Relaxed) {
+            return None;
+        }
+        let decision = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(decision) => decision,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return CrocPartialDecision::Cancel,
+            Err(mpsc::RecvTimeoutError::Disconnected) => CrocPartialDecision::Cancel,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Some(CrocPartialDecision::Cancel);
         }
+        if child_exited.load(Ordering::Relaxed) {
+            return None;
+        }
+        return Some(decision);
     }
 }
 
@@ -886,7 +902,7 @@ pub fn start(
     }
     entry.save(&history)?;
     let (tx, rx) = mpsc::channel();
-    let switched: Arc<Mutex<Option<SwitchedReceive>>> = Arc::new(Mutex::new(None));
+    let switched = Arc::new(OnceLock::new());
     let (events, handle) = if entry.ready_to_save {
         let (_unused, receiver) = mpsc::channel();
         (
@@ -910,11 +926,14 @@ pub fn start(
         let gate_code = code.clone();
         let gate_tx = tx.clone();
         let gate_switched = Arc::clone(&switched);
-        let offer_gate = Arc::new(move |offer_path: &Path, cancel: &AtomicBool| {
-            let Ok(offer) = read_offer(offer_path) else {
-                return Ok(CrocOfferAction::Ready);
-            };
-            if is_fresh {
+        let find_partial = AtomicBool::new(is_fresh);
+        let offer_gate = Arc::new(move |offer_path: &Path, cancel: &AtomicBool, child_exited: &AtomicBool| {
+            let offer = read_offer(offer_path).map_err(|error| format!("Read Croc offer: {error}"))?;
+            if let Some(SwitchedReceive::Resume(old_entry)) = gate_switched.get() {
+                return check_croc_offer_storage(&old_entry.destination, &old_entry.work(), &offer)
+                    .map(|()| CrocOfferAction::Ready);
+            }
+            if find_partial.swap(false, Ordering::Relaxed) {
                 if let Some((mut old_entry, saved_bytes)) =
                     matching_partial_croc(&gate_history, &offer, &gate_new_entry.id)
                 {
@@ -927,46 +946,31 @@ pub fn start(
                         created_at_epoch_secs: old_entry.updated,
                         responder: Arc::new(Mutex::new(Some(resp_tx))),
                     });
-                    match wait_for_partial_decision(&resp_rx, cancel) {
-                        CrocPartialDecision::ContinuePrevious => {
+                    match wait_for_partial_decision(&resp_rx, cancel, child_exited) {
+                        Some(CrocPartialDecision::ContinuePrevious) => {
                             if old_entry.ready_to_save {
-                                let _ = discard(&gate_history, &gate_new_entry);
-                                *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(SwitchedReceive::PublishReady(old_entry));
+                                let _ = gate_switched.set(SwitchedReceive::PublishReady(old_entry));
                                 return Ok(CrocOfferAction::AbortSilent);
                             }
-                            if let Err(err) = check_croc_offer_storage(
+                            check_croc_offer_storage(
                                 &old_entry.destination,
                                 &old_entry.work(),
                                 &offer,
-                            ) {
-                                let _ = discard(&gate_history, &gate_new_entry);
-                                *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(SwitchedReceive::DiscardTempOnError);
-                                return Err(err);
-                            }
+                            )?;
                             old_entry.unwrap_on_save = unwrap_on_save;
                             old_entry.code = Some(gate_code.clone());
                             old_entry.error.clear();
-                            if let Err(err) = old_entry.save(&gate_history) {
-                                let _ = discard(&gate_history, &gate_new_entry);
-                                *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(SwitchedReceive::DiscardTempOnError);
-                                return Err(err.to_string());
-                            }
-                            let _ = discard(&gate_history, &gate_new_entry);
+                            old_entry.save(&gate_history).map_err(|error| error.to_string())?;
                             let old_work = old_entry.work();
-                            *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(SwitchedReceive::Resume(old_entry));
+                            let _ = gate_switched.set(SwitchedReceive::Resume(old_entry));
                             return Ok(CrocOfferAction::Switch(old_work));
                         }
-                        CrocPartialDecision::StartNew => {}
-                        CrocPartialDecision::Cancel => {
-                            let _ = discard(&gate_history, &gate_new_entry);
-                            *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(SwitchedReceive::Cancelled);
+                        Some(CrocPartialDecision::StartNew) => {}
+                        Some(CrocPartialDecision::Cancel) => {
+                            let _ = gate_switched.set(SwitchedReceive::Cancelled);
                             return Ok(CrocOfferAction::AbortSilent);
                         }
+                        None => return Ok(CrocOfferAction::Ready),
                     }
                 }
             }
@@ -987,35 +991,37 @@ pub fn start(
         )
     };
     thread::spawn(move || {
-        let take_switch = || switched.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let probe = entry.clone();
         let result = (|| -> io::Result<()> {
             if !entry.ready_to_save {
                 let mut last = Instant::now();
                 let mut last_progress = None;
                 let mut payload_started = None::<Instant>;
                 let mut elapsed_before = entry.elapsed_ms.unwrap_or(0);
-                let mut skip_temp_save = false;
-                for event in events {
-                    if let Some(decision) = take_switch() {
+                loop {
+                    let event = events.recv().ok();
+                    if let Some(decision) = switched.get().filter(|_| entry.id == probe.id) {
                         match decision {
                             SwitchedReceive::Resume(old) => {
-                                entry = old;
+                                entry = old.clone();
                                 elapsed_before = entry.elapsed_ms.unwrap_or(0);
                                 let _ = tx.send(TransferMsg::Output(
                                     "Continuing previous partial Croc transfer...".into(),
                                 ));
                             }
-                            SwitchedReceive::PublishReady(mut old) => {
-                                publish(&history, &mut old)?;
-                                let _ = tx.send(TransferMsg::Completed);
-                                return Ok(());
+                            SwitchedReceive::PublishReady(old) => {
+                                // The probe's process still owns its initial directory until it exits.
+                                while events.recv().is_ok() {}
+                                entry = old.clone();
+                                break;
                             }
-                            SwitchedReceive::Cancelled => return Ok(()),
-                            SwitchedReceive::DiscardTempOnError => {
-                                skip_temp_save = true;
+                            SwitchedReceive::Cancelled => {
+                                while events.recv().is_ok() {}
+                                return Ok(());
                             }
                         }
                     }
+                    let Some(event) = event else { break };
                     if let Some(started) = payload_started {
                         entry.elapsed_ms = Some(elapsed_before.saturating_add(started.elapsed().as_millis() as u64));
                     }
@@ -1023,6 +1029,9 @@ pub fn start(
                         TransferMsg::Completed => {
                             let offer = entry.offer(&history);
                             if !offer.is_file() {
+                                if matches!(switched.get(), Some(SwitchedReceive::Resume(_))) {
+                                    return Err(io::Error::other("The previous Croc offer is missing"));
+                                }
                                 // Text uses the regular Croc stdout path.
                                 discard(&history, &entry)?;
                                 let _ = tx.send(TransferMsg::Completed);
@@ -1035,10 +1044,8 @@ pub fn start(
                             break;
                         }
                         TransferMsg::Error(message) => {
-                            if !skip_temp_save {
-                                entry.error.clone_from(&message);
-                                let _ = entry.save(&history);
-                            }
+                            entry.error.clone_from(&message);
+                            let _ = entry.save(&history);
                             let _ = tx.send(TransferMsg::Error(message));
                             return Ok(());
                         }
@@ -1075,23 +1082,7 @@ pub fn start(
                         }
                     }
                 }
-                if let Some(decision) = take_switch() {
-                    match decision {
-                        SwitchedReceive::Resume(old) => {
-                            entry = old;
-                        }
-                        SwitchedReceive::PublishReady(mut old) => {
-                            publish(&history, &mut old)?;
-                            let _ = tx.send(TransferMsg::Completed);
-                            return Ok(());
-                        }
-                        SwitchedReceive::Cancelled => return Ok(()),
-                        SwitchedReceive::DiscardTempOnError => {
-                            skip_temp_save = true;
-                        }
-                    }
-                }
-                if !entry.ready_to_save && !skip_temp_save {
+                if !entry.ready_to_save {
                     entry.save(&history)?;
                 }
             }
@@ -1101,6 +1092,9 @@ pub fn start(
             }
             Ok(())
         })();
+        if switched.get().is_some() {
+            let _ = discard(&history, &probe);
+        }
         if let Err(error) = result {
             let _ = tx.send(TransferMsg::Error(error.to_string()));
         }
@@ -1310,6 +1304,13 @@ mod tests {
         let free = crate::backend::available_disk_space(dir.path()).unwrap();
         assert!(free > 0);
         check_croc_offer_storage(dir.path(), &work, &offer).unwrap();
+
+        // Exercise the rejection against actual free space without filling the drive.
+        let mut oversized = offer;
+        oversized.total = free.saturating_add(1024 * 1024 * 1024);
+        oversized.entries[0].size = oversized.total;
+        let error = check_croc_offer_storage(dir.path(), &work, &oversized).unwrap_err();
+        assert!(error.starts_with("Not enough free space to receive"), "{error}");
     }
 
     #[test]
@@ -1415,6 +1416,7 @@ mod tests {
             total: 5000,
             complete: false,
             updated: 0,
+            updated_subsec_nanos: 0,
             completed_at: None,
             elapsed_ms: None,
             route: None,
@@ -1432,6 +1434,7 @@ mod tests {
             total: 11,
             complete: true,
             updated: 0,
+            updated_subsec_nanos: 0,
             completed_at: Some(100),
             elapsed_ms: Some(250),
             route: Some(CrocRoute::Direct),
@@ -1440,8 +1443,20 @@ mod tests {
         save_send(&send_dir, &mut e1).unwrap();
         save_send(&send_dir, &mut e2).unwrap();
 
+        // Older records only have seconds. Reads preserve their order relative
+        // to subsecond updates made in the same second.
+        e1.updated_subsec_nanos = 500;
+        e2.updated = e1.updated;
+        let older_path = send_dir.join(format!("{id_complete}.json"));
+        let mut older = serde_json::to_value(&e2).unwrap();
+        older.as_object_mut().unwrap().remove("updated_subsec_nanos");
+        write_json_atomic(&send_dir, &older_path, &older).unwrap();
+        write_json_atomic(&send_dir, &send_dir.join(format!("{id_partial}.json")), &e1).unwrap();
+
         let all = send_entries(&send_dir);
         assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, id_partial);
+        assert_eq!(all[1].updated_subsec_nanos, 0);
         assert_eq!(
             filter_history(&all, HistoryStatusFilter::Partial, HistoryEngineFilter::All)
                 .into_iter()

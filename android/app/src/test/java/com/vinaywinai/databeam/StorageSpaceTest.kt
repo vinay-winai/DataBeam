@@ -20,4 +20,14 @@ class StorageSpaceTest {
         assertNotNull(err)
         assertTrue(err!!.contains("Downloads / DataBeam"))
     }
+
+    @Test fun crocFallbackToStagingRechecksSpaceForTheCopy() {
+        val mib = 1048576L
+        val total = 100 * mib
+        val free = 150 * mib
+        assertNull(StorageSpace.evaluateCrocReceive(total, 0, direct = true, customFolder = false, internalFree = free, destFree = free, destSameAsInternal = true))
+        val problem = StorageSpace.evaluateCrocReceive(total, 0, direct = false, customFolder = false, internalFree = free, destFree = free, destSameAsInternal = true)
+        assertTrue(problem?.contains(ProgressEvents.size(2 * total)) == true)
+        assertNull(StorageSpace.evaluateCrocReceive(total, 50 * mib, direct = false, customFolder = false, internalFree = free, destFree = free, destSameAsInternal = true))
+    }
 }
