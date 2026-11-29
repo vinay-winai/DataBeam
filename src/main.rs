@@ -739,11 +739,18 @@ impl DataBeamApp {
                 return Some(custom);
             }
         }
-        let base = dirs::config_dir()
-            .or_else(dirs::data_local_dir)
-            .or_else(dirs::cache_dir)
-            .or_else(dirs::home_dir)?;
-        Some(base.join("databeam").join("settings.json"))
+        #[cfg(test)]
+        {
+            None
+        }
+        #[cfg(not(test))]
+        {
+            let base = dirs::config_dir()
+                .or_else(dirs::data_local_dir)
+                .or_else(dirs::cache_dir)
+                .or_else(dirs::home_dir)?;
+            Some(base.join("databeam").join("settings.json"))
+        }
     }
 
     fn send_draft_path() -> Option<PathBuf> {
@@ -9484,19 +9491,46 @@ mod parse_tests {
         assert!(app.eazy_local_check_started_at.is_none());
     }
 
-    /// Guards `DATABEAM_SETTINGS_FILE` so a panic cannot leak the override
-    /// into other tests running in the same process.
-    struct SettingsFileGuard;
+    static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Guards `DATABEAM_SETTINGS_FILE` so parallel tests serialize access to
+    /// the process-wide override and a panic cannot leak it.
+    struct SettingsFileGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
     impl SettingsFileGuard {
         fn set(path: &std::path::Path) -> Self {
+            let lock = SETTINGS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             std::env::set_var("DATABEAM_SETTINGS_FILE", path);
-            SettingsFileGuard
+            SettingsFileGuard(lock)
         }
     }
     impl Drop for SettingsFileGuard {
         fn drop(&mut self) {
             std::env::remove_var("DATABEAM_SETTINGS_FILE");
         }
+    }
+
+    #[test]
+    fn test_settings_never_fall_back_to_user_config_dir() {
+        {
+            let _lock = SETTINGS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            assert!(DataBeamApp::settings_file_path().is_none());
+            assert!(DataBeamApp::send_draft_path().is_none());
+            assert!(DataBeamApp::croc_history_path().is_none());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        {
+            let _guard = SettingsFileGuard::set(&path);
+            assert_eq!(DataBeamApp::settings_file_path().as_deref(), Some(path.as_path()));
+        }
+        let _lock = SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(DataBeamApp::settings_file_path().is_none());
     }
 
     #[test]
