@@ -1,5 +1,7 @@
 # News
 
+## Databeam 0.9.1 released
+
 ## DataBeam for Android
 
 The native Android app supports **Android 8.0+ on ARM64** phones and tablets.
@@ -17,24 +19,11 @@ The Linux AArch64 AppImage also runs through DroidDeck on Android; it is separat
 
 [Download DataBeam](https://wisesloth.pages.dev/DataBeam/)
 
-DataBeam 0.8.8
-- Stable Android release for Android 8.0 and newer on ARM64. The APK uses the same signing certificate as the public beta.
-- Croc is the default engine. Sendme offers EasySendMe short codes and Broadcast. DataBeam recognizes the esm suffix when receiving an EasySendMe code.
-- Receive history resumes interrupted Croc, Sendme, and EasySendMe batches and individual transfers. If the sender changes the batch, a preview lists replacements, additions and removals. Unchanged files keep their download progress.
-- On desktop and Android, Resend starts a new session from an interrupted transfer when its full payload is accessible. It prompts for missing files before starting.
-- Android can send supported picker and Share Sheet sources directly from their file descriptors. Settings remember expanded sections and can automatically unwrap completed Croc, Sendme, and EasySendMe receives.
-- Desktop includes a custom Croc relay setting. Both platforms can skip identical files selected individually and optionally expire old receive history and partial data.
-- Startup prompts on desktop offer Continue transfer for remembered Sendme and EasySendMe partial downloads. EasySendMe and one-shot Sendme senders keep sharing active after a receiver disconnects so downloads can resume seamlessly.
-
 # Troubleshooting DataBeam
 
 ## Updating older versions
 
-**v0.6.8 and earlier:** [download the latest DataBeam from the website](https://wisesloth.pages.dev/DataBeam/) and install it manually once. The v0.6.7/v0.6.8 updater cannot find the new version-free download filenames. **v0.7.0 and newer** can update through the app's Update button.
-
-**Linux DEB or Flatpak installations:** switch manually to the AppImage from the website; these packages are discontinued.
-
-If an older Linux AppImage returns to the old version after updating, download and install v0.7.3 manually once. The updater restart fix then applies to future updates.
+**v0.6.8 and earlier:** [download the latest DataBeam from the website](https://wisesloth.pages.dev/DataBeam/) and install it manually once. The v0.6.7/v0.6.8 updater cannot find the new version-free download filenames. **v0.7.6 and later** can update through the app's Update button.
 
 ## Sendme / EasySendMe shows Relay on the same Wi-Fi
 
