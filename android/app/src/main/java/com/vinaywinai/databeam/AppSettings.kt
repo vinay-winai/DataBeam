@@ -26,10 +26,31 @@ object AppSettings {
         prefs(c).edit().putBoolean("settingsExpanded-$section",expanded).apply()
     }
     fun disabledEngine(c:Context)=prefs(c).getString("disabledEngine","").orEmpty().takeIf{it in listOf("Sendme","Croc")} ?: ""
-    fun modes(c:Context)=EngineOptions.modes(disabledEngine(c))
+    fun easySendMeAvailable(c:Context)=disabledEngine(c).isEmpty()
+    fun modes(c:Context)=EngineOptions.modes(disabledEngine(c),prefs(c).getBoolean("easySendMeEnabled",true))
     fun engineEnabled(c:Context,engine:String)=engine in modes(c)
     @Synchronized fun setEngineEnabled(c:Context,engine:String,enabled:Boolean){
-        prefs(c).edit().putString("disabledEngine",EngineOptions.change(disabledEngine(c),engine,enabled)).commit()
+        val settings=prefs(c)
+        var disabled=disabledEngine(c)
+        var easyEnabled=settings.getBoolean("easySendMeEnabled",true)
+        val edit=settings.edit()
+        if(engine=="EasySendMe"){
+            require(easySendMeAvailable(c)){"Enable Croc and Sendme to use EasySendMe"}
+            easyEnabled=enabled
+            edit.putBoolean("easySendMeEnabled",easyEnabled)
+        }else{
+            disabled=EngineOptions.change(disabled,engine,enabled)
+            edit.putString("disabledEngine",disabled)
+        }
+        val available=EngineOptions.modes(disabled,easyEnabled)
+        val default=settings.getString("defaultEngine",null)
+        if(default!=null && default !in available)edit.putString("defaultEngine",EngineOptions.defaultEngine(default,available))
+        check(edit.commit()){"Could not save engine settings"}
+    }
+    fun defaultEngine(c:Context)=EngineOptions.defaultEngine(prefs(c).getString("defaultEngine",null),modes(c))
+    @Synchronized fun setDefaultEngine(c:Context,engine:String){
+        require(engine in modes(c)){"Choose an enabled engine"}
+        check(prefs(c).edit().putString("defaultEngine",engine).commit()){"Could not save the default engine"}
     }
     fun relay(c:Context)=prefs(c).getString("relay","")!!
     fun setRelay(c:Context,value:String){prefs(c).edit().putString("relay",value.trim()).apply()}

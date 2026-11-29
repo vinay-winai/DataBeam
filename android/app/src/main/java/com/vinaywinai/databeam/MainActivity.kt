@@ -44,6 +44,8 @@ class MainActivity:ComponentActivity() {
     private var notificationsButton:Button?=null
     private var sendmeEngineToggle:Switch?=null
     private var crocEngineToggle:Switch?=null
+    private var easySendMeEngineToggle:Switch?=null
+    private var defaultEngineButton:Button?=null
     private lateinit var backgroundNotice:TextView
     private val folderPicker=registerForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
         if(uri!=null && !configurationLocked())runCatching {
@@ -112,7 +114,7 @@ class MainActivity:ComponentActivity() {
     private val ink=Color.rgb(245,245,245)
     private val brandAccent=Color.rgb(255,77,0)
     private var accent=brandAccent
-    private val accentButtons=mutableListOf<Button>()
+    private var transferAccent=brandAccent
     private lateinit var sendPanel:LinearLayout
     private lateinit var receivePanel:LinearLayout
     private lateinit var primary:Button
@@ -205,7 +207,6 @@ class MainActivity:ComponentActivity() {
         fun button(parent:LinearLayout,text:String,emphasized:Boolean=false,action:()->Unit)=Button(this).apply{
             this.text=text;isAllCaps=false;textSize=14f;minHeight=0;minimumHeight=0
             setTextColor(if(emphasized)Color.BLACK else ink);background=rounded(if(emphasized)accent else Color.rgb(28,28,28))
-            if(emphasized)accentButtons.add(this)
             val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(46),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
             parent.addView(this,params);setOnClickListener{runCatching(action).onFailure{alert(it.message ?: "Operation failed")}}
         }
@@ -237,8 +238,7 @@ class MainActivity:ComponentActivity() {
         val engines=EngineOptions.engines(AppSettings.disabledEngine(this))
         val savedMode=savedInstanceState?.getString("modeName")
             ?: current.optString("mode").takeIf{current.optString("status") in listOf("running","stopping") || current.optBoolean("connectionRetained")}
-            ?: "Croc"
-        val initialMode=savedMode.takeIf{it in AppSettings.modes(this)} ?: engines.first()
+        val initialMode=savedMode.takeIf{it in AppSettings.modes(this)} ?: AppSettings.defaultEngine(this)
         val enginePicker=row(engine).apply{gravity=Gravity.CENTER_VERTICAL}
         mode=Spinner(this).apply{
             adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,engines)
@@ -421,7 +421,10 @@ class MainActivity:ComponentActivity() {
         sendTab.isEnabled=!locked;receiveTab.isEnabled=!locked
         primary.isEnabled=!locked;primary.alpha=if(locked).45f else 1f
         settingsConfiguration.forEach{enableTree(it,!locked);it.alpha=if(locked).45f else 1f}
-        listOfNotNull(sendmeEngineToggle,crocEngineToggle).forEach{it.isEnabled=!locked && !TransferService.isBusy()}
+        val canChangeEngines=!locked && !TransferService.isBusy()
+        listOfNotNull(sendmeEngineToggle,crocEngineToggle).forEach{it.isEnabled=canChangeEngines}
+        easySendMeEngineToggle?.isEnabled=canChangeEngines && AppSettings.easySendMeAvailable(this)
+        defaultEngineButton?.isEnabled=canChangeEngines
     }
     private fun sourceName(uri:Uri):String=restartedNames[uri] ?: runCatching{
         if(uri.scheme=="file")File(uri.path.orEmpty()).name else {
@@ -534,18 +537,32 @@ class MainActivity:ComponentActivity() {
                 if(!updatingEngines){
                     runCatching{
                         require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before changing engines"}
+                        val selected=selectedMode()
                         AppSettings.setEngineEnabled(this@MainActivity,engine,enabled)
-                        refreshEngines()
+                        refreshEngines(selected)
                     }.onFailure{Toast.makeText(this@MainActivity,it.message ?: "Keep at least one engine enabled",Toast.LENGTH_LONG).show()}
                     updatingEngines=true
                     sendmeEngineToggle?.isChecked=AppSettings.engineEnabled(this@MainActivity,"Sendme")
                     crocEngineToggle?.isChecked=AppSettings.engineEnabled(this@MainActivity,"Croc")
+                    easySendMeEngineToggle?.isChecked=AppSettings.engineEnabled(this@MainActivity,"EasySendMe")
+                    defaultEngineButton?.text="Default engine · ${AppSettings.defaultEngine(this@MainActivity)}"
                     updatingEngines=false
                 }
             }
         }
         sendmeEngineToggle=toggle("Sendme");crocEngineToggle=toggle("Croc")
-        label(transfers,"EasySendMe uses both engines.").textSize=12f
+        easySendMeEngineToggle=toggle("EasySendMe")
+        label(transfers,"EasySendMe requires Croc and Sendme.").textSize=12f
+        defaultEngineButton=button(transfers,"Default engine · ${AppSettings.defaultEngine(this)}"){
+            val modes=AppSettings.modes(this)
+            AlertDialog.Builder(this).setTitle("Default engine")
+                .setSingleChoiceItems(modes.toTypedArray(),modes.indexOf(AppSettings.defaultEngine(this))){dialog,index->
+                    runCatching{AppSettings.setDefaultEngine(this,modes[index])}
+                        .onSuccess{defaultEngineButton?.text="Default engine · ${AppSettings.defaultEngine(this)}"}
+                        .onFailure{alert(it.message ?: "Could not save the default engine")}
+                    dialog.dismiss()
+                }.setNegativeButton("Cancel",null).show()
+        }.also{settingsConfiguration.add(it)}
         val crocRouteButton=Button(this).apply{
             text="Croc file routing · ${AppSettings.crocRoutePreference(this@MainActivity).label}"
             isAllCaps=false
@@ -675,7 +692,7 @@ class MainActivity:ComponentActivity() {
         }.apply{(layoutParams as? LinearLayout.LayoutParams)?.topMargin=dp(12)}
         settingsDialog=AlertDialog.Builder(this).setTitle("Settings").setView(scroll)
             .setPositiveButton("Done"){_,_->if(!configurationLocked())AppSettings.setRelay(this,custom.text.toString())}.create().also{dialog->
-                dialog.setOnDismissListener{if(!configurationLocked())AppSettings.setRelay(this,custom.text.toString());settingsFolder=null;settingsBackground=null;batteryButton=null;notificationsButton=null;sendmeEngineToggle=null;crocEngineToggle=null;settingsDialog=null;settingsConfiguration.clear()};dialog.show();lockConfiguration(configurationLocked())
+                dialog.setOnDismissListener{if(!configurationLocked())AppSettings.setRelay(this,custom.text.toString());settingsFolder=null;settingsBackground=null;batteryButton=null;notificationsButton=null;sendmeEngineToggle=null;crocEngineToggle=null;easySendMeEngineToggle=null;defaultEngineButton=null;settingsDialog=null;settingsConfiguration.clear()};dialog.show();lockConfiguration(configurationLocked())
                 if(hasExpandedLowerSection)scrollToBottom()
             }
     }
@@ -743,7 +760,7 @@ class MainActivity:ComponentActivity() {
         return if(engine=="Sendme" && easyMode.isChecked && AppSettings.engineEnabled(this,"EasySendMe"))"EasySendMe" else engine
     }
     private fun selectMode(value:String){
-        require(value in AppSettings.modes(this)){"Enable ${if(value=="EasySendMe")"both engines" else value} in Settings to use this feature"}
+        require(value in AppSettings.modes(this)){"Enable $value in Settings to use this feature"}
         val engines=EngineOptions.engines(AppSettings.disabledEngine(this))
         val target=if(value=="EasySendMe")"Sendme" else value
         val index=engines.indexOf(target)
@@ -754,11 +771,10 @@ class MainActivity:ComponentActivity() {
         }
         easyMode.isChecked=value=="EasySendMe"
     }
-    private fun refreshEngines(){
-        val previousMode=selectedMode()
+    private fun refreshEngines(previousMode:String){
         val engines=EngineOptions.engines(AppSettings.disabledEngine(this))
         mode.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,engines)
-        selectMode(previousMode.takeIf{it in AppSettings.modes(this)} ?: engines.first())
+        selectMode(previousMode.takeIf{it in AppSettings.modes(this)} ?: AppSettings.defaultEngine(this))
         if(previousMode !in AppSettings.modes(this))code.setText("")
         quickMenu?.dismiss();updatePanels();previous="";render()
     }
@@ -775,23 +791,33 @@ class MainActivity:ComponentActivity() {
         })
         selectTab("receive");code.setText(QrSharing.sharedCode(selectedMode(),parsed.value))
     }
+    private fun engineAccent(mode:String)=when(mode){
+        "Croc"->Color.rgb(87,214,36)
+        "Sendme"->Color.rgb(11,131,230)
+        "EasySendMe"->Color.rgb(214,66,36)
+        else->brandAccent
+    }
+    private fun updateTransferAccent(mode:String){
+        val color=engineAccent(mode)
+        if(transferAccent==color)return
+        transferAccent=color
+        route.setTextColor(color)
+        ticket.setTextColor(color)
+        val tint=android.content.res.ColorStateList.valueOf(color)
+        bar.progressTintList=tint
+        bar.indeterminateTintList=tint
+        listOf(resumeButton,resend,openReceived,receiveTextTicket).forEach{it.background=rounded(color)}
+    }
     private fun updateAccent(mode:String){
-        val color=when(mode){
-            "Croc"->Color.rgb(87,214,36)
-            "Sendme"->Color.rgb(11,131,230)
-            "EasySendMe"->Color.rgb(214,66,36)
-            else->brandAccent
-        }
+        val color=engineAccent(mode)
         if(accent==color)return
         accent=color
         val tint=android.content.res.ColorStateList.valueOf(color)
-        accentButtons.forEach{it.background=rounded(color)}
-        listOf(browserGuidance,saveLocation,route,ticket,settingsFolder,settingsBackground).forEach{it?.setTextColor(color)}
+        primary.background=rounded(color)
+        listOf(browserGuidance,saveLocation,settingsFolder,settingsBackground).forEach{it?.setTextColor(color)}
         browserGuidance.setLinkTextColor(color)
         easyMode.buttonTintList=tint
         broadcastChoice.buttonTintList=tint
-        bar.progressTintList=tint
-        bar.indeterminateTintList=tint
         val highlight=Color.argb(110,Color.red(color),Color.green(color),Color.blue(color))
         listOf(code,sendCode,message).forEach{
             it.backgroundTintList=tint
@@ -851,7 +877,7 @@ class MainActivity:ComponentActivity() {
         if(configurationLocked())return
         quickMenu?.dismiss()
         quickMenu=PopupMenu(this,quickActions).apply{
-            val allowed=EngineOptions.quickActions(AppSettings.disabledEngine(this@MainActivity))
+            val allowed=EngineOptions.quickActions(AppSettings.modes(this@MainActivity))
             if(1 in allowed)menu.add(0,1,0,"Send text")
             if(4 in allowed)menu.add(0,4,1,"EasySendMe")
             if(2 in allowed)menu.add(0,2,2,"Broadcast")
@@ -1393,6 +1419,7 @@ class MainActivity:ComponentActivity() {
         val s=TransferService.state(this);renderCrocReview(s);renderCrocPartialPrompt(s);val value=s.toString()
         if(value==previous && showedRetainedSelection==sources.isNotEmpty())return
         previous=value
+        updateTransferAccent(s.optString("mode"))
         if(s.optString("id")==pendingStartId)pendingStartId=""
         val inCrocHistory=s.optString("mode")=="Croc" && s.optString("action")=="receive" &&
             s.optString("status") !in listOf("running","stopping") && !s.optBoolean("connectionRetained") &&
