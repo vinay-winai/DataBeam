@@ -47,7 +47,7 @@ object TransferCleanup {
         val id=state.optString("id");if(!validId.matches(id))return
         val value=JSONObject().put("id",id).put("status",status).put("updatedAt",System.currentTimeMillis())
         if(status=="complete")value.put("completedAt",state.optLong("completedAt",System.currentTimeMillis()))
-        for(key in listOf("action","mode","code","receiveCode","ticket","ticketCode","paths","output","cacheBase","saveFolder","saveFolderLabel","relay","route","published","publishedDirectories","workingCleaned","referencedSources","done","total","message","payloadNames","timing","crocWrapper","crocReadyToSave","crocDirect","crocStaged","crocPending","crocMoveTargets","crocMoved","unwrapCroc","crocUnwrapPending","nativeWrapper","nativePublishedWrapper","nativeReadyToSave","nativeMoved","nativeMoveTargets","unwrapSendme"))if(state.has(key))value.put(key,state.get(key))
+        for(key in listOf("action","mode","code","receiveCode","ticket","ticketCode","paths","uris","sourceNames","text","browserSend","broadcast","output","cacheBase","saveFolder","saveFolderLabel","relay","route","published","publishedDirectories","workingCleaned","referencedSources","done","total","message","payloadNames","timing","crocWrapper","crocReadyToSave","crocDirect","crocStaged","crocPending","crocMoveTargets","crocMoved","unwrapCroc","crocUnwrapPending","nativeWrapper","nativePublishedWrapper","nativeReadyToSave","nativeMoved","nativeMoveTargets","unwrapSendme"))if(state.has(key))value.put(key,state.get(key))
         if(status=="complete" && state.optBoolean("workingCleaned")){
             value.remove("code")
             value.remove("receiveCode")
@@ -138,30 +138,96 @@ object TransferCleanup {
         state.optString("action")=="receive" && state.optString("mode") in listOf("Sendme","EasySendMe") &&
             state.optString("status") in listOf("paused","interrupted","stopped","running","stopping") &&
             ReceiveCache.hasSavedData(File(c.filesDir,"blobs"),state.optString("ticket"))
-    fun receiveHistory(c:Context):List<JSONObject> {
+    private fun historyRecords(c:Context,action:String,include:(JSONObject)->Boolean):List<JSONObject> {
         val current=TransferService.state(c)
         val entries=records(c).toMutableMap()
         val currentId=current.optString("id")
-        if(current.optString("action")=="receive" && validId.matches(currentId) &&
+        if(current.optString("action")==action && validId.matches(currentId) &&
             entries[currentId]?.optString("status")!="complete"){
             entries[currentId]=JSONObject(current.toString()).put("updatedAt",System.currentTimeMillis())
         }
-        return entries.values.filter{
-            it.optString("action")=="receive" && when {
-                it.optString("status")=="complete" -> it.optBoolean("workingCleaned")
-                it.optString("mode")=="Croc" || it.optBoolean("nativeReadyToSave") -> true
-                else -> isSavedNativeReceive(c,it)
+        return entries.values.filter{it.optString("action")==action && include(it)}
+            .sortedByDescending{it.optLong("updatedAt")}.map {
+                if(it.optString("id")!=currentId && it.optString("status") in listOf("running","stopping")){
+                    it.put("status","interrupted").put("connectionRetained",false)
+                    it.put("message",TransferLabels.interruptedMessage(it))
+                }
+                it
             }
-        }.sortedByDescending{it.optLong("updatedAt")}.map {
-            if(it.optString("id")!=currentId && it.optString("status") in listOf("running","stopping")){
-                it.put("status","interrupted").put("connectionRetained",false)
-                it.put("message",TransferLabels.interruptedMessage(it))
-            }
-            it
+    }
+
+    fun receiveHistory(c:Context):List<JSONObject> = historyRecords(c,"receive"){
+        when {
+            it.optString("status")=="complete" -> it.optBoolean("workingCleaned")
+            it.optString("mode")=="Croc" || it.optBoolean("nativeReadyToSave") -> true
+            else -> isSavedNativeReceive(c,it)
         }
     }
 
+    fun sendHistory(c:Context):List<JSONObject> = historyRecords(c,"send"){
+        TransferLabels.hasSendPayload(it) ||
+            (it.optJSONArray("paths")?.length() ?: 0) > 0 ||
+            (it.optJSONArray("payloadNames")?.length() ?: 0) > 0
+    }
+
     fun crocReceiveHistory(c:Context)=receiveHistory(c).filter{it.optString("mode")=="Croc"}
+
+    private fun toHistoryOffer(offer:JSONObject):HistoryOffer {
+        val items=offer.optJSONArray("entries")
+        val parsed=List(items?.length() ?: 0){index->
+            val item=items!!.getJSONObject(index)
+            HistoryOfferEntry(
+                path=item.optString("path"),
+                size=item.optLong("size"),
+                kind=item.optString("kind"),
+                digest=item.optString("digest"),
+            )
+        }
+        return HistoryOffer(
+            algorithm=offer.optString("algorithm"),
+            total=offer.optLong("total"),
+            strong=offer.optBoolean("strong"),
+            entries=parsed,
+        )
+    }
+
+    fun matchingPartialCroc(c:Context,offer:JSONObject,ignoreId:String):Pair<JSONObject,Long>? {
+        val incoming=toHistoryOffer(offer)
+        if(!HistoryFilter.hasFullPayloadHashes(incoming))return null
+        for(entry in crocReceiveHistory(c)){
+            val id=entry.optString("id")
+            if(id==ignoreId || entry.optString("status")=="complete")continue
+            val oldOfferJson=runCatching{JSONObject(CrocBatchReview.receipt(c,id).readText())}.getOrNull() ?: continue
+            if(!HistoryFilter.offersMatchPayload(toHistoryOffer(oldOfferJson),incoming))continue
+            val savedBytes=when {
+                entry.optBoolean("crocReadyToSave")->entry.optLong("total")
+                entry.optBoolean("crocDirect")->StorageSpace.pendingAllocatedBytes(c,oldOfferJson,entry.optJSONObject("crocPending") ?: JSONObject())
+                else->StorageSpace.stagedAllocatedBytes(File(c.filesDir,"received/$id"),oldOfferJson)
+            }
+            if(entry.optBoolean("crocReadyToSave") || savedBytes>0L)return entry to savedBytes
+        }
+        return null
+    }
+
+    fun discardProbe(c:Context,id:String) {
+        if(!validId.matches(id))return
+        remove(c.filesDir,"received/$id")
+        CrocBatchReview.clear(c,id)
+        File(catalog(c),"$id.json").delete()
+    }
+
+    fun discardSend(c:Context,id:String) {
+        lock.lock()
+        try {
+            val current=TransferService.state(c)
+            check(!(TransferService.isBusy() && current.optString("id")==id)){"Finish the active transfer first"}
+            require(validId.matches(id)){"Invalid transfer"}
+            remove(c.filesDir,"outgoing/$id")
+            remove(c.filesDir,"blobs/$id")
+            File(catalog(c),"$id.json").delete()
+            if(current.optString("id")==id)c.getSharedPreferences("transfer",0).edit().remove("state").commit()
+        }finally{lock.unlock()}
+    }
 
     fun receiveWrapper(entry:JSONObject):String {
         if(entry.optString("mode")=="Croc")return entry.optString("crocWrapper")

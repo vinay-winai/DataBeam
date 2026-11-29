@@ -57,7 +57,7 @@
  			return err
  		}
  	}
-@@ -141,10 +143,13 @@
+@@ -141,10 +143,27 @@
  	fmt.Fprintf(os.Stderr, "\nDATABEAM_OFFER_V1 %s\n", file)
  	mapping := os.Getenv("DATABEAM_CROC_DOWNLOAD_MAP")
 -	if mapping == "" {
@@ -65,9 +65,24 @@
  		return nil
  	}
 -	reply, err := bufio.NewReader(os.Stdin).ReadString('\n')
-+	reply, err := input.ReadString('\n')
- 	if err != nil || reply != "ready\n" {
+-	if err != nil || reply != "ready\n" {
 -		return errors.New("Android did not prepare the download destination")
++	reply, err := c.readOfferGateReply(input)
++	if err != nil {
++		return err
++	}
++	trimmed := strings.TrimSpace(reply)
++	switch {
++	case trimmed == "ready":
++	case strings.HasPrefix(trimmed, "switch "):
++		target := strings.TrimSpace(strings.TrimPrefix(trimmed, "switch "))
++		if target == "" {
++			return errors.New("Invalid partial transfer directory")
++		}
++		if err := os.Chdir(target); err != nil {
++			return err
++		}
++	default:
 +		return errors.New("Receive destination was not prepared")
 +	}
 +	if mapping == "" {
@@ -86,7 +101,7 @@
  	c.dataBeamVerifying()
 --- /dev/null
 +++ b/src/croc/databeam_revision.go
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,369 @@
 +package croc
 +
 +import (
@@ -221,6 +236,96 @@
 +	return os.Rename(tmp, filename)
 +}
 +
++// Read only relay keepalives while waiting for a local decision.
++func (c *Client) waitWithKeepalive(disconnectMsg, unexpectedMsg, timeoutMsg string, poll func() (bool, error)) error {
++	end := time.Now().Add(60 * time.Second)
++	var conn net.Conn
++	if peer := c.connection(0); peer != nil {
++		conn = peer.Connection()
++	}
++	if conn == nil {
++		for time.Now().Before(end) {
++			if c.stop != nil {
++				if err := c.ctxErr(); err != nil {
++					return err
++				}
++			}
++			done, err := poll()
++			if err != nil || done {
++				return err
++			}
++			time.Sleep(25 * time.Millisecond)
++		}
++		return errors.New(timeoutMsg)
++	}
++	defer conn.SetReadDeadline(time.Time{})
++	ping := append(append([]byte(nil), comm.MAGIC_BYTES...), 1, 0, 0, 0, 1)
++	frame := make([]byte, len(ping))
++	used := 0
++	for time.Now().Before(end) {
++		if c.stop != nil {
++			if err := c.ctxErr(); err != nil {
++				return err
++			}
++		}
++		if err := conn.SetReadDeadline(time.Now().Add(120 * time.Millisecond)); err != nil {
++			return errors.New(disconnectMsg)
++		}
++		n, err := conn.Read(frame[used:])
++		used += n
++		if err != nil {
++			var timeout net.Error
++			if !errors.As(err, &timeout) || !timeout.Timeout() {
++				return errors.New(disconnectMsg)
++			}
++			if used == 0 {
++				done, pollErr := poll()
++				if pollErr != nil || done {
++					return pollErr
++				}
++			}
++		}
++		if used == len(frame) {
++			if !bytes.Equal(frame, ping) {
++				return errors.New(unexpectedMsg)
++			}
++			used = 0
++		}
++	}
++	return errors.New(timeoutMsg)
++}
++
++func (c *Client) readOfferGateReply(input *bufio.Reader) (string, error) {
++	type readResult struct {
++		reply string
++		err   error
++	}
++	replyCh := make(chan readResult, 1)
++	go func() {
++		reply, err := input.ReadString('\n')
++		replyCh <- readResult{reply: reply, err: err}
++	}()
++	var reply string
++	err := c.waitWithKeepalive(
++		"The sender disconnected before transfer started.",
++		"The sender ended before transfer started.",
++		"Receive confirmation timed out.",
++		func() (bool, error) {
++			select {
++			case res := <-replyCh:
++				if res.err != nil {
++					return true, errors.New("Receive destination was not prepared")
++				}
++				reply = res.reply
++				return true, nil
++			default:
++				return false, nil
++			}
++		},
++	)
++	return reply, err
++}
++
 +// At the end of the file list the sender is waiting for a file request.
 +// Read only relay keepalives while waiting for a local decision.
 +func (c *Client) approveManagedRevision(filename string, review managedReview) error {
@@ -232,48 +337,24 @@
 +	defer os.Remove(filename + ".decision")
 +	fmt.Fprintf(os.Stderr, "\nDATABEAM_REVIEW_V1 %s\n", review.ID)
 +
-+	conn := c.connection(0).Connection()
-+	defer conn.SetReadDeadline(time.Time{})
-+	end := time.Now().Add(60 * time.Second)
-+	ping := append(append([]byte(nil), comm.MAGIC_BYTES...), 1, 0, 0, 0, 1)
-+	frame := make([]byte, len(ping))
-+	used := 0
-+	for time.Now().Before(end) {
-+		if err := c.ctxErr(); err != nil {
-+			return err
-+		}
-+		if err := conn.SetReadDeadline(time.Now().Add(120 * time.Millisecond)); err != nil {
-+			return fmt.Errorf("The sender disconnected. %s", kept)
-+		}
-+		n, err := conn.Read(frame[used:])
-+		used += n
-+		if err != nil {
-+			var timeout net.Error
-+			if !errors.As(err, &timeout) || !timeout.Timeout() {
-+				return fmt.Errorf("The sender disconnected. %s", kept)
++	return c.waitWithKeepalive(
++		fmt.Sprintf("The sender disconnected. %s", kept),
++		fmt.Sprintf("The sender ended the review. %s", kept),
++		fmt.Sprintf("File review timed out. %s", kept),
++		func() (bool, error) {
++			answer, readErr := os.ReadFile(filename + ".decision")
++			switch {
++			case readErr == nil && string(answer) == "apply "+review.ID:
++				return true, c.ctxErr()
++			case readErr == nil && string(answer) == "keep "+review.ID:
++				return true, fmt.Errorf("Updated batch declined. %s", kept)
++			case readErr != nil && !os.IsNotExist(readErr):
++				return true, readErr
++			default:
++				return false, nil
 +			}
-+			if used == 0 {
-+				answer, readErr := os.ReadFile(filename + ".decision")
-+				switch {
-+				case readErr == nil && string(answer) == "apply "+review.ID:
-+					if time.Now().Before(end) {
-+						return c.ctxErr()
-+					}
-+				case readErr == nil && string(answer) == "keep "+review.ID:
-+					return fmt.Errorf("Updated batch declined. %s", kept)
-+				case readErr != nil && !os.IsNotExist(readErr):
-+					return readErr
-+				}
-+			}
-+		}
-+		if used == len(frame) {
-+			if !bytes.Equal(frame, ping) {
-+				return fmt.Errorf("The sender ended the review. %s", kept)
-+			}
-+			used = 0
-+		}
-+	}
-+	return fmt.Errorf("File review timed out. %s", kept)
++		},
++	)
 +}
 +
 +func (c *Client) reviseManagedOffer(filename string, previous, next managedReceipt, input *bufio.Reader) error {
@@ -392,7 +473,7 @@
 +}
 --- /dev/null
 +++ b/src/croc/databeam_revision_test.go
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,127 @@
 +package croc
 +
 +import (
@@ -489,10 +570,20 @@
 +	t.Setenv("DATABEAM_CROC_OFFER_GATE", "1")
 +	oldStdin := os.Stdin
 +	defer func() { os.Stdin = oldStdin }()
++	switchDir := t.TempDir()
 +	for _, tc := range []struct {
 +		reply   string
 +		wantErr bool
-+	}{{"ready\n", false}, {"abort\n", true}} {
++	}{
++		{"ready\n", false},
++		{"switch " + switchDir + "\n", false},
++		{"switch \n", true},
++		{"abort\n", true},
++	} {
++		origDir, err := os.Getwd()
++		if err != nil {
++			t.Fatal(err)
++		}
 +		t.Setenv("DATABEAM_CROC_RECEIPT", filepath.Join(t.TempDir(), "receipt"))
 +		c := &Client{FilesToTransfer: []FileInfo{{Name: "item.bin", FolderRemote: ".", Size: 128}}}
 +		r, w, err := os.Pipe()
@@ -504,6 +595,7 @@
 +		_ = w.Close()
 +		err = c.recordManagedOffer()
 +		_ = r.Close()
++		_ = os.Chdir(origDir)
 +		if (err != nil) != tc.wantErr {
 +			t.Fatalf("reply %q: got err=%v, wantErr=%v", tc.reply, err, tc.wantErr)
 +		}

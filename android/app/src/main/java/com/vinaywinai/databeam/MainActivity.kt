@@ -30,6 +30,10 @@ class MainActivity:ComponentActivity() {
     private var crocReviewDialog:AlertDialog?=null
     private var shownCrocReview=""
     private var answeredCrocReview=""
+    private var crocPartialDialog:AlertDialog?=null
+    private var shownCrocPartialKey=""
+    private var answeredCrocPartialKey=""
+    private var historyListDialog:AlertDialog?=null
     private var cleanupBusy=false
     private var cleanupScanning=false
     private var cleanupScanned=false
@@ -292,6 +296,7 @@ class MainActivity:ComponentActivity() {
             setOnCheckedChangeListener{_,checked->if(!configurationLocked())AppSettings.setBroadcast(this@MainActivity,checked)}
             sendPanel.addView(this)
         }
+        button(sendPanel,"Send history"){showTransferHistory("send")}
         receivePanel=card(layout)
         receiveInputTitle=label(receivePanel,"1 · Enter the sender’s code",17f)
         code=input(receivePanel,"Paste a code or Sendme ticket")
@@ -302,7 +307,7 @@ class MainActivity:ComponentActivity() {
         button(receiveActions,"Clear"){code.setText("")}
         receiveRecent=button(receivePanel,"Recent codes"){showRecent("receive",code)}
         saveLocation=label(receivePanel,"",12f).apply{setTextColor(accent)}
-        historyButton=button(receivePanel,"Receive history"){showCrocHistory()}
+        historyButton=button(receivePanel,"Receive history"){showTransferHistory("receive")}
         updateSaveLocation()
         primary=button(layout,if(tab=="receive")"Receive" else "Send files",true){launch(tab)}
         val transfer=card(layout);transferPanel=transfer;transfer.visibility=View.GONE
@@ -920,6 +925,7 @@ class MainActivity:ComponentActivity() {
                     val resumed=TransferCleanup.recoverEasyReceive(this,state)
                     if(selectedMode()=="Sendme")resumed.put("ticket",entered)
                     if(selectedMode()=="EasySendMe")EasyReceive.reuseSavedTicket(resumed,NativeBridge::hash)
+                    if(selectedMode()=="Croc")resumed.put("resumingCroc",true)
                     start(resumed);return
                 }
             }
@@ -951,10 +957,10 @@ class MainActivity:ComponentActivity() {
         }
     }.getOrDefault(false)
 
-    private fun restoreSendPayload(){
+    private fun restoreSendPayload(saved:JSONObject=TransferService.state(this),allowCompleted:Boolean=false){
         require(!configurationLocked()){"Stop the active transfer first"}
-        val saved=TransferService.state(this)
-        require(TransferLabels.canResend(saved)){"There is no interrupted send to restore."}
+        if(allowCompleted)require(saved.optString("action")=="send" && TransferLabels.hasSendPayload(saved)){"There is no send payload to restore."}
+        else require(TransferLabels.canResend(saved)){"There is no interrupted send to restore."}
         val selected=saved.optString("mode")
         require(selected in AppSettings.modes(this)){"Enable this transfer’s engine in Settings to restore it."}
         val text=if(selected=="Croc")saved.optString("text") else ""
@@ -1009,34 +1015,157 @@ class MainActivity:ComponentActivity() {
         if(canReconnect)dialog.setNeutralButton("Sender still sharing"){_,_->resume(false)}
         resumeDialog=dialog.create().also{it.setOnDismissListener{resumeDialog=null};it.show()}
     }
-    private fun showCrocHistory(){
-        val entries=TransferCleanup.receiveHistory(this)
-        if(entries.isEmpty()){alert("Received files and unfinished downloads will appear here.");return}
-        val labels=entries.map { entry ->
-            val names=entry.optJSONArray("payloadNames")
-            val mode=entry.optString("mode")
-            val title=TransferCleanup.receiveWrapper(entry).ifBlank{names?.optString(0).orEmpty().ifBlank{"$mode receive"}}
-            val state=TransferLabels.title(entry)
-            val total=entry.optLong("total")
-            val progress=if(total>0)" · ${ProgressEvents.size(entry.optLong("done"))} of ${ProgressEvents.size(total)}" else ""
-            val details=if(entry.optString("status")=="complete")crocHistoryDetails(entry) else emptyList()
-            listOf(title,"$mode · $state$progress",details.joinToString(" · ")).filter{it.isNotBlank()}.joinToString("\n")
+    private fun showCrocHistory()=showTransferHistory("receive")
+    private fun showTransferHistory(initialDirection:String="receive"){
+        var direction=initialDirection
+        var statusFilter=HistoryStatusFilter.All
+        var engineFilter=HistoryEngineFilter.All
+        val container=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(16),dp(12),dp(16),dp(4))}
+        val tabs=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;container.addView(this)}
+        val receiveTab=Button(this).apply{text="Receive";isAllCaps=false}
+        val sendTab=Button(this).apply{text="Send";isAllCaps=false}
+        tabs.addView(receiveTab,LinearLayout.LayoutParams(0,-2,1f).apply{rightMargin=dp(6)})
+        tabs.addView(sendTab,LinearLayout.LayoutParams(0,-2,1f).apply{leftMargin=dp(6)})
+        val filtersRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;setPadding(0,dp(8),0,dp(8));container.addView(this)}
+        val statusSpinner=Spinner(this).apply{
+            adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,HistoryStatusFilter.entries.map{it.label})
         }
-        val adapter=object:ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels){
-            override fun getView(position:Int,convertView:View?,parent:ViewGroup):View=super.getView(position,convertView,parent).apply{
-                setPadding(dp(20),dp(12),dp(20),dp(12))
+        val engineSpinner=Spinner(this).apply{
+            adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,HistoryEngineFilter.entries.map{it.label})
+        }
+        filtersRow.addView(statusSpinner,LinearLayout.LayoutParams(0,-2,1f).apply{rightMargin=dp(6)})
+        filtersRow.addView(engineSpinner,LinearLayout.LayoutParams(0,-2,1f).apply{leftMargin=dp(6)})
+        val emptyView=TextView(this).apply{setPadding(dp(8),dp(16),dp(8),dp(16));textSize=14f;setTextColor(Color.LTGRAY);container.addView(this)}
+        val listView=ListView(this).apply{
+            divider=android.graphics.drawable.ColorDrawable(Color.argb(72,160,160,160))
+            dividerHeight=maxOf(1,dp(1))
+            setFooterDividersEnabled(false)
+            container.addView(this,LinearLayout.LayoutParams(-1,dp(340)))
+        }
+        var currentItems=emptyList<JSONObject>()
+        fun styleTabs(){
+            receiveTab.alpha=if(direction=="receive")1f else 0.55f
+            sendTab.alpha=if(direction=="send")1f else 0.55f
+            receiveTab.setTextColor(if(direction=="receive")accent else Color.WHITE)
+            sendTab.setTextColor(if(direction=="send")accent else Color.WHITE)
+        }
+        fun sendTitle(entry:JSONObject):String {
+            val text=entry.optString("text").trim()
+            if(text.isNotEmpty())return "Text: "+if(text.length>40)text.take(40)+"…" else text
+            val names=entry.optJSONArray("payloadNames") ?: entry.optJSONArray("sourceNames")
+            val first=names?.optString(0).orEmpty()
+            val count=names?.length() ?: 0
+            return when {
+                first.isNotEmpty() && count>1->"$first + ${count-1} more"
+                first.isNotEmpty()->first
+                else->"${entry.optString("mode")} send"
             }
         }
-        AlertDialog.Builder(this).setTitle("Receive history")
-            .setAdapter(adapter){_,index->showCrocHistoryEntry(entries[index])}
-            .setNegativeButton("Close",null).create().also{dialog->
-                dialog.listView?.apply{
-                    divider=android.graphics.drawable.ColorDrawable(Color.argb(72,160,160,160))
-                    dividerHeight=maxOf(1,dp(1))
-                    setFooterDividersEnabled(false)
+        fun refreshList(){
+            styleTabs()
+            val all=if(direction=="send")TransferCleanup.sendHistory(this) else TransferCleanup.receiveHistory(this)
+            currentItems=all.filter{HistoryFilter.matches(it.optString("status"),it.optString("mode"),statusFilter,engineFilter)}
+            val labels=currentItems.map{entry->
+                val mode=entry.optString("mode")
+                val state=TransferLabels.title(entry)
+                val total=entry.optLong("total")
+                val done=entry.optLong("done")
+                val details=crocHistoryDetails(entry)
+                if(direction=="send"){
+                    val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
+                    val broadcast=if(TransferLabels.broadcast(entry))" · Broadcast" else ""
+                    val meta=details.ifEmpty{
+                        entry.optLong("updatedAt").takeIf{it>0L}?.let{
+                            listOf(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(it)))
+                        } ?: emptyList()
+                    }
+                    listOf(sendTitle(entry),"$mode$broadcast · $state$size",meta.joinToString(" · ")).filter{it.isNotBlank()}.joinToString("\n")
+                }else{
+                    val names=entry.optJSONArray("payloadNames")
+                    val title=TransferCleanup.receiveWrapper(entry).ifBlank{names?.optString(0).orEmpty().ifBlank{"$mode receive"}}
+                    val progress=if(total>0)" · ${ProgressEvents.size(done)} of ${ProgressEvents.size(total)}" else ""
+                    val meta=if(entry.optString("status")=="complete")details else emptyList()
+                    listOf(title,"$mode · $state$progress",meta.joinToString(" · ")).filter{it.isNotBlank()}.joinToString("\n")
                 }
+            }
+            listView.adapter=object:ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels){
+                override fun getView(position:Int,convertView:View?,parent:ViewGroup):View=super.getView(position,convertView,parent).apply{
+                    setPadding(dp(8),dp(10),dp(8),dp(10))
+                }
+            }
+            emptyView.visibility=if(currentItems.isEmpty())View.VISIBLE else View.GONE
+            listView.visibility=if(currentItems.isEmpty())View.GONE else View.VISIBLE
+            emptyView.text=when {
+                all.isEmpty() && direction=="send"->"Sent files and unfinished shares will appear here."
+                all.isEmpty()->"Received files and unfinished downloads will appear here."
+                else->"No matching transfers."
+            }
+        }
+        receiveTab.setOnClickListener{direction="receive";refreshList()}
+        sendTab.setOnClickListener{direction="send";refreshList()}
+        statusSpinner.onItemSelectedListener=object:android.widget.AdapterView.OnItemSelectedListener{
+            override fun onNothingSelected(parent:android.widget.AdapterView<*>?){}
+            override fun onItemSelected(parent:android.widget.AdapterView<*>?,view:View?,position:Int,id:Long){
+                statusFilter=HistoryStatusFilter.entries[position];refreshList()
+            }
+        }
+        engineSpinner.onItemSelectedListener=object:android.widget.AdapterView.OnItemSelectedListener{
+            override fun onNothingSelected(parent:android.widget.AdapterView<*>?){}
+            override fun onItemSelected(parent:android.widget.AdapterView<*>?,view:View?,position:Int,id:Long){
+                engineFilter=HistoryEngineFilter.entries[position];refreshList()
+            }
+        }
+        listView.setOnItemClickListener{_, _, position, _->
+            val entry=currentItems.getOrNull(position) ?: return@setOnItemClickListener
+            if(direction=="send")showSendHistoryEntry(entry,::sendTitle,::refreshList) else showCrocHistoryEntry(entry,::refreshList)
+        }
+        refreshList()
+        historyListDialog?.dismiss()
+        historyListDialog=AlertDialog.Builder(this).setTitle("Transfer history").setView(container)
+            .setNegativeButton("Close",null).create().also{dialog->
+                dialog.setOnDismissListener{historyListDialog=null}
                 dialog.show()
             }
+    }
+    private fun showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObject)->String,onChanged:()->Unit){
+        val mode=entry.optString("mode")
+        val complete=entry.optString("status")=="complete"
+        val active=entry.optString("status") in listOf("running","stopping")
+        val details=crocHistoryDetails(entry).ifEmpty{
+            entry.optLong("updatedAt").takeIf{it>0L}?.let{
+                listOf(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(it)))
+            } ?: emptyList()
+        }
+        val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
+        val dialog=AlertDialog.Builder(this).setTitle(titleOf(entry))
+            .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
+            .setNegativeButton("Close",null)
+        if(!active && TransferLabels.hasSendPayload(entry) && mode in AppSettings.modes(this)){
+            dialog.setPositiveButton("Resend"){_,_->
+                runCatching{
+                    check(!configurationLocked() && !TransferService.isBusy()){"Finish or end the active transfer first"}
+                    historyListDialog?.dismiss()
+                    restoreSendPayload(entry,allowCompleted=true)
+                }.onFailure{alert(it.message ?: "Could not resend")}
+            }
+        }
+        if(!active && !TransferService.isBusy()){
+            dialog.setNeutralButton("Remove from history"){_,_->
+                AlertDialog.Builder(this).setMessage("Remove this send history entry? Your source files will stay.")
+                    .setNegativeButton("Cancel",null).setPositiveButton("Remove"){_,_->
+                        Thread{
+                            val outcome=runCatching{TransferCleanup.discardSend(this,entry.getString("id"))}
+                            runOnUiThread{
+                                if(!isDestroyed){
+                                    outcome.onFailure{alert(it.message ?: "Could not remove transfer")}
+                                    onChanged();render()
+                                }
+                            }
+                        }.start()
+                    }.show()
+            }
+        }
+        dialog.show()
     }
     private fun crocHistoryDetails(entry:JSONObject):List<String> = buildList {
         entry.optLong("completedAt").takeIf{it>0L}?.let{
@@ -1046,7 +1175,7 @@ class MainActivity:ComponentActivity() {
         entry.optString("route").takeIf{it in listOf("direct","relay")}?.let{add(TransferRoute.label(listOf(it)))}
     }
 
-    private fun showCrocHistoryEntry(entry:JSONObject){
+    private fun showCrocHistoryEntry(entry:JSONObject,onChanged:(()->Unit)?=null){
         val mode=entry.optString("mode")
         val complete=entry.optString("status")=="complete"
         val active=entry.optString("status") in listOf("running","stopping") || entry.optBoolean("connectionRetained")
@@ -1083,19 +1212,19 @@ class MainActivity:ComponentActivity() {
                             val result=runCatching{TransferCleanup.moveReceive(this,entry)}
                             runOnUiThread{if(!isDestroyed)result.onSuccess{alert("Files moved to Downloads / DataBeam")}.onFailure{alert(it.message ?: "Could not move files")}}
                         }.start()
-                    }else confirmRemoveCrocHistory(entry,true)
+                    }else confirmRemoveCrocHistory(entry,true,onChanged)
                 }.setNegativeButton("Close",null).show()
-            }else confirmRemoveCrocHistory(entry,false)
+            }else confirmRemoveCrocHistory(entry,false,onChanged)
         }
         dialog.show()
     }
 
-    private fun confirmRemoveCrocHistory(entry:JSONObject,complete:Boolean){
+    private fun confirmRemoveCrocHistory(entry:JSONObject,complete:Boolean,onChanged:(()->Unit)?=null){
             AlertDialog.Builder(this).setMessage(if(complete)"Remove this history entry? Saved files will stay." else "Delete the partial data for this transfer? Files already saved will stay.")
                 .setNegativeButton("Cancel",null).setPositiveButton("Remove"){_,_->
                     Thread{
                         val outcome=runCatching{TransferCleanup.discardReceive(this,entry.getString("id"))}
-                        runOnUiThread{if(!isDestroyed)outcome.onFailure{alert(it.message ?: "Could not remove transfer")};render()}
+                        runOnUiThread{if(!isDestroyed){outcome.onFailure{alert(it.message ?: "Could not remove transfer")};onChanged?.invoke();render()}}
                     }.start()
                 }.show()
     }
@@ -1107,7 +1236,7 @@ class MainActivity:ComponentActivity() {
 
     private fun showCrocResume(entry:JSONObject,draft:String?=null){
         require(!TransferService.isBusy() && !configurationLocked()){"Finish or end the active transfer first"}
-        if(entry.optBoolean("crocReadyToSave")){start(entry);return}
+        if(entry.optBoolean("crocReadyToSave")){start(JSONObject(entry.toString()).put("resumingCroc",true));return}
         val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
         val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),0,dp(20),0)}
@@ -1123,12 +1252,50 @@ class MainActivity:ComponentActivity() {
             .setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Resume"){_,_->
                 runCatching{
                     val entered=crocResumeCode(input.text.toString())
-                    start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange))
+                    historyListDialog?.dismiss()
+                    start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true))
                 }.onFailure{alert(it.message ?: "Could not resume")}
             }.create().also{dialog->
                 dialog.setOnDismissListener{crocHistoryDialog=null;crocHistoryId=null;crocHistoryInput=null}
                 dialog.show()
             }
+    }
+
+    private fun sendCrocPartialDecision(decision:String){
+        startService(Intent(this,TransferService::class.java).setAction("crocPartialDecision").putExtra("decision",decision))
+    }
+
+    private fun renderCrocPartialPrompt(state:JSONObject){
+        val prompt=state.optJSONObject("crocPartialPrompt")
+        if(prompt==null || state.optString("status")!="running" || !TransferService.isBusy()){
+            crocPartialDialog?.dismiss();crocPartialDialog=null;shownCrocPartialKey=""
+            return
+        }
+        val key="${state.optString("id")}:${prompt.optLong("total")}:${prompt.optLong("saved")}"
+        if(key==shownCrocPartialKey || key==answeredCrocPartialKey)return
+        val summary=prompt.optString("summary","Croc receive")
+        val readyToSave=prompt.optBoolean("readyToSave")
+        val total=prompt.optLong("total")
+        val saved=prompt.optLong("saved")
+        val updated=prompt.optLong("updatedAt").takeIf{it>0L}?.let{
+            "\nSaved "+java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(it))
+        }.orEmpty()
+        val detail=if(readyToSave)
+            "$summary\n\nA completed download (${ProgressEvents.size(total)}) matching these file hashes is waiting in receive history.$updated"
+        else
+            "$summary\n\nAn incomplete Croc receive matching these file hashes is in history (${ProgressEvents.size(saved)} of ${ProgressEvents.size(total)} saved).$updated"
+        fun choose(choice:String){
+            answeredCrocPartialKey=key
+            sendCrocPartialDecision(choice)
+        }
+        crocPartialDialog?.dismiss()
+        shownCrocPartialKey=key
+        crocPartialDialog=AlertDialog.Builder(this).setTitle("Continue previous transfer?").setMessage(detail)
+            .setPositiveButton(if(readyToSave)"Save previous" else "Continue previous"){_,_->choose("continue")}
+            .setNeutralButton("Start new"){_,_->choose("new")}
+            .setNegativeButton("Cancel"){_,_->choose("cancel")}
+            .setOnCancelListener{choose("cancel")}
+            .show()
     }
 
     private fun renderCrocReview(state:JSONObject){
@@ -1196,6 +1363,7 @@ class MainActivity:ComponentActivity() {
                     error("Use the original Croc code to resume. For a different code, tap Receive to start a new transfer.")
                 }
             }
+            if(c.optString("mode")=="Croc")c.put("resumingCroc",true)
             start(c)
         }
     }
@@ -1222,7 +1390,7 @@ class MainActivity:ComponentActivity() {
         }catch(error:Exception){handoff?.delete();pendingStartId="";lockConfiguration(configurationLocked());throw error}
     }
     private fun render() {
-        val s=TransferService.state(this);renderCrocReview(s);val value=s.toString()
+        val s=TransferService.state(this);renderCrocReview(s);renderCrocPartialPrompt(s);val value=s.toString()
         if(value==previous && showedRetainedSelection==sources.isNotEmpty())return
         previous=value
         if(s.optString("id")==pendingStartId)pendingStartId=""
@@ -1380,5 +1548,5 @@ class MainActivity:ComponentActivity() {
         }
     }
     override fun onPause(){handler.removeCallbacks(ticker);super.onPause()}
-    override fun onDestroy(){cleanupDialog?.dismiss();quickMenu?.dismiss();quickMenu=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;crocHistoryDialog?.dismiss();crocReviewDialog?.dismiss();super.onDestroy()}
+    override fun onDestroy(){cleanupDialog?.dismiss();quickMenu?.dismiss();quickMenu=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;crocHistoryDialog?.dismiss();historyListDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
 }

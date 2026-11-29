@@ -896,12 +896,34 @@ pub fn resolve_tool_path(tool: &Tool, statuses: &[ToolStatus]) -> Option<String>
 
 // ── Transfer Messages ──────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrocPartialDecision {
+    ContinuePrevious,
+    StartNew,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrocOfferAction {
+    Ready,
+    Switch(PathBuf),
+    AbortSilent,
+}
+
 #[derive(Debug, Clone)]
 pub enum TransferMsg {
     PreparationProgress(PreparationProgress),
     CrocRate(f64),
     CrocProgress(CrocProgress),
     CrocVerifying,
+    CrocPartialPrompt {
+        summary: String,
+        total_bytes: u64,
+        saved_bytes: u64,
+        ready_to_save: bool,
+        created_at_epoch_secs: u64,
+        responder: Arc<std::sync::Mutex<Option<mpsc::Sender<CrocPartialDecision>>>>,
+    },
     SendmeSenderProgress {
         done: u64,
         total: u64,
@@ -1875,7 +1897,21 @@ fn spawn_croc_transfer_with_probe(
     )
 }
 
-pub(crate) type CrocOfferGate = Option<Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>>;
+pub(crate) type CrocOfferGate =
+    Option<Arc<dyn Fn(&Path, &AtomicBool) -> Result<CrocOfferAction, String> + Send + Sync>>;
+
+fn croc_gate_path_arg(path: &Path) -> Result<String, String> {
+    let raw = path.to_string_lossy();
+    let trimmed = if cfg!(windows) && !raw.starts_with(r"\\?\UNC\") {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw)
+    } else {
+        &raw
+    };
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return Err("Invalid partial Croc working folder path".into());
+    }
+    Ok(trimmed.to_owned())
+}
 
 fn spawn_prepared_croc_transfer<Build>(
     initial_code: Option<String>, announce_code: bool,
@@ -1986,14 +2022,41 @@ where
                                 }
                                 if let Some(offer_arg) = line.trim().strip_prefix("DATABEAM_OFFER_V1 ") {
                                     if let Some(gate) = offer_gate.as_ref() {
-                                        let decision = gate(Path::new(offer_arg.trim()));
+                                        let decision = gate(Path::new(offer_arg.trim()), cancel);
                                         let mut stdin_guard = child_stdin.lock().unwrap_or_else(|e| e.into_inner());
                                         match decision {
-                                            Ok(()) => {
+                                            Ok(CrocOfferAction::Ready) => {
                                                 if let Some(stdin) = stdin_guard.as_mut() {
                                                     let _ = stdin.write_all(b"ready\n");
                                                     let _ = stdin.flush();
                                                 }
+                                            }
+                                            Ok(CrocOfferAction::Switch(target)) => {
+                                                match croc_gate_path_arg(&target) {
+                                                    Ok(dir) => {
+                                                        if let Some(stdin) = stdin_guard.as_mut() {
+                                                            let _ = stdin.write_all(format!("switch {dir}\n").as_bytes());
+                                                            let _ = stdin.flush();
+                                                        }
+                                                    }
+                                                    Err(message) => {
+                                                        gate_rejected.store(true, Ordering::Relaxed);
+                                                        if let Some(mut stdin) = stdin_guard.take() {
+                                                            let _ = stdin.write_all(b"abort\n");
+                                                            let _ = stdin.flush();
+                                                        }
+                                                        let _ = tx.send(TransferMsg::Error(message));
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            Ok(CrocOfferAction::AbortSilent) => {
+                                                gate_rejected.store(true, Ordering::Relaxed);
+                                                if let Some(mut stdin) = stdin_guard.take() {
+                                                    let _ = stdin.write_all(b"abort\n");
+                                                    let _ = stdin.flush();
+                                                }
+                                                return;
                                             }
                                             Err(message) => {
                                                 gate_rejected.store(true, Ordering::Relaxed);

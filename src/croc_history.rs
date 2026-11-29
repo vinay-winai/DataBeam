@@ -1,6 +1,7 @@
 use crate::backend::{
     available_disk_space, croc_receive_working, format_size_unit, parse_croc_direction,
-    CrocReceiveOptions, CrocRoute, ProcessHandle, TransferMsg,
+    CrocOfferAction, CrocPartialDecision, CrocReceiveOptions, CrocRoute, ProcessHandle,
+    TransferMsg,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,18 +9,23 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ReceiveMode {
     #[default]
     Croc,
     Sendme,
     EasySendMe,
 }
+
+pub type TransferEngine = ReceiveMode;
 
 impl ReceiveMode {
     pub fn label(self) -> &'static str {
@@ -29,6 +35,103 @@ impl ReceiveMode {
             Self::EasySendMe => "EasySendMe",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HistoryDirection {
+    #[default]
+    Receive,
+    Send,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HistoryStatusFilter {
+    #[default]
+    All,
+    Partial,
+    Complete,
+}
+
+impl HistoryStatusFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Partial => "Partial",
+            Self::Complete => "Complete",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HistoryEngineFilter {
+    #[default]
+    All,
+    Croc,
+    Sendme,
+    EasySendMe,
+}
+
+impl HistoryEngineFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All engines",
+            Self::Croc => "Croc",
+            Self::Sendme => "Sendme",
+            Self::EasySendMe => "EasySendMe",
+        }
+    }
+
+    pub fn matches(self, engine: TransferEngine) -> bool {
+        match self {
+            Self::All => true,
+            Self::Croc => engine == TransferEngine::Croc,
+            Self::Sendme => engine == TransferEngine::Sendme,
+            Self::EasySendMe => engine == TransferEngine::EasySendMe,
+        }
+    }
+}
+
+pub trait HistoryItem {
+    fn engine(&self) -> TransferEngine;
+    fn is_complete(&self) -> bool;
+}
+
+impl HistoryItem for ReceiveEntry {
+    fn engine(&self) -> TransferEngine {
+        self.mode
+    }
+
+    fn is_complete(&self) -> bool {
+        self.complete
+    }
+}
+
+impl HistoryItem for SendEntry {
+    fn engine(&self) -> TransferEngine {
+        self.mode
+    }
+
+    fn is_complete(&self) -> bool {
+        self.complete
+    }
+}
+
+pub fn filter_history<'a, T: HistoryItem>(
+    items: &'a [T],
+    status: HistoryStatusFilter,
+    engine: HistoryEngineFilter,
+) -> Vec<&'a T> {
+    items
+        .iter()
+        .filter(|item| {
+            let status_ok = match status {
+                HistoryStatusFilter::All => true,
+                HistoryStatusFilter::Partial => !item.is_complete(),
+                HistoryStatusFilter::Complete => item.is_complete(),
+            };
+            status_ok && engine.matches(item.engine())
+        })
+        .collect()
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -63,20 +166,117 @@ pub struct ReceiveEntry {
     pub error: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 struct OfferEntry {
     path: String,
     size: u64,
     kind: String,
+    #[serde(default)]
+    digest: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Offer {
     wrapper: String,
+    #[serde(default)]
+    algorithm: String,
     total: u64,
     strong: bool,
     #[serde(default)]
     entries: Vec<OfferEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SendEntry {
+    pub id: String,
+    pub mode: TransferEngine,
+    pub title: String,
+    #[serde(default)]
+    pub paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub broadcast: bool,
+    pub total: u64,
+    pub complete: bool,
+    pub updated: u64,
+    #[serde(default)]
+    pub completed_at: Option<u64>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub route: Option<CrocRoute>,
+    #[serde(default)]
+    pub error: String,
+}
+
+impl SendEntry {
+    pub fn can_resend(&self) -> bool {
+        self.text.as_deref().is_some_and(|text| !text.is_empty()) || !self.paths.is_empty()
+    }
+}
+
+fn write_json_atomic<T: Serialize>(dir: &Path, target: &Path, value: &T) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(temp.as_file_mut(), value).map_err(io::Error::other)?;
+    temp.as_file().sync_all()?;
+    temp.persist(target).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub fn save_send(send_dir: &Path, entry: &mut SendEntry) -> io::Result<()> {
+    if !valid_id(&entry.id) {
+        return Err(io::Error::other("Invalid send record"));
+    }
+    entry.updated = now_seconds();
+    write_json_atomic(send_dir, &send_dir.join(format!("{}.json", entry.id)), entry)
+}
+
+pub fn send_entries(send_dir: &Path) -> Vec<SendEntry> {
+    let Ok(files) = fs::read_dir(send_dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = files
+        .flatten()
+        .filter_map(|file| {
+            let path = file.path();
+            if path.extension()?.to_str()? != "json" {
+                return None;
+            }
+            let id = path.file_stem()?.to_str()?;
+            if !valid_id(id) {
+                return None;
+            }
+            let entry: SendEntry = serde_json::from_reader(fs::File::open(&path).ok()?).ok()?;
+            if entry.id != id {
+                return None;
+            }
+            Some(entry)
+        })
+        .collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated));
+    entries
+}
+
+pub fn discard_send(send_dir: &Path, id: &str) -> io::Result<()> {
+    if !valid_id(id) {
+        return Err(io::Error::other("Invalid send record"));
+    }
+    remove_if_present(&send_dir.join(format!("{id}.json")))
+}
+
+pub fn clear_expired_sends(send_dir: &Path, cutoff: u64) {
+    for entry in send_entries(send_dir) {
+        let age_from = entry.completed_at.unwrap_or(entry.updated);
+        if age_from != 0 && age_from <= cutoff {
+            let _ = discard_send(send_dir, &entry.id);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -134,13 +334,11 @@ impl ReceiveEntry {
         history.join(format!("{}.json", self.id))
     }
     pub fn save(&mut self, history: &Path) -> io::Result<()> {
+        if !valid_id(&self.id) {
+            return Err(io::Error::other("Invalid receive record"));
+        }
         self.updated = now_seconds();
-        let mut temp = tempfile::NamedTempFile::new_in(history)?;
-        serde_json::to_writer(temp.as_file_mut(), self).map_err(io::Error::other)?;
-        temp.as_file().sync_all()?;
-        temp.persist(self.receipt(history))
-            .map_err(|error| error.error)?;
-        Ok(())
+        write_json_atomic(history, &self.receipt(history), self)
     }
     pub fn title(&self, history: &Path) -> String {
         if !self.name.is_empty() {
@@ -549,6 +747,93 @@ fn check_croc_offer_storage(destination: &Path, work: &Path, offer: &Offer) -> R
     Ok(())
 }
 
+fn has_full_payload_hashes(offer: &Offer) -> bool {
+    if offer.total == 0 || offer.entries.is_empty() {
+        return false;
+    }
+    let full_algo = (offer.strong && offer.algorithm == "sha256")
+        || matches!(offer.algorithm.as_str(), "xxhash" | "md5" | "highway");
+    if !full_algo {
+        return false;
+    }
+    offer
+        .entries
+        .iter()
+        .all(|entry| entry.kind != "file" || entry.size == 0 || !entry.digest.is_empty())
+}
+
+fn normalized_offer_entries(offer: &Offer) -> Vec<(&str, u64, &str, &str)> {
+    let mut items: Vec<_> = offer
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.size, e.kind.as_str(), e.digest.as_str()))
+        .collect();
+    items.sort_unstable();
+    items
+}
+
+fn offers_match_payload(a: &Offer, b: &Offer) -> bool {
+    if !has_full_payload_hashes(a) || !has_full_payload_hashes(b) {
+        return false;
+    }
+    a.total == b.total
+        && a.algorithm == b.algorithm
+        && normalized_offer_entries(a) == normalized_offer_entries(b)
+}
+
+fn matching_partial_croc(
+    history: &Path,
+    offer: &Offer,
+    ignore_id: &str,
+) -> Option<(ReceiveEntry, u64)> {
+    if !has_full_payload_hashes(offer) {
+        return None;
+    }
+    for entry in entries(history) {
+        if entry.id == ignore_id || entry.complete || entry.mode != ReceiveMode::Croc {
+            continue;
+        }
+        let Ok(old_offer) = read_offer(&entry.offer(history)) else {
+            continue;
+        };
+        if !offers_match_payload(&old_offer, offer) {
+            continue;
+        }
+        let saved = if entry.ready_to_save {
+            entry.total
+        } else {
+            croc_work_existing_bytes(&entry.work(), &old_offer.entries)
+        };
+        if entry.ready_to_save || saved > 0 {
+            return Some((entry, saved));
+        }
+    }
+    None
+}
+
+enum SwitchedReceive {
+    Resume(ReceiveEntry),
+    PublishReady(ReceiveEntry),
+    Cancelled,
+    DiscardTempOnError,
+}
+
+fn wait_for_partial_decision(
+    rx: &mpsc::Receiver<CrocPartialDecision>,
+    cancel: &AtomicBool,
+) -> CrocPartialDecision {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return CrocPartialDecision::Cancel;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(decision) => return decision,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return CrocPartialDecision::Cancel,
+        }
+    }
+}
+
 pub fn start(
     history: PathBuf,
     destination: PathBuf,
@@ -559,6 +844,7 @@ pub fn start(
     relay: Option<String>,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
     fs::create_dir_all(&history)?;
+    let is_fresh = previous.is_none();
     let review_changes = previous.as_ref().is_some_and(|entry| entry.can_change_code(&history));
     let mut entry = match previous {
         Some(mut entry) if valid_id(&entry.id) && !entry.complete => {
@@ -600,6 +886,7 @@ pub fn start(
     }
     entry.save(&history)?;
     let (tx, rx) = mpsc::channel();
+    let switched: Arc<Mutex<Option<SwitchedReceive>>> = Arc::new(Mutex::new(None));
     let (events, handle) = if entry.ready_to_save {
         let (_unused, receiver) = mpsc::channel();
         (
@@ -618,11 +905,73 @@ pub fn start(
         let changed = entry.original_code.as_deref() != Some(code.as_str());
         let gate_destination = entry.destination.clone();
         let gate_work = work.clone();
-        let offer_gate = Arc::new(move |offer_path: &Path| {
+        let gate_history = history.clone();
+        let gate_new_entry = entry.clone();
+        let gate_code = code.clone();
+        let gate_tx = tx.clone();
+        let gate_switched = Arc::clone(&switched);
+        let offer_gate = Arc::new(move |offer_path: &Path, cancel: &AtomicBool| {
             let Ok(offer) = read_offer(offer_path) else {
-                return Ok(());
+                return Ok(CrocOfferAction::Ready);
             };
+            if is_fresh {
+                if let Some((mut old_entry, saved_bytes)) =
+                    matching_partial_croc(&gate_history, &offer, &gate_new_entry.id)
+                {
+                    let (resp_tx, resp_rx) = mpsc::channel();
+                    let _ = gate_tx.send(TransferMsg::CrocPartialPrompt {
+                        summary: old_entry.title(&gate_history),
+                        total_bytes: offer.total,
+                        saved_bytes,
+                        ready_to_save: old_entry.ready_to_save,
+                        created_at_epoch_secs: old_entry.updated,
+                        responder: Arc::new(Mutex::new(Some(resp_tx))),
+                    });
+                    match wait_for_partial_decision(&resp_rx, cancel) {
+                        CrocPartialDecision::ContinuePrevious => {
+                            if old_entry.ready_to_save {
+                                let _ = discard(&gate_history, &gate_new_entry);
+                                *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(SwitchedReceive::PublishReady(old_entry));
+                                return Ok(CrocOfferAction::AbortSilent);
+                            }
+                            if let Err(err) = check_croc_offer_storage(
+                                &old_entry.destination,
+                                &old_entry.work(),
+                                &offer,
+                            ) {
+                                let _ = discard(&gate_history, &gate_new_entry);
+                                *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(SwitchedReceive::DiscardTempOnError);
+                                return Err(err);
+                            }
+                            old_entry.unwrap_on_save = unwrap_on_save;
+                            old_entry.code = Some(gate_code.clone());
+                            old_entry.error.clear();
+                            if let Err(err) = old_entry.save(&gate_history) {
+                                let _ = discard(&gate_history, &gate_new_entry);
+                                *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(SwitchedReceive::DiscardTempOnError);
+                                return Err(err.to_string());
+                            }
+                            let _ = discard(&gate_history, &gate_new_entry);
+                            let old_work = old_entry.work();
+                            *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(SwitchedReceive::Resume(old_entry));
+                            return Ok(CrocOfferAction::Switch(old_work));
+                        }
+                        CrocPartialDecision::StartNew => {}
+                        CrocPartialDecision::Cancel => {
+                            let _ = discard(&gate_history, &gate_new_entry);
+                            *gate_switched.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(SwitchedReceive::Cancelled);
+                            return Ok(CrocOfferAction::AbortSilent);
+                        }
+                    }
+                }
+            }
             check_croc_offer_storage(&gate_destination, &gate_work, &offer)
+                .map(|()| CrocOfferAction::Ready)
         });
         croc_receive_working(
             CrocReceiveOptions {
@@ -638,13 +987,35 @@ pub fn start(
         )
     };
     thread::spawn(move || {
+        let take_switch = || switched.lock().unwrap_or_else(|e| e.into_inner()).take();
         let result = (|| -> io::Result<()> {
             if !entry.ready_to_save {
                 let mut last = Instant::now();
                 let mut last_progress = None;
                 let mut payload_started = None::<Instant>;
-                let elapsed_before = entry.elapsed_ms.unwrap_or(0);
+                let mut elapsed_before = entry.elapsed_ms.unwrap_or(0);
+                let mut skip_temp_save = false;
                 for event in events {
+                    if let Some(decision) = take_switch() {
+                        match decision {
+                            SwitchedReceive::Resume(old) => {
+                                entry = old;
+                                elapsed_before = entry.elapsed_ms.unwrap_or(0);
+                                let _ = tx.send(TransferMsg::Output(
+                                    "Continuing previous partial Croc transfer...".into(),
+                                ));
+                            }
+                            SwitchedReceive::PublishReady(mut old) => {
+                                publish(&history, &mut old)?;
+                                let _ = tx.send(TransferMsg::Completed);
+                                return Ok(());
+                            }
+                            SwitchedReceive::Cancelled => return Ok(()),
+                            SwitchedReceive::DiscardTempOnError => {
+                                skip_temp_save = true;
+                            }
+                        }
+                    }
                     if let Some(started) = payload_started {
                         entry.elapsed_ms = Some(elapsed_before.saturating_add(started.elapsed().as_millis() as u64));
                     }
@@ -664,8 +1035,10 @@ pub fn start(
                             break;
                         }
                         TransferMsg::Error(message) => {
-                            entry.error.clone_from(&message);
-                            let _ = entry.save(&history);
+                            if !skip_temp_save {
+                                entry.error.clone_from(&message);
+                                let _ = entry.save(&history);
+                            }
                             let _ = tx.send(TransferMsg::Error(message));
                             return Ok(());
                         }
@@ -702,7 +1075,23 @@ pub fn start(
                         }
                     }
                 }
-                if !entry.ready_to_save {
+                if let Some(decision) = take_switch() {
+                    match decision {
+                        SwitchedReceive::Resume(old) => {
+                            entry = old;
+                        }
+                        SwitchedReceive::PublishReady(mut old) => {
+                            publish(&history, &mut old)?;
+                            let _ = tx.send(TransferMsg::Completed);
+                            return Ok(());
+                        }
+                        SwitchedReceive::Cancelled => return Ok(()),
+                        SwitchedReceive::DiscardTempOnError => {
+                            skip_temp_save = true;
+                        }
+                    }
+                }
+                if !entry.ready_to_save && !skip_temp_save {
                     entry.save(&history)?;
                 }
             }
@@ -906,12 +1295,14 @@ mod tests {
         fs::write(work.join("part.bin"), vec![0u8; 4096]).unwrap();
         let offer = Offer {
             wrapper: "part_databeam".into(),
+            algorithm: "sha256".into(),
             total: 10_000,
             strong: true,
             entries: vec![OfferEntry {
                 path: "part.bin".into(),
                 size: 10_000,
                 kind: "file".into(),
+                digest: "abc".into(),
             }],
         };
         let existing = croc_work_existing_bytes(&work, &offer.entries);
@@ -919,5 +1310,156 @@ mod tests {
         let free = crate::backend::available_disk_space(dir.path()).unwrap();
         assert!(free > 0);
         check_croc_offer_storage(dir.path(), &work, &offer).unwrap();
+    }
+
+    #[test]
+    fn payload_hash_matching_ignores_code_and_wrapper_and_requires_full_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("history");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&history).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let make_entry = |id: &str, code: &str, total: u64, ready_to_save: bool| ReceiveEntry {
+            id: id.into(),
+            mode: ReceiveMode::Croc,
+            ticket: None,
+            blob_root: None,
+            destination: dest.clone(),
+            original_code: Some(code.into()),
+            code: Some(code.into()),
+            wrapper: None,
+            done: if ready_to_save { total } else { 4096 },
+            total,
+            complete: false,
+            ready_to_save,
+            unwrap_on_save: false,
+            updated: 0,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            name: String::new(),
+            error: String::new(),
+        };
+
+        let id1 = format!("{:032x}", 1);
+        let mut entry1 = make_entry(&id1, "old-code-111", 10_000, false);
+        fs::create_dir_all(entry1.work()).unwrap();
+        fs::write(entry1.work().join("movie.mkv"), vec![1u8; 4096]).unwrap();
+        fs::write(
+            entry1.offer(&history),
+            r#"{"wrapper":"movie_databeam","algorithm":"sha256","total":10000,"strong":true,"entries":[{"path":"movie.mkv","size":10000,"kind":"file","digest":"Zm9v"}]}"#,
+        )
+        .unwrap();
+        entry1.save(&history).unwrap();
+
+        // Zero-byte partial should not be matched.
+        let id2 = format!("{:032x}", 2);
+        let mut entry2 = make_entry(&id2, "empty-code-222", 10_000, false);
+        fs::create_dir_all(entry2.work()).unwrap();
+        fs::write(
+            entry2.offer(&history),
+            r#"{"wrapper":"other_databeam","algorithm":"sha256","total":10000,"strong":true,"entries":[{"path":"other.mkv","size":10000,"kind":"file","digest":"YmFy"}]}"#,
+        )
+        .unwrap();
+        entry2.save(&history).unwrap();
+
+        // Incoming offer uses a DIFFERENT Croc code and entry order, same payload digest.
+        let incoming = Offer {
+            wrapper: "renamed_wrapper_databeam".into(),
+            algorithm: "sha256".into(),
+            total: 10_000,
+            strong: true,
+            entries: vec![OfferEntry {
+                path: "movie.mkv".into(),
+                size: 10_000,
+                kind: "file".into(),
+                digest: "Zm9v".into(),
+            }],
+        };
+        let matched = matching_partial_croc(&history, &incoming, "ignore-new-id").unwrap();
+        assert_eq!(matched.0.id, id1);
+        assert!(matched.1 >= 4096);
+
+        // Weak imohash offer must not match even if hashes look identical.
+        let weak = Offer {
+            algorithm: "imohash".into(),
+            strong: false,
+            ..incoming.clone()
+        };
+        assert!(!has_full_payload_hashes(&weak));
+        assert!(matching_partial_croc(&history, &weak, "ignore-new-id").is_none());
+
+        // Different digest must not match.
+        let mut different = incoming;
+        different.entries[0].digest = "ZGlmZg==".into();
+        assert!(matching_partial_croc(&history, &different, "ignore-new-id").is_none());
+    }
+
+    #[test]
+    fn send_history_and_shared_filters_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let send_dir = dir.path().join("send");
+        let id_partial = format!("{:032x}", 10);
+        let id_complete = format!("{:032x}", 11);
+
+        let mut e1 = SendEntry {
+            id: id_partial.clone(),
+            mode: TransferEngine::Croc,
+            title: "clip.mp4".into(),
+            paths: vec![dir.path().join("clip.mp4")],
+            text: None,
+            code: Some("1234-alpha-beta".into()),
+            ticket: None,
+            broadcast: false,
+            total: 5000,
+            complete: false,
+            updated: 0,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            error: "Stopped".into(),
+        };
+        let mut e2 = SendEntry {
+            id: id_complete.clone(),
+            mode: TransferEngine::Sendme,
+            title: "notes.txt".into(),
+            paths: vec![],
+            text: Some("hello world".into()),
+            code: None,
+            ticket: Some("blob123".into()),
+            broadcast: false,
+            total: 11,
+            complete: true,
+            updated: 0,
+            completed_at: Some(100),
+            elapsed_ms: Some(250),
+            route: Some(CrocRoute::Direct),
+            error: String::new(),
+        };
+        save_send(&send_dir, &mut e1).unwrap();
+        save_send(&send_dir, &mut e2).unwrap();
+
+        let all = send_entries(&send_dir);
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            filter_history(&all, HistoryStatusFilter::Partial, HistoryEngineFilter::All)
+                .into_iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![id_partial.as_str()]
+        );
+        assert_eq!(
+            filter_history(&all, HistoryStatusFilter::Complete, HistoryEngineFilter::Sendme)
+                .into_iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![id_complete.as_str()]
+        );
+
+        clear_expired_sends(&send_dir, 150);
+        assert_eq!(send_entries(&send_dir).len(), 1);
+        discard_send(&send_dir, &id_partial).unwrap();
+        assert!(send_entries(&send_dir).is_empty());
     }
 }

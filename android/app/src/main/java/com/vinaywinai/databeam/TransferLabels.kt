@@ -4,7 +4,7 @@ import org.json.JSONObject
 
 /** Presentation depends on direction: a stopped sender starts a new session. */
 object TransferLabels {
-    private fun hasSendPayload(s:JSONObject)=s.optString("text").isNotEmpty() || (s.optJSONArray("uris")?.length() ?: 0)>0
+    fun hasSendPayload(s:JSONObject)=s.optString("text").isNotEmpty() || (s.optJSONArray("uris")?.length() ?: 0)>0
     fun canResend(s:JSONObject)=s.optString("action")=="send" && s.optString("status") in listOf("paused","interrupted","stopped") && hasSendPayload(s)
     private fun senderRetry(s:JSONObject,selectionRetained:Boolean=false):String {
         if(s.optString("text").isNotEmpty())return "Tap Resend to share the same text again."
