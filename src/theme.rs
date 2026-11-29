@@ -96,8 +96,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.open.corner_radius = BUTTON_ROUNDING;
 
     // Selection
-    visuals.selection.bg_fill = Color32::from_rgba_premultiplied(214, 66, 36, 60);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(214, 66, 36, 145);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     // Extreme background
     visuals.extreme_bg_color = BG_INPUT;
@@ -132,4 +132,40 @@ pub fn apply_theme(ctx: &egui::Context) {
     );
 
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Color32) -> f32 {
+        fn channel(v: u8) -> f32 {
+            let s = v as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    #[test]
+    fn selection_style_keeps_readable_contrast_and_valid_alpha() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let sel = ctx.style().visuals.selection;
+        let lin = egui::Rgba::from(sel.bg_fill);
+        assert!(lin.r() <= lin.a() + 1e-3 && lin.g() <= lin.a() + 1e-3 && lin.b() <= lin.a() + 1e-3);
+
+        let effective_bg = BG_PANEL.blend(sel.bg_fill);
+        let fg_lum = relative_luminance(sel.stroke.color);
+        let bg_lum = relative_luminance(effective_bg);
+        let contrast = (fg_lum.max(bg_lum) + 0.05) / (fg_lum.min(bg_lum) + 0.05);
+        assert!(
+            contrast >= 4.5,
+            "selection text contrast too low ({contrast:.2}): fg={:?}, bg={effective_bg:?}",
+            sel.stroke.color
+        );
+    }
 }

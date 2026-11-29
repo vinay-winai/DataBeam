@@ -4274,11 +4274,7 @@ impl DataBeamApp {
                                     7 => "After 1 week", 30 => "After 1 month", _ => "Off",
                                 }).show_ui(ui, |ui| {
                                     for (days, label) in [(0, "Off"), (7, "After 1 week"), (30, "After 1 month")] {
-                                        let mut text = RichText::new(label);
-                                        if self.transfer_cleanup_days == days {
-                                            text = text.color(Color32::BLACK);
-                                        }
-                                        ui.selectable_value(&mut self.transfer_cleanup_days, days, text);
+                                        ui.selectable_value(&mut self.transfer_cleanup_days, days, label);
                                     }
                                 });
                         });
@@ -4817,13 +4813,8 @@ impl eframe::App for DataBeamApp {
                         style.visuals.widgets.active.fg_stroke =
                             egui::Stroke::new(1.0_f32, Color32::BLACK);
                         style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent);
-                        style.visuals.selection.bg_fill = Color32::from_rgba_premultiplied(
-                            accent.r(),
-                            accent.g(),
-                            accent.b(),
-                            180,
-                        );
-                        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
+                        style.visuals.selection.bg_fill = accent;
+                        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::BLACK);
                         ui.set_style(style);
 
                         let transfer_running = self.transfer_state == TransferState::Running;
