@@ -22,7 +22,7 @@ pub fn received_text_card(
     let mut actions = ReceivedTextActions::default();
     egui::Frame::NONE
         .fill(BG_INPUT)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(INPUT_ROUNDING)
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
@@ -38,7 +38,7 @@ pub fn received_text_card(
                             .size(12.0).color(if copied { Color32::BLACK } else { TEXT_PRIMARY })
                     ).min_size(Vec2::new(88.0, 30.0))
                         .fill(if copied { SUCCESS } else { BG_CARD })
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
                     if ui.add(button).on_hover_text("Copy the complete original message").clicked() {
                         ui.ctx().copy_text(text.to_owned());
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
@@ -133,7 +133,7 @@ pub fn toggle_button_sized(
                 ))
                 .selected(selected)
                 .fill(if selected { color } else { BG_CARD })
-                .stroke(Stroke::new(1.0, if selected { color } else { BORDER_SUBTLE }))
+                .stroke(Stroke::new(1.0_f32, if selected { color } else { BORDER_SUBTLE }))
                 .corner_radius(BUTTON_ROUNDING)
                 .min_size(size),
             )
@@ -379,7 +379,7 @@ pub fn tool_card(
 ) -> egui::Response {
     let mut card = egui::Frame::NONE
         .fill(if selected { BG_CARD_HOVER } else { BG_CARD })
-        .stroke(Stroke::new(1.0, if selected { color } else { BORDER_SUBTLE }))
+        .stroke(Stroke::new(1.0_f32, if selected { color } else { BORDER_SUBTLE }))
         .corner_radius(CARD_ROUNDING)
         .inner_margin(egui::Margin::symmetric(14, 10))
         .begin(ui);

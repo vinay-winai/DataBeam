@@ -6540,7 +6540,7 @@ impl DataBeamApp {
                         .min_size(Vec2::new(88.0, 28.0))
                         .selected(selected)
                         .fill(if selected { BG_CARD_HOVER } else { BG_CARD })
-                        .stroke(egui::Stroke::new(1.0, if selected { color } else { BORDER_SUBTLE }))
+                        .stroke(egui::Stroke::new(1.0_f32, if selected { color } else { BORDER_SUBTLE }))
                         .corner_radius(BUTTON_ROUNDING);
                     if ui.add_enabled(available, button).clicked() {
                         self.switch_tool(mode);
