@@ -8,7 +8,7 @@ authors = ["DataBeam <databeam@users.noreply.github.com>"]
 [dependencies]
 eframe = { version = "0.31", features = ["persistence"] }
 egui = "0.31"
-egui_extras = { version = "0.31", features = ["image"] }
+egui_extras = { version = "0.34", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
