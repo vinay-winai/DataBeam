@@ -42,7 +42,7 @@ sha2 = "0.11"
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 single-instance = { version = "0.3", optional = true }
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-tray-icon = { version = "=0.26.1", default-features = false }
+tray-icon = { version = "=0.27.0", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "=0.26.1", default-features = false, features = ["ksni"] }
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "rwh_06"] }
