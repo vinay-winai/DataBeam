@@ -36,6 +36,8 @@ test('Android and desktop downloads fall back to latest direct URLs when API fai
     assert.match(windowsPage.element('download-btn').href, /releases\/latest\/download\/databeam_windows-x64\.exe$/);
     assert.equal(windowsPage.element('button-label').textContent, 'Download for Windows');
     assert.equal(windowsPage.element('download-status').textContent, 'Latest Release (Windows)');
+    assert.match(windowsPage.element('link-linux').href, /releases\/latest\/download\/DataBeam-x86_64\.AppImage$/);
+    assert.match(windowsPage.element('link-linux-arm64').href, /releases\/latest\/download\/DataBeam-aarch64\.AppImage$/);
 });
 test('Windows continues to use the stable desktop asset', () => {
     const p = page('windows', release);

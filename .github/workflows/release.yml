@@ -282,7 +282,8 @@ jobs:
             exit 1
           fi
           python scripts/bundle_appimage_runtime.py "${appimage_path}"
-          cp "${appimage_path}" "dist/databeam_linux-${{ matrix.arch }}.AppImage"
+          appimage_arch="${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}"
+          cp "${appimage_path}" "dist/DataBeam-${appimage_arch}.AppImage"
 
       - name: Verify updater asset selection
         run: cargo test --locked --bin databeam correct_assets_are_selected_on_all_shipping_platforms
