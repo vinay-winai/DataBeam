@@ -1,6 +1,6 @@
 # News
 
-## Databeam 0.9.1 released
+## Databeam 0.9.5 released
 
 ## DataBeam for Android
 
@@ -56,6 +56,7 @@ Desktop DataBeam retains upstream's normal transport settings and automatic Dire
 ## Suggestions
 
 - EazySendme/Sendme recommended for sensitive data transfers.
+- If your device is low on storage space or you want fewer disk writes, use **Croc**, as it has lower peak storage requirements (most times ~1x the payload size) whereas **Sendme** and **EasySendMe** need a minimum of 2x space at peak.
 - **Croc**
 Prefers a direct connection. If Croc selects a relay, it keeps that route for the rest of the transfer while the connection stays up. Supports resumable file transfers, text, and browser sharing.
 
