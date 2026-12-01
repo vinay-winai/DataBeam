@@ -23,7 +23,7 @@
  )
  
  type managedItem struct {
-@@ -42,6 +44,10 @@
+@@ -42,11 +44,15 @@
  	if file == "" {
  		return nil
  	}
@@ -33,7 +33,13 @@
 +	}
  	if c.Options.SendingText {
  		if _, err := os.Stat(file); err == nil {
- 			return errors.New("The sender is sharing different files. The saved partial transfer was kept.")
+-			return errors.New("The sender is sharing different files. The saved partial transfer was kept.")
++			return errors.New("Text was sent, but files were expected. If the sender used EasySendMe or text mode, ask them to share the same files using Croc. The saved partial transfer was kept.")
+ 		} else if !os.IsNotExist(err) {
+ 			return err
+ 		}
+ 		return nil
+ 	}
 @@ -116,24 +122,22 @@
  		if !r.Strong && (!managedFullHash(r.Algorithm) || os.Getenv("DATABEAM_CROC_REPLACEMENT_CODE") == "1") {
  			return errors.New("Cannot verify this sender's files for resume. Use the original code with a full-hash sender, or start a separate receive.")

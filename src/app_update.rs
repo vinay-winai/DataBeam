@@ -65,23 +65,47 @@ fn select_update(
     if release.draft || release.prerelease || !version.pre.is_empty() || version <= current {
         return Ok(None);
     }
-    let (suffix, kind) = match (os, arch, appimage) {
-        ("windows", "x86_64" | "aarch64", _) => ("windows-x64.exe", PackageKind::WindowsExe),
-        ("macos", "aarch64", _) => ("macos-aarch64.dmg", PackageKind::MacDmg),
-        ("macos", "x86_64", _) => ("macos-universal.dmg", PackageKind::MacDmg),
-        ("linux", "x86_64", true) => ("linux-x64.AppImage", PackageKind::LinuxAppImage),
-        ("linux", "aarch64", true) => ("linux-arm64.AppImage", PackageKind::LinuxAppImage),
+    let candidates: Vec<String> = match (os, arch, appimage) {
+        ("windows", "x86_64" | "aarch64", _) => vec![
+            "databeam_windows-x64.exe".into(),
+            format!("databeam_{}_windows-x64.exe", release.tag_name),
+        ],
+        ("macos", "aarch64", _) => vec![
+            "databeam_macos-aarch64.dmg".into(),
+            format!("databeam_{}_macos-aarch64.dmg", release.tag_name),
+        ],
+        ("macos", "x86_64", _) => vec![
+            "databeam_macos-universal.dmg".into(),
+            format!("databeam_{}_macos-universal.dmg", release.tag_name),
+        ],
+        ("linux", "x86_64", true) => vec![
+            "DataBeam-x86_64.AppImage".into(),
+            "databeam-x86_64.AppImage".into(),
+            "databeam-x64.AppImage".into(),
+            "databeam_linux-x64.AppImage".into(),
+            format!("databeam_{}_linux-x64.AppImage", release.tag_name),
+        ],
+        ("linux", "aarch64", true) => vec![
+            "DataBeam-aarch64.AppImage".into(),
+            "databeam-aarch64.AppImage".into(),
+            "databeam-arm64.AppImage".into(),
+            "databeam_linux-arm64.AppImage".into(),
+            format!("databeam_{}_linux-arm64.AppImage", release.tag_name),
+        ],
         ("linux", _, false) => return Err("DEB updates are no longer published. Download the AppImage from https://vinay-winai.github.io/DataBeam/ and switch to it manually.".into()),
         _ => return Err("Automatic updates are unavailable for this platform.".into()),
     };
-    let stable_name = format!("databeam_{suffix}");
-    let name = if release.assets.iter().any(|asset| asset.name == stable_name) {
-        stable_name
-    } else {
-        // Older releases used versioned names. Keep support when updating
-        // from a preview or consuming a release produced by an older workflow.
-        format!("databeam_{}_{suffix}", release.tag_name)
+    let kind = match (os, arch, appimage) {
+        ("windows", ..) => PackageKind::WindowsExe,
+        ("macos", ..) => PackageKind::MacDmg,
+        ("linux", _, true) => PackageKind::LinuxAppImage,
+        _ => unreachable!(),
     };
+    let name = candidates
+        .iter()
+        .find(|candidate| release.assets.iter().any(|asset| &asset.name == *candidate))
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone());
     let find = |name: &str| -> Result<Asset, String> {
         let asset = release
             .assets
@@ -462,6 +486,50 @@ mod tests {
                 assert_eq!(selected.name, expected);
             }
         }
+    }
+
+    #[test]
+    fn linux_appimage_updater_accepts_names_without_linux_prefix() {
+        let make = || {
+            let mut available = release("v0.9.8");
+            available.assets = vec![
+                Asset {
+                    name: "DataBeam-x86_64.AppImage".into(),
+                    browser_download_url: format!("{DOWNLOAD_ROOT}v0.9.8/DataBeam-x86_64.AppImage"),
+                    size: 1024,
+                    digest: None,
+                },
+                Asset {
+                    name: "DataBeam-aarch64.AppImage".into(),
+                    browser_download_url: format!("{DOWNLOAD_ROOT}v0.9.8/DataBeam-aarch64.AppImage"),
+                    size: 1024,
+                    digest: None,
+                },
+                Asset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url: format!("{DOWNLOAD_ROOT}v0.9.8/SHA256SUMS.txt"),
+                    size: 128,
+                    digest: None,
+                },
+            ];
+            available
+        };
+        assert_eq!(
+            select_update(make(), "0.9.7", "linux", "x86_64", true)
+                .unwrap()
+                .unwrap()
+                .package
+                .name,
+            "DataBeam-x86_64.AppImage"
+        );
+        assert_eq!(
+            select_update(make(), "0.9.7", "linux", "aarch64", true)
+                .unwrap()
+                .unwrap()
+                .package
+                .name,
+            "DataBeam-aarch64.AppImage"
+        );
     }
 
     #[test]

@@ -114,7 +114,8 @@ def main():
                 wrong_phone.wait(timeout=70)
                 rejected=state()
                 assert rejected.get('id')==case and rejected.get('status')=='interrupted', 'Mismatched payload was accepted'
-                assert 'sharing different files' in rejected.get('message',''),rejected.get('message')
+                expected_err='text was sent' if label=='text' else 'sharing different files'
+                assert expected_err in rejected.get('message','').lower(),rejected.get('message')
                 assert rejected.get('crocPending')==original_rows,'Mismatched payload changed the stored files'
                 stop(wrong_sender)
                 print('PASS rejected mismatched sender offering '+label,flush=True)

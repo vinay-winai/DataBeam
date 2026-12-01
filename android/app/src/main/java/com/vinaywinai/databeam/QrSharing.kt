@@ -48,7 +48,10 @@ object QrSharing {
             require(parsed.easySendMe){"Scan the sender’s EasySendMe code"}
             return parsed.value
         }
-        require(!parsed.easySendMe && !isSendmeTicket(parsed.value)){"Enter a Croc code for this partial receive"}
+        require(!parsed.easySendMe) {
+            "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe."
+        }
+        require(!isSendmeTicket(parsed.value)) { "Enter a Croc code for this partial receive" }
         return parsed.value
     }
 }

@@ -4011,7 +4011,6 @@ impl DataBeamApp {
                             TransferMsg::Code(code) => {
                                 // This is the short code we want to show!
                                 if self.selected_tool == SelectedTool::EazySendme
-                                    && self.view == AppView::Send
                                     && !self.eazysendme_random_code
                                     && Self::record_recent_custom_code(
                                         &mut self.eazysendme_recent_codes,
@@ -4136,7 +4135,7 @@ impl DataBeamApp {
     }
 
     fn show_toast(&mut self, msg: String, color: Color32) {
-        self.toast_msg = Some((msg, 0.0, color));
+        self.toast_msg = Some((msg, -1.0, color));
     }
 
     fn start_send(&mut self, is_auto: bool) {
@@ -4202,9 +4201,9 @@ impl DataBeamApp {
                 let wants_custom = self.croc_use_custom_code;
                 let custom_code = if wants_custom {
                     let trimmed = self.croc_custom_code.trim();
-                    if trimmed.is_empty() {
+                    if wants_custom && trimmed.is_empty() {
                         self.show_toast(
-                            "Enter a custom code or switch to random code".to_string(),
+                            "Custom code phrase is not entered".to_string(),
                             WARNING,
                         );
                         return;
@@ -4275,6 +4274,10 @@ impl DataBeamApp {
                 self.transfer_handle = Some(handle);
             }
             SelectedTool::EazySendme => {
+                if !self.eazysendme_random_code && self.eazysendme_custom_code.trim().is_empty() {
+                    self.show_toast("Custom code phrase is not entered".to_string(), WARNING);
+                    return;
+                }
                 if !self.eazysendme_random_code
                     && easy_sendme_code(&new_easy_sendme_code(&self.eazysendme_custom_code)).is_none()
                 {
@@ -4292,6 +4295,12 @@ impl DataBeamApp {
                     blob_dir: self.effective_sendme_blob_dir(),
                 };
                 let code = (!self.eazysendme_random_code).then(|| self.eazysendme_custom_code.trim().to_owned());
+                if !self.eazysendme_random_code {
+                    let full_code = new_easy_sendme_code(&self.eazysendme_custom_code);
+                    if Self::record_recent_custom_code(&mut self.eazysendme_recent_codes, &full_code) {
+                        self.persist_user_settings();
+                    }
+                }
                 self.record_send_draft(None, code.clone());
                 self.begin_send_history(None, code, known_total.unwrap_or(0), is_auto);
                 let (rx, handle) = backend::sendme_send_with_duplicate_filter(opts, &binary, self.skip_duplicate_files);
@@ -4362,7 +4371,7 @@ impl DataBeamApp {
             }
         }
         if self.receive_code.trim().is_empty() {
-            self.show_toast("Enter a code or ticket".to_string(), WARNING);
+            self.show_toast("Code phrase is not entered".to_string(), WARNING);
             return;
         }
         let binary = if needs_croc {
@@ -4477,8 +4486,14 @@ impl DataBeamApp {
     }
 
     fn render_toast(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if let Some((_, ref mut start, _)) = self.toast_msg {
+            if *start < 0.0 {
+                *start = now;
+            }
+        }
         if let Some((msg, start, color)) = &self.toast_msg {
-            let elapsed = ctx.input(|i| i.time) - start;
+            let elapsed = (now - start).max(0.0);
             if elapsed > 3.0 {
                 self.toast_msg = None;
                 return;
@@ -4491,39 +4506,22 @@ impl DataBeamApp {
             };
 
             egui::Area::new(egui::Id::new("toast"))
-                .fixed_pos(egui::Pos2::new(
-                    ctx.screen_rect().center().x - 150.0,
-                    ctx.screen_rect().top() + 12.0,
-                ))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
+                .constrain_to(ctx.screen_rect().shrink(8.0))
                 .show(ctx, |ui| {
+                    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+                    let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+                    let fg = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
                     egui::Frame::NONE
-                        .fill(Color32::from_rgba_premultiplied(
-                            color.r(),
-                            color.g(),
-                            color.b(),
-                            alpha / 6,
-                        ))
+                        .fill(bg)
                         .corner_radius(BUTTON_ROUNDING)
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_premultiplied(
-                                color.r(),
-                                color.g(),
-                                color.b(),
-                                alpha / 4,
-                            ),
-                        ))
+                        .stroke(egui::Stroke::new(1.0_f32, border))
                         .inner_margin(egui::Margin::symmetric(14, 6))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(msg)
-                                    .color(Color32::from_rgba_premultiplied(
-                                        color.r(),
-                                        color.g(),
-                                        color.b(),
-                                        alpha,
-                                    ))
-                                    .size(12.0),
+                            ui.add(
+                                egui::Label::new(RichText::new(msg).color(fg).size(12.0))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
                 });
@@ -5067,12 +5065,6 @@ impl eframe::App for DataBeamApp {
                     self.cleanup_scan_rx = None;
                 }
                 _ => {}
-            }
-        }
-
-        if let Some((_, ref mut start, _)) = self.toast_msg {
-            if *start == 0.0 {
-                *start = self.animation_time;
             }
         }
 
@@ -5850,15 +5842,30 @@ impl DataBeamApp {
                     ui.label(if can_change { "Enter the sender’s current code. You’ll review any changes to the file list." }
                         else { "Ask the sender to share the same files using the original code." });
                     ui.add_enabled(can_change, egui::TextEdit::singleline(&mut self.history_code));
+                    if !entry.ready_to_save && has_easy_sendme_wire_suffix(&self.history_code) {
+                        ui.label(
+                            RichText::new("That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe.")
+                                .color(WARNING)
+                                .size(11.0),
+                        );
+                    }
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() { self.history_resume = None; }
-                    if ui.add_enabled(!busy && (entry.ready_to_save || self.history_code.trim().len() >= 7), egui::Button::new("Resume")).clicked() {
+                    let valid_code = entry.ready_to_save || self.history_code.trim().len() >= 7;
+                    if ui.add_enabled(!busy && valid_code, egui::Button::new("Resume")).clicked() {
+                        let code = self.history_code.trim().to_string();
+                        if !entry.ready_to_save && has_easy_sendme_wire_suffix(&code) {
+                            self.show_toast(
+                                "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe.".to_string(),
+                                WARNING,
+                            );
+                            return;
+                        }
                         let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
                             self.show_toast("Croc not found".to_string(), ERROR);
                             return;
                         };
-                        let code = self.history_code.trim().to_string();
                         let review_entry = entry.id.clone();
                         match croc_history::start(
                             directory.clone(), entry.destination.clone(), code.clone(), &binary,
@@ -6151,6 +6158,7 @@ impl DataBeamApp {
                             }
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.croc_text_value)
+                                    .id(egui::Id::new("croc_text_payload_input"))
                                     .desired_rows(3)
                                     .desired_width(ui.available_width())
                                     .hint_text("Enter text payload"),
@@ -6203,6 +6211,7 @@ impl DataBeamApp {
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.croc_custom_code)
+                                .id(egui::Id::new("croc_custom_code_input"))
                                 .desired_width(220.0)
                                 .hint_text("More than 6 characters"),
                         );
@@ -6415,10 +6424,35 @@ impl DataBeamApp {
                         ui.radio_value(&mut self.eazysendme_random_code, false, "Custom code");
                     });
                     if previous != self.eazysendme_random_code {
+                        if !self.eazysendme_random_code
+                            && self.eazysendme_custom_code.trim().is_empty()
+                        {
+                            if let Some(latest) = self.eazysendme_recent_codes.first() {
+                                self.eazysendme_custom_code =
+                                    strip_easy_sendme_wire_suffix(latest).to_owned();
+                            }
+                        }
                         self.persist_user_settings();
                     }
                     if self.eazysendme_random_code {
                         ui.label(RichText::new("A three-word code with an esm suffix is generated when you send.").size(11.0).color(TEXT_MUTED));
+                        if !self.eazysendme_recent_codes.is_empty() {
+                            let recent = self.eazysendme_recent_codes.clone();
+                            ui.add_space(3.0);
+                            egui::ComboBox::from_id_salt("eazy_recent_codes")
+                                .selected_text("Recent codes")
+                                .show_ui(ui, |ui| {
+                                    for code in recent {
+                                        let text = truncate_middle(&code, 34);
+                                        if ui.selectable_label(false, text).clicked() {
+                                            self.eazysendme_random_code = false;
+                                            self.eazysendme_custom_code =
+                                                strip_easy_sendme_wire_suffix(&code).to_owned();
+                                            self.persist_user_settings();
+                                        }
+                                    }
+                                });
+                        }
                         return;
                     }
                     ui.horizontal(|ui| {
@@ -6431,6 +6465,7 @@ impl DataBeamApp {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut self.eazysendme_custom_code)
+                                    .id(egui::Id::new("eazysendme_custom_code_input"))
                                     .desired_width(176.0).hint_text("At least 7 characters"));
                                 egui::Frame::new().fill(EAZYSENDME_COLOR).corner_radius(3.0)
                                     .inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
@@ -6462,14 +6497,16 @@ impl DataBeamApp {
                                 for code in recent {
                                     let text = truncate_middle(&code, 34);
                                     if ui.selectable_label(false, text).clicked() {
-                                        self.eazysendme_custom_code = code;
+                                        self.eazysendme_custom_code =
+                                            strip_easy_sendme_wire_suffix(&code).to_owned();
                                     }
                                 }
                             });
                         ui.horizontal(|ui| {
                             if ui.small_button("Overwrite with latest").clicked() {
                                 if let Some(latest) = self.eazysendme_recent_codes.first() {
-                                    self.eazysendme_custom_code = latest.clone();
+                                    self.eazysendme_custom_code =
+                                        strip_easy_sendme_wire_suffix(latest).to_owned();
                                 }
                             }
                             if ui.small_button("Clear recent").clicked() {
@@ -6731,7 +6768,9 @@ impl DataBeamApp {
                     );
                 }
                 let enabled = if self.selected_tool == SelectedTool::EazySendme {
-                    self.eazysendme_random_code || self.eazysendme_custom_code.trim().chars().count() >= 7
+                    self.eazysendme_random_code
+                        || self.eazysendme_custom_code.trim().is_empty()
+                        || self.eazysendme_custom_code.trim().chars().count() >= 7
                 } else {
                     true
                 };
@@ -6833,6 +6872,7 @@ impl DataBeamApp {
                     ui.add_enabled(
                         !running,
                         egui::TextEdit::singleline(&mut self.receive_code)
+                            .id(egui::Id::new("receive_code_input"))
                             .hint_text(hint)
                             .desired_width(ui.available_width())
                             .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
@@ -7046,15 +7086,6 @@ impl DataBeamApp {
             }
             TransferState::Running => {
                 self.show_transfer_status(ui);
-            }
-            TransferState::Completed if self.selected_tool == SelectedTool::Croc && self.croc_received_text.is_none() => {
-                ui.horizontal(|ui| {
-                    ui.label("Files saved");
-                    if ui.button("New receive").clicked() {
-                        self.reset_transfer();
-                        self.receive_code.clear();
-                    }
-                });
             }
             TransferState::Completed => {
                 self.show_transfer_status(ui);
@@ -8369,6 +8400,15 @@ fn extract_croc_received_text(line: &str) -> Option<String> {
 fn croc_conflict_message(item: Option<&str>) -> String {
     let detail = item.map(|name| format!("\n\nAffected item: {name}\n\n")).unwrap_or_else(|| " ".into());
     format!("The file/folder you intended to download has the same name as another item at the destination.{detail}Rename that item and try a new transfer.")
+}
+
+fn strip_easy_sendme_wire_suffix(code: &str) -> &str {
+    let code = code.trim();
+    if has_easy_sendme_wire_suffix(code) {
+        &code[..code.len() - 4]
+    } else {
+        code
+    }
 }
 
 fn new_easy_sendme_code(code: &str) -> String {
@@ -11026,5 +11066,299 @@ mod parse_tests {
         assert_eq!(app.view, AppView::Receive);
         assert_eq!(app.send_paths(), [file]);
         assert!(DataBeamApp::explain_croc_failure("unexpected EOF (reconnect attempt 1 failed: timed out after 7s waiting for peer to rejoin)").unwrap().contains("within 7s"));
+    }
+
+    #[test]
+    fn receive_code_input_keeps_focus_after_first_char_reveals_clear_button() {
+        let mut app = DataBeamApp::default();
+        app.view = AppView::Receive;
+        let context = egui::Context::default();
+        crate::theme::apply_theme(&context);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+        let render = |app: &mut DataBeamApp, events: Vec<egui::Event>| {
+            context.run(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.show_receive(ui);
+                    });
+                },
+            )
+        };
+        let initial = render(&mut app, Vec::new());
+        let mut labels = Vec::new();
+        for shape in &initial.shapes {
+            collect_test_labels(&shape.shape, &mut labels);
+        }
+        let (_, hint_rect) = labels
+            .iter()
+            .find(|(text, _)| text.contains("1234-ocean-monkey"))
+            .expect("receive code hint");
+        let pos = hint_rect.center();
+        render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("i".to_string()),
+            ],
+        );
+        assert_eq!(app.receive_code, "i");
+        assert_eq!(context.memory(|m| m.focused()), Some(egui::Id::new("receive_code_input")));
+
+        render(&mut app, vec![egui::Event::Text("n".to_string())]);
+        assert_eq!(app.receive_code, "in");
+        assert_eq!(context.memory(|m| m.focused()), Some(egui::Id::new("receive_code_input")));
+    }
+
+    #[test]
+    fn completed_croc_file_receive_renders_transfer_card_like_other_engines() {
+        let mut app = DataBeamApp::default();
+        app.view = AppView::Receive;
+        app.selected_tool = SelectedTool::Croc;
+        app.croc_received_text = None;
+        app.transfer_state = TransferState::Completed;
+        app.transfer_total_bytes = Some(1024 * 1024);
+        app.transfer_done_bytes = Some(1024 * 1024);
+        let context = egui::Context::default();
+        crate::theme::apply_theme(&context);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+        let output = context.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.show_receive(ui);
+                });
+            },
+        );
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            collect_test_labels(&shape.shape, &mut labels);
+        }
+        let all_text: Vec<&str> = labels.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(all_text.iter().any(|t| t.contains("Complete")), "{all_text:?}");
+        assert!(all_text.iter().any(|t| t.contains("New Transfer")), "{all_text:?}");
+        assert!(all_text.iter().any(|t| t.contains("Open Folder")), "{all_text:?}");
+        assert!(!all_text.iter().any(|t| t == &"Files saved"), "{all_text:?}");
+    }
+
+    #[test]
+    fn eazysendme_send_records_custom_code_immediately_and_shows_recent_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        let _settings = SettingsFileGuard::set(&settings_path);
+        let fake_sendme = dir.path().join("sendme-fake.exe");
+        std::fs::write(&fake_sendme, b"").unwrap();
+        let payload = dir.path().join("sample.bin");
+        std::fs::write(&payload, b"payload").unwrap();
+
+        let mut app = DataBeamApp::default();
+        app.view = AppView::Send;
+        app.selected_tool = SelectedTool::EazySendme;
+        app.eazysendme_random_code = false;
+        app.eazysendme_custom_code = "teamshare".to_string();
+        app.tool_statuses.push(super::ToolStatus {
+            tool: super::Tool::Sendme,
+            available: true,
+            version: Some("1.0".into()),
+            path: Some(fake_sendme.to_string_lossy().into_owned()),
+        });
+        app.add_path(payload);
+        app.start_send(false);
+        app.reset_transfer();
+
+        assert_eq!(app.eazysendme_recent_codes, vec!["teamshare-esm"]);
+        assert_eq!(super::strip_easy_sendme_wire_suffix("teamshare-esm"), "teamshare");
+
+        app.eazysendme_random_code = true;
+        let context = egui::Context::default();
+        crate::theme::apply_theme(&context);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+        let output = context.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.show_send(ui);
+                });
+            },
+        );
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            collect_test_labels(&shape.shape, &mut labels);
+        }
+        assert!(
+            labels.iter().any(|(text, _)| text.contains("Recent codes")),
+            "EasySendMe send must surface Recent codes even when Random code is active"
+        );
+    }
+
+    #[test]
+    fn croc_history_resume_rejects_easysendme_code_with_clear_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        let _settings = SettingsFileGuard::set(&settings_path);
+        let history_dir = DataBeamApp::croc_history_path().unwrap();
+        let id = format!("{:032x}", 0xabu128);
+        let entry: super::croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "mode": "Croc",
+            "destination": dir.path(),
+            "original_code": "alpha-bravo-charlie",
+            "code": "alpha-bravo-charlie",
+            "done": 100,
+            "total": 200,
+            "complete": false,
+            "ready_to_save": false,
+            "unwrap_on_save": true,
+            "updated": 1
+        }))
+        .unwrap();
+        std::fs::create_dir_all(&history_dir).unwrap();
+        std::fs::write(
+            history_dir.join(format!("{id}.offer")),
+            r#"{"wrapper":"files_databeam","total":200,"strong":true}"#,
+        )
+        .unwrap();
+
+        let mut app = DataBeamApp::default();
+        app.history_code = "dogmann-esm".to_string();
+        app.history_resume = Some(entry);
+
+        let context = egui::Context::default();
+        crate::theme::apply_theme(&context);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+        let mut labels = Vec::new();
+        for _ in 0..2 {
+            let output = context.run(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ctx| {
+                    app.show_croc_history(ctx);
+                },
+            );
+            labels.clear();
+            for shape in &output.shapes {
+                collect_test_labels(&shape.shape, &mut labels);
+            }
+        }
+        let combined = labels.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(
+            combined.contains("EasySendMe code (-esm)") && combined.contains("using Croc"),
+            "Expected -esm rejection hint in Resume Croc receive modal, got: {combined}"
+        );
+        assert!(app.history_resume.is_some());
+    }
+
+    #[test]
+    fn empty_code_field_on_send_and_receive_shows_custom_code_not_entered_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path().join("sample.bin");
+        std::fs::write(&payload, b"payload").unwrap();
+        let fake_bin = dir.path().join("fake.exe");
+        std::fs::write(&fake_bin, b"").unwrap();
+
+        let mut app = DataBeamApp::default();
+        app.tool_statuses.push(super::ToolStatus {
+            tool: super::Tool::Croc,
+            available: true,
+            version: Some("1.0".into()),
+            path: Some(fake_bin.to_string_lossy().into_owned()),
+        });
+        app.tool_statuses.push(super::ToolStatus {
+            tool: super::Tool::Sendme,
+            available: true,
+            version: Some("1.0".into()),
+            path: Some(fake_bin.to_string_lossy().into_owned()),
+        });
+        app.add_path(payload);
+
+        // Croc Send with Custom code selected and empty field
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Send;
+        app.croc_use_custom_code = true;
+        app.croc_custom_code.clear();
+        app.start_send(false);
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Custom code phrase is not entered"));
+
+        // EasySendMe Send with Custom code selected and empty field
+        app.toast_msg = None;
+        app.selected_tool = SelectedTool::EazySendme;
+        app.eazysendme_random_code = false;
+        app.eazysendme_custom_code.clear();
+        app.start_send(false);
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Custom code phrase is not entered"));
+
+        // Receive with empty code field across engines
+        for tool in [SelectedTool::Croc, SelectedTool::EazySendme, SelectedTool::Sendme] {
+            app.toast_msg = None;
+            app.selected_tool = tool;
+            app.view = AppView::Receive;
+            app.receive_code.clear();
+            app.start_receive(false);
+            assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Code phrase is not entered"));
+        }
+    }
+
+    #[test]
+    fn toast_renders_with_black_text_for_all_colors() {
+        fn find_text_colors(shape: &egui::Shape, needle: &str, out: &mut Vec<(egui::Color32, usize)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    if text.galley.job.text.contains(needle) {
+                        let rows = text.galley.rows.len();
+                        if let Some(c) = text.override_text_color {
+                            out.push((c, rows));
+                        } else {
+                            for sec in &text.galley.job.sections {
+                                out.push((sec.format.color, rows));
+                            }
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for inner in shapes {
+                        find_text_colors(inner, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for color in [super::SUCCESS, super::WARNING, super::ERROR] {
+            let mut app = DataBeamApp::default();
+            app.show_toast("Custom code phrase is not entered".to_string(), color);
+            let context = egui::Context::default();
+            crate::theme::apply_theme(&context);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+            let mut colors = Vec::new();
+            for frame_time in [100.0, 100.1] {
+                let output = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(frame_time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.render_toast(ctx);
+                    },
+                );
+                colors.clear();
+                for shape in &output.shapes {
+                    find_text_colors(&shape.shape, "Custom code phrase is not entered", &mut colors);
+                }
+            }
+            assert!(!colors.is_empty());
+            assert!(colors.iter().all(|(c, rows)| *c == egui::Color32::BLACK && *rows == 1), "expected single-line BLACK text, got {colors:?}");
+        }
     }
 }

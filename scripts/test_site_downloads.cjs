@@ -42,3 +42,12 @@ test('Windows continues to use the stable desktop asset', () => {
     assert.equal(p.element('download-btn').href, 'https://example.test/windows');
     assert.equal(p.element('button-label').textContent, 'Download for Windows');
 });
+test('Linux links match AppImage filenames without linux prefix', () => {
+    const clean = {tag_name: 'v0.9.8', html_url: 'https://example.test/releases', assets: [
+        {name: 'DataBeam-x86_64.AppImage', browser_download_url: 'https://example.test/x86_64'},
+        {name: 'DataBeam-aarch64.AppImage', browser_download_url: 'https://example.test/aarch64'},
+    ]};
+    const p = page('linux', clean);
+    assert.equal(p.element('link-linux').href, 'https://example.test/x86_64');
+    assert.equal(p.element('link-linux-arm64').href, 'https://example.test/aarch64');
+});

@@ -1667,6 +1667,7 @@ impl CrocAttemptOutput {
             || lower.contains("no public relay")
             || lower.contains("relay closed")
             || lower.starts_with("the sender is sharing different files")
+            || lower.starts_with("text was sent")
             || lower.starts_with("cannot verify this sender")
             || lower.starts_with("no saved file list")
             || lower.starts_with("verification failed for")

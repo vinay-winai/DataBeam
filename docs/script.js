@@ -135,10 +135,15 @@ function updateDownloadLinks() {
         } else if (name.includes("mac") || name.includes("darwin")) {
             if (!macUnivAsset) macUnivAsset = asset.browser_download_url;
         } else {
-            const arch = name.includes("linux-arm64") ? "arm64" : name.includes("linux-x64") ? "x64" : null;
+            const arch = name.includes("aarch64") || name.includes("arm64")
+                ? "arm64"
+                : name.includes("x86_64") || name.includes("x64")
+                    ? "x64"
+                    : null;
             if (arch && name.endsWith(".appimage")) {
-                const stableName = `databeam_linux-${arch}.appimage`;
-                if (!linuxAssets[arch] || name === stableName) {
+                const preferred = arch === "arm64" ? "databeam-aarch64.appimage" : "databeam-x86_64.appimage";
+                const legacy = `databeam_linux-${arch}.appimage`;
+                if (!linuxAssets[arch] || name === preferred || (name === legacy && !linuxAssets[arch].toLowerCase().endsWith(`/${preferred}`))) {
                     linuxAssets[arch] = asset.browser_download_url;
                 }
             }

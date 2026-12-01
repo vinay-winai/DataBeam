@@ -1027,7 +1027,7 @@ new file mode 100644
 index 0000000..e2881bc
 --- /dev/null
 +++ b/src/croc/databeam_transfer_test.go
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,115 @@
 +package croc
 +
 +import (
@@ -1038,6 +1038,8 @@ index 0000000..e2881bc
 +	"strings"
 +	"testing"
 +	"time"
++
++	"github.com/schollz/croc/v11/src/models"
 +)
 +
 +func TestDataBeamTransferAggregatesFilesAndResumeWithoutInflatingRate(t *testing.T) {
@@ -1104,7 +1106,7 @@ index 0000000..e2881bc
 +		IsSender:       false,
 +		SharedSecret:   fmt.Sprintf("timeout-%d", time.Now().UnixNano()),
 +		RelayAddress:   stalledListener.Addr().String(),
-+		RelayPassword:  "pass123",
++		RelayPassword:  models.DEFAULT_PASSPHRASE,
 +		NoPrompt:       true,
 +		DisableLocal:   true,
 +		Curve:          "siec",

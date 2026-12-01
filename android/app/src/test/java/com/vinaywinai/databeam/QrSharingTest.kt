@@ -54,6 +54,7 @@ class QrSharingTest {
         assertTrue(runCatching{QrSharing.reconnectValue("amber-river-cloud-esm","Sendme",isTicket)}.isFailure)
 
         assertEquals("amber-river-cloud",QrSharing.reconnectValue("https://getcroc.com/?code=amber-river-cloud","Croc",isTicket))
-        assertTrue(runCatching{QrSharing.reconnectValue("amber-river-cloud-esm","Croc",isTicket)}.isFailure)
+        val esmError = runCatching{QrSharing.reconnectValue("amber-river-cloud-esm","Croc",isTicket)}.exceptionOrNull()?.message.orEmpty()
+        assertTrue(esmError, esmError.contains("EasySendMe", ignoreCase = true) && esmError.contains("Croc"))
     }
 }

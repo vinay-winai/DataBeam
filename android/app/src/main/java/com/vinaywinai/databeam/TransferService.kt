@@ -624,6 +624,9 @@ class TransferService : Service() {
         if(code!=oldCode){c.put("code",code);synchronized(this){state.put("code",code)};persist()}
         if(c.optString("mode")=="EasySendMe")require(QrSharing.easySendMeCode(code)!=null){"Enter an EasySendMe code with at least 7 characters and no spaces."}
         require(code.length>=7){"Code must have at least 7 characters"}
+        if(action=="send" && !c.optBoolean("randomCode")){
+            AppSettings.remember(this,c.getString("mode"),"send",code)
+        }
         val relay=c.optString("relay").ifEmpty { RelayRecovery.relay(code) }
         val attemptId=c.getString("id")
         val attemptReceipt by lazy { CrocBatchReview.receipt(this,attemptId) }

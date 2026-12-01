@@ -121,7 +121,7 @@ object RelayRecovery {
                     "permission denied", "room not found", "room is full", "connection reset", "connection refused",
                     "timed out", "i/o timeout", "context deadline exceeded", "use of closed network connection",
                     "broken pipe", "network is unreachable", "no route to host", "relay closed", "lookup ",
-                    "decompress", "corrupt input", "no such file", "no public relay", "sharing different files",
+                    "decompress", "corrupt input", "no such file", "no public relay", "sharing different files", "text was sent",
                     "cannot verify this sender", "no saved file list", "verification failed for", "the saved partial transfer was kept",
                     "waiting for peer to rejoin"
                 ).any{lower.contains(it)}

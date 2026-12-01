@@ -1,6 +1,6 @@
 # News
 
-## Databeam 0.9.5 released
+## Databeam 0.9.7 released
 
 ## DataBeam for Android
 

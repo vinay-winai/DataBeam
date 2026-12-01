@@ -1380,7 +1380,13 @@ class MainActivity:ComponentActivity() {
         if(action=="send")c.put("skipDuplicateFiles",AppSettings.skipDuplicateFiles(this))
         if(action=="send") require(if(sendingText)message.text.isNotBlank() else sources.isNotEmpty()){if(sendingText)"Enter text to send" else "Select files or a folder"}
         if(selectedMode()!="Croc") c.put("text","")
-        if(action=="send" && selectedMode()!="Sendme")AppSettings.setCode(this,selectedMode(),sendCode.text.toString().trim())
+        if(action=="send" && selectedMode()!="Sendme"){
+            if(outgoingCode.isNotEmpty()){
+                val remembered=if(selectedMode()=="EasySendMe")QrSharing.newEasySendMeCode(outgoingCode) else outgoingCode
+                AppSettings.remember(this,selectedMode(),"send",remembered)
+            }
+            AppSettings.setCode(this,selectedMode(),outgoingCode)
+        }
         start(c)
     }
     private fun canReadSendSource(uri:Uri):Boolean = runCatching {
