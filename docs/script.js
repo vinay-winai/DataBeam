@@ -9,8 +9,8 @@ const FALLBACK_LATEST_RELEASE = {
         { name: "databeam_windows-x64.exe", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_windows-x64.exe` },
         { name: "databeam_macos-universal.dmg", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_macos-universal.dmg` },
         { name: "databeam_macos-aarch64.dmg", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_macos-aarch64.dmg` },
-        { name: "DataBeam-x86_64.AppImage", browser_download_url: `${LATEST_DOWNLOAD_BASE}/DataBeam-x86_64.AppImage` },
-        { name: "DataBeam-aarch64.AppImage", browser_download_url: `${LATEST_DOWNLOAD_BASE}/DataBeam-aarch64.AppImage` },
+        { name: "databeam_linux-x64.AppImage", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_linux-x64.AppImage` },
+        { name: "databeam_linux-arm64.AppImage", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_linux-arm64.AppImage` },
     ],
 };
 
