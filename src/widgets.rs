@@ -154,6 +154,42 @@ pub fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 
 // ── Status Badge ───────────────────────────────────────────────────
 
+pub fn status_badge_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), Color32::BLACK)
+        .size()
+        .x + 14.0
+}
+
+pub fn history_button(ui: &mut egui::Ui, height: f32, selected: bool) -> egui::Response {
+    let button = ui.add_sized(
+        Vec2::new(28.0, height),
+        egui::Button::new("").selected(selected),
+    );
+    button.widget_info(|| egui::WidgetInfo::labeled(
+        egui::WidgetType::Button, true, "Transfer history",
+    ));
+    let center = button.rect.center();
+    let stroke = Stroke::new(1.4_f32, if selected { Color32::BLACK } else { TEXT_SECONDARY });
+    let points: Vec<_> = (0..=16)
+        .map(|step| {
+            let angle = std::f32::consts::PI + step as f32 * std::f32::consts::TAU * (5.0 / 96.0);
+            center + Vec2::new(angle.cos(), angle.sin()) * 5.4
+        })
+        .collect();
+    let tip = points[0];
+    ui.painter().add(egui::Shape::line(points, stroke));
+    ui.painter().add(egui::Shape::line(
+        vec![tip + Vec2::new(-2.0, -2.4), tip, tip + Vec2::new(2.3, -2.3)],
+        stroke,
+    ));
+    ui.painter().add(egui::Shape::line(
+        vec![center + Vec2::new(0.0, -3.1), center, center + Vec2::new(2.5, 1.6)],
+        stroke,
+    ));
+    button.on_hover_text("Transfer history")
+}
+
 pub fn status_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     let text_galley = ui.painter().layout_no_wrap(
         text.to_string(),

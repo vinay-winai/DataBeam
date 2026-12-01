@@ -276,6 +276,17 @@ pub fn discard_send(send_dir: &Path, id: &str) -> io::Result<()> {
     remove_if_present(&send_dir.join(format!("{id}.json")))
 }
 
+pub fn clear_completed_send(send_dir: &Path) -> io::Result<usize> {
+    let mut removed = 0;
+    for entry in send_entries(send_dir) {
+        if entry.complete {
+            discard_send(send_dir, &entry.id)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 pub fn clear_expired_sends(send_dir: &Path, cutoff: u64) {
     for entry in send_entries(send_dir) {
         let age_from = entry.completed_at.unwrap_or(entry.updated);
@@ -509,6 +520,17 @@ pub fn discard(history: &Path, entry: &ReceiveEntry) -> io::Result<()> {
         remove_if_present(&history.join(format!("{}.offer.{suffix}", entry.id)))?;
     }
     remove_if_present(&entry.receipt(history))
+}
+
+pub fn clear_completed_receive(history: &Path) -> io::Result<usize> {
+    let mut removed = 0;
+    for entry in entries(history) {
+        if entry.complete {
+            discard(history, &entry)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn clear_expired(history: &Path, cutoff: u64) {
@@ -791,6 +813,7 @@ fn matching_partial_croc(
     history: &Path,
     offer: &Offer,
     ignore_id: &str,
+    code: &str,
 ) -> Option<(ReceiveEntry, u64)> {
     if !has_full_payload_hashes(offer) {
         return None;
@@ -803,6 +826,11 @@ fn matching_partial_croc(
             continue;
         };
         if !offers_match_payload(&old_offer, offer) {
+            continue;
+        }
+        if entry.original_code.as_deref() != Some(code)
+            && !(offer.strong && old_offer.strong && offer.algorithm == "sha256")
+        {
             continue;
         }
         let saved = if entry.ready_to_save {
@@ -935,7 +963,7 @@ pub fn start(
             }
             if find_partial.swap(false, Ordering::Relaxed) {
                 if let Some((mut old_entry, saved_bytes)) =
-                    matching_partial_croc(&gate_history, &offer, &gate_new_entry.id)
+                    matching_partial_croc(&gate_history, &offer, &gate_new_entry.id, &gate_code)
                 {
                     let (resp_tx, resp_rx) = mpsc::channel();
                     let _ = gate_tx.send(TransferMsg::CrocPartialPrompt {
@@ -990,6 +1018,11 @@ pub fn start(
             Some(offer_gate),
         )
     };
+    let connect_handle = ProcessHandle {
+        cancel: handle.cancel.clone(),
+        child_pid: handle.child_pid.clone(),
+        receive_shutdown: None,
+    };
     thread::spawn(move || {
         let probe = entry.clone();
         let result = (|| -> io::Result<()> {
@@ -998,8 +1031,27 @@ pub fn start(
                 let mut last_progress = None;
                 let mut payload_started = None::<Instant>;
                 let mut elapsed_before = entry.elapsed_ms.unwrap_or(0);
+                let mut connect_deadline = (!is_fresh).then(|| Instant::now() + Duration::from_secs(30));
                 loop {
-                    let event = events.recv().ok();
+                    let event = if let Some(deadline) = connect_deadline {
+                        let next = deadline.checked_duration_since(Instant::now())
+                            .ok_or(mpsc::RecvTimeoutError::Timeout)
+                            .and_then(|remaining| events.recv_timeout(remaining));
+                        match next {
+                            Ok(event) => Some(event),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                connect_handle.request_cancel();
+                                let message = "Croc could not reconnect. Ask the sender to restart sharing the same files, then resume with their current code.";
+                                entry.error = message.into();
+                                let _ = entry.save(&history);
+                                let _ = tx.send(TransferMsg::Error(message.into()));
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        events.recv().ok()
+                    };
                     if let Some(decision) = switched.get().filter(|_| entry.id == probe.id) {
                         match decision {
                             SwitchedReceive::Resume(old) => {
@@ -1067,11 +1119,19 @@ pub fn start(
                             if line.trim().starts_with("DATABEAM_OFFER_V1 ") =>
                         {
                             let offer = read_offer(&entry.offer(&history))?;
+                            connect_deadline = None;
+                            entry.code = Some(code.clone());
                             entry.total = offer.total;
                             entry.error.clear();
                             entry.save(&history)?;
                         }
                         TransferMsg::Output(ref line) => {
+                            let status = line.trim();
+                            if status.eq_ignore_ascii_case("Waiting for file preparation...")
+                                || status.starts_with("DATABEAM_REVIEW_V1 ")
+                            {
+                                connect_deadline = None;
+                            }
                             if let Some(route) = parse_croc_direction(line) {
                                 entry.route = Some(route);
                             }
@@ -1378,7 +1438,7 @@ mod tests {
                 digest: "Zm9v".into(),
             }],
         };
-        let matched = matching_partial_croc(&history, &incoming, "ignore-new-id").unwrap();
+        let matched = matching_partial_croc(&history, &incoming, "ignore-new-id", "new-code-333").unwrap();
         assert_eq!(matched.0.id, id1);
         assert!(matched.1 >= 4096);
 
@@ -1389,12 +1449,27 @@ mod tests {
             ..incoming.clone()
         };
         assert!(!has_full_payload_hashes(&weak));
-        assert!(matching_partial_croc(&history, &weak, "ignore-new-id").is_none());
+        assert!(matching_partial_croc(&history, &weak, "ignore-new-id", "new-code-333").is_none());
 
         // Different digest must not match.
-        let mut different = incoming;
+        let mut different = incoming.clone();
         different.entries[0].digest = "ZGlmZg==".into();
-        assert!(matching_partial_croc(&history, &different, "ignore-new-id").is_none());
+        assert!(matching_partial_croc(&history, &different, "ignore-new-id", "new-code-333").is_none());
+
+        // Older full hashes still work under the original code, but cannot
+        // authorize attaching the saved work to a replacement code.
+        let mut legacy = incoming;
+        legacy.strong = false;
+        legacy.algorithm = "xxhash".into();
+        fs::write(entry1.offer(&history), serde_json::json!({
+            "wrapper": "movie_databeam",
+            "algorithm": "xxhash",
+            "total": 10000,
+            "strong": false,
+            "entries": [{"path": "movie.mkv", "size": 10000, "kind": "file", "digest": "Zm9v"}]
+        }).to_string()).unwrap();
+        assert!(matching_partial_croc(&history, &legacy, "ignore-new-id", "new-code-333").is_none());
+        assert!(matching_partial_croc(&history, &legacy, "ignore-new-id", "old-code-111").is_some());
     }
 
     #[test]
@@ -1476,5 +1551,191 @@ mod tests {
         assert_eq!(send_entries(&send_dir).len(), 1);
         discard_send(&send_dir, &id_partial).unwrap();
         assert!(send_entries(&send_dir).is_empty());
+    }
+
+    #[test]
+    fn wait_for_partial_decision_handles_child_exit_cancel_and_disconnect() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let child_exited = AtomicBool::new(true);
+        assert_eq!(wait_for_partial_decision(&rx, &cancel, &child_exited), None);
+
+        let child_exited = AtomicBool::new(false);
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            wait_for_partial_decision(&rx, &cancel, &child_exited),
+            Some(CrocPartialDecision::Cancel)
+        );
+
+        let cancel = AtomicBool::new(false);
+        tx.send(CrocPartialDecision::ContinuePrevious).unwrap();
+        assert_eq!(
+            wait_for_partial_decision(&rx, &cancel, &child_exited),
+            Some(CrocPartialDecision::ContinuePrevious)
+        );
+
+        drop(tx);
+        assert_eq!(
+            wait_for_partial_decision(&rx, &cancel, &child_exited),
+            Some(CrocPartialDecision::Cancel)
+        );
+    }
+
+    #[test]
+    fn croc_resume_failure_guards_and_ready_to_save_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("history");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&history).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let id_ready = format!("{:032x}", 20);
+        let mut ready = ReceiveEntry {
+            id: id_ready.clone(),
+            mode: ReceiveMode::Croc,
+            ticket: None,
+            blob_root: None,
+            destination: dest.clone(),
+            original_code: Some("ready-code-1".into()),
+            code: Some("ready-code-1".into()),
+            wrapper: Some("bundle_databeam".into()),
+            done: 4096,
+            total: 4096,
+            complete: false,
+            ready_to_save: true,
+            unwrap_on_save: false,
+            updated: 0,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            name: String::new(),
+            error: String::new(),
+        };
+        fs::create_dir_all(ready.work()).unwrap();
+        fs::write(ready.work().join("clip.bin"), vec![9u8; 4096]).unwrap();
+        fs::write(
+            ready.offer(&history),
+            r#"{"wrapper":"bundle_databeam","algorithm":"sha256","total":4096,"strong":true,"entries":[{"path":"clip.bin","size":4096,"kind":"file","digest":"cmVhZHk="}]}"#,
+        )
+        .unwrap();
+        ready.save(&history).unwrap();
+
+        let incoming = Offer {
+            wrapper: "new_bundle_databeam".into(),
+            algorithm: "sha256".into(),
+            total: 4096,
+            strong: true,
+            entries: vec![OfferEntry {
+                path: "clip.bin".into(),
+                size: 4096,
+                kind: "file".into(),
+                digest: "cmVhZHk=".into(),
+            }],
+        };
+        let matched = matching_partial_croc(&history, &incoming, "new-probe", "other-code").unwrap();
+        assert_eq!(matched.0.id, id_ready);
+        assert!(matched.0.ready_to_save);
+
+        // Completed entries and entries missing working files cannot be resumed or reused.
+        ready.complete = true;
+        ready.save(&history).unwrap();
+        assert!(matching_partial_croc(&history, &incoming, "new-probe", "other-code").is_none());
+
+        let Err(err) = start(history.clone(), dest.clone(), "other-code".into(), "croc", Some(ready), false, None) else {
+            panic!("completed entry should not resume");
+        };
+        assert!(err.to_string().contains("Cannot resume"), "{err}");
+
+        let invalid = ReceiveEntry {
+            id: "../bad-id".into(),
+            mode: ReceiveMode::Croc,
+            ticket: None,
+            blob_root: None,
+            destination: dest.clone(),
+            original_code: None,
+            code: Some("c".into()),
+            wrapper: None,
+            done: 0,
+            total: 0,
+            complete: false,
+            ready_to_save: false,
+            unwrap_on_save: false,
+            updated: 0,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            name: String::new(),
+            error: String::new(),
+        };
+        let Err(err) = start(history, dest, "c".into(), "croc", Some(invalid), false, None) else {
+            panic!("invalid id should not resume");
+        };
+        assert!(err.to_string().contains("Cannot resume"), "{err}");
+    }
+
+    #[test]
+    fn clear_completed_removes_only_completed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("history");
+        let send_dir = history.join("send");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let make_recv = |id: &str, complete: bool| ReceiveEntry {
+            id: id.into(),
+            mode: ReceiveMode::Croc,
+            ticket: None,
+            blob_root: None,
+            destination: dest.clone(),
+            original_code: None,
+            code: Some("code".into()),
+            wrapper: None,
+            done: if complete { 10 } else { 5 },
+            total: 10,
+            complete,
+            ready_to_save: false,
+            unwrap_on_save: true,
+            updated: 1,
+            completed_at: complete.then_some(2),
+            elapsed_ms: None,
+            route: None,
+            name: "item.bin".into(),
+            error: String::new(),
+        };
+        let done_id = "11111111111141118111111111111111";
+        let part_id = "22222222222242228222222222222222";
+        fs::create_dir_all(dest.join(format!(".databeam-croc-{part_id}"))).unwrap();
+        make_recv(done_id, true).save(&history).unwrap();
+        make_recv(part_id, false).save(&history).unwrap();
+        assert_eq!(clear_completed_receive(&history).unwrap(), 1);
+        assert_eq!(entries(&history).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec![part_id]);
+
+        let make_send = |id: &str, complete: bool| SendEntry {
+            id: id.into(),
+            mode: ReceiveMode::Sendme,
+            title: "sent.bin".into(),
+            total: 10,
+            paths: Vec::new(),
+            text: None,
+            code: None,
+            ticket: None,
+            broadcast: false,
+            updated: 1,
+            updated_subsec_nanos: 0,
+            completed_at: complete.then_some(2),
+            elapsed_ms: None,
+            route: None,
+            complete,
+            error: String::new(),
+        };
+        let mut s_done = make_send(done_id, true);
+        let mut s_part = make_send(part_id, false);
+        save_send(&send_dir, &mut s_done).unwrap();
+        save_send(&send_dir, &mut s_part).unwrap();
+        assert_eq!(clear_completed_send(&send_dir).unwrap(), 1);
+        assert_eq!(send_entries(&send_dir).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec![part_id]);
     }
 }

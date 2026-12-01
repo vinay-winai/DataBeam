@@ -9,14 +9,14 @@ object QrSharing {
     data class Payload(val value:String,val sendme:Boolean,val crocLink:Boolean=false,val easySendMe:Boolean=false)
     fun easySendMeCode(text:String):String? {
         val value=text.trim()
-        if(!value.endsWith("esm",ignoreCase=true))return null
-        return value.dropLast(3).trimEnd(' ','\t').takeIf{code->
-            code.codePointCount(0,code.length)>=7 && !code.contains("://") &&
-                code.none{it.isWhitespace() || it=='\u0000'}
-        }
+        if(!value.endsWith("-esm",ignoreCase=true))return null
+        val base=value.dropLast(4)
+        return value.takeIf{base.codePointCount(0,base.length)>=7 && !it.contains("://") &&
+            it.none{ch->ch.isWhitespace() || ch=='\u0000'}}
     }
-    fun sharedCode(mode:String,value:String):String =
-        if(mode=="EasySendMe" && value.isNotEmpty())"${value}esm" else value
+    fun newEasySendMeCode(base:String):String =
+        base.trim().let{if(it.endsWith("-esm",ignoreCase=true))it else "${it}-esm"}
+
     fun matrix(value:String)=QRCodeWriter().encode(value,BarcodeFormat.QR_CODE,640,640,mapOf(EncodeHintType.CHARACTER_SET to "UTF-8"))
     fun parse(raw:String):Payload {
         val text=raw.trim()
@@ -32,5 +32,23 @@ object QrSharing {
         }
         require(!text.contains("://") && text.length>=7 && !text.any{it.isWhitespace() || it=='\u0000'}){"This QR is not a sharing code or Sendme ticket"}
         return Payload(text,text.startsWith("blob"))
+    }
+
+    /** Extracts a validated code or ticket from a scanned QR for resuming an interrupted transfer. */
+    fun reconnectValue(raw:String,mode:String,isSendmeTicket:(String)->Boolean):String {
+        if(mode=="Sendme") {
+            val value=raw.trim()
+            if(isSendmeTicket(value))return value
+            val parsed=parse(value)
+            require(parsed.sendme && isSendmeTicket(parsed.value)){"Scan the sender’s Sendme ticket"}
+            return parsed.value
+        }
+        val parsed=parse(raw)
+        if(mode=="EasySendMe") {
+            require(parsed.easySendMe){"Scan the sender’s EasySendMe code"}
+            return parsed.value
+        }
+        require(!parsed.easySendMe && !isSendmeTicket(parsed.value)){"Enter a Croc code for this partial receive"}
+        return parsed.value
     }
 }

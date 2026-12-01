@@ -11,6 +11,11 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
+internal fun navigationButton(activity:Activity?,page:String):Button {
+    val tabs=MainActivity::class.java.getDeclaredField("navigationTabs").apply{isAccessible=true}.get(activity) as Map<*,*>
+    return tabs[page] as Button
+}
+
 object UiControlsRegression {
     fun run(runner:Instrumentation){
         val c=runner.targetContext
@@ -41,6 +46,8 @@ object UiControlsRegression {
         fun screenshot(name:String){runner.waitForIdleSync();runner.uiAutomation.takeScreenshot()?.let{bitmap->File(c.cacheDir,name).outputStream().use{bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}}
         try {
             check(TransferService.state(c).optString("status") !in listOf("running","stopping")){"A user transfer is active"}
+            AppSettings.setEngineEnabled(c,"Croc",true);AppSettings.setEngineEnabled(c,"Sendme",true)
+            for(m in EngineOptions.all)AppSettings.setCode(c,m,"")
             fun document(name:String):Uri {
                 val uri=c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
                     put(MediaStore.Downloads.DISPLAY_NAME,name);put(MediaStore.Downloads.MIME_TYPE,"text/plain");put(MediaStore.Downloads.RELATIVE_PATH,"Download/DataBeam/")
@@ -53,19 +60,22 @@ object UiControlsRegression {
             main {
                 fun quick(id:Int){
                     (field("quickActions") as Button).performClick()
-                    val popup=field("quickMenu") as PopupMenu
-                    check(popup.menu.findItem(EngineOptions.CROC_HISTORY_ACTION).title=="Receive history")
-                    check(popup.menu.size()==5);check(popup.menu.performIdentifierAction(id,0));popup.dismiss()
+                    val drawer=field("quickPanel") as Dialog
+                    check((drawer.window!!.attributes.gravity and Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK)==Gravity.START)
+                    val title=mapOf(1 to "Send text",2 to "Broadcast",3 to "Send to browser",4 to "EasySendMe").getValue(id)
+                    check(find(drawer.window!!.decorView){it is Button && it.text==title}!!.performClick())
                 }
                 quick(1)
                 check((field("mode") as Spinner).selectedItem=="Croc" && (field("message") as View).visibility==View.VISIBLE)
                 check((field("primary") as Button).background.let{it as android.graphics.drawable.GradientDrawable}.color?.defaultColor==android.graphics.Color.rgb(87,214,36))
-                check((field("historyButton") as View).visibility==View.GONE)
+                check((field("sendPanel") as View).visibility==View.VISIBLE)
                 quick(2)
                 check((field("mode") as Spinner).selectedItem=="Sendme" && (field("broadcastChoice") as CheckBox).isChecked)
                 check((field("primary") as Button).background.let{it as android.graphics.drawable.GradientDrawable}.color?.defaultColor==android.graphics.Color.rgb(11,131,230))
-                (field("receiveTab") as Button).performClick()
-                check((field("historyButton") as View).visibility==View.GONE)
+                navigationButton(activity,"receive").performClick()
+                check((field("receivePanel") as View).visibility==View.VISIBLE)
+                check((field("primary") as Button).text=="Start download")
+                navigationButton(activity,"send").performClick()
                 quick(3)
                 check((field("mode") as Spinner).selectedItem=="Croc" && (field("browserGuidance") as View).visibility==View.VISIBLE)
                 check((field("browserGuidance") as TextView).text.contains("https://getcroc.com"))
@@ -75,60 +85,176 @@ object UiControlsRegression {
                 check((field("primary") as Button).background.let{it as android.graphics.drawable.GradientDrawable}.color?.defaultColor==android.graphics.Color.rgb(214,66,36))
                 quick(1)
                 check((field("browserGuidance") as View).visibility==View.GONE)
-                (field("receiveTab") as Button).performClick()
-                check((field("historyButton") as View).visibility==View.VISIBLE)
-                (field("sendTab") as Button).performClick()
+                navigationButton(activity,"transfer").performClick()
+                check((field("primary") as View).visibility==View.GONE)
+                navigationButton(activity,"history").performClick()
+                check(navigationButton(activity,"history").isSelected)
+                check((field("historyPanel") as View).visibility==View.VISIBLE)
+                (field("historySendTab") as Button).performClick()
+                (field("historyReceiveTab") as Button).performClick()
+            }
+            screenshot("ui-controls-history.png")
+            main {
+                navigationButton(activity,"send").performClick()
                 (field("filesChoice") as Button).performClick()
             }
             main {
                 check((field("selectionList") as LinearLayout).childCount==2)
                 val root=activity!!.window.decorView
                 check(find(root){it is TextView && it.text.toString()==firstName}!=null){"Selected name missing"}
-                check(find(root){it.contentDescription=="Version 0.8.8"}!=null){"Version footer missing"}
+                check(find(root){it.contentDescription?.startsWith("Version ")==true}==null){"Version should only appear in Settings"}
                 check(find(root){it.contentDescription=="DataBeam logo"}!=null){"Arrow branding missing"}
             }
             screenshot("ui-controls-files.png")
-            fun settingsRoot()=(field("settingsDialog") as AlertDialog).window!!.decorView
+            fun settingsRoot()=activity!!.window.decorView
             fun header(description:String)=find(settingsRoot()){it.contentDescription==description}
-            fun settingsScroll():ScrollView {
-                val transfers=find(settingsRoot()){it.contentDescription?.startsWith("Transfers, ")==true}!!
-                return (transfers.parent.parent as ScrollView)
-            }
+            fun settingsScroll()=field("screenScroll") as ScrollView
             main {
-                for((section,expanded) in listOf("transfers" to true,"storage" to false,"background" to false,"relays" to false)){
-                    AppSettings.setSettingsSectionExpanded(c,section,expanded)
-                }
-                invoke("showSettings")
+                AppSettings.collapseSettingsSections(c)
+                navigationButton(activity,"settings").performClick()
             }
             Thread.sleep(250)
             main {
-                check(settingsScroll().scrollY==0){"Settings scrolled with only Transfers expanded"}
-                check(header("Transfers, expanded")!!.performClick())
+                check((field("settingsPanel") as View).visibility==View.VISIBLE){"Settings did not open inline"}
+                check(find(settingsRoot()){it.contentDescription?.startsWith("Version ")==true}!=null){"Version missing from Settings"}
+                check(settingsScroll().scrollY==0){"Settings scrolled with all sections collapsed"}
+                for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
+                    check(find(settingsRoot()){it.contentDescription==description}!=null){"Settings did not start collapsed: $description"}
+                }
+                check(header("Transfers, collapsed")!!.performClick())
+                for(description in listOf("Transfers, expanded","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
+                    check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected single Transfers section open: $description"}
+                }
                 check(header("Files and storage, collapsed")!!.performClick())
-                check(header("Background transfers, collapsed")!!.performClick())
+                for(description in listOf("Transfers, collapsed","Files and storage, expanded","Background transfers, collapsed","Relays, collapsed")){
+                    check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected only Files and storage open: $description"}
+                }
                 check(header("Relays, collapsed")!!.performClick())
+                for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, expanded")){
+                    check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected only Relays open: $description"}
+                }
             }
             Thread.sleep(250)
             main {
-                check(settingsScroll().scrollY>0 && !settingsScroll().canScrollVertically(1)){
-                    "Expanding a lower Settings section did not scroll to the bottom"
+                val s=settingsScroll()
+                val l=field("screenLayout") as View
+                check(!s.canScrollVertically(1) && (l.height<=s.height || s.scrollY>0)){
+                    "Expanding a lower Settings section did not scroll to the bottom (scrollY=${s.scrollY} scrollH=${s.height} layoutH=${l.height} canDown=${s.canScrollVertically(1)} laidOut=${s.isLaidOut})"
                 }
-                (field("settingsDialog") as AlertDialog).dismiss()
+                AppSettings.setEngineEnabled(c,"Croc",true)
+                AppSettings.setEngineEnabled(c,"Sendme",true)
+                AppSettings.setEngineEnabled(c,"EasySendMe",true)
+                AppSettings.setDefaultEngine(c,"Croc")
+                AppSettings.setEngineEnabled(c,"Croc",false)
+                check(AppSettings.defaultEngine(c)=="EasySendMe")
+                AppSettings.setEngineEnabled(c,"Croc",true)
+                check(AppSettings.defaultEngine(c)=="Croc"){"Re-enabling Croc lost saved default engine"}
+                navigationButton(activity,"send").performClick()
             }
             runner.waitForIdleSync()
-            main{invoke("showSettings")}
+            main{navigationButton(activity,"settings").performClick()}
             Thread.sleep(250)
             main {
-                val root=(field("settingsDialog") as AlertDialog).window!!.decorView
-                for(description in listOf("Transfers, collapsed","Files and storage, expanded","Background transfers, expanded","Relays, expanded")){
-                    check(find(root){it.contentDescription==description}!=null){"Settings forgot $description"}
+                val root=settingsRoot()
+                for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
+                    check(find(root){it.contentDescription==description}!=null){"Settings did not retract $description when leaving"}
                 }
-                check(settingsScroll().scrollY>0 && !settingsScroll().canScrollVertically(1)){
-                    "Settings did not reopen at the bottom with lower sections expanded"
+                check(settingsScroll().scrollY==0){"Settings did not reopen at the top when retracted"}
+                navigationButton(activity,"send").performClick()
+            }
+            runner.waitForIdleSync()
+            main {
+                AppSettings.setCrocRoutePreference(c,CrocRoutePreference.AUTO)
+                AppSettings.setDefaultEngine(c,"Sendme")
+                AppSettings.remember(c,"Croc","receive","preserve-this-recent-code")
+                navigationButton(activity,"settings").performClick()
+                check(find(settingsRoot()){it is Button && it.text=="Reset to defaults"}!!.performClick())
+            }
+            runner.waitForIdleSync()
+            val reset=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Reset")
+                .first { it.text?.toString()?.equals("Reset",ignoreCase=true)==true && it.isClickable }
+            check(reset.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            runner.waitForIdleSync()
+            main {
+                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_RELAY_KEEP_LAN)
+                check(AppSettings.defaultEngine(c)=="EasySendMe")
+                check(AppSettings.unwrapPayload(c)){"Always unwrap should default on"}
+                check(!AppSettings.isProProfile(c)){"Default settings profile should be Casual"}
+                check("preserve-this-recent-code" in AppSettings.recent(c,"Croc","receive"))
+                val root=settingsRoot()
+                for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
+                    check(find(root){it.contentDescription==description}!=null){"Reset did not restore collapsed section state: $description"}
                 }
-                (field("settingsDialog") as AlertDialog).dismiss()
+                val spinner=field("mode") as Spinner
+                check(spinner.count==1 && spinner.performClick()){"Single-engine selector click should handle tap cleanly"}
+                val pm=c.getSystemService(android.os.PowerManager::class.java)
+                val batteryUnrestricted=pm.isIgnoringBatteryOptimizations(c.packageName)
+                check((field("backgroundNotice") as View).visibility==View.GONE){"Casual profile should hide unrestricted battery warning"}
+                val profileSwitch=field("settingsProfileSwitch") as Switch
+                check(!profileSwitch.isChecked)
+                (field("settingsProfileInfo") as ImageButton).performClick()
+            }
+            runner.waitForIdleSync()
+            val profileMsg=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Switch to Pro only if you understand all the settings.")
+            check(profileMsg.isNotEmpty()){"Settings profile info message missing"}
+            val closeProfileInfo=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Close")
+                .first { it.isClickable }
+            check(closeProfileInfo.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            runner.waitForIdleSync()
+            main {
+                (field("settingsProfileSwitch") as Switch).isChecked=true
+                check(AppSettings.isProProfile(c))
+                check(AppSettings.modes(c)==EngineOptions.all){"Pro profile should enable all engines"}
+                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_DIRECT){"Pro profile should set Croc routing to Prefer Direct"}
+                val batteryUnrestricted=c.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName)
+                val noticeVis=(field("backgroundNotice") as View).visibility
+                check(if(batteryUnrestricted) noticeVis==View.GONE else noticeVis==View.VISIBLE){"Pro profile should control unrestricted battery warning"}
+                (field("settingsProfileSwitch") as Switch).isChecked=false
+                check(!AppSettings.isProProfile(c))
+                check(AppSettings.modes(c)==listOf("EasySendMe")){"Casual profile should restore default engines"}
+                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_RELAY_KEEP_LAN){"Casual profile should restore default Croc routing"}
+                check((field("backgroundNotice") as View).visibility==View.GONE){"Switching back to Casual should hide battery warning"}
+            }
+            val historyDoneId=UUID.randomUUID().toString()
+            val historyPartialId=UUID.randomUUID().toString()
+            sessions.add(historyDoneId);sessions.add(historyPartialId)
+            TransferCleanup.record(c,JSONObject().put("id",historyDoneId).put("action","receive").put("mode","Croc")
+                .put("crocWrapper","ui-wrap-$nonce").put("saveFolder","").put("workingCleaned",true).put("updatedAt",System.currentTimeMillis()),"complete")
+            TransferCleanup.record(c,JSONObject().put("id",historyPartialId).put("action","receive").put("mode","Croc")
+                .put("updatedAt",System.currentTimeMillis()-1000),"interrupted")
+            main {
+                navigationButton(activity,"history").performClick()
+                val list=field("historyList") as LinearLayout
+                check(find(list){it is Button && it.text=="Unwrap"}!=null){"Direct Unwrap button missing on wrapped completed history card"}
+                check(find(list){it is Button && it.text=="Clear"}!=null){"Direct Clear button missing on history card"}
+                check(find(list){it is Button && it.text=="Actions"}==null){"Nested Actions button should not appear"}
+                check((field("historyClearCompleted") as View).visibility==View.VISIBLE){"Clear completed button missing"}
+            }
+            check(TransferCleanup.clearCompleted(c,"receive")>=1)
+            main {
+                check(TransferCleanup.receiveHistory(c).none{it.optString("id")==historyDoneId})
+                check(TransferCleanup.receiveHistory(c).any{it.optString("id")==historyPartialId})
+            }
+            TransferCleanup.discardReceive(c,historyPartialId)
+            screenshot("ui-controls-settings.png")
+            main {
+                navigationButton(activity,"send").performClick()
             }
             main{
+                check((field("clearSendCode") as View).visibility==View.GONE)
+                check((field("clearReceiveCode") as View).visibility==View.GONE)
+                (field("sendCode") as EditText).setText("demo-clear-code")
+                check((field("clearSendCode") as View).visibility==View.VISIBLE)
+                (field("clearSendCode") as Button).performClick()
+                check((field("sendCode") as EditText).text.isEmpty())
+                check((field("clearSendCode") as View).visibility==View.GONE)
+                navigationButton(activity,"receive").performClick()
+                (field("code") as EditText).setText("demo-recv-code")
+                check((field("clearReceiveCode") as View).visibility==View.VISIBLE)
+                (field("clearReceiveCode") as Button).performClick()
+                check((field("code") as EditText).text.isEmpty())
+                check((field("clearReceiveCode") as View).visibility==View.GONE)
+                navigationButton(activity,"send").performClick()
                 check(find(activity!!.window.decorView){it is Button && it.text=="Clear all"}!!.performClick())
                 check((field("sources") as List<*>).isEmpty())
                 runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND_MULTIPLE).setType("text/plain").putParcelableArrayListExtra(Intent.EXTRA_STREAM,arrayListOf(first,second)))
@@ -142,19 +268,25 @@ object UiControlsRegression {
                 check(find(activity!!.window.decorView){it.contentDescription=="Remove ${folder.name}"}!!.performClick())
                 check(find(activity!!.window.decorView){it.contentDescription=="Remove $secondName"}!!.performClick())
                 check((field("sources") as List<*>).isEmpty())
-                (field("mode") as Spinner).setSelection(0)
+                (activity as MainActivity).selectEngineForTest("Croc")
             }
             runner.waitForIdleSync()
             main {
                 (field("textChoice") as Button).performClick()
+                check((field("clearText") as View).visibility==View.GONE)
+                (field("message") as EditText).setText(text)
+                check((field("clearText") as View).visibility==View.VISIBLE)
+                (field("clearText") as Button).performClick()
+                check((field("message") as EditText).text.isEmpty())
+                check((field("clearText") as View).visibility==View.GONE)
                 (field("message") as EditText).setText(text)
                 (field("sendCode") as EditText).setText("")
                 check((field("fileSelectionPanel") as View).visibility==View.GONE)
                 check((field("message") as View).visibility==View.VISIBLE)
-                check((field("primary") as Button).text=="Send text")
+                check((field("primary") as Button).text=="Share text")
                 (field("filesChoice") as Button).performClick()
                 check((field("message") as View).visibility==View.GONE)
-                check((field("primary") as Button).text=="Send files")
+                check((field("primary") as Button).text=="Share files")
                 (field("textChoice") as Button).performClick()
                 AppSettings.setRelay(c,"127.0.0.1:19009")
             }
@@ -171,16 +303,17 @@ object UiControlsRegression {
                 check(!(field("quickActions") as View).isEnabled)
                 check(!(field("message") as View).isEnabled)
                 check(!(field("sendCode") as View).isEnabled)
-                check(!(field("receiveTab") as View).isEnabled)
+                check(navigationButton(activity,"receive").isEnabled)
+                check(navigationButton(activity,"transfer").isSelected)
                 check((field("pause") as View).isEnabled)
-                invoke("showSettings")
+                navigationButton(activity,"settings").performClick()
                 val controls=field("settingsConfiguration") as List<*>
                 check(controls.any{it is Button && it.text=="Review and clean transfer storage"}){"Storage cleanup setting missing"}
                 check(controls.all{!(it as View).isEnabled}){"Transfer settings could change while active"}
-                (field("settingsDialog") as AlertDialog).dismiss()
+                navigationButton(activity,"transfer").performClick()
             }
             val notification=c.getSystemService(NotificationManager::class.java).activeNotifications.firstOrNull{it.id==1}?.notification ?: error("Active transfer notification missing")
-            check(notification.extras.getInt(Notification.EXTRA_PROGRESS_MAX)==100){"Notification progress bar missing"}
+            check(notification.extras.getInt(Notification.EXTRA_PROGRESS_MAX)==1000){"Notification progress bar missing"}
             check(notification.flags and Notification.FLAG_ONGOING_EVENT!=0){"Transfer notification was not ongoing"}
             check(notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.contains("Elapsed")==true){"Notification elapsed time missing"}
             screenshot("ui-controls-active.png")

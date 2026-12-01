@@ -44,6 +44,18 @@ class RelayRecoveryTest {
         assertTrue(isPhrase("yo-yo-${words.first()}-${words.last()}"))
         assertFalse(isPhrase("yo-yo-${words.first()}"))
     }
+    @Test fun randomCodeDetectorIdentifiesGeneratedCodesAndSkipsCustomCodes(){
+        repeat(50){
+            val random=RelayRecovery.newCode()
+            assertTrue(random,RelayRecovery.isRandomCode(random))
+            assertTrue("$random-esm",RelayRecovery.isRandomCode("$random-esm"))
+        }
+        assertTrue(RelayRecovery.isRandomCode("yo-yo-swab-yo-yo"))
+        assertTrue(RelayRecovery.isRandomCode("LIP-SWAB-JAB-ESM"))
+        for(custom in listOf("my-custom-code","doggydog","doggydog-esm","preserve-this-recent-code","room-42")){
+            assertFalse(custom,RelayRecovery.isRandomCode(custom))
+        }
+    }
     @Test fun probesReturnOnlyReachableRelaysAndHandleExceptions() {
         val result=RelayRecovery.healthy(stopped={false},connect={endpoint->
             if(endpoint.startsWith("3."))error("Simulated network failure")
@@ -74,5 +86,19 @@ class RelayRecoveryTest {
         val message=RelayRecovery.failureMessage("connecting...\nwaiting...",1)
         assertTrue(message.contains("Check the code"))
         assertFalse(message.contains("log"))
+    }
+    @Test fun translatesCrypticCrocErrorsIntoClearReasons() {
+        val dns=RelayRecovery.failureMessage("could not connect to 1.getcroc.com:9009: dial tcp: lookup 1.getcroc.com: i/o timeout",1)
+        assertTrue(dns,dns.contains("DNS lookup failed") && dns.contains("1.getcroc.com"))
+        val rejoin=RelayRecovery.failureMessage("unexpected EOF (reconnect attempt 1 failed: could not reconnect to any relay: 2.getcroc.com:9009: timed out after 7s waiting for peer to rejoin)",1)
+        assertTrue(rejoin,rejoin.contains("did not rejoin within 7s"))
+        val eof=RelayRecovery.failureMessage("EOF",1)
+        assertTrue(eof,eof.contains("EOF") && eof.contains("closed unexpectedly"))
+        val secure=RelayRecovery.failureMessage("could not secure channel",1)
+        assertTrue(secure,secure.contains("secure channel") && secure.contains("handshake"))
+        val direct=RelayRecovery.failureMessage("relay connection failed: could not connect transfer ports: dial tcp 192.168.1.64:9010: i/o timeout",1)
+        assertTrue(direct,direct.contains("local transfer ports"))
+        val peerStop=RelayRecovery.failureMessage("peer error: refusing files",1)
+        assertTrue(peerStop,peerStop.contains("stopped by the other device"))
     }
 }

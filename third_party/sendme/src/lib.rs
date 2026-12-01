@@ -8,7 +8,8 @@ pub use core::{
         check_and_export_local, check_and_export_local_in, check_and_export_local_in_with_check,
         download, local_ticket_size_on_disk, local_ticket_size_on_disk_in,
         cleanup_sendme_receive_artifacts_for_ticket,
-        cleanup_sendme_receive_artifacts_for_ticket_in, ticket_to_hex_hash,
+        cleanup_sendme_receive_artifacts_for_ticket_in, rewrite_ticket_direct_addr,
+        ticket_ip_addrs, ticket_to_hex_hash,
     },
     send::start_share,
     types::{

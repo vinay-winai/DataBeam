@@ -1,41 +1,154 @@
---- a/src/croc/relay_dial.go
-+++ b/src/croc/relay_dial.go
-@@ -117,6 +117,10 @@
- 	connection, address, err := raceRelayTCP(ctx, addresses, 5*time.Second, relayHappyEyeballsDelay)
- 	if err != nil {
- 		return relayControlResult{}, err
-+	}
-+	if !c.Options.IsSender && !dataBeamLocalRouteUsable(ctx, address, c.Options.RelayPassword) {
-+		connection.Close()
-+		return relayControlResult{}, fmt.Errorf("local transfer ports unreachable on %s", address)
- 	}
- 	stopClose := context.AfterFunc(ctx, connection.Close)
- 	banner, externalIP, capability, err := tcp.HandshakeTCPServerCapability(connection, c.Options.RelayPassword, c.Options.RoomName)
+diff --git a/src/croc/croc.go b/src/croc/croc.go
+index e472599..5268a39 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -2173,6 +2173,7 @@
- 				// }
- 
- 				serverTry := net.JoinHostPort(ip, port)
-+				if !dataBeamLocalRouteUsable(c.stop.ctx, serverTry, c.Options.RelayPassword) { continue }
- 				conn, banner2, externalIP, _, errConn := tcp.ConnectToTCPServerControlContext(c.stop.ctx, serverTry, c.Options.RelayPassword, c.Options.RoomName, 500*time.Millisecond)
- 				if errConn != nil {
+@@ -2189,39 +2189,22 @@ func (c *Client) Receive() (err error) {
+ 		if len(ips) > 1 {
+ 			port := ips[0]
+ 			ips = ips[1:]
+-			for _, ip := range ips {
+-				ipv4Addr, ipv4Net, errNet := net.ParseCIDR(fmt.Sprintf("%s/24", ip))
+-				log.Debugf("ipv4Add4: %+v, ipv4Net: %+v, err: %+v", ipv4Addr, ipv4Net, errNet)
+-
+-				// For peer-to-peer connectivity within a LAN, the sender and receiver don't need to be on the same subnet.
+-				// Even with NAT routers in their respective local networks,
+-				// a receiver behind NAT can establish direct access to the sender without requiring internet connectivity.
+-				// Conversely, the local networks on the sender and receiver may overlap but not be connected.
+-				// This often occurs with 192.168.0.0/30 and 192.168.1.0/30 subnets.
+-
+-				// localIps, _ := utils.GetLocalIPs()
+-				// haveLocalIP := false
+-				// for _, localIP := range localIps {
+-				// 	localIPparsed := net.ParseIP(localIP)
+-				// 	log.Debugf("localIP: %+v, localIPparsed: %+v", localIP, localIPparsed)
+-				// 	if ipv4Net.Contains(localIPparsed) {
+-				// 		haveLocalIP = true
+-				// 		log.Debugf("ip: %+v is a local IP", ip)
+-				// 		break
+-				// 	}
+-				// }
+-				// if !haveLocalIP {
+-				// 	log.Debugf("%s is not a local IP, skipping", ip)
+-				// 	continue
+-				// }
+-
+-				serverTry := net.JoinHostPort(ip, port)
+-				conn, banner2, externalIP, _, errConn := tcp.ConnectToTCPServerControlContext(c.stop.ctx, serverTry, c.Options.RelayPassword, c.Options.RoomName, 500*time.Millisecond)
+-				if errConn != nil {
++			if conn, banner2, externalIP, serverTry, ok := dataBeamConnectLocalCandidate(
++				c.stop.ctx,
++				port,
++				ips,
++				func(probeCtx context.Context, addr string) bool {
++					return dataBeamLocalRouteUsable(probeCtx, addr, c.Options.RelayPassword)
++				},
++				func(connCtx context.Context, addr string) (*comm.Comm, string, string, error) {
++					conn, banner2, externalIP, _, errConn := tcp.ConnectToTCPServerControlContext(connCtx, addr, c.Options.RelayPassword, c.Options.RoomName, 500*time.Millisecond)
++					return conn, banner2, externalIP, errConn
++				},
++				func(addr string, errConn error) {
  					log.Debug(c.redactError(errConn))
+-					log.Debug("could not connect to " + serverTry)
+-					continue
+-				}
++					log.Debug("could not connect to " + addr)
++				},
++			); ok {
+ 				log.Debugf("local connection established to %s", serverTry)
+ 				log.Debugf("banner: %s", banner2)
+ 				// reset to the local port
+@@ -2231,7 +2214,6 @@ func (c *Client) Receive() (err error) {
+ 				c.ExternalIP = externalIP
+ 				c.connection(0).Close()
+ 				c.setConnection(0, conn)
+-				break
+ 			}
+ 		}
+ 	}
+diff --git a/src/croc/databeam_android_local_route.go b/src/croc/databeam_android_local_route.go
+new file mode 100644
+index 0000000..d14aa42
 --- /dev/null
 +++ b/src/croc/databeam_android_local_route.go
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,110 @@
 +package croc
 +
 +import (
-+ "context"
-+ "crypto/rand"
-+ "fmt"
-+ "net"
-+ "runtime"
-+ "strings"
-+ "time"
-+ "github.com/schollz/croc/v11/src/tcp"
++	"context"
++	"crypto/rand"
++	"fmt"
++	"net"
++	"runtime"
++	"strings"
++	"sync"
++	"time"
++	"github.com/schollz/croc/v11/src/comm"
++	"github.com/schollz/croc/v11/src/tcp"
 +)
++
++const localCandidateProbeBudget = 1500 * time.Millisecond
++
++func dataBeamConnectLocalCandidate(
++	ctx context.Context,
++	port string,
++	ips []string,
++	usableFn func(context.Context, string) bool,
++	connectFn func(context.Context, string) (*comm.Comm, string, string, error),
++	onFailure func(string, error),
++) (*comm.Comm, string, string, string, bool) {
++	seen := make(map[string]struct{}, len(ips))
++	candidates := make([]string, 0, len(ips))
++	for _, ip := range ips {
++		ip = strings.TrimSpace(ip)
++		if ip == "" {
++			continue
++		}
++		serverTry := net.JoinHostPort(ip, port)
++		if _, exists := seen[serverTry]; exists {
++			continue
++		}
++		seen[serverTry] = struct{}{}
++		candidates = append(candidates, serverTry)
++	}
++	if len(candidates) == 0 {
++		return nil, "", "", "", false
++	}
++
++	probeCtx, cancelProbes := context.WithTimeout(ctx, localCandidateProbeBudget)
++	defer cancelProbes()
++
++	usable := make(chan string, len(candidates))
++	var wg sync.WaitGroup
++	for _, candidate := range candidates {
++		wg.Add(1)
++		go func(address string) {
++			defer wg.Done()
++			if usableFn(probeCtx, address) {
++				select {
++				case usable <- address:
++				case <-probeCtx.Done():
++				}
++			}
++		}(candidate)
++	}
++	go func() {
++		wg.Wait()
++		close(usable)
++	}()
++
++	for serverTry := range usable {
++		conn, banner, externalIP, errConn := connectFn(ctx, serverTry)
++		if errConn != nil {
++			if onFailure != nil {
++				onFailure(serverTry, errConn)
++			}
++			continue
++		}
++		cancelProbes()
++		return conn, banner, externalIP, serverTry, true
++	}
++	return nil, "", "", "", false
++}
 +
 +// Probe a separate disposable room before joining the sender's real local room.
 +// Closing a failed real-room attempt can otherwise terminate its sender.
@@ -68,14 +181,86 @@
 + for range ports { select { case err:=<-results: if err!=nil{return false};case <-ctx.Done():return false } }
 + return true
 +}
+diff --git a/src/croc/databeam_android_local_route_test.go b/src/croc/databeam_android_local_route_test.go
+new file mode 100644
+index 0000000..28a50f3
 --- /dev/null
 +++ b/src/croc/databeam_android_local_route_test.go
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,57 @@
 +package croc
-+import("context";"errors";"testing";"time")
++import("context";"errors";"testing";"time";"github.com/schollz/croc/v11/src/comm")
 +func TestDataBeamProbePortsRejectsPartialLocalConnectivity(t *testing.T){
 + if dataBeamProbePorts(context.Background(),"192.168.1.64",[]string{"9010","9011"},func(_ context.Context,a string)error{if a=="192.168.1.64:9011"{return errors.New("blocked")};return nil}){t.Fatal("accepted blocked data port")}
 + if !dataBeamProbePorts(context.Background(),"192.168.1.64",[]string{"9010","9011"},func(context.Context,string)error{return nil}){t.Fatal("rejected reachable data ports")}
 + ctx,cancel:=context.WithCancel(context.Background());cancel()
 + start:=time.Now();if dataBeamProbePorts(ctx,"127.0.0.1",[]string{"9010"},func(c context.Context,_ string)error{<-c.Done();return c.Err()}){t.Fatal("ignored cancel")};if time.Since(start)>time.Second{t.Fatal("unbounded check")}
 +}
++func TestDataBeamConnectLocalCandidateProbesInParallel(t *testing.T){
++ ips:=[]string{"172.25.112.1","192.168.56.1","192.168.1.64"}
++ start:=time.Now()
++ conn,banner,ext,chosen,ok:=dataBeamConnectLocalCandidate(
++  context.Background(),
++  "9009",
++  ips,
++  func(ctx context.Context, addr string) bool {
++   if addr=="192.168.1.64:9009" { return true }
++   <-ctx.Done()
++   return false
++  },
++  func(_ context.Context, addr string) (*comm.Comm, string, string, error) {
++   return &comm.Comm{}, "9010", addr, nil
++  },
++  nil,
++ )
++ if !ok || conn==nil || chosen!="192.168.1.64:9009" || banner!="9010" || ext!="192.168.1.64:9009" {
++  t.Fatalf("unexpected candidate result: ok=%v chosen=%q banner=%q ext=%q", ok, chosen, banner, ext)
++ }
++ if elapsed:=time.Since(start); elapsed>500*time.Millisecond {
++  t.Fatalf("expected parallel local probe to bypass hanging virtual interfaces quickly, took %v", elapsed)
++ }
++}
++func TestDataBeamConnectLocalCandidateSharesSingleBudget(t *testing.T){
++ ips:=[]string{"172.25.112.1","192.168.56.1","192.168.1.64"}
++ start:=time.Now()
++ _,_,_,_,ok:=dataBeamConnectLocalCandidate(
++  context.Background(),
++  "9009",
++  ips,
++  func(ctx context.Context, _ string) bool {
++   <-ctx.Done()
++   return false
++  },
++  func(_ context.Context, _ string) (*comm.Comm, string, string, error) {
++   t.Fatal("should not connect when no local candidate responds")
++   return nil,"","",nil
++  },
++  nil,
++ )
++ if ok {
++  t.Fatal("unexpected success when all candidates timed out")
++ }
++ elapsed:=time.Since(start)
++ if elapsed<1200*time.Millisecond || elapsed>2200*time.Millisecond {
++  t.Fatalf("expected single shared ~1.5s budget across all IPs, took %v", elapsed)
++ }
++}
+diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
+index 2c3e529..e789ffa 100644
+--- a/src/croc/relay_dial.go
++++ b/src/croc/relay_dial.go
+@@ -114,10 +114,14 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
+ }
+ 
+ func (c *Client) connectRelayControlContext(ctx context.Context, addresses ...string) (relayControlResult, error) {
+-	connection, address, err := raceRelayTCP(ctx, addresses, 5*time.Second, relayHappyEyeballsDelay)
++	connection, address, err := raceRelayTCP(ctx, addresses, 12*time.Second, relayHappyEyeballsDelay)
+ 	if err != nil {
+ 		return relayControlResult{}, err
+ 	}
++	if !c.Options.IsSender && !dataBeamLocalRouteUsable(ctx, address, c.Options.RelayPassword) {
++		connection.Close()
++		return relayControlResult{}, fmt.Errorf("local transfer ports unreachable on %s", address)
++	}
+ 	stopClose := context.AfterFunc(ctx, connection.Close)
+ 	banner, externalIP, capability, err := tcp.HandshakeTCPServerCapability(connection, c.Options.RelayPassword, c.Options.RoomName)
+ 	closeStopped := stopClose()

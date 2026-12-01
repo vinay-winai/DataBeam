@@ -68,13 +68,14 @@ object MobilePolishRegression {
                 val receiving=args.getString("direction")=="receive"
                 val expectedCode="polish-${id.take(8)}"
                 main{
-                    (field("mode") as Spinner).setSelection(0)
+                    activity!!.selectEngineForTest("Croc")
                 };r.waitForIdleSync()
                 main{
                     if(receiving){
-                        (field("receiveTab") as Button).performClick()
+                        navigationButton(activity,"receive").performClick()
                         (field("code") as EditText).setText(expectedCode)
                     }else{
+                        navigationButton(activity,"send").performClick()
                         (field("textChoice") as Button).performClick()
                         (field("message") as EditText).setText(text)
                         (field("sendCode") as EditText).setText(expectedCode)
@@ -110,11 +111,16 @@ object MobilePolishRegression {
                 check(result==0){"Text transfer timed out"}
             }else{
                 main{
-                    val quick=field("quickActions") as View;val warning=field("backgroundNotice") as View
-                    check((quick.parent as ViewGroup).indexOfChild(warning)<(quick.parent as ViewGroup).indexOfChild(quick))
-                    check((quick.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin>0)
-                    find(field("receivePanel") as View,"Clear")!!.performClick()
+                    val quickRow=field("quickActionsRow") as View;val quick=field("quickActions") as View;val warning=field("backgroundNotice") as View
+                    check((quickRow.parent as ViewGroup).indexOfChild(warning)<(quickRow.parent as ViewGroup).indexOfChild(quickRow))
+                    check((quickRow.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin>0)
+                    check(quick.width>0 && quickRow.width>0 && quick.width*10<=quickRow.width*6+10){"Quick actions should stay ~60% width"}
+                    check((field("clearReceiveCode") as View).visibility==View.GONE)
+                    (field("code") as EditText).setText("demo-code")
+                    check((field("clearReceiveCode") as View).visibility==View.VISIBLE)
+                    (field("clearReceiveCode") as Button).performClick()
                     check((field("code") as EditText).text.isEmpty())
+                    check((field("clearReceiveCode") as View).visibility==View.GONE)
                     find(field("fileSelectionPanel") as View,"Clear all")!!.performClick()
                     val value="1.getcroc.com:9009 · Reachable\n3.getcroc.com:9009 · Unreachable"
                     val colored=MainActivity::class.java.getDeclaredMethod("relayResultColors",CharSequence::class.java).apply{isAccessible=true}.invoke(activity,value) as Spanned

@@ -912,6 +912,8 @@ pub enum CrocOfferAction {
 
 #[derive(Debug, Clone)]
 pub enum TransferMsg {
+    SendmeReceiveVerified,
+    SendmeTicketStatus(&'static str),
     PreparationProgress(PreparationProgress),
     CrocRate(f64),
     CrocProgress(CrocProgress),
@@ -925,6 +927,11 @@ pub enum TransferMsg {
         responder: Arc<std::sync::Mutex<Option<mpsc::Sender<CrocPartialDecision>>>>,
     },
     SendmeSenderProgress {
+        done: u64,
+        total: u64,
+        speed_bps: f64,
+    },
+    SendmeReceiveProgress {
         done: u64,
         total: u64,
         speed_bps: f64,
@@ -985,9 +992,9 @@ impl SendmeRoute {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrocRoutePreference {
-    #[default]
     Auto,
     PreferDirect,
+    #[default]
     PreferRelayKeepLan,
     #[serde(alias = "prefer_relay")]
     AlwaysRelay,
@@ -1048,6 +1055,7 @@ pub struct SendmeReceiveOptions {
     pub output_dir: Option<PathBuf>,
     pub blob_dir: Option<PathBuf>,
     pub overwrite: bool,
+    pub verification_deadline: Option<Instant>,
 }
 
 // Finishing a cancelled receive flushes its partial ranges. A retry can be
@@ -1119,6 +1127,7 @@ struct NativeSenderRequestCompleted {
 
 #[derive(Debug, Clone)]
 enum NativeSendmeEvent {
+    ReceiveReadingMetadata,
     PreparationProgress(PreparationProgress),
     TransferStarted,
     TransferProgress {
@@ -1168,6 +1177,7 @@ impl NativeSendmeEventEmitter for NativeSendmeEmitter {
             "transfer-failed" => NativeSendmeEvent::TransferFailed,
             "transfer-interrupted" => NativeSendmeEvent::TransferInterrupted,
             "receive-started" => NativeSendmeEvent::ReceiveStarted,
+            "receive-reading-metadata" => NativeSendmeEvent::ReceiveReadingMetadata,
             "receive-completed" => NativeSendmeEvent::ReceiveCompleted,
             _ => return Ok(()),
         };
@@ -1747,7 +1757,35 @@ static CROC_CODE_WORDS: std::sync::LazyLock<Vec<&'static str>> = std::sync::Lazy
         .collect()
 });
 
-fn random_croc_code() -> String {
+static CROC_CODE_WORD_SET: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+    std::sync::LazyLock::new(|| CROC_CODE_WORDS.iter().copied().collect());
+
+fn is_croc_word_phrase(value: &str, count: usize) -> bool {
+    if count == 1 {
+        return CROC_CODE_WORD_SET.contains(value);
+    }
+    value.match_indices('-').any(|(index, _)| {
+        CROC_CODE_WORD_SET.contains(&value[..index])
+            && is_croc_word_phrase(&value[index + 1..], count - 1)
+    })
+}
+
+/// Returns true when `code` matches DataBeam/croc's three-word EFF random code
+/// format (including an optional `-esm` EasySendMe suffix).
+pub(crate) fn is_generated_random_code(code: &str) -> bool {
+    let clean = code.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    let base = if has_easy_sendme_wire_suffix(&clean) {
+        &clean[..clean.len() - 4]
+    } else {
+        clean.as_str()
+    };
+    is_croc_word_phrase(base, 3)
+}
+
+pub(crate) fn random_croc_code() -> String {
     // Match croc's default: three independent, uniformly selected EFF words.
     // Generate locally so relay selection can use system DNS without croc's
     // one-second probe race. rand::rng() is seeded from operating-system entropy.
@@ -1872,7 +1910,15 @@ fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<&'static str> {
 }
 
 fn replacement_croc_code(old: &str, relay: &str) -> Option<String> {
-    (0..256).map(|_| random_croc_code()).find(|code| code != old && croc_relay_for_code(code) == relay)
+    let suffix = if has_easy_sendme_wire_suffix(old) { "-esm" } else { "" };
+    (0..256)
+        .map(|_| format!("{}{suffix}", random_croc_code()))
+        .find(|code| code != old && croc_relay_for_code(code) == relay)
+}
+
+pub(crate) fn has_easy_sendme_wire_suffix(code: &str) -> bool {
+    code.len().checked_sub(4).and_then(|start| code.get(start..))
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("-esm"))
 }
 
 #[cfg(test)]
@@ -2786,6 +2832,7 @@ fn spawn_sendme_sender(
                     }
                 }
                 Ok(NativeSendmeEvent::ReceiveStarted)
+                | Ok(NativeSendmeEvent::ReceiveReadingMetadata)
                 | Ok(NativeSendmeEvent::ReceiveRoute(_))
                 | Ok(NativeSendmeEvent::ReceiveProgress { .. })
                 | Ok(NativeSendmeEvent::ReceiveCompleted)
@@ -2960,6 +3007,7 @@ fn spawn_sendme_receiver(
                 magic_ipv6_addr: None,
                 blob_dir: opts.blob_dir.clone(),
                 overwrite: opts.overwrite,
+                verification_deadline: opts.verification_deadline,
                 cancel: Some(cancel2.clone()),
                 storage_check,
             },
@@ -2967,6 +3015,7 @@ fn spawn_sendme_receiver(
         ));
 
         let mut last_progress_log = Instant::now();
+        let mut verified = false;
         loop {
             if cancel2.load(Ordering::Relaxed) {
                 // The native task observes this flag and flushes the partial
@@ -2976,7 +3025,10 @@ fn spawn_sendme_receiver(
 
             match evt_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(NativeSendmeEvent::ReceiveStarted) => {
-                    let _ = tx.send(TransferMsg::Output("[2/4] Downloading...".to_string()));
+                    let _ = tx.send(TransferMsg::SendmeTicketStatus("Finding the sender"));
+                }
+                Ok(NativeSendmeEvent::ReceiveReadingMetadata) => {
+                    let _ = tx.send(TransferMsg::SendmeTicketStatus("Sender reached. Reading the file list"));
                 }
                 Ok(NativeSendmeEvent::ReceiveRoute(route)) => {
                     let _ = tx.send(TransferMsg::SendmeRoute(route));
@@ -2986,10 +3038,19 @@ fn spawn_sendme_receiver(
                     total,
                     speed_bps,
                 }) => {
+                    if !verified {
+                        verified = true;
+                        let _ = tx.send(TransferMsg::SendmeReceiveVerified);
+                    }
                     if total > 0 {
                         let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
                         let _ = tx.send(TransferMsg::Progress(progress));
                     }
+                    let _ = tx.send(TransferMsg::SendmeReceiveProgress {
+                        done,
+                        total,
+                        speed_bps,
+                    });
                     // Progress lines are UI metrics; throttle them so the log
                     // and channel are not flooded by per-chunk events.
                     if last_progress_log.elapsed() >= Duration::from_millis(200) {
@@ -3642,6 +3703,23 @@ mod tests {
         assert_croc_word_code("lip-swab-jab");
         assert_croc_word_code("yo-yo-swab-yo-yo");
         for _ in 0..100 { assert_croc_word_code(&super::random_croc_code()); }
+    }
+
+    #[test]
+    fn generated_random_code_detector_skips_custom_codes() {
+        for _ in 0..50 {
+            let random = super::random_croc_code();
+            assert!(super::is_generated_random_code(&random), "{random} should be detected as random");
+            assert!(
+                super::is_generated_random_code(&format!("{random}-esm")),
+                "{random}-esm should be detected as random"
+            );
+        }
+        assert!(super::is_generated_random_code("yo-yo-swab-yo-yo"));
+        assert!(super::is_generated_random_code("LIP-SWAB-JAB-ESM"));
+        for custom in ["my-custom-code", "doggydog", "doggydog-esm", "preserve-this-recent-code", "room-42"] {
+            assert!(!super::is_generated_random_code(custom), "{custom} should count as custom");
+        }
     }
 
     #[test]
@@ -4472,7 +4550,7 @@ mod tests {
         let output = temp.path().join("received");
         let (payload_rx, payload_handle) = sendme_receive(SendmeReceiveOptions {
             ticket: received_ticket.unwrap(), output_dir: Some(output.clone()),
-            blob_dir: Some(temp.path().join("receiver-cache")), overwrite: false,
+            blob_dir: Some(temp.path().join("receiver-cache")), overwrite: false, verification_deadline: None,
         }, "");
         let _payload_guard = CancelOnDrop(payload_handle);
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -4493,19 +4571,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "uses native loopback endpoints and a large temporary payload"]
     fn sendme_stop_receiver_then_restart_sender_preserves_resume() {
         check_sendme_resume_after_receiver_stops(false, false);
     }
 
     #[test]
-    #[ignore = "uses native loopback endpoints and a large temporary payload"]
     fn sendme_one_shot_receiver_can_resume_with_the_same_ticket_after_pause() {
         check_sendme_resume_after_receiver_stops(true, false);
     }
 
     #[test]
-    #[ignore = "uses native loopback endpoints and a large temporary payload"]
     fn easy_sendme_receiver_can_resume_with_the_same_ticket_after_tray_exit() {
         check_sendme_resume_after_receiver_stops(true, true);
     }
@@ -4546,6 +4621,7 @@ mod tests {
                 output_dir: Some(output.clone()),
                 blob_dir: Some(temp.path().join(format!("receive-cache-{cycle}"))),
                 overwrite: true,
+                verification_deadline: None,
             }, NativeRelayModeOption::Disabled);
             let _receiver = StopSendmeOnDrop(receiver);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -4588,7 +4664,7 @@ mod tests {
         };
         let receive_options = |ticket| SendmeReceiveOptions {
             ticket, output_dir: Some(temp.path().join("received")),
-            blob_dir: Some(temp.path().join("receiver-cache")), overwrite: true,
+            blob_dir: Some(temp.path().join("receiver-cache")), overwrite: true, verification_deadline: None,
         };
         let next_ticket = |rx: &mpsc::Receiver<TransferMsg>| loop {
             match rx.recv_timeout(Duration::from_secs(45)).expect("sender startup") {
@@ -4693,6 +4769,152 @@ mod tests {
                 Err(error) => panic!("sender did not confirm resumed transfer: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn sendme_verification_timeout_preserves_partial_cache_and_can_resume_later() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("timeout-resume.bin");
+        let chunk: Vec<u8> = (0..1024 * 1024).map(|i| (i % 241) as u8).collect();
+        {
+            let mut file = fs::File::create(&source).unwrap();
+            for _ in 0..128 {
+                file.write_all(&chunk).unwrap();
+            }
+        }
+        let sender_cache = temp.path().join("sender-cache");
+        let receiver_cache = temp.path().join("receiver-cache");
+        let output = temp.path().join("received");
+        let next_ticket = |rx: &mpsc::Receiver<TransferMsg>| loop {
+            match rx.recv_timeout(Duration::from_secs(30)).expect("sender startup") {
+                TransferMsg::Code(ticket) => break ticket,
+                TransferMsg::Error(error) => panic!("sender startup: {error}"),
+                _ => {}
+            }
+        };
+
+        let (sender_rx, sender) = spawn_sendme_sender(
+            SendmeSendOptions {
+                paths: vec![source.clone()],
+                one_shot: true,
+                blob_dir: Some(sender_cache.clone()),
+            },
+            false,
+            NativeRelayModeOption::Disabled,
+        );
+        let sender = StopSendmeOnDrop(sender);
+        let first_ticket = next_ticket(&sender_rx);
+
+        let (receiver_rx, receiver) = spawn_sendme_receiver(
+            SendmeReceiveOptions {
+                ticket: first_ticket.clone(),
+                output_dir: Some(output.clone()),
+                blob_dir: Some(receiver_cache.clone()),
+                overwrite: true,
+                verification_deadline: None,
+            },
+            NativeRelayModeOption::Disabled,
+        );
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline {
+            match receiver_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(TransferMsg::Progress(p)) if p > 0.0 && p < 1.0 => {
+                    receiver.request_cancel();
+                    break;
+                }
+                Ok(TransferMsg::Error(error)) => panic!("initial receive failed: {error}"),
+                Ok(TransferMsg::Completed) => panic!("expected partial receive before cancel"),
+                _ => {}
+            }
+        }
+        while !matches!(
+            receiver_rx.recv_timeout(Duration::from_secs(3)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ) {}
+
+        // Stop sender so resume hits the verification deadline against an offline endpoint.
+        sender.0.request_cancel();
+        while !matches!(
+            sender_rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ) {}
+        drop(sender);
+
+        let cached_before = get_sendme_blob_directory_size(&first_ticket, Some(&receiver_cache));
+        assert!(cached_before > 0, "expected partial cache bytes before failed resume");
+
+        let (timeout_rx, timeout_handle) = spawn_sendme_receiver(
+            SendmeReceiveOptions {
+                ticket: first_ticket.clone(),
+                output_dir: Some(output.clone()),
+                blob_dir: Some(receiver_cache.clone()),
+                overwrite: true,
+                verification_deadline: Some(Instant::now() + Duration::from_millis(600)),
+            },
+            NativeRelayModeOption::Disabled,
+        );
+        let _timeout_guard = StopSendmeOnDrop(timeout_handle);
+        let timeout_deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_error = false;
+        while Instant::now() < timeout_deadline {
+            match timeout_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(TransferMsg::SendmeSenderUnavailable(_)) | Ok(TransferMsg::Error(_)) => {
+                    saw_error = true;
+                }
+                Ok(TransferMsg::Completed) => panic!("offline resume unexpectedly completed"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+        }
+        drop(_timeout_guard);
+        assert!(saw_error, "offline resume did not report a verification timeout or unavailability");
+        let cached_after = get_sendme_blob_directory_size(&first_ticket, Some(&receiver_cache));
+        assert!(
+            cached_after >= cached_before,
+            "failed resume shrank partial cache: before={cached_before} after={cached_after}"
+        );
+
+        // Restart sender and verify cached bytes still complete the transfer cleanly.
+        let (sender2_rx, sender2) = spawn_sendme_sender(
+            SendmeSendOptions {
+                paths: vec![source],
+                one_shot: true,
+                blob_dir: Some(sender_cache),
+            },
+            false,
+            NativeRelayModeOption::Disabled,
+        );
+        let _sender2 = StopSendmeOnDrop(sender2);
+        let second_ticket = next_ticket(&sender2_rx);
+        let (resume_rx, resume_handle) = spawn_sendme_receiver(
+            SendmeReceiveOptions {
+                ticket: second_ticket,
+                output_dir: Some(output.clone()),
+                blob_dir: Some(receiver_cache),
+                overwrite: true,
+                verification_deadline: Some(Instant::now() + Duration::from_secs(20)),
+            },
+            NativeRelayModeOption::Disabled,
+        );
+        let _resume = StopSendmeOnDrop(resume_handle);
+        let mut first_progress = None;
+        let mut completed = false;
+        let complete_deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < complete_deadline && !completed {
+            match resume_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(TransferMsg::Progress(p)) => {
+                    first_progress.get_or_insert(p);
+                }
+                Ok(TransferMsg::Completed) => completed = true,
+                Ok(TransferMsg::Error(e)) => panic!("recovery after timeout failed: {e}"),
+                _ => {}
+            }
+        }
+        assert!(completed, "recovery transfer did not complete");
+        assert!(first_progress.unwrap_or(0.0) > 0.0);
+        let received = fs::read(output.join("timeout-resume.bin_databeam/timeout-resume.bin")).unwrap();
+        assert_eq!(received.len(), chunk.len() * 128);
     }
 
     #[test]

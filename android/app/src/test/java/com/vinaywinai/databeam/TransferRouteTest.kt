@@ -5,8 +5,9 @@ import org.junit.Test
 
 class TransferRouteTest {
     @Test fun crocFilePreferencesPreserveAutoAndPassMutuallyExclusiveEngineOptions(){
-        assertEquals(CrocRoutePreference.AUTO,CrocRoutePreference.fromStored(null))
-        assertEquals(CrocRoutePreference.AUTO,CrocRoutePreference.fromStored("unknown"))
+        assertEquals(CrocRoutePreference.PREFER_RELAY_KEEP_LAN,CrocRoutePreference.fromStored(null))
+        assertEquals(CrocRoutePreference.PREFER_RELAY_KEEP_LAN,CrocRoutePreference.fromStored("unknown"))
+        assertEquals(CrocRoutePreference.AUTO,CrocRoutePreference.fromStored("AUTO"))
         assertTrue(CrocRoutePreference.AUTO.fileArguments.isEmpty())
         assertEquals(listOf("--transport","auto","--prefer-direct"),CrocRoutePreference.fromStored("PREFER_DIRECT").fileArguments)
         assertEquals(listOf("--transport","relay"),CrocRoutePreference.fromStored("PREFER_RELAY_KEEP_LAN").fileArguments)

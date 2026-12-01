@@ -130,6 +130,8 @@ struct Config {
     paths: Vec<PathBuf>,
     #[serde(default)]
     ticket: String,
+    #[serde(default, rename = "ticketTimeoutMillis")]
+    ticket_timeout_ms: Option<u64>,
     cache: PathBuf,
     output: PathBuf,
     #[serde(default = "root_name")]
@@ -349,6 +351,7 @@ fn run(c: Config) -> anyhow::Result<Value> {
                     output_dir: Some(c.output),
                     blob_dir: Some(c.cache),
                     overwrite: false,
+                    verification_deadline: c.ticket_timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
                     cancel: Some(cancel),
                     storage_check,
                     ..Default::default()

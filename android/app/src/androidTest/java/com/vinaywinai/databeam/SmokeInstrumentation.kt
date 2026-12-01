@@ -73,10 +73,40 @@ class SmokeInstrumentation:Instrumentation(){
    var backgroundBytes=0L
    var cacheReuses=0
    var reviewed=false
+   var partialAnswered=false
+   var activeId=config.getString("id")
    while(System.currentTimeMillis()<end){
     Thread.sleep(300)
     val s=TransferService.state(c)
-    if(s.optString("id")!=config.getString("id"))continue
+    if(partialAnswered && config.optString("partialDecision")=="continue" && !s.has("crocPartialPrompt") && s.optString("id").isNotEmpty() && s.optString("id")!=config.getString("id")){
+        activeId=s.getString("id")
+    }
+    if(s.optString("id")!=activeId)continue
+    if(!partialAnswered && s.has("crocPartialPrompt") && config.optString("partialDecision").isNotEmpty()){
+        sendStatus(1,Bundle().apply{putString("partial_prompt",s.getJSONObject("crocPartialPrompt").toString())})
+        runOnMainSync{
+            MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)
+            val dialog=MainActivity::class.java.getDeclaredField("crocPartialDialog").apply{isAccessible=true}
+                .get(activity) as android.app.AlertDialog
+            val button=when(config.getString("partialDecision")){
+                "continue"->android.content.DialogInterface.BUTTON_POSITIVE
+                "new"->android.content.DialogInterface.BUTTON_NEUTRAL
+                else->android.content.DialogInterface.BUTTON_NEGATIVE
+            }
+            check(dialog.getButton(button).performClick())
+        }
+        partialAnswered=true
+        if(config.optString("partialDecision")=="cancel"){
+            val cancelledBy=System.currentTimeMillis()+15000
+            while(System.currentTimeMillis()<cancelledBy && (TransferService.isBusy() || TransferService.state(c).optString("status")=="running")){
+                Thread.sleep(50)
+            }
+            check(!TransferService.isBusy()){"Cancel did not stop TransferService"}
+            check(!TransferService.state(c).has("crocPartialPrompt")){"Cancel left crocPartialPrompt behind"}
+            finish(0,Bundle().apply{putString("partial_cancelled","true")});return
+        }
+        continue
+    }
     if(!reviewed && s.has("crocReview") && config.optString("reviewDecision").isNotEmpty()){
         val review=CrocBatchReview.read(c,s.getString("id"),s.getString("crocReview")) ?: error("Missing Croc review")
         sendStatus(1,Bundle().apply{putString("revision_review",review.toString())})
@@ -125,6 +155,13 @@ class SmokeInstrumentation:Instrumentation(){
             check(NativeBridge.hash(ticket)==NativeBridge.hash(saved.getString("ticket"))){"Replacement has different content"}
             check(ticket!=saved.getString("ticket")){"Test did not change the ticket"}
             saved.put("ticket",ticket)
+        }
+        if(config.optBoolean("waitBeforeResume")){
+            val gate=File(c.filesDir,"resume-go-${saved.getString("id")}.txt")
+            val until=System.currentTimeMillis()+25000
+            while(!gate.exists() && System.currentTimeMillis()<until)Thread.sleep(50)
+            check(gate.exists()){"Host resume signal missing"}
+            gate.delete()
         }
         Thread.sleep(1500)
         if(config.optString("mode")=="Croc"){

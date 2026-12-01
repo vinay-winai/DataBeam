@@ -191,14 +191,17 @@ object TransferCleanup {
         )
     }
 
-    fun matchingPartialCroc(c:Context,offer:JSONObject,ignoreId:String):Pair<JSONObject,Long>? {
+    fun matchingPartialCroc(c:Context,offer:JSONObject,ignoreId:String,code:String):Pair<JSONObject,Long>? {
         val incoming=toHistoryOffer(offer)
         if(!HistoryFilter.hasFullPayloadHashes(incoming))return null
         for(entry in crocReceiveHistory(c)){
             val id=entry.optString("id")
             if(id==ignoreId || entry.optString("status")=="complete")continue
             val oldOfferJson=runCatching{JSONObject(CrocBatchReview.receipt(c,id).readText())}.getOrNull() ?: continue
-            if(!HistoryFilter.offersMatchPayload(toHistoryOffer(oldOfferJson),incoming))continue
+            val oldOffer=toHistoryOffer(oldOfferJson)
+            if(!HistoryFilter.offersMatchPayload(oldOffer,incoming))continue
+            if(entry.optString("receiveCode",entry.optString("code"))!=code &&
+                !(oldOffer.strong && incoming.strong && incoming.algorithm=="sha256"))continue
             val savedBytes=when {
                 entry.optBoolean("crocReadyToSave")->entry.optLong("total")
                 entry.optBoolean("crocDirect")->StorageSpace.pendingAllocatedBytes(c,oldOfferJson,entry.optJSONObject("crocPending") ?: JSONObject())
@@ -260,6 +263,25 @@ object TransferCleanup {
     }
 
     fun discardCrocReceive(c:Context,id:String)=discardReceive(c,id)
+
+    fun clearCompleted(c:Context,action:String):Int {
+        lock.lock()
+        try {
+            check(!TransferService.isBusy()){"Finish the active transfer first"}
+            val currentId=TransferService.state(c).optString("id")
+            var removed=0
+            for(entry in records(c).values){
+                if(entry.optString("action")==action && entry.optString("status")=="complete"){
+                    val id=entry.optString("id")
+                    if(validId.matches(id) && File(catalog(c),"$id.json").delete()){
+                        removed++
+                        if(id==currentId)c.getSharedPreferences("transfer",0).edit().remove("state").commit()
+                    }
+                }
+            }
+            return removed
+        }finally{lock.unlock()}
+    }
 
     fun moveReceive(c:Context,entry:JSONObject){
         lock.lock()
@@ -431,7 +453,7 @@ object TransferCleanup {
             val mode=state.optString("mode")
             if(!isSavedNativeReceive(c,state))return@mapNotNull null
             val ticket=state.optString("ticket")
-            val input=if(mode=="Sendme")ticket else QrSharing.sharedCode(mode,state.optString("code"))
+            val input=if(mode=="Sendme")ticket else state.optString("code")
             if(input.isBlank())return@mapNotNull null
             val draft=ReceiveDraft(id,mode,input,state.optLong("updatedAt",known[id]?.optLong("updatedAt") ?: 0L))
             draft to NativeBridge.hash(ticket)

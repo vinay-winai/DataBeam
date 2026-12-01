@@ -36,11 +36,13 @@ class OutgoingSources(private val context:Context,val directory:File,private val
     }
     fun addAll(uris: List<Uri>): List<File> = stageEntries(uris.map { uri ->
         check(!stopped()) { "Stopped" }
-        if (D.isTreeUri(uri)) {
-            document(D.buildDocumentUriUsingTree(uri, D.getTreeDocumentId(uri)))
-        } else {
-            val name = if (uri.scheme == "file") File(uri.path!!).name else Storage.name(context, uri)
-            Entry(uri, safe(name))
+        when {
+            D.isTreeUri(uri) -> document(D.buildDocumentUriUsingTree(uri, D.getTreeDocumentId(uri)))
+            uri.scheme == "file" -> {
+                val local = File(requireNotNull(uri.path) { "Missing file path" })
+                Entry(uri, safe(local.name), local.isDirectory)
+            }
+            else -> Entry(uri, safe(Storage.name(context, uri)))
         }
     }, directory)
 
@@ -82,15 +84,21 @@ class OutgoingSources(private val context:Context,val directory:File,private val
 
     private fun stageFolder(uri: Uri, target: File): File {
         check(target.mkdir()) { "Could not prepare folder ${target.name}" }
-        val children = context.contentResolver.query(
-            D.buildChildDocumentsUriUsingTree(uri, D.getDocumentId(uri)),
-            arrayOf(D.Document.COLUMN_DOCUMENT_ID), null, null, null,
-        )!!.use { cursor ->
-            buildList {
-                while (cursor.moveToNext()) add(D.buildDocumentUriUsingTree(uri, cursor.getString(0)))
+        val entries = if (uri.scheme == "file") {
+            val dir = File(requireNotNull(uri.path) { "Missing folder path" })
+            dir.listFiles()?.map { child -> Entry(Uri.fromFile(child), safe(child.name), child.isDirectory) }
+                ?: error("Could not list folder ${dir.name}")
+        } else {
+            context.contentResolver.query(
+                D.buildChildDocumentsUriUsingTree(uri, D.getDocumentId(uri)),
+                arrayOf(D.Document.COLUMN_DOCUMENT_ID), null, null, null,
+            )!!.use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(document(D.buildDocumentUriUsingTree(uri, cursor.getString(0))))
+                }
             }
         }
-        stageEntries(children.map(::document), target)
+        stageEntries(entries, target)
         return target
     }
     private fun file(uri:Uri,target:File):File {

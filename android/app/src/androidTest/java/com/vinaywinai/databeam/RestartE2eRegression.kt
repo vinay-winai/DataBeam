@@ -147,7 +147,7 @@ object RestartE2eRegression {
                 runner.waitForIdleSync()
                 main{
                     activity!!.selectEngineForTest(mode)
-                    (field("sendTab") as Button).performClick()
+                    navigationButton(activity,"send").performClick()
                     (field("broadcastChoice") as CheckBox).isChecked=args.optBoolean("broadcast") && mode=="Sendme"
                 }
                 runner.waitForIdleSync()
@@ -167,7 +167,7 @@ object RestartE2eRegression {
                     check(TransferCleanup.size(File(c.filesDir,"outgoing/${first.getString("id")}"))==0L){"Outgoing payload copies consumed storage"}
                     check(TransferCleanup.size(File(c.filesDir,"blobs/${first.getString("id")}"))<args.optLong("mib",8)*1024*1024/2){"Sender blob store duplicated the original payload"}
                 }
-                if(kind=="provider")check(first.optInt("referencedFiles")==0 && first.optInt("copiedFiles")==3){"Expected three safe provider fallbacks"}
+                if(kind=="provider")check(first.optInt("referencedFiles")==1 && first.optInt("copiedFiles")==2){"Unexpected provider reference/fallback counts: ${first.optInt("referencedFiles")}/${first.optInt("copiedFiles")}"}
                 if(mode!="Croc")record.put("first_hash",NativeBridge.hash(first.getString("ticket")))
                 emit("prepared",first)
             } else {

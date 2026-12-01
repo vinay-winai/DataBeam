@@ -39,10 +39,15 @@ object ProgressEvents {
         else->"$bytes B"
     }
     fun percent(done:Long,total:Long,filesDone:Int=0,filesTotal:Int=0)=if(total>0)(done.toDouble()/total*100).toInt().coerceIn(0,100) else if(filesTotal>0)(filesDone.toDouble()/filesTotal*100).toInt().coerceIn(0,100) else 0
+    fun permille(done:Long,total:Long,filesDone:Int=0,filesTotal:Int=0)=if(total>0)(done.toDouble()/total*1000).toInt().coerceIn(0,1000) else if(filesTotal>0)(filesDone.toDouble()/filesTotal*1000).toInt().coerceIn(0,1000) else 0
+    fun percentLabel(done:Long,total:Long,filesDone:Int=0,filesTotal:Int=0):String {
+        val ratio=if(total>0)(done.toDouble()/total).coerceIn(0.0,1.0) else if(filesTotal>0)(filesDone.toDouble()/filesTotal).coerceIn(0.0,1.0) else return "0%"
+        return if(total>0)"%.1f%%".format(ratio*100.0) else "${(ratio*100.0).toInt()}%"
+    }
     fun crocPhase(line:String):String? {
         val clean=line.replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"),"").trim().lowercase()
         return when {
-            clean=="connecting..."->"Connecting"
+            clean=="connecting..."->"Connecting to relay"
             clean=="looking for sender..."->"Finding sender"
             clean=="waiting for sender..."->"Waiting for sender"
             clean=="authenticating code..."->"Authenticating code"

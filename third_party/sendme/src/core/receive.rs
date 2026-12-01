@@ -29,6 +29,64 @@ use tokio::select;
 #[display("Could not reach the Sendme sender")]
 pub struct SenderUnavailable;
 
+pub const TICKET_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(7);
+pub const TICKET_VERIFICATION_GUIDANCE: &str =
+    "Could not verify the ticket. Ask the sender to restart sharing the same files and send their current code or ticket.";
+
+#[cfg(test)]
+async fn before_verification_deadline<T>(
+    deadline: Option<Instant>,
+    work: impl std::future::Future<Output = T>,
+) -> anyhow::Result<T> {
+    before_verification_idle(
+        deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
+        work,
+    )
+    .await
+}
+
+async fn before_verification_idle<T>(
+    idle_timeout: Option<Duration>,
+    work: impl std::future::Future<Output = T>,
+) -> anyhow::Result<T> {
+    if let Some(timeout) = idle_timeout {
+        if !timeout.is_zero() {
+            if let Ok(value) = tokio::time::timeout(timeout, work).await {
+                return Ok(value);
+            }
+        }
+        return Err(anyhow::Error::msg(TICKET_VERIFICATION_GUIDANCE).context(SenderUnavailable));
+    }
+    Ok(work.await)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn verification_deadline_is_reused_for_sender_and_metadata() {
+    let deadline = Some(Instant::now() + Duration::from_millis(150));
+    before_verification_deadline(deadline, std::future::ready(())).await.unwrap();
+    let error = before_verification_deadline(deadline, std::future::pending::<()>())
+        .await.expect_err("a silent sender should hit the shared deadline");
+    assert!(error.is::<SenderUnavailable>());
+    assert!(format!("{error:#}").contains(TICKET_VERIFICATION_GUIDANCE));
+    assert!(before_verification_deadline(deadline, std::future::ready(())).await.is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn verification_idle_timeout_allows_advancing_stages_and_catches_stalls() {
+    let stage_limit = Some(Duration::from_millis(120));
+    for _ in 0..2 {
+        before_verification_idle(stage_limit, tokio::time::sleep(Duration::from_millis(80)))
+            .await
+            .expect("each active stage within 120ms should succeed even when combined > 120ms");
+    }
+    let error = before_verification_idle(stage_limit, std::future::pending::<()>())
+        .await
+        .expect_err("a stalled stage with no progress should time out");
+    assert!(error.is::<SenderUnavailable>());
+}
+
 fn emit_receive_output(app_handle: &AppHandle, path: &Path, wrapped: bool) {
     if let Some(path) = path.to_str() {
         emit_event_with_payload(app_handle, "receive-output", &serde_json::json!({ "path": path, "wrapped": wrapped }).to_string());
@@ -153,7 +211,10 @@ pub async fn download(
         builder = builder.bind_addr(addr)?;
     }
 
-    let endpoint = builder.bind().await?;
+    let verification_deadline = options.verification_deadline;
+    let verification_idle =
+        verification_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    let endpoint = before_verification_idle(verification_idle, builder.bind()).await??;
     let _network_handle = super::network::watch_endpoint(endpoint.clone());
 
     // Stable blob store directory name based on ticket hash.
@@ -206,9 +267,10 @@ pub async fn download(
             // Emit receive-started event
             emit_event(&app_handle, "receive-started");
 
-            let connection = match endpoint
-                .connect(addr.clone(), iroh_blobs::protocol::ALPN)
-                .await
+            let connection = match before_verification_idle(
+                verification_idle,
+                endpoint.connect(addr.clone(), iroh_blobs::protocol::ALPN),
+            ).await?
             {
                 Ok(conn) => conn,
                 Err(e) => {
@@ -229,6 +291,8 @@ pub async fn download(
                     });
                 }
             };
+
+            emit_event(&app_handle, "receive-reading-metadata");
 
             // Follow the selected data path, as upstream Sendme does. A ticket's
             // relay address alone does not tell us how the payload is travelling.
@@ -261,9 +325,10 @@ pub async fn download(
                 }
             }));
 
-            let sizes_result =
-                get_hash_seq_and_sizes(&connection, &hash_and_format.hash, 1024 * 1024 * 32, None)
-                    .await;
+            let sizes_result = before_verification_idle(
+                verification_idle,
+                get_hash_seq_and_sizes(&connection, &hash_and_format.hash, 1024 * 1024 * 32, None),
+            ).await?;
 
             let (_hash_seq, sizes) = match sizes_result {
                 Ok((hash_seq, sizes)) => (hash_seq, sizes),
@@ -471,6 +536,9 @@ pub async fn download(
                 // make sure we shutdown the db before exiting
                 db2.shutdown().await?;
                 // WE DO NOT DELETE the cache here, so it can be resumed later!
+                if verification_deadline.is_some() && e.is::<SenderUnavailable>() {
+                    return Err(anyhow::Error::msg(TICKET_VERIFICATION_GUIDANCE).context(SenderUnavailable));
+                }
                 return Err(e.context("Sendme receive failed"));
             }
         },
@@ -1089,4 +1157,17 @@ fn show_get_error(e: GetError) -> GetError {
         }
     }
     e
+}
+
+/// Returns the direct IP socket addresses embedded in a Sendme ticket.
+pub fn ticket_ip_addrs(ticket_str: &str) -> anyhow::Result<Vec<std::net::SocketAddr>> {
+    let ticket = BlobTicket::from_str(ticket_str)?;
+    Ok(ticket.addr().ip_addrs().copied().collect())
+}
+
+/// Rewrites a Sendme ticket so its endpoint addresses contain only `addr`, preserving identity and blob metadata.
+pub fn rewrite_ticket_direct_addr(ticket_str: &str, addr: std::net::SocketAddr) -> anyhow::Result<String> {
+    let ticket = BlobTicket::from_str(ticket_str)?;
+    let endpoint = iroh::EndpointAddr::from_parts(ticket.addr().id, [iroh::TransportAddr::Ip(addr)]);
+    Ok(BlobTicket::new(endpoint, ticket.hash(), ticket.hash_and_format().format).to_string())
 }

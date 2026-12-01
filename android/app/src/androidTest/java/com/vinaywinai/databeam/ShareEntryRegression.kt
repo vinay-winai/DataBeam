@@ -35,7 +35,7 @@ object ShareEntryRegression {
                 check((field(a,"message") as EditText).text.toString()==text)
                 check(field(a,"sendKind")=="text")
                 check((field(a,"fileSelectionPanel") as android.view.View).visibility==android.view.View.GONE)
-                check((field(a,"primary") as Button).text=="Send text")
+                check((field(a,"primary") as Button).text=="Share text")
             }}
             checkText(activity)
             var helpTarget:String?=null

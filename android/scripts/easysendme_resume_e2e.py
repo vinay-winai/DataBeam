@@ -4,7 +4,8 @@ import argparse,hashlib,json,os,re,shutil,subprocess,time,uuid,xml.etree.Element
 
 ROOT=Path(__file__).resolve().parents[2]
 ADB='X:/asproj/platform-tools/adb.exe'
-APP='com.vinaywinai.databeam'
+APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
+RUNNER='com.vinaywinai.databeam.SmokeInstrumentation'
 PEER=ROOT/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe'
 CROC=ROOT/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe'
 
@@ -73,9 +74,9 @@ def main():
         fixture=work/('easy-resume-'+run[:8]+'.bin');block=bytes(i%251 for i in range(1024*1024));digest=hashlib.sha256()
         with fixture.open('wb') as f:
             for _ in range(256):f.write(block);digest.update(block)
-        first,ticket=sender('sender-a');code='easy-'+run[:8]+'-a';exchanges=[]
+        first,ticket=sender('sender-a');code='easy-'+run[:8]+'-a-esm';exchanges=[]
         if args.mode=='EasySendMe':exchanges.append(handoff(code,ticket,'handoff-a'))
-        phone=spawn([ADB,'shell','am','instrument','-w','-e','easy_resume_test','true','-e','mode',args.mode,'-e','ticket',ticket,'-e','one_shot',str(args.desktop_sender).lower(),'-e','run',run,'-e','code',code,'-e','sha256',digest.hexdigest(),APP+'.test/'+APP+'.SmokeInstrumentation'],'phone')
+        phone=spawn([ADB,'shell','am','instrument','-w','-e','easy_resume_test','true','-e','mode',args.mode,'-e','ticket',ticket,'-e','one_shot',str(args.desktop_sender).lower(),'-e','run',run,'-e','code',code,'-e','sha256',digest.hexdigest(),APP+'.test/'+RUNNER],'phone')
         deadline=time.monotonic()+200;restarted=False;fresh_started=False
         while phone.poll() is None and time.monotonic()<deadline:
             record=marker();session=record.get('session') or record.get('id') or session
@@ -86,13 +87,13 @@ def main():
                     except subprocess.TimeoutExpired:pass
                     print('Normal desktop sender after receiver pause:',('ended' if first.poll() is not None else 'still sharing'),flush=True)
                 stop(first);second,new_ticket=sender('sender-b');assert new_ticket!=ticket
-                new_code=code if args.same_code else 'easy-'+run[:8]+'-b'
+                new_code=code if args.same_code else 'easy-'+run[:8]+'-b-esm'
                 if args.mode=='EasySendMe':exchanges.append(handoff(new_code,new_ticket,'handoff-b'))
                 ready=json.dumps(dict(code=new_code,ticket=new_ticket)).encode()
                 adb('shell','run-as',APP,'tee',f'files/easy-ready-{run}.json',data=ready)
                 restarted=True;print('Restarted sender with same content and new ticket/code',flush=True)
             if record.get('stage')=='fresh-receive' and not fresh_started:
-                fresh_code='easy-'+run[:8]+'-c';exchanges.append(handoff(fresh_code,new_ticket,'handoff-c'))
+                fresh_code='easy-'+run[:8]+'-c-esm';exchanges.append(handoff(fresh_code,new_ticket,'handoff-c'))
                 adb('shell','run-as',APP,'tee',f'files/easy-ready-{run}.json',data=json.dumps(dict(code=fresh_code)).encode())
                 fresh_started=True;print('Started a fresh code handoff for automatic cross-card cache reuse',flush=True)
             time.sleep(.3)

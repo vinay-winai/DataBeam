@@ -51,8 +51,10 @@ internal object CrocHistoryQrRegression {
                     (field("crocHistoryDialog") as AlertDialog).dismiss()
                     val parse=MainActivity::class.java.getDeclaredMethod("acceptScannedCode",String::class.java).apply{isAccessible=true}
                     val mode=MainActivity::class.java.getDeclaredMethod("selectedMode").apply{isAccessible=true}
-                    parse.invoke(activity,"updated-croc-codeesm")
+                    parse.invoke(activity,"updated-croc-code-esm")
                     check(mode.invoke(activity)=="EasySendMe")
+                    parse.invoke(activity,"updated-croc-codeesm")
+                    check(mode.invoke(activity)=="Croc")
                     parse.invoke(activity,"updated-croc-code")
                     check(mode.invoke(activity)=="Croc")
                 }

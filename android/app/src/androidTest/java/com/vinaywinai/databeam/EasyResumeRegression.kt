@@ -46,6 +46,7 @@ object EasyResumeRegression {
         }
         fun resumeAndAdvance(before:JSONObject,primary:Boolean=false):JSONObject{
             render();main{
+                if(primary)navigationButton(activity,"receive").performClick()
                 // The card must ignore an unrelated draft; main Receive uses its input.
                 (field("code") as EditText).setText(if(primary)before.getString("code") else "unrelated-draft-code")
                 (field(if(primary)"primary" else "resumeButton") as Button).performClick()
@@ -73,9 +74,13 @@ object EasyResumeRegression {
         try{
             check(!TransferService.isBusy())
             AppSettings.setEngineEnabled(c,"Sendme",true);AppSettings.setEngineEnabled(c,"Croc",true)
+            if(nativeMode=="EasySendMe"){
+                AppSettings.setEngineEnabled(c,"EasySendMe",true)
+                AppSettings.setEngineEnabled(c,"Sendme",false);AppSettings.setEngineEnabled(c,"Croc",false)
+            }
             AppSettings.setRelay(c,"127.0.0.1:19009");AppSettings.setFolder(c,null)
             activity=r.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
-            main{activity!!.selectEngineForTest(nativeMode);(field("receiveTab") as Button).performClick();(field("code") as EditText).setText(args.getString(if(nativeMode=="Sendme")"ticket" else "code"));(field("primary") as Button).performClick()}
+            main{activity!!.selectEngineForTest(nativeMode);navigationButton(activity,"receive").performClick();(field("code") as EditText).setText(args.getString(if(nativeMode=="Sendme")"ticket" else "code"));(field("primary") as Button).performClick()}
             val start=System.currentTimeMillis()+10000
             while(System.currentTimeMillis()<start){val s=TransferService.state(c);if(s.optString(if(nativeMode=="Sendme")"ticket" else "code")==args.getString(if(nativeMode=="Sendme")"ticket" else "code")){session=s.getString("id");break};Thread.sleep(50)}
             check(session.isNotEmpty());sessions.add(session);mark("started")
@@ -113,6 +118,7 @@ object EasyResumeRegression {
             render();main{
                 (field("newTransfer") as Button).performClick()
                 activity!!.selectEngineForTest("EasySendMe")
+                navigationButton(activity,"receive").performClick()
                 (field("code") as EditText).setText(nextCode)
                 (field("primary") as Button).performClick()
             }

@@ -26,7 +26,30 @@ object TransferLabels {
         if(s.optString("action")=="send")return if(s.optString("phase")=="Waiting for receiver")
             "App closed while waiting for a receiver. ${senderRetry(s)}"
         else "Sharing stopped when the app closed. ${senderRetry(s)}"
-        return "Receiving stopped when the app closed. ${receiveRetry(s)}"
+        val phase=s.optString("phase").takeIf{it.isNotBlank() && it!="Transferring"}
+        val reason=if(phase!=null)"DataBeam closed or was stopped by Android during step: $phase."
+            else "DataBeam closed or was stopped by Android while transferring."
+        return "$reason ${receiveRetry(s)}"
+    }
+    private fun receiveInterruptedReason(s:JSONObject):String? {
+        val raw=s.optString("message")
+        val lower=raw.lowercase()
+        return when {
+            lower.isBlank() || lower.startsWith("app closed") || lower.startsWith("app restarted") || lower.contains("stopped by android")->"App closed"
+            lower.contains("paused connection")->"Paused connection expired"
+            lower.contains("stopped by the other device") || lower.contains("ended by the other device")->"Stopped by peer"
+            lower.contains("dns") || lower.contains("lookup ")->"Relay DNS failed"
+            lower.contains("did not join") || lower.contains("did not reach the sender") || lower.contains("waiting for peer to rejoin") || lower.contains("did not rejoin") || lower.contains("room not found") || lower.contains("no response from the sender") || lower.contains("no response from sender") || lower.contains("could not reach the sendme sender") || lower.contains("stopped sharing")->"Sender not responding"
+            lower.contains("secure channel") || lower.contains("code mismatch") || lower.contains("wrong password") || lower.contains("incorrect password") || lower.contains("pake")->"Code or handshake failed"
+            lower.contains("background transfer time limit") || lower.contains("background execution time limit")->"Background limit"
+            lower.contains("not enough") && lower.contains("space")->"Not enough storage"
+            lower.contains("different files")->"Different files"
+            lower.contains("verification failed")->"File verification failed"
+            lower.contains("timed out") || lower.contains("timeout")->"Connection timed out"
+            lower.contains("eof") || lower.contains("connection dropped") || lower.contains("closed unexpectedly") || lower.contains("connection reset") || lower.contains("relay closed")->"Connection dropped"
+            lower.contains("unreachable") || lower.contains("no route") || lower.contains("connection refused")->"Network unreachable"
+            else->null
+        }
     }
     fun title(s:JSONObject):String {
         val receiving=s.optString("action")=="receive"
@@ -39,7 +62,7 @@ object TransferLabels {
                 else->s.optString("phase").ifEmpty{"Preparing transfer"}
             }
             "paused"->if(receiving)"Receive paused" else "Sharing paused"
-            "interrupted"->if(receiving)"Receive interrupted" else "Sharing stopped"
+            "interrupted"->if(receiving) receiveInterruptedReason(s)?.let{"Receive interrupted · $it"} ?: "Receive interrupted" else "Sharing stopped"
             "stopping"->if(receiving)"Pausing receive…" else "Stopping sharing…"
             "stopped"->"Sharing stopped"
             "complete"->if(receiving)"Received" else "Sent"
@@ -49,11 +72,12 @@ object TransferLabels {
     fun message(s:JSONObject,selectionRetained:Boolean=false):String {
         val receiving=s.optString("action")=="receive"
         val raw=s.optString("message")
+        val relayHost=s.optString("relayHost")
         return when(s.optString("status")) {
             "paused"->if(receiving)receiveRetry(s) else senderRetry(s,selectionRetained)
             "stopped"->senderRetry(s,selectionRetained)
             "interrupted"->when {
-                raw.startsWith("App restarted") || raw.startsWith("App closed") || raw.isBlank()->interruptedMessage(s)
+                raw.startsWith("App restarted") || raw.startsWith("App closed") || raw.contains("stopped by Android",ignoreCase=true) || raw.isBlank()->interruptedMessage(s)
                 raw.startsWith("Sharing stopped when the app closed.")->interruptedMessage(s)
                 raw.contains("Clear the transfer card",ignoreCase=true) || raw.startsWith("Not enough ",ignoreCase=true)->raw
                 receiving && (raw.contains("invalid ticket",ignoreCase=true) || raw.contains("did not supply",ignoreCase=true))->"$raw\nConfirm both devices use ${s.optString("mode")}. Paste the correct code or ticket, then tap Receive."
@@ -66,7 +90,16 @@ object TransferLabels {
                 senderFinished(s)->if(broadcast(s))"Files sent successfully. Broadcast stays open for other receivers. Tap Stop sharing when finished."
                 else "Files sent successfully. Ending sharing automatically."
                 s.optString("phase")=="Waiting for receiver"->"On the receiving device, select ${s.optString("mode")}, choose Receive and enter this ${if(s.optString("mode")=="Sendme")"ticket" else "code"}."
-                s.optString("phase")=="Connecting"->"Keep the sender sharing while the devices connect."
+                s.optString("phase") in listOf("Resolving relay DNS","Resolving relay DNS (DoH)")->
+                    if(raw.isNotBlank()) raw else "Looking up Croc relay IP${if(relayHost.isNotEmpty())" ($relayHost)" else ""}…"
+                s.optString("phase") in listOf("Connecting","Connecting to relay")->
+                    if(raw.isNotBlank() && raw !in listOf("Preparing…","Complete")) raw
+                    else "Connecting to Croc relay${if(relayHost.isNotEmpty())" ($relayHost)" else ""}. Keep the sender sharing."
+                s.optString("phase")=="Finding sender"->"Connected to the Croc relay; waiting for the sender to join this code."
+                s.optString("phase")=="Waiting for sender"->"Joined the relay room; waiting for the sender to offer files."
+                s.optString("phase")=="Authenticating code"->"Sender found on relay; verifying the shared code."
+                s.optString("phase")=="Opening transfer channels"->"Code verified; testing direct LAN/P2P and relay channels."
+                s.optString("phase")=="Reading file list"->"Connected to sender; reading file list and checking saved data."
                 s.optString("phase")=="Getting sender ticket"->"Getting the file ticket through Croc. Keep the sender sharing this code."
                 s.optString("phase")=="Reconnecting to sender"->"Continuing with the saved ticket and data. If sharing ended or the sender restarted, tap Pause, then Resume → New code."
                 s.optString("phase") in listOf("Verifying files","Verifying and saving","Saving files")->"Finishing file checks and saving. Wait for the saved location before opening the files."
@@ -84,4 +117,71 @@ object TransferLabels {
         else if(s.optJSONArray("payloadNames")?.length()?.let{it>0}==true)
             "Open Receive history and tap Resume. Ask the sender to share the same files again."
         else "Confirm the Croc code and ask the sender to keep sharing, then try Receive again."
+
+    fun receiveTimeoutReason(
+        mode:String,
+        phase:String,
+        stageDetail:String,
+        retained:Boolean,
+        relayHost:String="",
+        crocLookup:Boolean=false,
+        ticketGuidance:String="Could not verify the ticket. Ask the sender to restart sharing the same files and send their current code or ticket.",
+        crocGuidance:String="Croc could not reconnect. Ask the sender to restart sharing the same files, then resume with their current code.",
+    ):String {
+        if(retained) {
+            return "Paused connection expired after 7s without response (the relay or sender closed the paused socket). $crocGuidance"
+        }
+        if(mode=="Croc" || crocLookup) {
+            val host=if(relayHost.isNotEmpty())" ($relayHost)" else ""
+            val guidance=if(mode=="Croc") crocGuidance else ticketGuidance
+            val reason=when(phase) {
+                "Resolving relay DNS","Resolving relay DNS (DoH)"->
+                    "Timed out resolving Croc relay DNS$host — local and fallback DNS did not respond."
+                "Connecting to relay","Connecting",""->
+                    if(mode=="Croc")
+                        "Did not reach the sender via Croc relay$host within 7s (sender may have stopped sharing, used a different code, or still be retrying an earlier session — stop sharing on the sender and start Send again)."
+                    else
+                        "Did not reach Croc relay$host within 7s to fetch the Sendme ticket (network blocked relay access or relay timed out)."
+                "Finding sender","Waiting for sender"->
+                    if(mode=="Croc")
+                        "Connected to relay$host, but the sender did not join or respond on this code within 7s (sender may be offline or using a different code)."
+                    else
+                        "Connected to Croc relay$host, but the sender did not join this code within 7s (sender may be offline, still preparing files, or using a different code)."
+                else->
+                    if(mode=="Croc")
+                        "Croc reconnect timed out after 7s during step: $phase."
+                    else
+                        "Timed out after 7s fetching the Sendme ticket through Croc during step: $phase."
+            }
+            return "$reason $guidance"
+        }
+        val reason=when(stageDetail) {
+            "Sender reached. Reading the file list"->
+                "Reached the sender, but timed out reading the file list."
+            else->
+                "No response from the sender within 7s for this ticket (sender may have stopped sharing or network blocked access)."
+        }
+        return "$reason $ticketGuidance"
+    }
+
+    fun startRejectionReason(current:JSONObject,next:JSONObject,serviceBusy:Boolean):String? {
+        val resumesRetained=current.optBoolean("connectionRetained") &&
+            next.optString("mode")=="Croc" &&
+            current.optString("id")==next.optString("id") &&
+            current.optString("status")=="paused"
+        if(resumesRetained)return null
+        if(current.optBoolean("connectionRetained")) {
+            return "End the current paused Croc transfer first (tap End transfer on the Transfer tab) before starting a new transfer."
+        }
+        if(serviceBusy || current.optString("status") in listOf("running","stopping")) {
+            return "Finish or stop the active transfer first."
+        }
+        return null
+    }
+
+    fun isPendingStartStale(pendingId:String,current:JSONObject,serviceBusy:Boolean,elapsedMs:Long):Boolean =
+        pendingId.isNotEmpty() &&
+            !serviceBusy &&
+            current.optString("status") !in listOf("running","stopping") &&
+            elapsedMs>2_000L
 }

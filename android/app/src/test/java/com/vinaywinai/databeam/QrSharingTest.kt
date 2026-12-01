@@ -7,19 +7,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QrSharingTest {
-    @Test fun easySendMeMarkRoutesTheUnderlyingCode() {
-        val shared=QrSharing.sharedCode("EasySendMe","oatmilk")
-        assertEquals("oatmilkesm",shared)
+    @Test fun easySendMeWireCodeIsSharedAndParsedVerbatim() {
+        val shared=QrSharing.newEasySendMeCode("oatmilk")
+        assertEquals("oatmilk-esm",shared)
+        assertEquals(shared,QrSharing.newEasySendMeCode(shared))
         val parsed=QrSharing.parse(shared)
         assertTrue(parsed.easySendMe)
-        assertEquals("oatmilk",parsed.value)
+        assertEquals(shared,parsed.value)
         assertFalse(QrSharing.parse("oatmilk").easySendMe)
-        assertEquals("oatmilk",QrSharing.easySendMeCode("oatmilk ESM"))
-        assertEquals("oatmilkesm",QrSharing.easySendMeCode("oatmilkesmesm"))
-        assertNull(QrSharing.easySendMeCode("shortesm"))
+        assertEquals("oatmilk-ESM",QrSharing.easySendMeCode(" oatmilk-ESM "))
+        assertNull(QrSharing.easySendMeCode("oatmilkesm"))
+        assertNull(QrSharing.easySendMeCode("short-esm"))
     }
     @Test fun generatedQrPreservesCodesAndTicketsExactly() {
-        for(value in listOf("birch-coral-otter","custom123", "blob"+"a".repeat(220), "custom-\u03b1\u03b2\u03b3")) {
+        for(value in listOf("birch-coral-otter","custom123", "blob"+"a".repeat(220), "custom-\u03b1\u03b2\u03b3-esm")) {
             val matrix=QrSharing.matrix(value)
             val pixels=IntArray(matrix.width*matrix.height){i->if(matrix[i%matrix.width,i/matrix.width])0xff000000.toInt() else 0xffffffff.toInt()}
             val decoded=QRCodeReader().decode(BinaryBitmap(HybridBinarizer(RGBLuminanceSource(matrix.width,matrix.height,pixels))))
@@ -41,5 +42,18 @@ class QrSharingTest {
         for(value in listOf("https://example.com/?code=custom123","https://getcroc.com/","file:///private","abc", "abc1234\nnext")) {
             assertTrue(value,runCatching{QrSharing.parse(value)}.isFailure)
         }
+    }
+    @Test fun resumeScannerValidatesScannedValuesPerMode() {
+        val isTicket:(String)->Boolean={it.startsWith("blob")}
+        assertEquals("amber-river-cloud-esm",QrSharing.reconnectValue(" amber-river-cloud-esm ","EasySendMe",isTicket))
+        assertTrue(runCatching{QrSharing.reconnectValue("amber-river-cloud","EasySendMe",isTicket)}.isFailure)
+        assertTrue(runCatching{QrSharing.reconnectValue("blob"+"a".repeat(220),"EasySendMe",isTicket)}.isFailure)
+
+        val largeTicket="blob"+"x".repeat(9000)
+        assertEquals(largeTicket,QrSharing.reconnectValue(largeTicket,"Sendme",isTicket))
+        assertTrue(runCatching{QrSharing.reconnectValue("amber-river-cloud-esm","Sendme",isTicket)}.isFailure)
+
+        assertEquals("amber-river-cloud",QrSharing.reconnectValue("https://getcroc.com/?code=amber-river-cloud","Croc",isTicket))
+        assertTrue(runCatching{QrSharing.reconnectValue("amber-river-cloud-esm","Croc",isTicket)}.isFailure)
     }
 }

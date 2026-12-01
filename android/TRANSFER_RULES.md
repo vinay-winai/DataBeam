@@ -43,6 +43,8 @@ Broadcast is off by default and is available only for Sendme ticket sharing, as 
 | --- | --- | --- |
 | Matching partial/full native cache | Automatically reuse matching verified data on Receive and Resume; no confirmation prompt | receive-cache E2E, EasySendMe UI resume E2E |
 | Receiver paused or interrupted | Preserve current data; manual Resume requires a sharing sender | receive-cache E2E, Croc reconnect E2E |
+| Sendme or EasySendMe cannot verify the sender | Show the current verification step and stop after a seven-second ticket verification budget on fresh and resumed receives. Keep partial data and ask the sender to restart with the same files. A completed local cache can still be saved. | Native verification deadline test, EasySendMe UI resume E2E |
+| Croc resumes with a different sharing code | Only offer automatic reuse when the saved and incoming file lists have matching strong SHA-256 digests. Legacy full hashes can be used with the original code. | Croc partial matching regression |
 | Source/reference restart | Resend validates original URI access. If a URI is unavailable, ask the sender to select that item again. A new native ticket for unchanged sources keeps the same collection hash. | source/restart E2E, `UiControlsRegression` |
 | Saving completed files | Protect existing destination files, verify publication, then remove private working duplicates | storage/cleanup regressions, receive-cache E2E |
 | Idle storage cleanup | Preserve current resume/restart data; ask before deleting unknown orphan data; expire eligible known inactive data after seven days when checked | `CleanupRegression`, `TransferCleanupTest` |
@@ -54,7 +56,8 @@ Native card Resume belongs to its saved transfer and ignores unrelated text in t
 
 ## Quick actions and guidance
 
-- Top Quick actions: Send text selects Croc Text; Broadcast selects Sendme with Broadcast enabled; Send to browser selects Croc Files and shows the getcroc.com receiver link. These change configuration only; they never start sending automatically and are locked while a session is active.
+- The Send tab's Quick actions panel opens from the left. Send text selects Croc Text, Broadcast selects Sendme with Broadcast enabled, and Send to browser selects Croc Files and shows the getcroc.com receiver link. These actions change configuration without starting a transfer, and are locked while a session is active.
+- The bottom bar opens Send, Receive, Transfer, History, and Settings. Send and Receive each show one start action above the bar. Starting or resuming a transfer opens the Transfer page.
 - The ? button shows an unread badge when the remote troubleshooting guide/news revision differs from the last read revision. Opening the guide successfully acknowledges the latest known revision. Checks run off the UI thread; each foreground resume requests a fresh check, coalescing any in-flight request. Ordinary checks use a 30-minute cooldown (five-minute retry on failure). Offline failures preserve unread state. The bundled guide is initially considered read, matching desktop. GuideNewsTest, GuideBadgeRegression and UiControlsRegression cover these rules.
 
 ## Timing, route and payload presentation
@@ -71,7 +74,7 @@ Native card Resume belongs to its saved transfer and ignores unrelated text in t
 
 - Success ends a sender session and removes its outgoing fallback copies after descriptors are closed. Failure retains those copies only until the next app foreground entry, when inactive outgoing snapshots and sender blobs are deleted without a Keep/Delete prompt. Broadcast remains active until explicitly ended. Original provider files and public downloads are never sender-cleanup targets.
 - Sender blobs are removed when the native session closes. Verified receive export removes its working directory and receive blob store immediately; failed or paused receive caches remain available for Resume.
-- File Clear all is a compact right-aligned control visible only with a non-empty selection. Received text has Copy text. A newly shown transfer card scrolls into view at the bottom after layout. Relay results display decoded URL strings, not JSON-escaped strings.
+- File Clear all is a compact right-aligned control visible only with a non-empty selection. Received text has Copy text. The Transfer page shows the current or most recent transfer. Relay results display decoded URL strings, not JSON-escaped strings.
 
 Android Sendme/EasySendMe senders derive the same wrapper as desktop: first 20 Unicode code points of the largest selected item by total file bytes, `_and_more` for multiple selections, then `_databeam`. Equal sizes retain selection order. Folder trees keep their original children. This changes newly created sender tickets; existing ticket/cache contents are not renamed. Croc has no added wrapper.
 
@@ -83,7 +86,7 @@ Each Activity resume requests a fresh guide check, bypassing the ordinary cooldo
 
 ## Engine visibility and folder navigation
 
-Settings stores at most one disabled engine. Disabling Sendme leaves Croc; disabling Croc leaves Sendme; EasySendMe requires both. Hiding an engine filters the main mode selector, Quick actions, related controls, native-ticket actions and its old transfer card. QR/paste/share entry points cannot silently select a disabled engine. The settings cog retains both toggles and advanced options. At least one engine must remain enabled, and changes are blocked during active/retained transfers. Hidden transfer data is retained, not deleted.
+Each mode has its own visibility toggle in Settings. Only EasySendMe appears in the default picker on a fresh install or reset. Quick actions, QR scans, pasted tickets, shared content, history, and resume can still use hidden modes. When Croc is hidden, Quick actions includes a Croc files shortcut. Settings is in the bottom bar, and the top-right question mark opens troubleshooting. At least one mode stays visible in the default picker. Reset to defaults restores preferences while keeping history, saved files, and partial data. Visibility changes and reset are blocked during active or retained transfers.
 
 Settings Open and transfer-card Open folder share the same folder intent. It requests an existing file-manager task/activity with NEW_TASK, CLEAR_TOP and SINGLE_TOP, forwards read access only for user-granted tree folders, and applies the same reuse flags to the Downloads fallback. Actual reuse is subject to the chosen file manager's activity handling.
 

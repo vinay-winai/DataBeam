@@ -267,7 +267,7 @@ index 77196ed..0b82e50 100644
 +
 +const (
 +	tailcatSendBufferMin     = 4 << 10
-+	tailcatSendBufferDefault = 512 << 10
++	tailcatSendBufferDefault = 64 << 10
 +	tailcatSendBufferMax     = 2 << 20
 +)
 +
@@ -300,9 +300,9 @@ index 77196ed..0b82e50 100644
 +	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rec)
 +	cc := tcpip.CongestionControlOption("reno")
 +	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &cc)
-+	// Cap per-stream send-buffer growth from netstack's 6 MiB default down to
-+	// 2 MiB so a single lagging cellular stream cannot trap 5-6 MiB at EOF while
-+	// healthy streams wait, while keeping ample WAN/LAN BDP headroom.
++	// Start per-stream send buffers at 64 KiB (so slow ~25 KiB/s links do not
++	// absorb multi-megabyte bursts upfront) and cap autotuned growth from
++	// netstack's 6 MiB default down to 2 MiB for WAN/LAN BDP headroom.
 +	txBuf := tcpip.TCPSendBufferSizeRangeOption{
 +		Min:     tailcatSendBufferMin,
 +		Default: tailcatSendBufferDefault,
@@ -917,7 +917,7 @@ index 1e52682..ced209a 100644
  				continue
  			}
 -			if tailcatBundlePath(result.bundle) != "derp" || relayFailed {
-+			if tailcatBundlePath(result.bundle) == "direct" || relayFailed {
++			if tailcatBundlePath(result.bundle) == "direct" || c.Options.PreferDirect || relayFailed {
  				return c.commitStagedTailcatSender(result.bundle, listener, cancel, tokenValue, attempt)
  			}
 -			derpBackup = result.bundle
@@ -1175,7 +1175,7 @@ index c20ec86..139c51d 100644
  		if !slices.Equal(indices, []int{0, 1}) || startReceive {
  			t.Fatalf("standby relay activation = indices %v, receive %t", indices, startReceive)
  		}
-@@ -306,3 +333,195 @@ func TestStagedReceiverRelaySelectionCommitsReadyStandby(t *testing.T) {
+@@ -306,3 +333,222 @@ func TestStagedReceiverRelaySelectionCommitsReadyStandby(t *testing.T) {
  		t.Fatal("ready standby relay did not complete activation")
  	}
  }
@@ -1369,6 +1369,33 @@ index c20ec86..139c51d 100644
 +		cancel()
 +		local.Close()
 +		remote.Close()
++	}
++}
++
++func TestStagedTransportPreferDirectCommitsReadyDERPBundleImmediately(t *testing.T) {
++	client, _, peer, attempt := stagedTestClient(t, func(context.Context) (*tailcatDataBundle, error) {
++		return stagedTestBundle("derp"), nil
++	})
++	defer peer.Close()
++	client.Options.PreferDirect = true
++	client.stagedRelayDelayOverride = time.Hour
++	client.stagedSelectionOverride = time.Hour
++	client.relayDataOpen = func(context.Context, *transferAttemptState, []int, bool) error {
++		t.Fatal("relay standby should not be dialed after ready Tailcat bundle")
++		return nil
++	}
++
++	messages := readStagedMessages(t, peer, client.Key, 2)
++	if err := client.activateStagedTransportSender(attempt); err != nil {
++		t.Fatal(err)
++	}
++	defer client.closeTailcatBundle()
++	got := <-messages
++	if len(got) != 2 || got[0].Type != message.TypeTailcatOffer || got[1].Type != message.TypeTransportSelect || got[1].Message != string(TransportDERP) {
++		t.Fatalf("messages = %+v", got)
++	}
++	if client.selectedDataTransport.Load() != selectedTransportTailcat {
++		t.Fatal("Tailcat was not immediately committed for PreferDirect")
 +	}
 +}
 diff --git a/src/croc/tailcat_data_transport.go b/src/croc/tailcat_data_transport.go
@@ -2082,6 +2109,30 @@ index 51cda05..d52d708 100644
 +		t.Fatalf("missing expected diag lines in:\n%s", joined)
 +	}
 +}
+diff --git a/src/croc/tailcat_stream_config_default.go b/src/croc/tailcat_stream_config_default.go
+--- a/src/croc/tailcat_stream_config_default.go
++++ b/src/croc/tailcat_stream_config_default.go
+@@ -6,7 +6,7 @@ import "github.com/schollz/croc/v11/src/tailcattransport"
+ 
+ // Match the established direct transport's parallelism. A single Tailcat TCP
+ // stream left high-latency direct paths substantially underutilized.
+-const defaultTailcatStreamCount = 8
++const defaultTailcatStreamCount = 16
+ 
+ func tailcatBuildConfig() tailcattransport.Config {
+ 	return tailcattransport.Config{StreamCount: defaultTailcatStreamCount}
+diff --git a/src/croc/tailcat_transfer_test.go b/src/croc/tailcat_transfer_test.go
+--- a/src/croc/tailcat_transfer_test.go
++++ b/src/croc/tailcat_transfer_test.go
+@@ -159,7 +159,7 @@ func TestDefaultTailcatStreamConfigIsValid(t *testing.T) {
+ 	if err := config.Validate(); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if config.StreamCount != 8 {
++	if config.StreamCount != 16 {
+ 		t.Fatalf("production Tailcat stream count = %d", config.StreamCount)
+ 	}
+ }
 diff --git a/src/tailcattransport/transport_unsupported.go b/src/tailcattransport/transport_unsupported.go
 index e84220a..dddd6f3 100644
 --- a/src/tailcattransport/transport_unsupported.go

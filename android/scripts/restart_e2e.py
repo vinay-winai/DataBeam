@@ -62,9 +62,9 @@ def main():
                 adb('shell','run-as',APP,'tee','shared_prefs/'+name,data=data)
             else:adb('shell','run-as',APP,'rm','-f','shared_prefs/'+name,check=False)
         adb('shell','run-as',APP,'rm','-f','shared_prefs/settings.xml.bak','shared_prefs/transfer.xml.bak',check=False)
-    def spawn(command,name,env=None):
+    def spawn(command,name,env=None,stdin=None):
         out=(work/(name+'.out')).open('wb');err=(work/(name+'.err')).open('wb');handles.extend([out,err])
-        p=subprocess.Popen(list(map(str,command)),stdout=out,stderr=err,env=env,creationflags=0x08000000 if os.name=='nt' else 0)
+        p=subprocess.Popen(list(map(str,command)),stdin=stdin,stdout=out,stderr=err,env=env,creationflags=0x08000000 if os.name=='nt' else 0)
         procs.append(p);return p
     def terminate(p):
         if p.poll() is None:
@@ -112,9 +112,9 @@ def main():
             # Consent to resume this test-owned partial file. --yes only accepts
             # the transfer; Croc asks a separate resume question without this.
             if label=='restarted' and s.get('scenario')=='mid':cmd.append('--overwrite')
-            env=croc_env(s['code'])
-        else:cmd=[PEER,'receive',ticket,destination,cache];env=None
-        return spawn(cmd,case+'-'+label+'-receiver',env)
+            env=croc_env(s['code']);pipe=None
+        else:cmd=[PEER,'receive',ticket,destination,cache];env=None;pipe=subprocess.PIPE if label=='initial' else None
+        return spawn(cmd,case+'-'+label+'-receiver',env,stdin=pipe)
     def progress(case,label,mode):
         text=(work/(case+'-'+label+'-receiver.err')).read_text(encoding='utf8',errors='replace')
         if mode=='Croc':return [json.loads(m)['done'] for m in re.findall(r'DATABEAM_TRANSFER_V1 (\{[^\r\n]+\})',text)]
@@ -174,7 +174,7 @@ def main():
             print('START',mode,scenario,flush=True)
             record=dict(mode=mode,scenario=scenario,kind=kind,run=case,status='FAIL')
             try:
-                phone=instrument(case,mode,scenario,kind,mib=args.mib or ((128 if mode=='Croc' else 4) if scenario=='mid' else 1))
+                phone=instrument(case,mode,scenario,kind,mib=args.mib or (128 if scenario=='mid' else 1))
                 first=wait_record(case,'prepared');initial=first['prepared']
                 destination=work/(case+'-received');cache=work/(case+'-receiver-cache')
                 partial_bytes=None
@@ -183,15 +183,20 @@ def main():
                     end=time.monotonic()+120
                     while time.monotonic()<end:
                         samples=progress(case,'initial',mode)
-                        if samples and max(samples)>=(8*1024*1024 if mode=='Croc' else 128*1024):
+                        if samples and max(samples)>=(8*1024*1024 if mode=='Croc' else 2*1024*1024):
                             assert pc.poll() is None,'Initial transfer finished before interruption';partial_bytes=max(samples);break
                         if pc.poll() is not None:raise AssertionError('Initial receiver ended before a partial transfer')
                         time.sleep(.05)
                     else:raise AssertionError('No partial payload progress')
                     # A native sender remains open after a completed download.
-                    # Stop the receiver immediately so it cannot finish filling
-                    # its cache while the phone processes the restart command.
-                    if mode!='Croc':terminate(pc)
+                    # Cancel cooperatively so peer flushes FsStore (blobs.db) before restart,
+                    # instead of hard-killing via TerminateProcess on Windows.
+                    if mode!='Croc':
+                        if pc.stdin:
+                            try:pc.stdin.write(b'cancel\n');pc.stdin.flush();pc.stdin.close()
+                            except OSError:pass
+                        try:pc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:terminate(pc)
                     command(case,'restart',1)
                     next_record=wait_record(case,'restarted')
                     try:pc.wait(timeout=3)

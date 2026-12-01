@@ -19,9 +19,24 @@ object SettingsFlowRegression {
         fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
         fun invoke(name:String){MainActivity::class.java.getDeclaredMethod(name).apply{isAccessible=true}.invoke(activity)}
         fun modeNames():List<String>{val spinner=field("mode") as Spinner;return (0 until spinner.adapter.count).map{spinner.adapter.getItem(it).toString()}}
-        fun settingsOpen(){main{invoke("showSettings")}}
-        fun closeSettings(){main{(field("settingsDialog") as? AlertDialog)?.dismiss()}}
-        fun menuIds():List<Int>{var ids=emptyList<Int>();main{invoke("showQuickActions");val menu=(field("quickMenu") as PopupMenu).menu;ids=(0 until menu.size()).map{menu.getItem(it).itemId};(field("quickMenu") as PopupMenu).dismiss()};return ids}
+        fun settingsOpen(){main{navigationButton(activity,"settings").performClick()}}
+        fun closeSettings(){main{navigationButton(activity,"send").performClick()}}
+        fun quickActions():List<String>{
+            var labels=emptyList<String>()
+            fun buttons(view:View):List<String> = when(view){
+                is Button->listOf(view.text.toString()).filter{it!="×"}
+                is android.view.ViewGroup->(0 until view.childCount).flatMap{buttons(view.getChildAt(it))}
+                else->emptyList()
+            }
+            main{
+                navigationButton(activity,"send").performClick()
+                invoke("showQuickActions")
+                val drawer=field("quickPanel") as Dialog
+                labels=buttons(drawer.window!!.decorView)
+                drawer.dismiss()
+            }
+            return labels
+        }
         fun render(s:JSONObject){transfer.edit().putString("state",s.toString()).commit();main{invoke("render")}}
         fun screenshot(name:String){r.waitForIdleSync();r.uiAutomation.takeScreenshot()?.let{image->File(c.cacheDir,name).outputStream().use{image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};image.recycle()}}
         fun shell(command:String)=android.os.ParcelFileDescriptor.AutoCloseInputStream(r.uiAutomation.executeShellCommand(command)).bufferedReader().use{it.readText()}
@@ -34,36 +49,69 @@ object SettingsFlowRegression {
         }
         try{
             check(!TransferService.isBusy())
-            settings.edit().remove("disabledEngine").commit()
+            AppSettings.resetDefaults(c)
             activity=r.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
             r.waitForIdleSync()
-            settingsOpen();main{(field("crocEngineToggle") as Switch).isChecked=false}
-            check(modeNames()==listOf("Sendme"));main{
-                (field("sendmeEngineToggle") as Switch).isChecked=false
-                check((field("sendmeEngineToggle") as Switch).isChecked)
-            }
-            check(AppSettings.disabledEngine(c)=="Croc");closeSettings();check(menuIds()==listOf(2,EngineOptions.CROC_HISTORY_ACTION))
-            main{check((field("contentSwitch") as View).visibility==View.GONE);check((field("sendCode") as View).visibility==View.GONE)}
-            main{
-                val method=MainActivity::class.java.getDeclaredMethod("acceptScannedCode",String::class.java).apply{isAccessible=true}
-                try{method.invoke(activity,"generated-short-code");error("Disabled Croc code was accepted")}catch(e:java.lang.reflect.InvocationTargetException){check(e.cause is IllegalArgumentException)}
-            }
-            settingsOpen();main{(field("crocEngineToggle") as Switch).isChecked=true;(field("sendmeEngineToggle") as Switch).isChecked=false}
-            check(modeNames()==listOf("Croc"));screenshot("settings-engines-test.png");closeSettings();check(menuIds()==listOf(1,3,EngineOptions.CROC_HISTORY_ACTION))
-            main{check((field("broadcastChoice") as View).visibility==View.GONE)}
+            check(modeNames()==listOf("EasySendMe"))
             val ticket=args.getString("ticket")!!;check(NativeBridge.hash(ticket).isNotEmpty())
+            val allQuickActions=listOf("Send text","EasySendMe","Broadcast","Send to browser")
+            check(quickActions()==listOf("Croc relay")+allQuickActions)
+            main{
+                val scan=MainActivity::class.java.getDeclaredMethod("acceptScannedCode",String::class.java).apply{isAccessible=true}
+                scan.invoke(activity,ticket)
+                check((field("mode") as Spinner).selectedItem=="Sendme")
+                check(navigationButton(activity,"receive").isSelected)
+                check((field("code") as EditText).text.toString()==ticket)
+                check(!AppSettings.engineEnabled(c,"Sendme"))
+                scan.invoke(activity,"generated-short-code")
+                check((field("mode") as Spinner).selectedItem=="Croc")
+                check(!AppSettings.engineEnabled(c,"Croc"))
+            }
+            settingsOpen();main{
+                (field("crocEngineToggle") as Switch).isChecked=true
+                (field("sendmeEngineToggle") as Switch).isChecked=true
+            };closeSettings()
+            settingsOpen();main{(field("crocEngineToggle") as Switch).isChecked=false}
+            check(modeNames()==listOf("Sendme","EasySendMe"));main{
+                (field("sendmeEngineToggle") as Switch).isChecked=false
+                (field("easySendMeEngineToggle") as Switch).isChecked=false
+                check((field("easySendMeEngineToggle") as Switch).isChecked)
+            }
+            check(modeNames()==listOf("EasySendMe"));closeSettings();check(quickActions()==listOf("Croc relay")+allQuickActions)
+            main{
+                check((field("quickBack") as View).visibility==View.GONE)
+                invoke("showQuickActions")
+                val drawer=field("quickPanel") as Dialog
+                fun findButton(view:View,label:String):Button? = when(view){
+                    is Button->view.takeIf{it.text.toString()==label}
+                    is android.view.ViewGroup->(0 until view.childCount).firstNotNullOfOrNull{findButton(view.getChildAt(it),label)}
+                    else->null
+                }
+                check(findButton(drawer.window!!.decorView,"Croc relay")!!.performClick())
+                check((field("mode") as Spinner).selectedItem=="Croc")
+                check(field("quickCrocRelayKeepLan")==true)
+                check((field("quickBack") as View).visibility==View.VISIBLE)
+                (field("quickBack") as Button).performClick()
+                check((field("mode") as Spinner).selectedItem=="EasySendMe")
+                check((field("quickBack") as View).visibility==View.GONE)
+            }
+            main{check((field("contentSwitch") as View).visibility==View.GONE);check((field("sendCode") as View).visibility==View.VISIBLE)}
+            settingsOpen();main{(field("crocEngineToggle") as Switch).isChecked=true;(field("sendmeEngineToggle") as Switch).isChecked=false}
+            check(modeNames()==listOf("Croc","EasySendMe"));screenshot("settings-engines-test.png");closeSettings();check(quickActions()==allQuickActions)
+            main{check((field("broadcastChoice") as View).visibility==View.GONE)}
             render(JSONObject().put("id",UUID.randomUUID().toString()).put("mode","Croc").put("action","receive").put("status","complete").put("text",ticket))
-            main{check((field("receiveTextTicket") as View).visibility==View.GONE)}
+            main{check((field("receiveTextTicket") as View).visibility==View.VISIBLE)}
             render(JSONObject().put("id",UUID.randomUUID().toString()).put("mode","Sendme").put("action","receive").put("status","paused").put("ticket",ticket))
-            main{check((field("transferPanel") as View).visibility==View.GONE)}
+            main{navigationButton(activity,"transfer").performClick();check((field("transferPanel") as View).visibility==View.VISIBLE)}
             settingsOpen();main{(field("sendmeEngineToggle") as Switch).isChecked=true};closeSettings()
-            check(modeNames()==listOf("Croc","Sendme"));check(menuIds()==listOf(1,2,3,4,EngineOptions.CROC_HISTORY_ACTION))
+            check(modeNames()==listOf("Croc","Sendme","EasySendMe"));check(quickActions()==listOf("Send text","EasySendMe","Broadcast","Send to browser"))
             for(mode in listOf("Sendme","EasySendMe")){
                 render(JSONObject().put("id",UUID.randomUUID().toString()).put("mode",mode).put("action","receive").put("status","paused").put("ticket",ticket).put("code","same-short-code"))
                 main{
+                    navigationButton(activity,"transfer").performClick()
                     (field("resumeButton") as Button).performClick()
                     val dialog=field("resumeDialog") as AlertDialog
-                    check(dialog.findViewById<TextView>(android.R.id.message).text.contains("Pausing a normal desktop send ends"))
+                    check(dialog.findViewById<TextView>(android.R.id.message).text.contains("Sender still sharing"))
                     check(dialog.getButton(DialogInterface.BUTTON_POSITIVE).text.toString()==if(mode=="Sendme")"New ticket" else "New code")
                 }
                 if(mode=="EasySendMe")screenshot("easy-resume-prompt-test.png")
@@ -76,26 +124,26 @@ object SettingsFlowRegression {
                 }
                 check(!TransferService.isBusy())
             }
-            // Both Settings Open and completed-card Open call this same method.
-            val method=MainActivity::class.java.getDeclaredMethod("openDownloadFolder",String::class.java,String::class.java).apply{isAccessible=true}
-            main{method.invoke(activity,AppSettings.folder(c),"")};Thread.sleep(1200)
-            val first=resumed();check(!first.second.startsWith(c.packageName+"/"))
-            main{(c.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).appTasks.first{it.taskInfo.taskId==activity!!.taskId}.moveToFront()}
-            Thread.sleep(600);main{method.invoke(activity,AppSettings.folder(c),"")};Thread.sleep(1000)
-            val second=resumed();check(first.second==second.second)
-            if(first==second)out.putString("folder_reused",second.second+" task "+second.third)
-            else {
-                // Host inspects the installed APK manifest; package visibility
-                // deliberately prevents the production app querying other apps.
-                check(second.second==args.getString("folder_handler") && args.getString("folder_document_mode")=="2"){
-                    "Unexpected duplicate file-manager activity: $first -> $second"
+            if(args.getString("visibility_only")!="true"){
+                // Settings and the completed card use the same folder method.
+                val method=MainActivity::class.java.getDeclaredMethod("openDownloadFolder",String::class.java,String::class.java).apply{isAccessible=true}
+                main{method.invoke(activity,AppSettings.folder(c),"")};Thread.sleep(1200)
+                val first=resumed();check(!first.second.startsWith(c.packageName+"/"))
+                main{(c.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).appTasks.first{it.taskInfo.taskId==activity!!.taskId}.moveToFront()}
+                Thread.sleep(600);main{method.invoke(activity,AppSettings.folder(c),"")};Thread.sleep(1000)
+                val second=resumed();check(first.second==second.second)
+                if(first==second)out.putString("folder_reused",second.second+" task "+second.third)
+                else {
+                    check(second.second==args.getString("folder_handler") && args.getString("folder_document_mode")=="2"){
+                        "Unexpected duplicate file-manager activity: $first -> $second"
+                    }
+                    out.putString("folder_reuse_limitation",second.second+" declares documentLaunchMode=always; tasks "+first.third+" and "+second.third)
                 }
-                out.putString("folder_reuse_limitation",second.second+" declares documentLaunchMode=always; tasks "+first.third+" and "+second.third)
             }
-            out.putString("result","PASS engine hiding/last-engine guard, native Resume choices and folder navigation with verified file-manager window policy");exit=0
+            out.putString("result","PASS default picker, Quick actions, hidden-engine QR routing and native Resume choices");exit=0
         }catch(e:Throwable){out.putString("error",e.stackTraceToString())}
         finally{
-            main{(field("settingsDialog") as? AlertDialog)?.dismiss();(field("resumeDialog") as? AlertDialog)?.dismiss();(field("reconnectDialog") as? AlertDialog)?.dismiss();activity?.finish()}
+            main{(field("resumeDialog") as? AlertDialog)?.dismiss();(field("reconnectDialog") as? AlertDialog)?.dismiss();activity?.finish()}
             val edit=settings.edit().clear();saved.forEach{(key,value)->when(value){is String->edit.putString(key,value);is Boolean->edit.putBoolean(key,value);is Int->edit.putInt(key,value);is Long->edit.putLong(key,value);is Float->edit.putFloat(key,value);is Set<*>->edit.putStringSet(key,value.filterIsInstance<String>().toSet())}};edit.commit()
             if(original==null)transfer.edit().remove("state").commit() else transfer.edit().putString("state",original).commit()
         }

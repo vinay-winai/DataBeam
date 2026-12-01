@@ -88,6 +88,8 @@ pub struct ReceiveOptions {
     /// If set, iroh blob stores are created under this directory instead of std::env::temp_dir().
     pub blob_dir: Option<PathBuf>,
     pub overwrite: bool,
+    /// Absolute deadline for establishing a resumed receive and reading the sender's metadata.
+    pub verification_deadline: Option<std::time::Instant>,
     /// Stop network work cooperatively, then persist partial data before returning.
     pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Free-space verification invoked after metadata resolves and before payload transfer/export.
