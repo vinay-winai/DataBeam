@@ -14,21 +14,28 @@ function page(os, release) {
     vm.runInContext(`gUserOS=${JSON.stringify(os)};gReleaseData=${JSON.stringify(release)};updateDownloadLinks();`, context);
     return {element, context};
 }
-const release = {tag_name: 'v0.8.0', html_url: 'https://example.test/releases', assets: [
+const release = {tag_name: 'v0.9.5', html_url: 'https://example.test/releases', assets: [
+    {name: 'DataBeam_android-arm64.apk', browser_download_url: 'https://example.test/android.apk'},
     {name: 'DataBeam_windows-x64.exe', browser_download_url: 'https://example.test/windows'},
     {name: 'DataBeam_linux-arm64.AppImage', browser_download_url: 'https://example.test/linux-arm64'},
 ]};
-test('Android downloads its native beta APK instead of a Linux AppImage', () => {
+test('Android downloads its native APK instead of a Linux AppImage', () => {
     const p = page('android', release);
-    assert.match(p.element('download-btn').href, /android-v0\.8\.0-beta\.1\/DataBeam_android-arm64_beta\.apk$/);
-    assert.equal(p.element('button-label').textContent, 'Download Android beta APK');
+    assert.equal(p.element('download-btn').href, 'https://example.test/android.apk');
+    assert.equal(p.element('button-label').textContent, 'Download Android APK');
     assert.equal(p.element('link-linux-arm64').href, 'https://example.test/linux-arm64');
 });
-test('Android download works when desktop release API is unavailable', async () => {
-    const p = page('android', null);
-    await vm.runInContext('fetchLatestRelease()', p.context);
-    assert.match(p.element('download-btn').href, /\.apk$/);
-    assert.match(p.element('download-status').textContent, /Android 8\.0\+/);
+test('Android and desktop downloads fall back to latest direct URLs when API fails', async () => {
+    const androidPage = page('android', null);
+    await vm.runInContext('fetchLatestRelease()', androidPage.context);
+    assert.match(androidPage.element('download-btn').href, /releases\/latest\/download\/DataBeam_android-arm64\.apk$/);
+    assert.match(androidPage.element('download-status').textContent, /Android 8\.0\+/);
+
+    const windowsPage = page('windows', null);
+    await vm.runInContext('fetchLatestRelease()', windowsPage.context);
+    assert.match(windowsPage.element('download-btn').href, /releases\/latest\/download\/databeam_windows-x64\.exe$/);
+    assert.equal(windowsPage.element('button-label').textContent, 'Download for Windows');
+    assert.equal(windowsPage.element('download-status').textContent, 'Latest Release (Windows)');
 });
 test('Windows continues to use the stable desktop asset', () => {
     const p = page('windows', release);

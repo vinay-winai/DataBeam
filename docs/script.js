@@ -1,8 +1,22 @@
 const API_URL = "https://api.github.com/repos/vinay-winai/DataBeam/releases/latest";
 const ANDROID_RELEASES_URL = "https://github.com/vinay-winai/DataBeam/releases";
+const LATEST_DOWNLOAD_BASE = "https://github.com/vinay-winai/DataBeam/releases/latest/download";
+const FALLBACK_LATEST_RELEASE = {
+    tag_name: null,
+    html_url: "https://github.com/vinay-winai/DataBeam/releases/latest",
+    assets: [
+        { name: "DataBeam_android-arm64.apk", browser_download_url: `${LATEST_DOWNLOAD_BASE}/DataBeam_android-arm64.apk` },
+        { name: "databeam_windows-x64.exe", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_windows-x64.exe` },
+        { name: "databeam_macos-universal.dmg", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_macos-universal.dmg` },
+        { name: "databeam_macos-aarch64.dmg", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_macos-aarch64.dmg` },
+        { name: "databeam_linux-x64.AppImage", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_linux-x64.AppImage` },
+        { name: "databeam_linux-arm64.AppImage", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_linux-arm64.AppImage` },
+    ],
+};
 
 function androidApkUrl() {
-    return gReleaseData?.assets?.find(asset => asset.name.toLowerCase() === "databeam_android-arm64.apk")?.browser_download_url;
+    return gReleaseData?.assets?.find(asset => asset.name.toLowerCase() === "databeam_android-arm64.apk")?.browser_download_url
+        || `${LATEST_DOWNLOAD_BASE}/DataBeam_android-arm64.apk`;
 }
 
 function showAndroidDownload() {
@@ -13,7 +27,7 @@ function showAndroidDownload() {
     button.querySelector(".btn-text").textContent = apk ? "Download Android APK" : "View Android downloads";
     document.getElementById("download-status").textContent = "Android 8.0+ · ARM64";
     const badge = document.getElementById("version-badge");
-    if (badge) badge.textContent = apk ? gReleaseData.tag_name : "Android";
+    if (badge) badge.textContent = gReleaseData?.tag_name || "Latest Release";
     const secondary = document.getElementById("secondary-download");
     if (secondary) { secondary.style.display = "block"; secondary.textContent = "Native Android app. Download the APK to install."; }
     gAutoDownloadUrl = url;
@@ -27,22 +41,25 @@ let gAutoDownloadUrl = null;
 async function fetchLatestRelease() {
     try {
         const response = await fetch(API_URL);
-        if (!response.ok) throw new Error("Failed to fetch GitHub API");
+        if (!response.ok) throw new Error(`Failed to fetch GitHub API (${response.status})`);
         const data = await response.json();
         gReleaseData = data;
-        
+
         // Update version badge if exists
         const badge = document.getElementById("version-badge");
         if (badge && data.tag_name) {
             badge.textContent = `${data.tag_name} Now Available`;
         }
-        
+
         updateDownloadLinks();
     } catch (error) {
-        if (gUserOS === "android") { showAndroidDownload(); return; }
-        console.error("Error fetching release:", error);
-        document.getElementById("download-status").textContent = "Could not fetch latest release. Check GitHub.";
-        document.getElementById("download-status").style.color = "#ff5f56";
+        console.warn("Using direct latest-release download links:", error);
+        gReleaseData = FALLBACK_LATEST_RELEASE;
+        const badge = document.getElementById("version-badge");
+        if (badge) {
+            badge.textContent = "Latest Release";
+        }
+        updateDownloadLinks();
     }
 }
 
@@ -143,6 +160,7 @@ function updateDownloadLinks() {
     const btnText = mainBtn.querySelector(".btn-text");
 
     let autoUrl = null;
+    const versionPrefix = gReleaseData.tag_name ? `Latest Release: ${gReleaseData.tag_name}` : "Latest Release";
     const secStatus = document.getElementById("secondary-download");
     if (secStatus) {
         secStatus.style.display = "none";
@@ -151,11 +169,11 @@ function updateDownloadLinks() {
 
     if (gUserOS === "windows" && windowsAsset) {
         autoUrl = windowsAsset;
-        statusText.textContent = `Latest Release: ${gReleaseData.tag_name} (Windows)`;
+        statusText.textContent = `${versionPrefix} (Windows)`;
         btnText.textContent = "Download for Windows";
     } else if (gUserOS === "mac" && (macUnivAsset || macAarchAsset)) {
         autoUrl = macUnivAsset || macAarchAsset;
-        statusText.textContent = `Latest Release: ${gReleaseData.tag_name} (macOS Universal)`;
+        statusText.textContent = `${versionPrefix} (macOS Universal)`;
         btnText.textContent = "Download for macOS";
         if (secStatus && macAarchAsset) {
             secStatus.style.display = "block";
@@ -165,7 +183,7 @@ function updateDownloadLinks() {
         if (linuxAppAsset) {
             autoUrl = linuxAppAsset;
             const archLabel = gUserArch === "arm64" ? "AArch64" : "x64";
-            statusText.textContent = `Latest Release: ${gReleaseData.tag_name} (Linux ${archLabel})`;
+            statusText.textContent = `${versionPrefix} (Linux ${archLabel})`;
             btnText.textContent = `Download Linux ${archLabel} AppImage`;
         } else if (!gUserArch) {
             autoUrl = "#platform-downloads";
@@ -173,12 +191,12 @@ function updateDownloadLinks() {
             btnText.textContent = "Choose Linux architecture";
         } else {
             autoUrl = releaseUrl;
-            statusText.textContent = `Latest Release: ${gReleaseData.tag_name} (Linux)`;
+            statusText.textContent = `${versionPrefix} (Linux)`;
             btnText.textContent = "View Linux downloads";
         }
     } else {
         autoUrl = releaseUrl; // fallback
-        statusText.textContent = `Latest Release: ${gReleaseData.tag_name} (Cross-Platform)`;
+        statusText.textContent = `${versionPrefix} (Cross-Platform)`;
         btnText.textContent = "View Latest Release";
     }
 
