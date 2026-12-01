@@ -3,16 +3,23 @@ updates:
   - package-ecosystem: cargo
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     groups:
       desktop-rust:
         patterns:
           - "*"
         update-types:
+          - major
           - minor
           - patch
     # Review Iroh version bumps alongside the vendored Sendme engine.
     ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
       - dependency-name: "iroh*"
         update-types:
           - "version-update:semver-major"
@@ -22,11 +29,19 @@ updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns:
           - "*"
         update-types:
+          - major
           - minor
           - patch
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
