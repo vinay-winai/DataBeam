@@ -484,6 +484,7 @@ struct DataBeamApp {
     troubleshoot_monitor: troubleshoot::GuideMonitor,
     app_updater: app_update::AppUpdater,
     theme_mode: ThemeMode,
+    theme_watcher: theme::SystemThemeWatcher,
     online_check: fn() -> bool,
     history_cache_dirty: bool,
     history_cache_dir: Option<PathBuf>,
@@ -719,6 +720,7 @@ impl Default for DataBeamApp {
                 updater
             },
             theme_mode: ThemeMode::default(),
+            theme_watcher: theme::SystemThemeWatcher::default(),
             #[cfg(test)]
             online_check: || true,
             #[cfg(not(test))]
@@ -775,6 +777,9 @@ impl DataBeamApp {
 
         let mut app = Self::default();
         app.load_user_settings();
+        if app.theme_mode == ThemeMode::System {
+            app.theme_watcher.ensure_started(&cc.egui_ctx);
+        }
         theme::apply_theme_mode(&cc.egui_ctx, app.theme_mode);
         let (size_tx, size_rx) = mpsc::channel();
         app.size_update_tx = Some(size_tx);
@@ -4861,6 +4866,9 @@ impl DataBeamApp {
                             }
                         });
                     if previous != self.theme_mode {
+                        if self.theme_mode == ThemeMode::System {
+                            self.theme_watcher.ensure_started(ctx);
+                        }
                         theme::apply_theme_mode(ctx, self.theme_mode);
                         self.persist_user_settings();
                     }
@@ -5313,6 +5321,7 @@ impl DataBeamApp {
 impl eframe::App for DataBeamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.animation_time = ctx.input(|i| i.time);
+        self.theme_watcher.poll(ctx, self.theme_mode);
         if self.settings_dirty_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(400)) {
             self.persist_user_settings();
         }

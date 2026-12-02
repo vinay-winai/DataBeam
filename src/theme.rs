@@ -249,19 +249,408 @@ pub fn build_style(dark: bool) -> Style {
     style
 }
 
-pub fn apply_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
+pub fn apply_theme_mode_with_system_fallback(
+    ctx: &egui::Context,
+    mode: ThemeMode,
+    system_fallback: Option<Theme>,
+) {
     ctx.set_style_of(Theme::Light, build_style(false));
     ctx.set_style_of(Theme::Dark, build_style(true));
     ctx.options_mut(|opt| {
-        opt.fallback_theme = Theme::Light;
+        opt.fallback_theme = system_fallback.unwrap_or(Theme::Light);
         opt.theme_preference = mode.into();
     });
     let active_dark = matches!(ctx.theme(), Theme::Dark);
     ctx.set_style(build_style(active_dark));
 }
 
+pub fn apply_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
+    apply_theme_mode_with_system_fallback(ctx, mode, cached_system_fallback());
+}
+
 pub fn apply_theme(ctx: &egui::Context) {
     apply_theme_mode(ctx, ThemeMode::default());
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_portal_color_scheme(output: &str) -> Option<Option<Theme>> {
+    let cleaned = output
+        .trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '<' | '>' | ',' | ' '))
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let value = if let Some((_, rest)) = cleaned.split_once("uint32") {
+        rest.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?
+    } else {
+        let mut tokens = cleaned.split_whitespace();
+        match (tokens.next(), tokens.next(), tokens.next()) {
+            (Some("v"), Some("u"), Some(val)) if tokens.next().is_none() => val,
+            (Some("u"), Some(val), None) => val,
+            (Some(val), None, None) => val,
+            _ => return None,
+        }
+    };
+    match value {
+        "1" => Some(Some(Theme::Dark)),
+        "2" => Some(Some(Theme::Light)),
+        "0" => Some(None),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_gnome_color_scheme(output: &str) -> Option<Option<Theme>> {
+    let cleaned = output.trim().trim_matches(|c| matches!(c, '\'' | '"'));
+    match cleaned.to_ascii_lowercase().as_str() {
+        "prefer-dark" => Some(Some(Theme::Dark)),
+        "prefer-light" => Some(Some(Theme::Light)),
+        "default" => Some(None),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_theme_name_hint(output: &str) -> Option<Theme> {
+    let cleaned = output.trim().trim_matches(|c| matches!(c, '\'' | '"')).trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let is_dark = lower.ends_with("dark")
+        || lower.contains("-dark-")
+        || lower.contains("_dark_")
+        || lower.contains(":dark-");
+    Some(if is_dark { Theme::Dark } else { Theme::Light })
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_SYSTEM_THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_os = "linux")]
+fn encode_theme(theme: Option<Theme>) -> u8 {
+    match theme {
+        None => 0,
+        Some(Theme::Light) => 1,
+        Some(Theme::Dark) => 2,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn decode_theme(code: u8) -> Option<Theme> {
+    match code {
+        1 => Some(Theme::Light),
+        2 => Some(Theme::Dark),
+        _ => None,
+    }
+}
+
+fn cached_system_fallback() -> Option<Theme> {
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) {
+            return None;
+        }
+        decode_theme(LINUX_SYSTEM_THEME.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        let appdir_str = appdir.to_string_lossy();
+        if let Ok(ld_path) = std::env::var("LD_LIBRARY_PATH") {
+            let filtered: Vec<&str> = ld_path
+                .split(':')
+                .filter(|entry| !entry.is_empty() && !entry.starts_with(appdir_str.as_ref()))
+                .collect();
+            if filtered.is_empty() {
+                cmd.env_remove("LD_LIBRARY_PATH");
+            } else {
+                cmd.env("LD_LIBRARY_PATH", filtered.join(":"));
+            }
+        }
+    }
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn run_host_query(program: &str, args: &[&str]) -> Option<String> {
+    let output = host_command(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_linux_system_theme() -> Option<Theme> {
+    // 1. XDG Desktop Portal (`org.freedesktop.portal.Settings.Read`): standard on Ubuntu/GNOME, KDE, and modern compositors.
+    let busctl_portal = run_host_query(
+        "busctl",
+        &[
+            "--user",
+            "call",
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "Read",
+            "ss",
+            "org.freedesktop.appearance",
+            "color-scheme",
+        ],
+    )
+    .and_then(|out| parse_portal_color_scheme(&out));
+    if let Some(Some(theme)) = busctl_portal {
+        return Some(theme);
+    }
+
+    if busctl_portal.is_none() {
+        let gdbus_portal = run_host_query(
+            "gdbus",
+            &[
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.portal.Settings.Read",
+                "org.freedesktop.appearance",
+                "color-scheme",
+            ],
+        )
+        .and_then(|out| parse_portal_color_scheme(&out));
+        if let Some(Some(theme)) = gdbus_portal {
+            return Some(theme);
+        }
+    }
+
+    // 2. GNOME / Ubuntu GSettings fallback when portal reports no preference or is unavailable.
+    if let Some(Some(theme)) = run_host_query(
+        "gsettings",
+        &["get", "org.gnome.desktop.interface", "color-scheme"],
+    )
+    .and_then(|out| parse_gnome_color_scheme(&out))
+    {
+        return Some(theme);
+    }
+    if let Some(theme) =
+        run_host_query("gsettings", &["get", "org.gnome.desktop.interface", "gtk-theme"])
+            .and_then(|out| parse_theme_name_hint(&out))
+    {
+        return Some(theme);
+    }
+
+    // 3. KDE Plasma fallback.
+    for tool in ["kreadconfig6", "kreadconfig5"] {
+        if let Some(theme) =
+            run_host_query(tool, &["--group", "General", "--key", "ColorScheme"])
+                .and_then(|out| parse_theme_name_hint(&out))
+        {
+            return Some(theme);
+        }
+    }
+
+    // 4. Explicit GTK_THEME env var fallback.
+    if let Ok(gtk_theme) = std::env::var("GTK_THEME") {
+        if let Some(theme) = parse_theme_name_hint(&gtk_theme) {
+            return Some(theme);
+        }
+    }
+
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+pub struct SystemThemeWatcher;
+
+#[cfg(not(target_os = "linux"))]
+impl SystemThemeWatcher {
+    pub fn ensure_started(&mut self, _ctx: &egui::Context) {}
+
+    pub fn poll(&mut self, _ctx: &egui::Context, _mode: ThemeMode) -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct SystemThemeWatcher {
+    started: bool,
+    last_applied: Option<Theme>,
+    was_focused: bool,
+    recheck_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    monitor_child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SystemThemeWatcher {
+    fn drop(&mut self) {
+        self.recheck_tx.take();
+        if let Ok(mut guard) = self.monitor_child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_portal_theme_monitor(
+    recheck_tx: std::sync::mpsc::SyncSender<()>,
+    monitor_child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+) {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    std::thread::Builder::new()
+        .name("databeam-linux-theme-dbus".to_string())
+        .spawn(move || {
+            let candidates: [(&str, &[&str]); 2] = [
+                (
+                    "gdbus",
+                    &[
+                        "monitor",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.portal.Desktop",
+                        "--object-path",
+                        "/org/freedesktop/portal/desktop",
+                    ],
+                ),
+                (
+                    "dbus-monitor",
+                    &[
+                        "--session",
+                        "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged'",
+                    ],
+                ),
+            ];
+            for (program, args) in candidates {
+                let mut cmd = host_command(program);
+                cmd.args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                // Ensure the monitor subprocess never outlives DataBeam.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        Ok(())
+                    });
+                }
+                let Ok(mut child) = cmd.spawn() else {
+                    continue;
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    continue;
+                };
+                if let Ok(mut guard) = monitor_child.lock() {
+                    *guard = Some(child);
+                }
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    if line.contains("color-scheme") || line.contains("gtk-theme") {
+                        let _ = recheck_tx.try_send(());
+                    }
+                }
+                if let Ok(mut guard) = monitor_child.lock() {
+                    if let Some(mut exited) = guard.take() {
+                        let _ = exited.wait();
+                    }
+                }
+                break;
+            }
+        })
+        .ok();
+}
+
+#[cfg(target_os = "linux")]
+impl SystemThemeWatcher {
+    pub fn ensure_started(&mut self, ctx: &egui::Context) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+
+        let (recheck_tx, recheck_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        self.recheck_tx = Some(recheck_tx.clone());
+        let monitor_child = self.monitor_child.clone();
+        let worker_recheck_tx = recheck_tx;
+        let wake_ctx = ctx.clone();
+
+        if std::thread::Builder::new()
+            .name("databeam-linux-theme".to_string())
+            .spawn(move || {
+                let initial = probe_linux_system_theme();
+                LINUX_SYSTEM_THEME.store(encode_theme(initial), std::sync::atomic::Ordering::Relaxed);
+                let _ = init_tx.try_send(());
+                wake_ctx.request_repaint();
+
+                spawn_portal_theme_monitor(worker_recheck_tx, monitor_child);
+
+                while recheck_rx.recv().is_ok() {
+                    // Coalesce bursty D-Bus notifications before re-querying.
+                    while recheck_rx.try_recv().is_ok() {}
+                    let updated = probe_linux_system_theme();
+                    let encoded = encode_theme(updated);
+                    let previous = LINUX_SYSTEM_THEME
+                        .swap(encoded, std::sync::atomic::Ordering::Relaxed);
+                    if previous != encoded {
+                        wake_ctx.request_repaint();
+                    }
+                }
+            })
+            .is_ok()
+        {
+            // Give the first fast D-Bus/GSettings probe up to 80 ms so frame 1 opens in the right theme when responsive.
+            let _ = init_rx.recv_timeout(std::time::Duration::from_millis(80));
+        }
+        self.last_applied = cached_system_fallback();
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, mode: ThemeMode) -> bool {
+        let focused = ctx.input(|i| i.focused);
+        let focus_gained = focused && !self.was_focused;
+        self.was_focused = focused;
+
+        if mode != ThemeMode::System {
+            self.last_applied = cached_system_fallback();
+            return false;
+        }
+
+        self.ensure_started(ctx);
+        if focus_gained {
+            if let Some(tx) = &self.recheck_tx {
+                let _ = tx.try_send(());
+            }
+        }
+
+        let current = cached_system_fallback();
+        if current != self.last_applied {
+            self.last_applied = current;
+            apply_theme_mode(ctx, mode);
+            return true;
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +688,44 @@ mod tests {
         apply_theme_mode(&ctx, ThemeMode::Dark);
         assert_eq!(ctx.theme(), Theme::Dark);
         assert!(ctx.style().visuals.dark_mode);
+    }
+
+    #[test]
+    fn system_mode_uses_explicit_fallback_when_native_system_theme_is_absent() {
+        let ctx = egui::Context::default();
+        apply_theme_mode_with_system_fallback(&ctx, ThemeMode::System, Some(Theme::Dark));
+        assert_eq!(ctx.theme(), Theme::Dark);
+        assert!(ctx.style().visuals.dark_mode);
+
+        apply_theme_mode_with_system_fallback(&ctx, ThemeMode::System, Some(Theme::Light));
+        assert_eq!(ctx.theme(), Theme::Light);
+        assert!(!ctx.style().visuals.dark_mode);
+
+        apply_theme_mode_with_system_fallback(&ctx, ThemeMode::Light, Some(Theme::Dark));
+        assert_eq!(ctx.theme(), Theme::Light);
+    }
+
+    #[test]
+    fn linux_system_theme_parsers_handle_portal_gnome_and_theme_names() {
+        assert_eq!(parse_portal_color_scheme("v u 1\n"), Some(Some(Theme::Dark)));
+        assert_eq!(parse_portal_color_scheme("(<<uint32 1>>,)"), Some(Some(Theme::Dark)));
+        assert_eq!(parse_portal_color_scheme("(<uint32 2>,)"), Some(Some(Theme::Light)));
+        assert_eq!(parse_portal_color_scheme("v u 2"), Some(Some(Theme::Light)));
+        assert_eq!(parse_portal_color_scheme("(<<uint32 0>>,)"), Some(None));
+        assert_eq!(parse_portal_color_scheme("Error: org.freedesktop.DBus.Error"), None);
+
+        assert_eq!(parse_gnome_color_scheme("'prefer-dark'\n"), Some(Some(Theme::Dark)));
+        assert_eq!(parse_gnome_color_scheme("'prefer-light'"), Some(Some(Theme::Light)));
+        assert_eq!(parse_gnome_color_scheme("'default'"), Some(None));
+        assert_eq!(parse_gnome_color_scheme(""), None);
+
+        assert_eq!(parse_theme_name_hint("'Yaru-dark'"), Some(Theme::Dark));
+        assert_eq!(parse_theme_name_hint("'Orchis-Dark-Compact'"), Some(Theme::Dark));
+        assert_eq!(parse_theme_name_hint("Adwaita:dark"), Some(Theme::Dark));
+        assert_eq!(parse_theme_name_hint("BreezeDark"), Some(Theme::Dark));
+        assert_eq!(parse_theme_name_hint("'Yaru'"), Some(Theme::Light));
+        assert_eq!(parse_theme_name_hint("BreezeLight"), Some(Theme::Light));
+        assert_eq!(parse_theme_name_hint("''"), None);
     }
 
     #[test]
