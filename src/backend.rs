@@ -1329,6 +1329,37 @@ struct SenderRequestRenderState {
     started_at: Instant,
 }
 
+#[derive(Default)]
+struct SenderCycleState {
+    activity_emitted: bool,
+    last_progress_emit: Option<Instant>,
+    progress_max: f32,
+    last_logged_done: u64,
+    last_seen_total: u64,
+    last_seen_speed_bps: f64,
+    requests: HashMap<(u64, u64), SenderRequestRenderState>,
+}
+
+impl SenderCycleState {
+    fn reset(&mut self) {
+        self.activity_emitted = false;
+        // Clear the throttle timer so the resumed/next cycle's cached baseline emits immediately.
+        self.last_progress_emit = None;
+        self.progress_max = 0.0;
+        self.last_logged_done = 0;
+        self.last_seen_total = 0;
+        self.last_seen_speed_bps = 0.0;
+        self.requests.clear();
+    }
+
+    fn should_emit_progress(&self, progress: f32) -> bool {
+        let elapsed_ok = self
+            .last_progress_emit
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(90));
+        (progress > self.progress_max && elapsed_ok) || progress >= 0.999
+    }
+}
+
 pub(crate) fn existing_storage_ancestor(path: &Path) -> std::io::Result<PathBuf> {
     for candidate in path.ancestors() {
         if candidate.as_os_str().is_empty() {
@@ -2623,17 +2654,11 @@ fn spawn_sendme_sender(
             )));
             let _ = tx.send(TransferMsg::WaitingForReceiver);
         }
-        let mut sender_activity_emitted = false;
         let mut last_progress_emit = Instant::now();
-        let mut last_sender_progress_emit: Option<Instant> = None;
         let mut last_request_emit = Instant::now();
-        let mut sender_progress_max: f32 = 0.0;
-        let mut last_logged_done: u64 = 0;
-        let mut last_seen_total: u64 = 0;
-        let mut last_seen_speed_bps: f64 = 0.0;
         let mut waiting_for_new_connection = false;
         let mut waiting_seen_zero_connections = false;
-        let mut sender_requests: HashMap<(u64, u64), SenderRequestRenderState> = HashMap::new();
+        let mut cycle = SenderCycleState::default();
 
         loop {
             if cancel2.load(Ordering::Relaxed) {
@@ -2651,9 +2676,9 @@ fn spawn_sendme_sender(
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
                     }
-                    if !sender_activity_emitted {
+                    if !cycle.activity_emitted {
                         let _ = tx.send(TransferMsg::SenderTransferActivity);
-                        sender_activity_emitted = true;
+                        cycle.activity_emitted = true;
                         let _ = tx.send(TransferMsg::Progress(0.0));
                     }
                 }
@@ -2665,22 +2690,20 @@ fn spawn_sendme_sender(
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
                     }
-                    if !sender_activity_emitted {
+                    if !cycle.activity_emitted {
                         let _ = tx.send(TransferMsg::SenderTransferActivity);
-                        sender_activity_emitted = true;
+                        cycle.activity_emitted = true;
                     }
 
                     let current_total = total.max(1);
                     let aggregate_done = done.min(current_total);
-                    last_seen_total = current_total;
-                    last_seen_speed_bps = speed_bps;
+                    cycle.last_seen_total = current_total;
+                    cycle.last_seen_speed_bps = speed_bps;
 
                     let progress = (aggregate_done as f32 / current_total as f32).clamp(0.0, 1.0);
-                    let elapsed_ok = last_sender_progress_emit
-                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(90));
-                    if (progress > sender_progress_max && elapsed_ok) || progress >= 0.999 {
-                        sender_progress_max = sender_progress_max.max(progress);
-                        last_sender_progress_emit = Some(Instant::now());
+                    if cycle.should_emit_progress(progress) {
+                        cycle.progress_max = cycle.progress_max.max(progress);
+                        cycle.last_progress_emit = Some(std::time::Instant::now());
                         let _ = tx.send(TransferMsg::SendmeSenderProgress {
                             done: aggregate_done,
                             total: current_total,
@@ -2688,7 +2711,7 @@ fn spawn_sendme_sender(
                         });
                     }
 
-                    let should_log = aggregate_done > last_logged_done || aggregate_done == 0;
+                    let should_log = aggregate_done > cycle.last_logged_done || aggregate_done == 0;
                     if should_log && last_progress_emit.elapsed() >= Duration::from_millis(200) {
                         let line = format!(
                             "[3/4] Uploading ... {} / {} {}",
@@ -2697,7 +2720,7 @@ fn spawn_sendme_sender(
                             format_speed_unit(speed_bps)
                         );
                         let _ = tx.send(TransferMsg::Output(line));
-                        last_logged_done = aggregate_done;
+                        cycle.last_logged_done = aggregate_done;
                         last_progress_emit = Instant::now();
                     }
                 }
@@ -2705,13 +2728,13 @@ fn spawn_sendme_sender(
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
                     }
-                    if !sender_activity_emitted {
+                    if !cycle.activity_emitted {
                         let _ = tx.send(TransferMsg::SenderTransferActivity);
-                        sender_activity_emitted = true;
+                        cycle.activity_emitted = true;
                     }
 
                     let key = (started.connection_id, started.request_id);
-                    if let Some(mut prev) = sender_requests.remove(&key) {
+                    if let Some(mut prev) = cycle.requests.remove(&key) {
                         prev.done_bytes = prev.total_bytes;
                         let _ = tx.send(TransferMsg::Output(format_sender_request_line(&prev)));
                     }
@@ -2726,32 +2749,32 @@ fn spawn_sendme_sender(
                         started_at: Instant::now(),
                     };
                     let line = format_sender_request_line(&state);
-                    sender_requests.insert(key, state);
+                    cycle.requests.insert(key, state);
                     let _ = tx.send(TransferMsg::Output(line));
                 }
                 Ok(NativeSendmeEvent::SenderRequestProgress(progress_evt)) => {
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
                     }
-                    if !sender_activity_emitted {
+                    if !cycle.activity_emitted {
                         let _ = tx.send(TransferMsg::SenderTransferActivity);
-                        sender_activity_emitted = true;
+                        cycle.activity_emitted = true;
                     }
 
                     let key = (progress_evt.connection_id, progress_evt.request_id);
-                    let state =
-                        sender_requests
-                            .entry(key)
-                            .or_insert_with(|| SenderRequestRenderState {
-                                _endpoint_id: "?".to_string(),
-                                _connection_id: progress_evt.connection_id,
-                                _request_id: progress_evt.request_id,
-                                _item_index: 0,
-                                hash_short: "?".to_string(),
-                                total_bytes: progress_evt.done_bytes.max(1),
-                                done_bytes: 0,
-                                started_at: Instant::now(),
-                            });
+                    let state = cycle
+                        .requests
+                        .entry(key)
+                        .or_insert_with(|| SenderRequestRenderState {
+                            _endpoint_id: "?".to_string(),
+                            _connection_id: progress_evt.connection_id,
+                            _request_id: progress_evt.request_id,
+                            _item_index: 0,
+                            hash_short: "?".to_string(),
+                            total_bytes: progress_evt.done_bytes.max(1),
+                            done_bytes: 0,
+                            started_at: Instant::now(),
+                        });
                     let next_done = progress_evt.done_bytes.min(state.total_bytes);
                     state.done_bytes = state.done_bytes.max(next_done);
 
@@ -2768,7 +2791,7 @@ fn spawn_sendme_sender(
                         continue;
                     }
                     let key = (completed_evt.connection_id, completed_evt.request_id);
-                    if let Some(mut state) = sender_requests.remove(&key) {
+                    if let Some(mut state) = cycle.requests.remove(&key) {
                         state.done_bytes = state.total_bytes;
                         let _ = tx.send(TransferMsg::Output(format_sender_request_line(&state)));
                     }
@@ -2781,27 +2804,27 @@ fn spawn_sendme_sender(
                         } else if waiting_seen_zero_connections {
                             waiting_for_new_connection = false;
                             waiting_seen_zero_connections = false;
-                            if !sender_activity_emitted {
+                            if !cycle.activity_emitted {
                                 let _ = tx.send(TransferMsg::SenderTransferActivity);
-                                sender_activity_emitted = true;
+                                cycle.activity_emitted = true;
                             }
                         }
                         continue;
                     }
                     if count > 0 {
-                        if !sender_activity_emitted {
+                        if !cycle.activity_emitted {
                             let _ = tx.send(TransferMsg::SenderTransferActivity);
-                            sender_activity_emitted = true;
+                            cycle.activity_emitted = true;
                         }
                     }
                 }
                 Ok(NativeSendmeEvent::TransferCompleted) => {
-                    if last_seen_total > 0 {
+                    if cycle.last_seen_total > 0 {
                         let final_line = format!(
                             "[3/4] Uploading ... {} / {} {}",
-                            format_size_unit(last_seen_total),
-                            format_size_unit(last_seen_total),
-                            format_speed_unit(last_seen_speed_bps)
+                            format_size_unit(cycle.last_seen_total),
+                            format_size_unit(cycle.last_seen_total),
+                            format_speed_unit(cycle.last_seen_speed_bps)
                         );
                         let _ = tx.send(TransferMsg::Output(final_line));
                     }
@@ -2818,21 +2841,11 @@ fn spawn_sendme_sender(
                         // The native sender has already drained this cycle. The next
                         // receiver can start directly with a payload request.
                         waiting_seen_zero_connections = true;
-                        sender_activity_emitted = false;
-                        sender_progress_max = 0.0;
-                        last_logged_done = 0;
-                        last_seen_total = 0;
-                        last_seen_speed_bps = 0.0;
-                        sender_requests.clear();
+                        cycle.reset();
                     }
                 }
                 Ok(NativeSendmeEvent::TransferInterrupted) if opts.one_shot => {
-                    sender_activity_emitted = false;
-                    sender_progress_max = 0.0;
-                    last_logged_done = 0;
-                    last_seen_total = 0;
-                    last_seen_speed_bps = 0.0;
-                    sender_requests.clear();
+                    cycle.reset();
                     let _ = tx.send(TransferMsg::ReceiverDisconnected);
                 }
                 Ok(NativeSendmeEvent::TransferFailed | NativeSendmeEvent::TransferInterrupted) => {
@@ -2854,12 +2867,7 @@ fn spawn_sendme_sender(
                         let _ = tx.send(TransferMsg::WaitingForReceiver);
                         waiting_for_new_connection = true;
                         waiting_seen_zero_connections = false;
-                        sender_activity_emitted = false;
-                        sender_progress_max = 0.0;
-                        last_logged_done = 0;
-                        last_seen_total = 0;
-                        last_seen_speed_bps = 0.0;
-                        sender_requests.clear();
+                        cycle.reset();
                         continue;
                     }
                 }
@@ -2888,12 +2896,7 @@ fn spawn_sendme_sender(
                         let _ = tx.send(TransferMsg::WaitingForReceiver);
                         waiting_for_new_connection = true;
                         waiting_seen_zero_connections = false;
-                        sender_activity_emitted = false;
-                        sender_progress_max = 0.0;
-                        last_logged_done = 0;
-                        last_seen_total = 0;
-                        last_seen_speed_bps = 0.0;
-                        sender_requests.clear();
+                        cycle.reset();
                         thread::sleep(Duration::from_millis(200));
                         continue;
                     }
@@ -5435,5 +5438,27 @@ mod tests {
         let err = evaluate_sendme_storage(false, 120 * 1024 * 1024, 20 * 1024 * 1024, size, 0).unwrap_err();
         assert!(!err.recommend_croc, "{}", err.message);
         assert!(err.message.contains("save folder"), "{}", err.message);
+    }
+
+    #[test]
+    fn sender_cycle_reset_clears_progress_throttle_for_immediate_resumed_baseline() {
+        let mut cycle = super::SenderCycleState::default();
+        cycle.activity_emitted = true;
+        cycle.progress_max = 0.016;
+        cycle.last_progress_emit = Some(std::time::Instant::now());
+        cycle.last_logged_done = 5_000_000;
+        cycle.last_seen_total = 256 * 1024 * 1024;
+        cycle.last_seen_speed_bps = 40_000_000.0;
+
+        // Without reset, an immediate update < 90 ms later is throttled.
+        assert!(!cycle.should_emit_progress(0.02));
+
+        cycle.reset();
+        assert!(!cycle.activity_emitted);
+        assert!(cycle.last_progress_emit.is_none());
+        assert_eq!(cycle.progress_max, 0.0);
+        // Zero baseline still waits for non-zero progress, while non-zero cached baseline emits immediately.
+        assert!(!cycle.should_emit_progress(0.0));
+        assert!(cycle.should_emit_progress(0.016));
     }
 }
