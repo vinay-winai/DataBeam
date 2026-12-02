@@ -81,7 +81,8 @@ impl Palette {
         bg_input: Color32::from_rgb(14, 14, 14),
         bg_button_muted: Color32::from_rgb(190, 190, 190),
         bg_clear_btn: Color32::from_rgb(180, 115, 115),
-        progress_track: Color32::from_rgba_premultiplied(255, 255, 255, 14),
+        // Linear-premultiplied alpha equivalents so egui renders translucent fills without additive washout.
+        progress_track: Color32::from_rgba_premultiplied(105, 105, 105, 36),
         text_primary: Color32::from_rgb(245, 245, 245),
         text_secondary: Color32::from_rgb(220, 220, 220),
         text_muted: Color32::from_rgb(165, 165, 165),
@@ -90,9 +91,9 @@ impl Palette {
         warning_text: WARNING,
         error_text: ERROR,
         notification_orange: NOTIFICATION_ORANGE,
-        drag_overlay_fill: Color32::from_rgba_premultiplied(255, 140, 0, 24),
-        drag_overlay_stroke: Color32::from_rgba_premultiplied(255, 140, 0, 110),
-        drag_overlay_text: Color32::from_rgba_premultiplied(255, 190, 120, 220),
+        drag_overlay_fill: Color32::from_rgba_premultiplied(86, 44, 0, 24),
+        drag_overlay_stroke: Color32::from_rgba_premultiplied(175, 94, 0, 110),
+        drag_overlay_text: Color32::from_rgba_premultiplied(239, 178, 112, 220),
     };
 
     pub const LIGHT: Self = Self {
@@ -104,7 +105,7 @@ impl Palette {
         bg_input: Color32::from_rgb(244, 246, 250),
         bg_button_muted: Color32::from_rgb(214, 220, 230),
         bg_clear_btn: Color32::from_rgb(220, 155, 155),
-        progress_track: Color32::from_rgba_premultiplied(15, 23, 42, 26),
+        progress_track: Color32::from_rgba_premultiplied(2, 4, 10, 32),
         text_primary: Color32::from_rgb(20, 23, 28),
         text_secondary: Color32::from_rgb(64, 71, 84),
         text_muted: Color32::from_rgb(102, 110, 124),
@@ -113,8 +114,8 @@ impl Palette {
         warning_text: Color32::from_rgb(172, 92, 8),
         error_text: Color32::from_rgb(196, 43, 43),
         notification_orange: Color32::from_rgb(214, 66, 36),
-        drag_overlay_fill: Color32::from_rgba_premultiplied(214, 66, 36, 22),
-        drag_overlay_stroke: Color32::from_rgba_premultiplied(214, 66, 36, 150),
+        drag_overlay_fill: Color32::from_rgba_premultiplied(68, 15, 5, 22),
+        drag_overlay_stroke: Color32::from_rgba_premultiplied(169, 50, 26, 150),
         drag_overlay_text: Color32::from_rgb(168, 52, 24),
     };
 
@@ -751,6 +752,21 @@ mod tests {
             assert!(contrast_ratio(p.warning_text, p.bg_card) >= 4.5);
             assert!(contrast_ratio(p.success_text, p.bg_card) >= 4.5);
             assert!(contrast_ratio(p.error_text, p.bg_card) >= 4.5);
+
+            for (name, c) in [
+                ("progress_track", p.progress_track),
+                ("drag_overlay_fill", p.drag_overlay_fill),
+                ("drag_overlay_stroke", p.drag_overlay_stroke),
+                ("drag_overlay_text", p.drag_overlay_text),
+            ] {
+                let rgba = egui::Rgba::from(c);
+                assert!(
+                    rgba.r() <= rgba.a() + 1e-2
+                        && rgba.g() <= rgba.a() + 1e-2
+                        && rgba.b() <= rgba.a() + 1e-2,
+                    "{mode:?} {name} must be premultiplied (rgb <= alpha), got {rgba:?}"
+                );
+            }
         }
     }
 

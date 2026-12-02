@@ -204,7 +204,7 @@ pub fn status_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(pill_size, Sense::hover());
 
     if ui.is_rect_visible(rect) {
-        let bg = Color32::from_rgba_premultiplied(color.r(), color.g(), color.b(), 200);
+        let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 230);
         ui.painter().rect_filled(rect, PILL_ROUNDING, bg);
         ui.painter().galley(
             Pos2::new(
@@ -271,11 +271,11 @@ pub fn pulsing_progress_bar(ui: &mut egui::Ui, time: f64, color: Color32) {
                 Pos2::new(x_max, rect.bottom()),
             );
             let alpha = (0.5 + 0.5 * (time * 3.0).sin() as f32).clamp(0.4, 1.0);
-            let pulse_color = Color32::from_rgba_premultiplied(
+            let pulse_color = Color32::from_rgba_unmultiplied(
                 color.r(),
                 color.g(),
                 color.b(),
-                (alpha * 180.0) as u8,
+                (alpha * 220.0) as u8,
             );
             ui.painter().rect_filled(pulse_rect, rounding, pulse_color);
         }
@@ -502,23 +502,18 @@ pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, 
     }
 
     egui::Frame::NONE
-        .fill(Color32::from_rgba_premultiplied(
-            color.r(),
-            color.g(),
-            color.b(),
-            if p.dark { 10 } else { 18 },
-        ))
+        .fill(color)
         .corner_radius(CARD_ROUNDING)
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_premultiplied(color.r(), color.g(), color.b(), if p.dark { 30 } else { 70 }),
+            Color32::from_rgba_unmultiplied(0, 0, 0, if p.dark { 70 } else { 45 }),
         ))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).size(11.0).color(Color32::BLACK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if accent_button_sized(ui, btn_text, color, Vec2::new(76.0, 24.0)).clicked() {
+                    if accent_button_sized(ui, btn_text, lighten(color, 28), Vec2::new(76.0, 24.0)).clicked() {
                         let current_time = ui.input(|i| i.time);
                         ui.ctx().copy_text(code.to_string());
                         ui.data_mut(|d| d.insert_temp(id, current_time));
@@ -538,7 +533,7 @@ pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, 
                 let mut text = egui::text::LayoutJob::default();
                 text.append(base, 0.0, egui::TextFormat::simple(font_id.clone(), Color32::BLACK));
                 text.append("esm", 0.0, egui::TextFormat {
-                    font_id, color: Color32::BLACK, background: color, ..Default::default()
+                    font_id, color: Color32::BLACK, background: lighten(color, 38), ..Default::default()
                 });
                 ui.label(text);
             } else {
@@ -578,4 +573,79 @@ pub(crate) fn truncate_middle(value: &str, max_chars: usize) -> String {
         .rev()
         .collect();
     format!("{start}…{end}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_display_uses_accent_card_and_black_text_in_both_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            apply_theme_mode(&ctx, mode);
+            let mut rect_fills = Vec::new();
+            let mut label_colors = Vec::new();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 240.0));
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        code_display(ui, "EasySendMe code:", "ruin-kung-islam-esm", EAZYSENDME_COLOR, true);
+                    });
+                },
+            );
+            fn collect(shape: &egui::Shape, fills: &mut Vec<Color32>, texts: &mut Vec<(String, Color32)>) {
+                match shape {
+                    egui::Shape::Rect(r) => fills.push(r.fill),
+                    egui::Shape::Text(t) => {
+                        for sec in &t.galley.job.sections {
+                            let s = t.galley.job.text[sec.byte_range.clone()].to_string();
+                            let c = t.override_text_color.unwrap_or(sec.format.color);
+                            texts.push((s, c));
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for inner in v {
+                            collect(inner, fills, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for ps in &out.shapes {
+                collect(&ps.shape, &mut rect_fills, &mut label_colors);
+            }
+            assert!(
+                rect_fills.contains(&EAZYSENDME_COLOR),
+                "{mode:?} expected solid engine-accent card fill, got {rect_fills:?}"
+            );
+            assert!(
+                rect_fills.contains(&lighten(EAZYSENDME_COLOR, 28)),
+                "{mode:?} expected distinct lightened Copy button fill, got {rect_fills:?}"
+            );
+            for fill in &rect_fills {
+                let lin = egui::Rgba::from(*fill);
+                assert!(
+                    lin.r() <= lin.a() + 1e-2 && lin.g() <= lin.a() + 1e-2 && lin.b() <= lin.a() + 1e-2,
+                    "{mode:?} rectangle fill must be premultiplied, got {lin:?}"
+                );
+            }
+            assert!(
+                label_colors.iter().any(|(s, c)| s == "EasySendMe code:" && *c == Color32::BLACK),
+                "{mode:?} label color mismatch: {label_colors:?}"
+            );
+            assert!(
+                label_colors.iter().any(|(s, c)| s == "ruin-kung-islam-" && *c == Color32::BLACK),
+                "{mode:?} code text color mismatch: {label_colors:?}"
+            );
+            assert!(
+                label_colors.iter().any(|(s, c)| s == "esm" && *c == Color32::BLACK),
+                "{mode:?} esm badge text color mismatch: {label_colors:?}"
+            );
+        }
+    }
 }
