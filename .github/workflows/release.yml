@@ -86,11 +86,8 @@ jobs:
       - name: Build patched Croc engine
         run: python scripts/prepare_croc.py --target x86_64-pc-windows-msvc
 
-      - name: Update Cargo.toml version
-        shell: bash
-        run: |
-          version="${RELEASE_TAG#v}"
-          sed -i.bak "s/^version = \".*\"/version = \"${version}\"/" Cargo.toml
+      - name: Update Cargo version
+        run: python scripts/set_release_version.py
 
       - name: Build release binary
         # Release builds fail if the patched payload has not been prepared.
@@ -141,11 +138,8 @@ jobs:
       - name: Build patched Croc engines for both architectures
         run: python scripts/prepare_croc.py --target aarch64-apple-darwin --target x86_64-apple-darwin
 
-      - name: Update Cargo.toml version
-        shell: bash
-        run: |
-          version="${RELEASE_TAG#v}"
-          sed -i.bak "s/^version = \".*\"/version = \"${version}\"/" Cargo.toml
+      - name: Update Cargo version
+        run: python scripts/set_release_version.py
 
       - name: Build release binaries
         run: |
@@ -259,11 +253,8 @@ jobs:
             squashfs-tools \
             zsync
 
-      - name: Update Cargo.toml version
-        shell: bash
-        run: |
-          version="${RELEASE_TAG#v}"
-          sed -i.bak "s/^version = \".*\"/version = \"${version}\"/" Cargo.toml
+      - name: Update Cargo version
+        run: python scripts/set_release_version.py
 
       - name: Build release binary
         run: cargo build --locked --release --features release-single-instance
