@@ -189,24 +189,67 @@ fn macos_is_connected_to_internet() -> Option<bool> {
     parse_macos_nwi_reachable(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Fast synchronous online check (`zero network packets`).
+const WAN_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Races direct IP TCP connects (no DNS lookup) to verify real WAN reachability when OS caches are stale.
+/// Returns `true` immediately on the first SYN-ACK (~15 ms online) and fails in `<= 600 ms` on dead WAN.
+fn any_tcp_reachable(endpoints: &[std::net::SocketAddr], timeout: Duration) -> bool {
+    if endpoints.is_empty() {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let (tx, rx) = mpsc::channel();
+    for &addr in endpoints {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let ok = std::net::TcpStream::connect_timeout(&addr, timeout).is_ok();
+            let _ = tx.send(ok);
+        });
+    }
+    drop(tx);
+    for _ in 0..endpoints.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(true) => return true,
+            Ok(false) => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn has_wan_reachability() -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    const ENDPOINTS: [SocketAddr; 4] = [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)), 443),
+    ];
+    any_tcp_reachable(&ENDPOINTS, WAN_PROBE_TIMEOUT)
+}
+
+/// Fast synchronous online check: first checks local OS route & OS connectivity state (`0` packets),
+/// then verifies live WAN TCP reachability (`~15 ms` online, `<= 600 ms` if router WAN is unplugged).
 pub fn has_internet_route() -> bool {
     if !has_socket_route() {
         return false;
     }
     #[cfg(windows)]
-    if let Some(connected) = windows_is_connected_to_internet() {
-        return connected;
+    if matches!(windows_is_connected_to_internet(), Some(false)) {
+        return false;
     }
     #[cfg(target_os = "linux")]
-    if let Some(connected) = linux_is_connected_to_internet() {
-        return connected;
+    if matches!(linux_is_connected_to_internet(), Some(false)) {
+        return false;
     }
     #[cfg(target_os = "macos")]
-    if let Some(connected) = macos_is_connected_to_internet() {
-        return connected;
+    if matches!(macos_is_connected_to_internet(), Some(false)) {
+        return false;
     }
-    true
+    has_wan_reachability()
 }
 
 pub fn managed_by_flatpak() -> bool {
@@ -498,10 +541,6 @@ impl AppUpdater {
         self.pending.is_some()
     }
 
-    pub fn is_online(&self) -> bool {
-        self.online_probe.map_or_else(has_internet_route, |probe| probe())
-    }
-
     #[cfg(test)]
     pub fn set_online_probe(&mut self, probe: fn() -> bool) {
         self.online_probe = Some(probe);
@@ -516,16 +555,22 @@ impl AppUpdater {
             return;
         }
         self.next_check = Some(Instant::now() + CHECK_INTERVAL);
-        if !self.is_online() {
+        if matches!(&self.online_probe, Some(probe) if !probe()) {
             self.status = Some(OFFLINE_CHECK_MESSAGE.into());
             return;
         }
         self.status = Some("Checking for updates…".into());
+        let check_live_route = self.online_probe.is_none();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Event::Checked(fetch_update()));
+            let result = if check_live_route && !has_internet_route() {
+                Err(OFFLINE_CHECK_MESSAGE.into())
+            } else {
+                fetch_update()
+            };
+            let _ = tx.send(Event::Checked(result));
             wake.request_repaint();
         });
     }
@@ -538,22 +583,27 @@ impl AppUpdater {
         if self.busy() || self.installing {
             return;
         }
-        if !self.is_online() {
-            self.next_check = Some(Instant::now() + CHECK_INTERVAL);
-            self.status = Some(OFFLINE_CHECK_MESSAGE.into());
-            return;
-        }
         let Some(update) = self.available.clone() else {
             self.check(ctx);
             return;
         };
+        if matches!(&self.online_probe, Some(probe) if !probe()) {
+            self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+            self.status = Some(OFFLINE_CHECK_MESSAGE.into());
+            return;
+        }
         self.installing = true;
         self.status = Some(format!("Downloading and verifying v{}…", update.version));
+        let check_live_route = self.online_probe.is_none();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let wake = ctx.clone();
         std::thread::spawn(move || {
-            let result = install::prepare(&update).and_then(|prepared| prepared.launch());
+            let result = if check_live_route && !has_internet_route() {
+                Err(OFFLINE_CHECK_MESSAGE.into())
+            } else {
+                install::prepare(&update).and_then(|prepared| prepared.launch())
+            };
             let _ = tx.send(Event::Prepared(result));
             wake.request_repaint();
         });
@@ -581,6 +631,7 @@ impl AppUpdater {
                 Ok(Event::Prepared(Ok(()))) => return true,
                 Ok(Event::Prepared(Err(error))) => {
                     self.status = Some(if error == OFFLINE_CHECK_MESSAGE {
+                        self.next_check = Some(Instant::now() + CHECK_INTERVAL);
                         error
                     } else {
                         format!("Update failed: {error}")
@@ -851,6 +902,17 @@ mod tests {
         assert!(!updater.busy());
         assert!(updater.available.is_some());
         assert_eq!(updater.status.as_deref(), Some(OFFLINE_CHECK_MESSAGE));
+
+        // Clicking Update when no update is cached yet delegates to check() and probes only once.
+        static PROBE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        PROBE_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        updater.available = None;
+        updater.set_online_probe(|| {
+            PROBE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        });
+        updater.install(&ctx);
+        assert_eq!(PROBE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[cfg(windows)]
@@ -898,6 +960,21 @@ mod tests {
         );
         assert_eq!(parse_macos_nwi_reachable("No network information\n"), Some(false));
         assert_eq!(parse_macos_nwi_reachable(""), None);
+    }
+
+    #[test]
+    fn tcp_reachability_race_succeeds_fast_and_fails_on_closed_ports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_addr = listener.local_addr().unwrap();
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        assert!(!any_tcp_reachable(&[closed_addr], Duration::from_millis(250)));
+        assert!(any_tcp_reachable(
+            &[closed_addr, open_addr],
+            Duration::from_millis(250),
+        ));
     }
 
     #[test]

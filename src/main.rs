@@ -2303,7 +2303,7 @@ impl DataBeamApp {
             handle.request_cancel();
         }
         self.reset_transfer();
-        self.start_send(is_auto);
+        self.start_send_inner(is_auto, !is_auto);
     }
 
     fn retry_receive(&mut self, is_auto: bool) {
@@ -2320,7 +2320,7 @@ impl DataBeamApp {
                 Some(hash.clone()),
             _ => None,
         };
-        self.start_receive_with_expected_hash(is_auto, expected_hash);
+        self.start_receive_inner(is_auto, expected_hash, !is_auto);
     }
 
     fn require_fresh_easy_ticket(&mut self, expected_hash: String, message: &str) {
@@ -2866,6 +2866,14 @@ impl DataBeamApp {
     /// done: a fresh idle app schedules no frames, so without an explicit
     /// wakeup the result would sit in the channel uncollected indefinitely.
     fn start_croc_update_check(&mut self, ctx: &egui::Context) {
+        self.start_croc_update_check_inner(ctx, None);
+    }
+
+    fn start_croc_update_check_inner(
+        &mut self,
+        ctx: &egui::Context,
+        online_gate: Option<fn() -> bool>,
+    ) {
         if self.app_updater.installing || self.croc_update_phase != CrocUpdatePhase::Idle {
             return;
         }
@@ -2880,6 +2888,13 @@ impl DataBeamApp {
         self.croc_update_phase = CrocUpdatePhase::Checking;
         let wake = ctx.clone();
         thread::spawn(move || {
+            if let Some(check_online) = online_gate {
+                if !check_online() {
+                    drop(tx);
+                    wake.request_repaint();
+                    return;
+                }
+            }
             let check = croc_update_check(&binary);
             let _ = tx.send(CrocUpdateCheckResult { check, binary });
             wake.request_repaint();
@@ -3178,21 +3193,15 @@ impl DataBeamApp {
         // First run of the app process: check immediately on open (once).
         if !self.croc_update_startup_check_done {
             self.croc_update_startup_check_done = true;
-            if (self.online_check)() {
-                self.start_croc_update_check(ctx);
-            } else {
-                self.croc_update_last_check_at = Some(self.animation_time);
-            }
+            self.croc_update_last_check_at = Some(self.animation_time);
+            self.start_croc_update_check_inner(ctx, Some(self.online_check));
             return;
         }
         // Afterwards: every 6 hours.
         if let Some(last) = self.croc_update_last_check_at {
             if self.animation_time - last >= Self::CROC_UPDATE_INTERVAL_SECS {
-                if (self.online_check)() {
-                    self.start_croc_update_check(ctx);
-                } else {
-                    self.croc_update_last_check_at = Some(self.animation_time);
-                }
+                self.croc_update_last_check_at = Some(self.animation_time);
+                self.start_croc_update_check_inner(ctx, Some(self.online_check));
             }
         }
     }
@@ -4245,12 +4254,16 @@ impl DataBeamApp {
     }
 
     fn start_send(&mut self, is_auto: bool) {
+        self.start_send_inner(is_auto, false);
+    }
+
+    fn start_send_inner(&mut self, is_auto: bool, online_verified: bool) {
         if self.app_updater.installing {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
         }
         let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
-        if !allow_lan_croc && !(self.online_check)() {
+        if !online_verified && !allow_lan_croc && !(self.online_check)() {
             if !is_auto {
                 self.show_toast(OFFLINE_TRANSFER_TOAST.to_owned(), WARNING);
             }
@@ -4428,10 +4441,10 @@ impl DataBeamApp {
     }
 
     fn start_receive(&mut self, is_auto: bool) {
-        self.start_receive_with_expected_hash(is_auto, None);
+        self.start_receive_inner(is_auto, None, false);
     }
 
-    fn start_receive_with_expected_hash(&mut self, is_auto: bool, expected_hash: Option<String>) {
+    fn start_receive_inner(&mut self, is_auto: bool, expected_hash: Option<String>, online_verified: bool) {
         if self.app_updater.installing {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
@@ -4439,7 +4452,7 @@ impl DataBeamApp {
         let easy_code = easy_sendme_code(&self.receive_code).map(str::to_owned);
         let effective_tool = if easy_code.is_some() { SelectedTool::EazySendme } else { self.selected_tool };
         let allow_lan_croc = self.allows_offline_lan_croc(effective_tool, false);
-        if !allow_lan_croc && !(self.online_check)() {
+        if !online_verified && !allow_lan_croc && !(self.online_check)() {
             if !is_auto {
                 self.show_toast(OFFLINE_TRANSFER_TOAST.to_owned(), WARNING);
             }
@@ -5990,7 +6003,7 @@ impl DataBeamApp {
             if self.ensure_online_for_transfer(self.allows_offline_lan_croc(draft.tool, draft.browser))
                 && self.restore_send_draft(draft)
             {
-                self.start_send(false);
+                self.start_send_inner(false, true);
             }
         }
     }
@@ -6597,7 +6610,7 @@ impl DataBeamApp {
             if let Some(draft) = restore.then(|| draft.clone()) {
                 let allow_lan_croc = self.allows_offline_lan_croc(draft.tool, draft.browser);
                 if self.ensure_online_for_transfer(allow_lan_croc) && self.restore_send_draft(draft) {
-                    self.start_send(false);
+                    self.start_send_inner(false, true);
                 }
             }
             if clear {
@@ -11639,5 +11652,34 @@ mod parse_tests {
         assert!(!app.allows_offline_lan_croc(SelectedTool::Sendme, false));
         app.croc_custom_relay = "relay.example.com:9009".to_string();
         assert!(!app.allows_offline_lan_croc(SelectedTool::Croc, false));
+    }
+
+    #[test]
+    fn retry_actions_probe_online_status_at_most_once() {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn count_online() -> bool {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+
+        let mut app = DataBeamApp::default();
+        app.online_check = count_online;
+
+        CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.retry_send(false);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.retry_send(true);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        app.receive_code = "invalid".to_string();
+        CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.retry_receive(false);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.retry_receive(true);
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

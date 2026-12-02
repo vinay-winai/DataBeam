@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "databeam"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
