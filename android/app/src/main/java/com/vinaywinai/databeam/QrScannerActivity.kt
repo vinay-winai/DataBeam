@@ -46,8 +46,10 @@ class QrScannerActivity:ComponentActivity() {
             }
         }
 
+        private val threadLocalReader=ThreadLocal.withInitial{QRCodeReader()}
+
         fun decodeLuminance(source:LuminanceSource,frameIndex:Int=0):String? {
-            val reader=QRCodeReader()
+            val reader=threadLocalReader.get()!!
             tryDecode(reader,source,global=false)?.let{return it}
             if(frameIndex%2==0) {
                 val side=(minOf(source.width,source.height)*7)/10

@@ -15,6 +15,7 @@ struct Manifest {
     directories: Vec<String>,
 }
 
+#[allow(dead_code)]
 pub fn collect<'a>(
     paths: impl IntoIterator<Item = &'a PathBuf>,
     cancel: Option<&AtomicBool>,

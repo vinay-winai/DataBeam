@@ -62,6 +62,7 @@ class TransferService : Service() {
     private var lastProgressNotice=0L
     @Volatile private var lastSpeedAdvanceMs=0L
     private var timing=TransferTiming()
+    private val crocPercentRegex=Regex("(\\d{1,3})%.*?\\(([^)]*)\\)")
     private var outgoingSources:OutgoingSources?=null
     private var reviewCrocChanges=false
     @Volatile private var resumingCroc=false
@@ -74,7 +75,8 @@ class TransferService : Service() {
     private val poll = object : Runnable {
         override fun run() {
             runCatching {
-                val events = JSONArray(NativeBridge.poll())
+                val activeMode = synchronized(this@TransferService) { state.optString("mode") }
+                val events = if (activeMode == "Croc") JSONArray() else JSONArray(NativeBridge.poll())
                 for (i in 0 until events.length()) {
                     val e=events.getJSONObject(i)
                     val kind=e.getString("kind"); val payload=e.getString("payload")
@@ -115,7 +117,9 @@ class TransferService : Service() {
                         val end=synchronized(this@TransferService){timing.finishPayload(eventNow);timing.save(state);TransferLabels.autoEnd(state)}
                         if(end){sentSuccessfully.set(true);NativeBridge.cancel();process?.destroy()}
                     }
-                    log("$kind $payload")
+                    if(kind !in listOf("receive-progress","transfer-progress","preparation-progress")) {
+                        log("$kind $payload")
+                    }
                 }
                 val now=SystemClock.elapsedRealtime()
                 if(busy.get() && now-lastProgressNotice>=1000){
@@ -131,7 +135,7 @@ class TransferService : Service() {
                         slowRelayAdvisor.update(now,state,crocEnabled)
                         if(state.optString("mode")=="Croc" && state.optString("action")=="receive" && !cancelledPartialPrompt && !state.optBoolean("workingCleaned") &&
                             (state.optJSONArray("payloadNames")?.length() ?: 0)>0)checkpointCroc()
-                        else persist()
+                        else persist(sync = false)
                     }
                     getSystemService(NotificationManager::class.java).notify(1,notification(""))
                 }
@@ -314,15 +318,17 @@ class TransferService : Service() {
                         val native=Thread { try { runNative(config) } catch(e:Throwable){nativeError=e} }
                         native.start()
                         try {
-                            while(native.isAlive && !stopping.get() && !sentSuccessfully.get()) {
+                            while(!advertised && native.isAlive && !stopping.get() && !sentSuccessfully.get()) {
                                 val ticket=synchronized(this){state.optString("ticket")}
-                                if(ticket.isNotEmpty() && !advertised) {
+                                if(ticket.isNotEmpty()) {
                                     croc(config,"send",ticket);advertised=true
                                     val stillWaiting=synchronized(this){state.optString("phase")!="Transferring"}
                                     if(!sentSuccessfully.get() && stillWaiting)update("running","Waiting for receiver")
+                                } else {
+                                    Thread.sleep(100)
                                 }
-                                Thread.sleep(100)
                             }
+                            native.join()
                         } finally {
                             runCatching { NativeBridge.cancel() };native.join()
                         }
@@ -542,7 +548,7 @@ class TransferService : Service() {
         c.put("cache",cache.apply{mkdirs()}.absolutePath)
         c.put("output",File(filesDir,"received/${c.getString("id")}").apply{mkdirs()}.absolutePath)
         synchronized(this){state.put("output",c.getString("output")).put("cacheBase",c.getString("cache"))};TransferCleanup.record(this,synchronized(this){JSONObject(state.toString())})
-        val nativeConfig=JSONObject(c.toString())
+        val nativeConfig=JSONObject(c.toString()).apply { remove("log") }
         if(c.optString("action")=="receive"){
             StorageSpace.internalFreeBytes(this)?.let{nativeConfig.put("internalFreeBytes",it)}
             val dest=StorageSpace.inspectDestination(this,c.optString("saveFolder"))
@@ -783,11 +789,17 @@ class TransferService : Service() {
                 val token=line.substringAfter(' ').trim()
                 val revision=JSONObject(File(crocReceipt(c).path+".revision").readText())
                 check(token.matches(Regex("[0-9a-f]{32}")) && token==revision.getString("id")){"The saved Croc update changed"}
-                val wrapper=state.getString("crocWrapper")
-                val rows=state.getJSONObject("crocPending")
-                synchronized(this){state.remove("crocReview");state.put("phase","Updating partial files")}
+                val isDirect=synchronized(this){
+                    state.remove("crocReview")
+                    state.put("phase","Updating partial files")
+                    state.optBoolean("crocDirect")
+                }
                 checkpointCroc()
-                CrocDownloads.resetRevision(this,wrapper,rows,revision,::checkpointCroc)
+                if(isDirect){
+                    val wrapper=synchronized(this){state.getString("crocWrapper")}
+                    val rows=synchronized(this){state.getJSONObject("crocPending")}
+                    CrocDownloads.resetRevision(this,wrapper,rows,revision,::checkpointCroc)
+                }
                 p.outputStream.write("reset $token\n".toByteArray(Charsets.UTF_8))
                 p.outputStream.flush()
                 return
@@ -909,7 +921,7 @@ class TransferService : Service() {
                 }
                 p.outputStream.write(gateCommand.toByteArray(Charsets.UTF_8))
                 p.outputStream.flush()
-                persist();return
+                persist(sync = false);return
             }
             if(c.optString("mode")=="Croc")ProgressEvents.croc(line)?.let{event->
                 synchronized(this){
@@ -918,26 +930,26 @@ class TransferService : Service() {
                     if(event.verifying)state.put("preparing",false).put("phase","Verifying files").put("speed",0)
                     event.transfer?.let{sample->timing.progress(sample.done,SystemClock.elapsedRealtime());timing.save(state);if(!state.has("firstPayloadDone"))state.put("firstPayloadDone",sample.done);state.put("overallProgress",true).put("preparing",false).put("phase","Transferring").put("done",sample.done).put("total",sample.total).put("speed",sample.speed).put("filesDone",event.filesDone).put("filesTotal",event.filesTotal).put("progress","");lastSpeedAdvanceMs=SystemClock.elapsedRealtime()}
                     if(event.prepared){state.put("preparing",false).put("phase","Waiting for receiver").put("speed",0);state.remove("percent");state.put("progress","")}
-                };persist();return
+                };persist(sync = false);return
             }
             if(c.optString("mode")=="EasySendMe" && action=="send" && ProgressEvents.croc(line)?.prepared==true){
                 synchronized(this){if(state.optString("phase")!="Transferring")state.put("preparing",false).put("phase","Waiting for receiver")}
-                persist()
+                persist(sync = false)
             }
             if(c.optString("mode")=="Croc"){
                 TransferRoute.crocEvent(line)?.let{route->
-                    synchronized(this){state.put("route",route)};explicitRoute.set(true);persist();return
+                    synchronized(this){state.put("route",route)};explicitRoute.set(true);persist(sync = false);return
                 }
-                if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persist()}
+                if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persist(sync = false)}
             }
-            if(c.optString("mode")=="Croc")ProgressEvents.crocPhase(line)?.let{phase->synchronized(this){state.put("phase",phase).put("preparing",false)};persist()}
+            if(c.optString("mode")=="Croc")ProgressEvents.crocPhase(line)?.let{phase->synchronized(this){state.put("phase",phase).put("preparing",false)};persist(sync = false)}
             else if(c.optString("mode")=="EasySendMe" && action=="receive"){
                 ProgressEvents.crocPhase(line)?.takeIf{it!="Transferring"}?.let{phase->
-                    synchronized(this){state.put("phase",phase).put("preparing",false)};persist()
+                    synchronized(this){state.put("phase",phase).put("preparing",false)};persist(sync = false)
                 }
             }
-            val percent=Regex("(\\d{1,3})%.*?\\(([^)]*)\\)").find(line)
-            if(percent!=null && c.optString("mode")=="Croc" && !line.trimStart().startsWith("Hashing ")){synchronized(this){if(!state.optBoolean("overallProgress"))state.put("preparing",false).put("phase","Transferring").put("percent",percent.groupValues[1].toInt().coerceIn(0,100)).put("progress",percent.groupValues[2])};persist()}
+            val percent=crocPercentRegex.find(line)
+            if(percent!=null && c.optString("mode")=="Croc" && !line.trimStart().startsWith("Hashing ")){synchronized(this){if(!state.optBoolean("overallProgress"))state.put("preparing",false).put("phase","Transferring").put("percent",percent.groupValues[1].toInt().coerceIn(0,100)).put("progress",percent.groupValues[2])};persist(sync = false)}
             if(line.startsWith("Sending (") || line.startsWith("Receiving ("))payloadStarted.set(true)
             synchronized(errors){errors.append(line).append('\n');if(errors.length>16000)errors.delete(0,errors.length-16000)}
             log(line)
@@ -1021,34 +1033,32 @@ class TransferService : Service() {
         return result.toString()
     }
     @Synchronized private fun log(line:String) {
-        state.put("log",(state.optString("log")+"\n"+line).takeLast(18000));persist()
+        state.put("log",(state.optString("log")+"\n"+line).takeLast(4096));persist(sync = false)
     }
     @Synchronized private fun update(status:String,message:String) {
         state.put("status",status).put("message",message);persist()
         runCatching{TransferCleanup.record(this,JSONObject(state.toString()))}
         getSystemService(NotificationManager::class.java).notify(1,notification(message))
     }
-    @Synchronized private fun persist() {getSharedPreferences("transfer",0).edit().putString("state",state.toString()).commit()}
+    @Synchronized private fun persist(sync:Boolean=true) {
+        val editor=getSharedPreferences("transfer",0).edit().putString("state",state.toString())
+        if(sync)editor.commit() else editor.apply()
+    }
     private fun notification(message:String):Notification {
         val open=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
         val stop=PendingIntent.getService(this,1,Intent(this,TransferService::class.java).setAction("stop"),PendingIntent.FLAG_IMMUTABLE)
         val snapshot=synchronized(this){JSONObject(state.toString())}
-        val preparing=snapshot.optBoolean("preparing")
-        val total=snapshot.optLong(if(preparing)"prepTotal" else "total");val done=snapshot.optLong(if(preparing)"prepDone" else "done")
-        val percentage=if(total>0 || snapshot.optInt("filesTotal")>0)ProgressEvents.percent(done,total,snapshot.optInt("filesDone"),snapshot.optInt("filesTotal")) else snapshot.optInt("percent")
-        val permille=if(total>0 || snapshot.optInt("filesTotal")>0)ProgressEvents.permille(done,total,snapshot.optInt("filesDone"),snapshot.optInt("filesTotal")) else (percentage*10).coerceIn(0,1000)
-        val percentText=if(total>0 || snapshot.optInt("filesTotal")>0)ProgressEvents.percentLabel(done,total,snapshot.optInt("filesDone"),snapshot.optInt("filesTotal")) else "$percentage%"
+        val m=ProgressEvents.metrics(snapshot)
         val phase=TransferLabels.title(snapshot)
-        val speed=snapshot.optDouble(if(preparing)"prepSpeed" else "speed").takeIf{it.isFinite() && it>0} ?: 0.0
         val summary=if(message.isNotEmpty())TransferLabels.message(snapshot).ifEmpty{phase} else listOf(phase,
-            if(total>0)"$percentText · ${ProgressEvents.size(done)} / ${ProgressEvents.size(total)}" else if(snapshot.has("percent"))"$percentText" else "",
+            if(m.total>0)"${m.percentText} · ${ProgressEvents.size(m.done)} / ${ProgressEvents.size(m.total)}" else if(snapshot.has("percent"))m.percentText else "",
             if(snapshot.optInt("filesTotal")>0)"${snapshot.optInt("filesDone")} / ${snapshot.optInt("filesTotal")} files" else "",
-            if(speed>0 && snapshot.optString("status")=="running")"${ProgressEvents.size(speed.toLong())}/s"+(ProgressEvents.eta(done,total,speed)?.let{" · $it left"} ?: "") else "").filter{it.isNotEmpty()}.joinToString(" · ")
+            if(m.speed>0 && snapshot.optString("status")=="running")"${ProgressEvents.size(m.speed.toLong())}/s"+(ProgressEvents.eta(m.done,m.total,m.speed)?.let{" · $it left"} ?: "") else "").filter{it.isNotEmpty()}.joinToString(" · ")
         val content=listOf(summary,TransferTiming.elapsedText(snapshot),TransferTiming.averageText(snapshot)).filter{it.isNotEmpty()}.joinToString(" · ")
         return Notification.Builder(this,CHANNEL).setSmallIcon(com.vinaywinai.databeam.R.drawable.ic_databeam).setContentTitle("DataBeam")
             .setSubText("${snapshot.optString("mode")} · ${if(snapshot.optString("action")=="receive")"Receive" else "Send"}")
             .setContentText(content).setStyle(Notification.BigTextStyle().bigText(content))
-            .setProgress(1000,permille,total==0L && !snapshot.has("percent") && snapshot.optInt("filesTotal")==0)
+            .setProgress(1000,m.permille,m.total==0L && !snapshot.has("percent") && snapshot.optInt("filesTotal")==0)
             .setOnlyAlertOnce(true).setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(null,"Stop",stop).build()).build()
     }
     override fun onTimeout(startId:Int,fgsType:Int) {

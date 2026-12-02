@@ -30,22 +30,63 @@ object Storage {
         check(existing.none{it.uri==uri}){"The folder provider returned an existing file; choose a different folder"}
         return uri
     }
-    private fun publishTree(c:Context,file:File,relative:String,tree:Uri,stopped:()->Boolean):Uri {
-        var parent=D.buildDocumentUriUsingTree(tree,D.getTreeDocumentId(tree))
-        relative.substringBeforeLast('/',"").split('/').filter{it.isNotEmpty()}.forEach{part->
-            val found=children(c,parent).firstOrNull{it.name==safe(part) && it.type==D.Document.MIME_TYPE_DIR}
-            parent=found?.uri ?: createFresh(c,parent,D.Document.MIME_TYPE_DIR,part)
+    private fun ensureTreeDirectory(
+        c: Context,
+        tree: Uri,
+        dirParts: List<String>,
+        dirCache: MutableMap<String, Uri>,
+    ): Uri {
+        val rootUri = dirCache.getOrPut("") {
+            D.buildDocumentUriUsingTree(tree, D.getTreeDocumentId(tree))
         }
-        check(!stopped()){"Paused"}
-        val name=relative.substringAfterLast('/')
-        val uri=createFresh(c,parent,java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream",name)
+        var parent = rootUri
+        if (dirParts.isEmpty()) return parent
+        val pathKey = StringBuilder()
+        for (part in dirParts) {
+            val safePart = safe(part)
+            if (pathKey.isNotEmpty()) pathKey.append('/')
+            pathKey.append(safePart)
+            val key = pathKey.toString()
+            parent = dirCache.getOrPut(key) {
+                val found = children(c, parent).firstOrNull {
+                    it.name == safePart && it.type == D.Document.MIME_TYPE_DIR
+                }
+                found?.uri ?: createFresh(c, parent, D.Document.MIME_TYPE_DIR, safePart)
+            }
+        }
+        return parent
+    }
+
+    private fun publishTree(
+        c: Context,
+        file: File,
+        relative: String,
+        tree: Uri,
+        dirCache: MutableMap<String, Uri>,
+        stopped: () -> Boolean,
+    ): Uri {
+        val dirParts = relative.substringBeforeLast('/', "").split('/').filter { it.isNotEmpty() }
+        val parent = ensureTreeDirectory(c, tree, dirParts, dirCache)
+        check(!stopped()) { "Paused" }
+        val name = relative.substringAfterLast('/')
+        val uri = createFresh(c, parent, java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream", name)
         try {
-            file.inputStream().use{input->c.contentResolver.openOutputStream(uri,"w")!!.use{out->
-                val buffer=ByteArray(256*1024)
-                while(true){check(!stopped()){"Paused"};val n=input.read(buffer);if(n<0)break;out.write(buffer,0,n)}
-            }}
+            file.inputStream().use { input ->
+                c.contentResolver.openOutputStream(uri, "w")!!.use { out ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        check(!stopped()) { "Paused" }
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                    }
+                }
+            }
             return uri
-        } catch(e:Throwable){runCatching{D.deleteDocument(c.contentResolver,uri)};throw e}
+        } catch (e: Throwable) {
+            runCatching { D.deleteDocument(c.contentResolver, uri) }
+            throw e
+        }
     }
     private fun safe(s:String):String {
         require(s.isNotBlank() && s!="." && s!=".." && !s.contains('/') && !s.contains('\\') && !s.contains('\u0000')) {"Unsafe file name"}
@@ -61,15 +102,24 @@ object Storage {
             File(downloads,"DataBeam").list().orEmpty().toSet()
         }
 
+    private fun destinationTaken(c:Context,folder:String,extra:Set<String>):(String)->Boolean {
+        val listed=destinationNames(c,folder)
+        val downloadsDir=if(folder.isEmpty())File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"DataBeam") else null
+        return { candidate ->
+            candidate in listed || candidate in extra || (downloadsDir!=null && File(downloadsDir,candidate).exists())
+        }
+    }
+
     fun availableWrapper(c:Context,folder:String,name:String):String =
-        uniqueName(safe(name),destinationNames(c,folder))
+        uniqueName(safe(name),destinationTaken(c,folder,emptySet()))
 
     fun unwrappedNames(c:Context,folder:String,source:File):org.json.JSONObject {
         val names=source.list() ?: error("Received files are not ready")
-        val occupied=destinationNames(c,folder).toMutableSet()
+        val occupied=mutableSetOf<String>()
+        val isTaken=destinationTaken(c,folder,occupied)
         val result=org.json.JSONObject()
         for(name in names.sorted()){
-            val target=uniqueName(safe(name),occupied)
+            val target=uniqueName(safe(name),isTaken)
             result.put(name,target)
             occupied.add(target)
         }
@@ -84,30 +134,6 @@ object Storage {
     fun name(c:Context,u:Uri):String = c.contentResolver.query(u,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {
         if(it.moveToFirst())it.getString(0) else null
     } ?: "shared-file"
-    fun stage(c:Context,u:Uri,parent:File):File {
-        if(D.isTreeUri(u)) {
-            val doc=D.buildDocumentUriUsingTree(u,D.getTreeDocumentId(u))
-            return stageDocument(c,doc,parent)
-        }
-        val destination=File(parent,safe(name(c,u)))
-        require(!destination.exists()) {"Two selected items have the same name. Select them separately."}
-        c.contentResolver.openInputStream(u)!!.use {input->destination.outputStream().use{input.copyTo(it)}}
-        return destination
-    }
-    private fun stageDocument(c:Context,u:Uri,parent:File):File {
-        var n="folder";var type=""
-        c.contentResolver.query(u,arrayOf(D.Document.COLUMN_DISPLAY_NAME,D.Document.COLUMN_MIME_TYPE),null,null,null)!!.use {
-            check(it.moveToFirst());n=it.getString(0);type=it.getString(1)
-        }
-        val dest=File(parent,safe(n));require(!dest.exists()){"Duplicate file or folder name: $n"}
-        if(type==D.Document.MIME_TYPE_DIR) {
-            check(dest.mkdirs());val children=D.buildChildDocumentsUriUsingTree(u,D.getDocumentId(u))
-            c.contentResolver.query(children,arrayOf(D.Document.COLUMN_DOCUMENT_ID),null,null,null)!!.use {
-                while(it.moveToNext()) stageDocument(c,D.buildDocumentUriUsingTree(u,it.getString(0)),dest)
-            }
-        } else c.contentResolver.openInputStream(u)!!.use{input->dest.outputStream().use{input.copyTo(it)}}
-        return dest
-    }
     fun export(c:Context,source:File,tree:Uri) {
         require(source.isDirectory){"No received files available"}
         val parent=D.buildDocumentUriUsingTree(tree,D.getTreeDocumentId(tree))
@@ -117,7 +143,7 @@ object Storage {
     }
     private fun copyOut(c:Context,f:File,parent:Uri) {
         val uri=D.createDocument(c.contentResolver,parent,if(f.isDirectory)D.Document.MIME_TYPE_DIR else "application/octet-stream",safe(f.name)) ?: error("Cannot create ${f.name}")
-        if(f.isDirectory) f.listFiles()?.forEach{copyOut(c,it,uri)} else f.inputStream().use{input->c.contentResolver.openOutputStream(uri,"w")!!.use{input.copyTo(it)}}
+        if(f.isDirectory) f.listFiles()?.forEach{copyOut(c,it,uri)} else f.inputStream().use{input->c.contentResolver.openOutputStream(uri,"w")!!.use{input.copyTo(it, 256 * 1024)}}
     }
 
     /** Publish completed files automatically; record each URI to make export retries idempotent. */
@@ -137,18 +163,14 @@ object Storage {
             val name=item.substringBefore('/')
             return safe(topLevelNames.getString(name))+item.substring(name.length)
         }
+        val safTree=folder.takeIf{it.isNotEmpty()}?.let{Uri.parse(it)}
+        val safDirCache=mutableMapOf<String,Uri>()
         contentRoot.walkTopDown().filter{it.isDirectory && it!=contentRoot && it.list()?.isEmpty()==true}.forEach{directory->
             check(!stopped()){"Paused"}
             val relative=directory.relativeTo(source).invariantSeparatorsPath
             val parts=destination(relative).split('/').map{safe(it)}
-            val uri=if(folder.isNotEmpty()) {
-                val tree=Uri.parse(folder)
-                var parent=D.buildDocumentUriUsingTree(tree,D.getTreeDocumentId(tree))
-                parts.forEach{part->
-                    val found=children(c,parent).firstOrNull{it.name==part && it.type==D.Document.MIME_TYPE_DIR}
-                    parent=found?.uri ?: createFresh(c,parent,D.Document.MIME_TYPE_DIR,part)
-                }
-                parent.toString()
+            val uri=if(safTree!=null) {
+                ensureTreeDirectory(c,safTree,parts,safDirCache).toString()
             } else {
                 val root=File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"DataBeam")
                 val destination=File(root,parts.joinToString("/"))
@@ -164,8 +186,8 @@ object Storage {
             val relative=file.relativeTo(source).invariantSeparatorsPath
             val known=published.optString(relative)
             if(known.isNotEmpty() && TransferCleanup.matches(c,file,Uri.parse(known)){check(!stopped()){"Paused"}})return@forEach
-            if(folder.isNotEmpty()) {
-                val uri=publishTree(c,file,destination(relative),Uri.parse(folder),stopped).toString()
+            if(safTree!=null) {
+                val uri=publishTree(c,file,destination(relative),safTree,safDirCache,stopped).toString()
                 published.put(relative,uri);record(relative,uri)
             } else if(android.os.Build.VERSION.SDK_INT>=29) {
                 val parent=destination(relative).substringBeforeLast('/',"")
@@ -185,11 +207,11 @@ object Storage {
                     published.put(relative,uri.toString());record(relative,uri.toString())
                 }catch(e:Throwable){c.contentResolver.delete(uri,null,null);throw e}
             } else {
-                val folder=File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"DataBeam/"+destination(relative).substringBeforeLast('/',""));check(folder.exists() || folder.mkdirs())
+                val destFolder=File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"DataBeam/"+destination(relative).substringBeforeLast('/',""));check(destFolder.exists() || destFolder.mkdirs())
                 val name=destination(relative).substringAfterLast('/')
-                var dest=File(folder,name);var suffix=1
-                while(dest.exists()){dest=File(folder,"${suffix++}_$name")}
-                file.inputStream().use{input->dest.outputStream().use{input.copyTo(it)}}
+                var dest=File(destFolder,name);var suffix=1
+                while(dest.exists()){dest=File(destFolder,"${suffix++}_$name")}
+                file.inputStream().use{input->dest.outputStream().use{input.copyTo(it, 256 * 1024)}}
                 android.media.MediaScannerConnection.scanFile(c,arrayOf(dest.absolutePath),null,null)
                 val uri=Uri.fromFile(dest).toString();published.put(relative,uri);record(relative,uri)
             }

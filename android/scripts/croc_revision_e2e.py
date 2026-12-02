@@ -15,7 +15,8 @@ from urllib.parse import quote, unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 ADB = 'X:/asproj/platform-tools/adb.exe'
-APP = 'com.vinaywinai.databeam'
+APP = os.environ.get('DATABEAM_TEST_PACKAGE', 'com.vinaywinai.databeam')
+RUNNER = f'{APP}.test/com.vinaywinai.databeam.SmokeInstrumentation'
 CROC = ROOT / 'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe'
 
 
@@ -26,7 +27,7 @@ def main():
     parser.add_argument('--unwrap', action='store_true', help='Save the verified files directly in the destination')
     args = parser.parse_args()
     session = str(uuid.uuid4())
-    tree = f'content://{APP}.test.revisionfixture/tree/revision-{session}' if args.fixture_folder else ''
+    tree = f'content://com.vinaywinai.databeam.test.revisionfixture/tree/revision-{session}' if args.fixture_folder else ''
     work = ROOT / 'android/.tools/smoke/croc-revision' / session
     work.mkdir(parents=True)
     print('Test artifacts:', work, flush=True)
@@ -62,7 +63,7 @@ def main():
     def phone(config, label):
         encoded = base64.b64encode(json.dumps(config).encode()).decode()
         return spawn([ADB, 'shell', 'am', 'instrument', '-w', '-e', 'config', encoded,
-                      f'{APP}.test/{APP}.SmokeInstrumentation'], label)
+                      RUNNER], label)
 
     def sender(files, code, label):
         env = dict(os.environ, CROC_SECRET=code, DATABEAM_CROC_FILE_DIGEST='1', CROC_NO_UPDATE_CHECK='1')
@@ -82,8 +83,11 @@ def main():
         raise TimeoutError(f'No matching phone state within {seconds} seconds')
 
     assert state().get('status') not in ('running', 'stopping'), 'A transfer is already active'
-    saved = {name: adb('exec-out', 'run-as', APP, 'cat', f'shared_prefs/{name}', check=False)
-             for name in ('settings.xml', 'transfer.xml')}
+    def read_pref(name):
+        raw = adb('exec-out', 'run-as', APP, 'cat', f'shared_prefs/{name}', check=False)
+        return raw if raw.lstrip().startswith(b'<?xml') else b''
+
+    saved = {name: read_pref(name) for name in ('settings.xml', 'transfer.xml')}
     tag = session[:8]
     old_dir, new_dir = work / 'initial', work / 'updated'
     old_dir.mkdir()

@@ -44,25 +44,25 @@ receiver route reporting. See the [upstream synchronization notes](investigation
 
 ## Screenshot gallery
 
-Captures of **DataBeam** across **Desktop (Windows `v0.9.5`)** and **Mobile (Android)** showing home & quick actions, engine selection, active transfers, transfer history, Croc resume & file-diff review, and settings. Click any screenshot to open the full-resolution image.
+Captures of **DataBeam** across **Desktop (Windows `v0.9.9`)** and **Mobile (Android)** showing home & quick actions, engine selection, active transfers, transfer history, Croc resume & file-diff review, and settings. Click any screenshot to open the full-resolution image.
 
-### Desktop (Windows `v0.9.5`)
+### Desktop (Windows `v0.9.9`)
 
 | Home & Engines | Send Queue (EasySendMe) |
 | --- | --- |
-| <a href="docs/screenshots/v0.9.5/desktop/01_home.jpeg"><img src="docs/screenshots/v0.9.5/desktop/01_home.jpeg" alt="Desktop Home and Engines" width="380"></a><br>Home view with `Croc`, `Sendme`, `EasySendMe`, `Ticket`, and Quick Actions. | <a href="docs/screenshots/v0.9.5/desktop/02_send-three-files.jpeg"><img src="docs/screenshots/v0.9.5/desktop/02_send-three-files.jpeg" alt="Desktop Send Queue" width="380"></a><br>Three items queued with `Random code`, `Blob Cache`, and `Auto-retry on failure`. |
+| <a href="docs/screenshots/v0.9.9/desktop/01_home.jpeg"><img src="docs/screenshots/v0.9.9/desktop/01_home.jpeg" alt="Desktop Home and Engines" width="380"></a><br>Home view with `Croc`, `Sendme`, `EasySendMe`, `Ticket`, and Quick Actions. | <a href="docs/screenshots/v0.9.9/desktop/02_send-three-files.jpeg"><img src="docs/screenshots/v0.9.9/desktop/02_send-three-files.jpeg" alt="Desktop Send Queue" width="380"></a><br>Three items queued with `Random code`, `Blob Cache`, and `Auto-retry on failure`. |
 
 | Active Receive Progress | Transfer History |
 | --- | --- |
-| <a href="docs/screenshots/v0.9.5/desktop/03_active-transfer.jpeg"><img src="docs/screenshots/v0.9.5/desktop/03_active-transfer.jpeg" alt="Desktop Active Receive Progress" width="380"></a><br>Live transfer progress, speed, ETA, `EasySendMe code`, QR sharing, and transfer log. | <a href="docs/screenshots/v0.9.5/desktop/04_transfer-history.jpeg"><img src="docs/screenshots/v0.9.5/desktop/04_transfer-history.jpeg" alt="Desktop Transfer History" width="380"></a><br>Interrupted and completed receives with `Resume`, `Discard partial files`, and `Open folder`. |
+| <a href="docs/screenshots/v0.9.9/desktop/03_active-transfer.jpeg"><img src="docs/screenshots/v0.9.9/desktop/03_active-transfer.jpeg" alt="Desktop Active Receive Progress" width="380"></a><br>Live transfer progress, speed, ETA, shareable code, QR sharing, and transfer controls. | <a href="docs/screenshots/v0.9.9/desktop/04_transfer-history.jpeg"><img src="docs/screenshots/v0.9.9/desktop/04_transfer-history.jpeg" alt="Desktop Transfer History" width="380"></a><br>Interrupted and completed receives with `Resume`, `Discard partial files`, and `Open folder`. |
 
 | Receive Complete | Resume Croc Receive Prompt |
 | --- | --- |
-| <a href="docs/screenshots/v0.9.5/desktop/05_receive-complete.jpeg"><img src="docs/screenshots/v0.9.5/desktop/05_receive-complete.jpeg" alt="Desktop Receive Complete" width="380"></a><br>Completed `1.2 GB` receive summary with average speed, `New Transfer`, and `Open Folder`. | <a href="docs/screenshots/v0.9.5/desktop/06_resume-prompt.jpeg"><img src="docs/screenshots/v0.9.5/desktop/06_resume-prompt.jpeg" alt="Desktop Resume Croc Receive Prompt" width="380"></a><br>Prompt to enter the sender's current code before checking updated files. |
+| <a href="docs/screenshots/v0.9.9/desktop/05_receive-complete.jpeg"><img src="docs/screenshots/v0.9.9/desktop/05_receive-complete.jpeg" alt="Desktop Receive Complete" width="380"></a><br>Completed `384.0 MB` receive summary with average speed, redacted transfer log, `New Transfer`, and `Open Folder`. | <a href="docs/screenshots/v0.9.9/desktop/06_resume-prompt.jpeg"><img src="docs/screenshots/v0.9.9/desktop/06_resume-prompt.jpeg" alt="Desktop Resume Croc Receive Prompt" width="380"></a><br>Prompt to enter the sender's current code before checking updated files. |
 
 | Review Updated Croc Files | Settings & Public Relay Checks |
 | --- | --- |
-| <a href="docs/screenshots/v0.9.5/desktop/07_review-updated-files.jpeg"><img src="docs/screenshots/v0.9.5/desktop/07_review-updated-files.jpeg" alt="Desktop Review Updated Croc Files" width="380"></a><br>File-diff review showing added and removed files with `Keep partial files` or `Apply changes and resume`. | <a href="docs/screenshots/v0.9.5/desktop/08_settings.jpeg"><img src="docs/screenshots/v0.9.5/desktop/08_settings.jpeg" alt="Desktop Settings and Relay Checks" width="380"></a><br>Routing, payload unwrapping, auto-cleanup, tray behavior, and live Croc/Sendme relay status. |
+| <a href="docs/screenshots/v0.9.9/desktop/07_review-updated-files.jpeg"><img src="docs/screenshots/v0.9.9/desktop/07_review-updated-files.jpeg" alt="Desktop Review Updated Croc Files" width="380"></a><br>File-diff review showing replaced, added, and removed files with `Keep partial files` or `Apply changes and resume`. | <a href="docs/screenshots/v0.9.9/desktop/08_settings.jpeg"><img src="docs/screenshots/v0.9.9/desktop/08_settings.jpeg" alt="Desktop Settings and Relay Checks" width="380"></a><br>Routing, tray behavior, custom relay config, and live Croc/Sendme public relay reachability checks. |
 
 ### Mobile (Android)
 

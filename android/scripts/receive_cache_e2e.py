@@ -4,7 +4,8 @@ import argparse,base64,hashlib,json,os,re,subprocess,time,uuid,xml.etree.Element
 
 ROOT=Path(__file__).resolve().parents[2]
 ADB='X:/asproj/platform-tools/adb.exe'
-APP='com.vinaywinai.databeam'
+APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
+RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 PEER=ROOT/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe'
 CROC=ROOT/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe'
 
@@ -24,7 +25,7 @@ def main():
     snapshots={}
     for name in ('settings.xml','transfer.xml'):
         read=subprocess.run([ADB,'exec-out','run-as',APP,'cat','shared_prefs/'+name],capture_output=True,timeout=30)
-        if read.returncode:
+        if read.returncode or not read.stdout.lstrip().startswith(b'<?xml'):
             error=(read.stdout+read.stderr).decode(errors='replace')
             if 'No such file or directory' not in error:raise RuntimeError(error)
             snapshots[name]=b''
@@ -50,10 +51,10 @@ def main():
         config=dict(id=case,mode=mode,action='receive',ticket=ticket,testTimeoutSeconds=170)
         config.update(options)
         if mode=='EasySendMe':
-            code='cache-'+uuid.uuid4().hex[:12];config.update(code=code,relay='1.getcroc.com:9009');config.pop('ticket')
+            code='cache-'+uuid.uuid4().hex[:12]+'-esm';config.update(code=code,relay='1.getcroc.com:9009');config.pop('ticket')
             spawn([CROC,'--yes','--ignore-stdin','--relay',config['relay'],'send','--text',ticket],label+'-handoff',dict(os.environ,CROC_SECRET=code,CROC_NO_UPDATE_CHECK='1'))
         payload=base64.b64encode(json.dumps(config).encode()).decode()
-        phone=spawn([ADB,'shell','am','instrument','-w','-e','config',payload,APP+'.test/'+APP+'.SmokeInstrumentation'],label+'-phone')
+        phone=spawn([ADB,'shell','am','instrument','-w','-e','config',payload,RUNNER],label+'-phone')
         try:phone.wait(timeout=190)
         finally:
             s=state()
@@ -81,7 +82,7 @@ def main():
             peer=spawn(send_command,'croc-initial',env)
             config=dict(id=case,mode='Croc',action='receive',code=code,relay=relay,saveFolder='',saveFolderLabel='Downloads / DataBeam')
             payload=base64.b64encode(json.dumps(config).encode()).decode()
-            phone=spawn([ADB,'shell','am','instrument','-w','-e','config',payload,APP+'.test/'+APP+'.SmokeInstrumentation'],'croc-initial-phone')
+            phone=spawn([ADB,'shell','am','instrument','-w','-e','config',payload,RUNNER],'croc-initial-phone')
             end=time.monotonic()+65
             while time.monotonic()<end:
                 saved=state()
@@ -110,7 +111,7 @@ def main():
                 different='different-'+uuid.uuid4().hex[:12]
                 wrong_sender=spawn(command,'croc-'+label,dict(env,CROC_SECRET=different))
                 payload=base64.b64encode(json.dumps(dict(prior,code=different)).encode()).decode()
-                wrong_phone=spawn([ADB,'shell','am','instrument','-w','-e','config',payload,APP+'.test/'+APP+'.SmokeInstrumentation'],'croc-'+label+'-phone')
+                wrong_phone=spawn([ADB,'shell','am','instrument','-w','-e','config',payload,RUNNER],'croc-'+label+'-phone')
                 wrong_phone.wait(timeout=70)
                 rejected=state()
                 assert rejected.get('id')==case and rejected.get('status')=='interrupted', 'Mismatched payload was accepted'

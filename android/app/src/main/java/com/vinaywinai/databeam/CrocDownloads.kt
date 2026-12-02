@@ -171,11 +171,14 @@ object CrocDownloads {
         val base = child(root(), wrapper)
         check(base.isDirectory || (!base.exists() && targets.length() > 0)) { "The saved folder is missing" }
         val names = rows.keys().asSequence().plus(directories.keys().asSequence()).map { it.substringBefore('/') }.distinct()
-        val occupied = root().list().orEmpty().toMutableSet()
-        occupied.addAll(targets.keys().asSequence().map(targets::getString))
+        val listed = base.parentFile?.list().orEmpty().toSet()
+        val occupied = targets.keys().asSequence().map(targets::getString).toMutableSet()
+        val destinationRoot = root()
         for (name in names) {
             if (!targets.has(name)) {
-                val target = Storage.uniqueName(name, occupied)
+                val target = Storage.uniqueName(name) { candidate ->
+                    candidate in listed || candidate in occupied || child(destinationRoot, candidate).exists()
+                }
                 occupied.add(target)
                 targets.put(name, target)
             }

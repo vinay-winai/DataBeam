@@ -3,7 +3,8 @@ from pathlib import Path
 import subprocess,os,time,sys,json,base64,uuid,hashlib,xml.etree.ElementTree as ET,shlex
 from urllib.parse import unquote,urlparse
 sys.stdout.reconfigure(encoding='utf8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP='com.vinaywinai.databeam'
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
+RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe');P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')
 block=bytes(i%251 for i in range(32768))*32;large=hashlib.sha256()
 for _ in range(128):large.update(block)
@@ -19,7 +20,8 @@ for arg in sys.argv[1:] or [m+':'+d for m in ['Croc','Sendme','EasySendMe'] for 
   log=(W/(token+'-'+name+'.log')).open('w',encoding='utf8');handles.append(log)
   p=subprocess.Popen(cmd,stdout=subprocess.PIPE if pipe else log,stderr=log,text=True,encoding='utf8',env=env);procs.append(p);return p
  try:
-  cfg=dict(id=token,mode=mode,action=direction,code=token,relay='127.0.0.1:39009',testTimeoutSeconds=300)
+  code=token+'-esm' if mode=='EasySendMe' else token
+  cfg=dict(id=token,mode=mode,action=direction,code=code,relay='127.0.0.1:39009',testTimeoutSeconds=300)
   if mode!='Sendme':
    spawn([C,'relay','--host','127.0.0.1','--ports','39009,39010,39011,39012,39013'],'relay')
    for port in range(39009,39014):adb('reverse',f'tcp:{port}',f'tcp:{port}');ports.append(port)
@@ -31,15 +33,15 @@ for arg in sys.argv[1:] or [m+':'+d for m in ['Croc','Sendme','EasySendMe'] for 
    for i in range(16):(folder/'tiny'/('small-'+str(i)+'.bin')).write_bytes(bytes([7])*4096)
    with (folder/'nested/large.bin').open('wb') as f:
     for _ in range(128):f.write(block)
-   if mode=='Croc':spawn([C,'--yes','--ignore-stdin','--relay',cfg['relay'],'send','--',str(folder)],'sender',env=dict(os.environ,CROC_SECRET=token))
+   if mode=='Croc':spawn([C,'--yes','--ignore-stdin','--relay',cfg['relay'],'send','--',str(folder)],'sender',env=dict(os.environ,CROC_SECRET=code))
    else:
     peer=spawn([P,'send',str(folder),str(W/(token+'-cache'))],'sender',True)
     ticket=peer.stdout.readline().strip().removeprefix('TICKET=');assert ticket.startswith('blob'),ticket
     if mode=='Sendme':cfg['ticket']=ticket
-    else:spawn([C,'--yes','--ignore-stdin','--relay',cfg['relay'],'send','--text',ticket],'handoff',env=dict(os.environ,CROC_SECRET=token))
+    else:spawn([C,'--yes','--ignore-stdin','--relay',cfg['relay'],'send','--text',ticket],'handoff',env=dict(os.environ,CROC_SECRET=code))
   else:cfg['folderFixture']=True
   encoded=base64.b64encode(json.dumps(cfg).encode()).decode()
-  phone=spawn([A,'shell','am','instrument','-w','-e','config',encoded,APP+'.test/'+APP+'.SmokeInstrumentation'],'phone')
+  phone=spawn([A,'shell','am','instrument','-w','-e','config',encoded,RUNNER],'phone')
   if direction=='send':
    deadline=time.monotonic()+45
    while time.monotonic()<deadline:
@@ -47,11 +49,11 @@ for arg in sys.argv[1:] or [m+':'+d for m in ['Croc','Sendme','EasySendMe'] for 
     if s.get('id')==token and (mode=='Croc' or s.get('ticket')):break
     time.sleep(.2)
    if mode=='EasySendMe':
-    result=subprocess.run([C,'--yes','--ignore-stdin','--relay',cfg['relay']],env=dict(os.environ,CROC_SECRET=token),capture_output=True,text=True,encoding='utf8',timeout=45)
+    result=subprocess.run([C,'--yes','--ignore-stdin','--relay',cfg['relay']],env=dict(os.environ,CROC_SECRET=code),capture_output=True,text=True,encoding='utf8',timeout=45)
     assert s['ticket'] in result.stdout,'Ticket exchange failed'
    dest=W/(token+'-received');dest.mkdir()
    cmd=[C,'--yes','--ignore-stdin','--relay',cfg['relay'],'--out',str(dest)] if mode=='Croc' else [P,'receive',s['ticket'],str(dest),str(W/(token+'-receive-cache'))]
-   receiver=spawn(cmd,'receiver',env=dict(os.environ,CROC_SECRET=token));receiver.wait(timeout=310)
+   receiver=spawn(cmd,'receiver',env=dict(os.environ,CROC_SECRET=code));receiver.wait(timeout=310)
    assert receiver.returncode==0,'Desktop receiver failed'
    for name,digest in expected.items():
     file=next(dest.rglob(name))

@@ -24,8 +24,8 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = "com.vinaywinai.databeam.SmokeInstrumentation"
-        versionCode = 814
-        versionName = "0.9.8"
+        versionCode = 815
+        versionName = "0.9.9"
         ndk { abiFilters += "arm64-v8a" }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
@@ -74,7 +74,6 @@ dependencies {
     implementation("androidx.camera:camera-camera2:1.6.2")
     implementation("androidx.camera:camera-lifecycle:1.6.2")
     implementation("androidx.camera:camera-view:1.6.2")
-    implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("androidx.activity:activity:1.10.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")

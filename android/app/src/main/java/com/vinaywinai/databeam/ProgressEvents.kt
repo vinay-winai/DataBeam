@@ -4,8 +4,23 @@ import org.json.JSONObject
 import kotlin.math.roundToLong
 
 object ProgressEvents {
+    private val ansiRegex=Regex("\u001B\\[[0-?]*[ -/]*[@-~]")
     data class Sample(val done:Long,val total:Long,val speed:Double)
     data class Telemetry(val preparation:Sample?=null,val speed:Double?=null,val prepared:Boolean=false,val transfer:Sample?=null,val filesDone:Int=0,val filesTotal:Int=0,val verifying:Boolean=false)
+    data class Metrics(val preparing:Boolean,val total:Long,val done:Long,val speed:Double,val percentage:Int,val permille:Int,val percentText:String)
+    fun metrics(snapshot:JSONObject):Metrics {
+        val preparing=snapshot.optBoolean("preparing")
+        val total=snapshot.optLong(if(preparing)"prepTotal" else "total")
+        val done=snapshot.optLong(if(preparing)"prepDone" else "done")
+        val speed=snapshot.optDouble(if(preparing)"prepSpeed" else "speed").takeIf{it.isFinite() && it>=0} ?: 0.0
+        val filesDone=snapshot.optInt("filesDone")
+        val filesTotal=snapshot.optInt("filesTotal")
+        val hasStructured=total>0 || filesTotal>0
+        val percentage=if(hasStructured)percent(done,total,filesDone,filesTotal) else snapshot.optInt("percent")
+        val permille=if(hasStructured)permille(done,total,filesDone,filesTotal) else (percentage*10).coerceIn(0,1000)
+        val percentText=if(hasStructured)percentLabel(done,total,filesDone,filesTotal) else "$percentage%"
+        return Metrics(preparing,total,done,speed,percentage,permille,percentText)
+    }
     fun native(payload:String):Sample? {
         val parts=payload.split(':');if(parts.size!=3)return null
         val done=parts[0].toLongOrNull() ?: return null;val total=parts[1].toLongOrNull() ?: return null
@@ -45,7 +60,7 @@ object ProgressEvents {
         return if(total>0)"%.1f%%".format(ratio*100.0) else "${(ratio*100.0).toInt()}%"
     }
     fun crocPhase(line:String):String? {
-        val clean=line.replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"),"").trim().lowercase()
+        val clean=line.replace(ansiRegex,"").trim().lowercase()
         return when {
             clean=="connecting..."->"Connecting to relay"
             clean=="looking for sender..."->"Finding sender"

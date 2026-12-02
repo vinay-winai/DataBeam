@@ -2,7 +2,7 @@
 from pathlib import Path
 import base64,hashlib,json,os,subprocess,sys,time,uuid,xml.etree.ElementTree as ET
 sys.stdout.reconfigure(encoding='utf8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP='com.vinaywinai.databeam'
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe');C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 def adb(*args,check=True):return subprocess.run([A,*args],capture_output=True,text=True,encoding='utf8',errors='replace',check=check,timeout=20).stdout.strip()
 def state():
@@ -23,14 +23,15 @@ for mode in sys.argv[1:] or ['Sendme','EasySendMe']*3:
  try:
   public=os.environ.get('DATABEAM_PUBLIC_HANDOFF')=='1'
   code=token
-  while public and hashlib.sha256(code.encode()).digest()[-1]%4!=0:code+='x'
+  while public and hashlib.sha256((code+('-esm' if mode=='EasySendMe' else '')).encode()).digest()[-1]%4!=0:code+='x'
+  if mode=='EasySendMe':code+='-esm'
   cfg=dict(id=token,mode=mode,action='send',fixture=True,fixtureMiB=mib,code=code,relay='' if public else '127.0.0.1:39009')
   if mode=='EasySendMe' and not public:
    spawn([C,'relay','--host','127.0.0.1','--ports','39009,39010,39011,39012,39013'],'relay')
    for port in range(39009,39014):adb('reverse',f'tcp:{port}',f'tcp:{port}');ports.append(port)
    time.sleep(.3)
   encoded=base64.b64encode(json.dumps(cfg).encode()).decode()
-  spawn([A,'shell','am','instrument','-w','-e','config',encoded,APP+'.test/'+APP+'.SmokeInstrumentation'],'phone')
+  spawn([A,'shell','am','instrument','-w','-e','config',encoded,RUNNER],'phone')
   until=time.monotonic()+40
   while time.monotonic()<until:
    s=state()

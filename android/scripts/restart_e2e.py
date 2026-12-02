@@ -9,10 +9,10 @@ import xml.etree.ElementTree as ET
 
 ROOT=Path(__file__).resolve().parents[2]
 ADB='X:/asproj/platform-tools/adb.exe'
-APP='com.vinaywinai.databeam'
+APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
 CROC=ROOT/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe'
 PEER=ROOT/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe'
-RUNNER=APP+'.test/'+APP+'.SmokeInstrumentation'
+RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 
 def main():
     parser=argparse.ArgumentParser()
@@ -47,7 +47,7 @@ def main():
         # A disconnected device is not an absent preference file. Never reuse
         # an empty snapshot produced by an earlier interrupted invocation.
         read=subprocess.run([ADB,'-s',args.serial,'exec-out','run-as',APP,'cat','shared_prefs/'+name],capture_output=True,timeout=30)
-        if read.returncode:
+        if read.returncode or not read.stdout.lstrip().startswith(b'<?xml'):
             error=(read.stdout+read.stderr).decode(errors='replace')
             if 'No such file or directory' not in error:raise RuntimeError(error)
             data=b''

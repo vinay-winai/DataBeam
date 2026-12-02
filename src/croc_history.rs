@@ -116,6 +116,19 @@ impl HistoryItem for SendEntry {
     }
 }
 
+pub fn item_matches<T: HistoryItem>(
+    item: &T,
+    status: HistoryStatusFilter,
+    engine: HistoryEngineFilter,
+) -> bool {
+    let status_ok = match status {
+        HistoryStatusFilter::All => true,
+        HistoryStatusFilter::Partial => !item.is_complete(),
+        HistoryStatusFilter::Complete => item.is_complete(),
+    };
+    status_ok && engine.matches(item.engine())
+}
+
 pub fn filter_history<'a, T: HistoryItem>(
     items: &'a [T],
     status: HistoryStatusFilter,
@@ -123,14 +136,7 @@ pub fn filter_history<'a, T: HistoryItem>(
 ) -> Vec<&'a T> {
     items
         .iter()
-        .filter(|item| {
-            let status_ok = match status {
-                HistoryStatusFilter::All => true,
-                HistoryStatusFilter::Partial => !item.is_complete(),
-                HistoryStatusFilter::Complete => item.is_complete(),
-            };
-            status_ok && engine.matches(item.engine())
-        })
+        .filter(|item| item_matches(*item, status, engine))
         .collect()
 }
 
@@ -222,13 +228,51 @@ impl SendEntry {
     }
 }
 
-fn write_json_atomic<T: Serialize>(dir: &Path, target: &Path, value: &T) -> io::Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, target: &Path, value: &T) -> io::Result<()> {
+    write_json_atomic_with_sync(dir, target, value, true)
+}
+
+fn write_json_atomic_with_sync<T: Serialize>(
+    dir: &Path,
+    target: &Path,
+    value: &T,
+    sync: bool,
+) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(temp.as_file_mut(), value).map_err(io::Error::other)?;
-    temp.as_file().sync_all()?;
+    if sync {
+        temp.as_file().sync_all()?;
+    }
     temp.persist(target).map_err(|error| error.error)?;
     Ok(())
+}
+
+fn load_json_entries<T: for<'de> Deserialize<'de>>(
+    dir: &Path,
+    entry_id: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let Ok(files) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    files
+        .flatten()
+        .filter_map(|file| {
+            let path = file.path();
+            if path.extension()?.to_str()? != "json" {
+                return None;
+            }
+            let id = path.file_stem()?.to_str()?;
+            if !valid_id(id) {
+                return None;
+            }
+            let entry: T = serde_json::from_reader(fs::File::open(&path).ok()?).ok()?;
+            if entry_id(&entry) != id {
+                return None;
+            }
+            Some(entry)
+        })
+        .collect()
 }
 
 pub fn save_send(send_dir: &Path, entry: &mut SendEntry) -> io::Result<()> {
@@ -242,27 +286,7 @@ pub fn save_send(send_dir: &Path, entry: &mut SendEntry) -> io::Result<()> {
 }
 
 pub fn send_entries(send_dir: &Path) -> Vec<SendEntry> {
-    let Ok(files) = fs::read_dir(send_dir) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<_> = files
-        .flatten()
-        .filter_map(|file| {
-            let path = file.path();
-            if path.extension()?.to_str()? != "json" {
-                return None;
-            }
-            let id = path.file_stem()?.to_str()?;
-            if !valid_id(id) {
-                return None;
-            }
-            let entry: SendEntry = serde_json::from_reader(fs::File::open(&path).ok()?).ok()?;
-            if entry.id != id {
-                return None;
-            }
-            Some(entry)
-        })
-        .collect();
+    let mut entries = load_json_entries(send_dir, |entry: &SendEntry| &entry.id);
     entries.sort_by(|a, b| {
         (b.updated, b.updated_subsec_nanos, &b.id).cmp(&(a.updated, a.updated_subsec_nanos, &a.id))
     });
@@ -364,7 +388,14 @@ impl ReceiveEntry {
             return Err(io::Error::other("Invalid receive record"));
         }
         self.updated = now_seconds();
-        write_json_atomic(history, &self.receipt(history), self)
+        write_json_atomic_with_sync(history, &self.receipt(history), self, true)
+    }
+    pub fn save_progress(&mut self, history: &Path) -> io::Result<()> {
+        if !valid_id(&self.id) {
+            return Err(io::Error::other("Invalid receive record"));
+        }
+        self.updated = now_seconds();
+        write_json_atomic_with_sync(history, &self.receipt(history), self, false)
     }
     pub fn title(&self, history: &Path) -> String {
         if !self.name.is_empty() {
@@ -463,7 +494,11 @@ fn read_offer(path: &Path) -> io::Result<Offer> {
 }
 
 pub fn entries(history: &Path) -> Vec<ReceiveEntry> {
-    read_entries(history).into_iter().filter(|entry| {
+    filter_present_receive_entries(read_entries(history))
+}
+
+pub fn filter_present_receive_entries(entries: Vec<ReceiveEntry>) -> Vec<ReceiveEntry> {
+    entries.into_iter().filter(|entry| {
         entry.complete || if entry.mode == ReceiveMode::Croc {
             entry.work().is_dir()
         } else {
@@ -473,27 +508,7 @@ pub fn entries(history: &Path) -> Vec<ReceiveEntry> {
 }
 
 fn read_entries(history: &Path) -> Vec<ReceiveEntry> {
-    let Ok(files) = fs::read_dir(history) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<_> = files
-        .flatten()
-        .filter_map(|file| {
-            let path = file.path();
-            if path.extension()?.to_str()? != "json" {
-                return None;
-            }
-            let id = path.file_stem()?.to_str()?;
-            if !valid_id(id) {
-                return None;
-            }
-            let entry: ReceiveEntry = serde_json::from_reader(fs::File::open(&path).ok()?).ok()?;
-            if entry.id != id {
-                return None;
-            }
-            Some(entry)
-        })
-        .collect();
+    let mut entries = load_json_entries(history, |entry: &ReceiveEntry| &entry.id);
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated));
     entries
 }

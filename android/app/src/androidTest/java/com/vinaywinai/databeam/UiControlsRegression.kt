@@ -170,10 +170,19 @@ object UiControlsRegression {
                 navigationButton(activity,"settings").performClick()
                 check(find(settingsRoot()){it is Button && it.text=="Reset to defaults"}!!.performClick())
             }
+            fun waitClickable(text:String):android.view.accessibility.AccessibilityNodeInfo {
+                val end=System.currentTimeMillis()+3000
+                while(System.currentTimeMillis()<end){
+                    val hit=runner.uiAutomation.rootInActiveWindow
+                        ?.findAccessibilityNodeInfosByText(text)
+                        ?.firstOrNull{it.text?.toString()?.equals(text,ignoreCase=true)==true && it.isClickable}
+                    if(hit!=null)return hit
+                    Thread.sleep(50)
+                }
+                error("Missing dialog button: $text")
+            }
             runner.waitForIdleSync()
-            val reset=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Reset")
-                .first { it.text?.toString()?.equals("Reset",ignoreCase=true)==true && it.isClickable }
-            check(reset.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            check(waitClickable("Reset").performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
             runner.waitForIdleSync()
             main {
                 check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_RELAY_KEEP_LAN)
@@ -197,9 +206,7 @@ object UiControlsRegression {
             runner.waitForIdleSync()
             val profileMsg=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Switch to Pro only if you understand all the settings.")
             check(profileMsg.isNotEmpty()){"Settings profile info message missing"}
-            val closeProfileInfo=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Close")
-                .first { it.isClickable }
-            check(closeProfileInfo.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            check(waitClickable("Close").performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
             runner.waitForIdleSync()
             main {
                 (field("settingsProfileSwitch") as Switch).isChecked=true

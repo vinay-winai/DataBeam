@@ -484,7 +484,7 @@ fn expected_digest(manifest: &[u8], asset: &Asset) -> Result<String, String> {
     Ok(digest.to_ascii_lowercase())
 }
 
-fn download_verified(update: &AvailableUpdate, directory: &Path) -> Result<PathBuf, String> {
+fn download_verified(update: &AvailableUpdate, directory: &Path) -> Result<(PathBuf, String), String> {
     let digest = expected_digest(
         &fetch_bytes(&update.checksums.browser_download_url)?,
         &update.package,
@@ -518,7 +518,7 @@ fn download_verified(update: &AvailableUpdate, directory: &Path) -> Result<PathB
             "Downloaded update failed SHA-256 verification; the app was not changed.".into(),
         );
     }
-    Ok(path)
+    Ok((path, digest))
 }
 
 enum Event {
@@ -985,7 +985,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let payload = download_verified(&update, directory.path()).unwrap();
+        let (payload, _) = download_verified(&update, directory.path()).unwrap();
         assert_eq!(fs::metadata(payload).unwrap().len(), update.package.size);
     }
 }

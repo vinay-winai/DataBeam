@@ -156,6 +156,10 @@ class MainActivity:ComponentActivity() {
     private val handler=Handler(Looper.getMainLooper())
     private var previous=""
     private val ticker=object:Runnable {override fun run(){render();handler.postDelayed(this,500)}}
+    private val whitespaceRegex=Regex("\\s+")
+    private var cachedQrValue=""
+    private var cachedQrBitmap:Bitmap?=null
+    private var lastHistoryTabDirection=""
     private val ink=Color.rgb(245,245,245)
     private val brandAccent=Color.rgb(255,77,0)
     private var accent=brandAccent
@@ -667,7 +671,7 @@ class MainActivity:ComponentActivity() {
             primary.text=if(tab=="receive")"Start download" else if(selectedMode()=="Croc" && sendKind=="text")"Share text" else "Share files"
         }
     }
-    private fun configurationLocked()=cleanupBusy || pendingStartId.isNotEmpty() || TransferService.state(this).optString("status") in listOf("running","stopping")
+    private fun configurationLocked(state:JSONObject=TransferService.state(this))=cleanupBusy || pendingStartId.isNotEmpty() || state.optString("status") in listOf("running","stopping")
     private fun enableTree(view:View,enabled:Boolean){
         view.isEnabled=enabled
         if(view is ViewGroup)for(index in 0 until view.childCount)enableTree(view.getChildAt(index),enabled)
@@ -682,12 +686,14 @@ class MainActivity:ComponentActivity() {
         listOfNotNull(sendmeEngineToggle,crocEngineToggle,easySendMeEngineToggle).forEach{it.isEnabled=canChangeEngines}
         defaultEngineButton?.isEnabled=canChangeEngines
     }
-    private fun sourceName(uri:Uri):String=restartedNames[uri] ?: runCatching{
-        if(uri.scheme=="file")File(uri.path.orEmpty()).name else {
-            val document=if(android.provider.DocumentsContract.isTreeUri(uri))android.provider.DocumentsContract.buildDocumentUriUsingTree(uri,android.provider.DocumentsContract.getTreeDocumentId(uri)) else uri
-            Storage.name(this,document)
-        }
-    }.getOrElse{uri.lastPathSegment?.substringAfterLast('/') ?: "Selected item"}
+    private fun sourceName(uri:Uri):String=restartedNames.getOrPut(uri) {
+        runCatching{
+            if(uri.scheme=="file")File(uri.path.orEmpty()).name else {
+                val document=if(android.provider.DocumentsContract.isTreeUri(uri))android.provider.DocumentsContract.buildDocumentUriUsingTree(uri,android.provider.DocumentsContract.getTreeDocumentId(uri)) else uri
+                Storage.name(this,document)
+            }
+        }.getOrElse{uri.lastPathSegment?.substringAfterLast('/') ?: "Selected item"}
+    }
     private fun refreshSelection(){
         clearFiles.visibility=if(sources.isEmpty())View.GONE else View.VISIBLE
         selection.text=if(sources.isEmpty())"No files selected" else "${sources.size} item(s) selected"
@@ -1372,9 +1378,13 @@ class MainActivity:ComponentActivity() {
         return value
     }
     private fun showQr(){
-        val value=shareValue();val matrix=QrSharing.matrix(value)
-        val pixels=IntArray(matrix.width*matrix.height){i->if(matrix[i%matrix.width,i/matrix.width])Color.BLACK else Color.WHITE}
-        val image=ImageView(this).apply{setImageBitmap(Bitmap.createBitmap(pixels,matrix.width,matrix.height,Bitmap.Config.ARGB_8888));adjustViewBounds=true;setPadding(dp(12),dp(12),dp(12),dp(12));setBackgroundColor(Color.WHITE)}
+        val value=shareValue()
+        val bitmap=if(value==cachedQrValue && cachedQrBitmap!=null) cachedQrBitmap!! else {
+            val matrix=QrSharing.matrix(value)
+            val pixels=IntArray(matrix.width*matrix.height){i->if(matrix[i%matrix.width,i/matrix.width])Color.BLACK else Color.WHITE}
+            Bitmap.createBitmap(pixels,matrix.width,matrix.height,Bitmap.Config.ARGB_8888).also{cachedQrValue=value;cachedQrBitmap=it}
+        }
+        val image=ImageView(this).apply{setImageBitmap(bitmap);adjustViewBounds=true;setPadding(dp(12),dp(12),dp(12),dp(12));setBackgroundColor(Color.WHITE)}
         qrDialog?.dismiss();qrDialog=AlertDialog.Builder(this).setTitle("${TransferService.state(this).optString("mode")} sharing QR").setView(image).setPositiveButton("Close",null).show()
     }
     override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
@@ -1536,10 +1546,13 @@ class MainActivity:ComponentActivity() {
     }
     private fun refreshHistoryPanel(force:Boolean=false){
         if(!::historyPanel.isInitialized)return
-        historyReceiveTab.background=rounded(if(historyDirection=="receive")accent else Color.rgb(28,28,28))
-        historyReceiveTab.setTextColor(if(historyDirection=="receive")Color.BLACK else ink)
-        historySendTab.background=rounded(if(historyDirection=="send")accent else Color.rgb(28,28,28))
-        historySendTab.setTextColor(if(historyDirection=="send")Color.BLACK else ink)
+        if(force || historyDirection!=lastHistoryTabDirection){
+            lastHistoryTabDirection=historyDirection
+            historyReceiveTab.background=rounded(if(historyDirection=="receive")accent else Color.rgb(28,28,28))
+            historyReceiveTab.setTextColor(if(historyDirection=="receive")Color.BLACK else ink)
+            historySendTab.background=rounded(if(historyDirection=="send")accent else Color.rgb(28,28,28))
+            historySendTab.setTextColor(if(historyDirection=="send")Color.BLACK else ink)
+        }
         val busy=TransferService.isBusy()
         val all=if(historyDirection=="send")TransferCleanup.sendHistory(this) else TransferCleanup.receiveHistory(this)
         val hasCompleted=all.any{it.optString("status")=="complete"}
@@ -1968,10 +1981,10 @@ class MainActivity:ComponentActivity() {
         if(TransferLabels.isPendingStartStale(pendingStartId,s,TransferService.isBusy(),android.os.SystemClock.elapsedRealtime()-pendingStartAtMs)){
             pendingStartId="";pendingStartAtMs=0L;previous=""
         }
-        if(tab=="history")refreshHistoryPanel(false)
         val value=s.toString()
         if(value==previous && showedRetainedSelection==sources.isNotEmpty())return
         previous=value
+        if(tab=="history")refreshHistoryPanel(false)
         updateTransferAccent(s.optString("mode"))
         if(s.optString("id")==pendingStartId){pendingStartId="";pendingStartAtMs=0L}
         hasTransferCard=s.optString("id").isNotEmpty()
@@ -2013,23 +2026,19 @@ class MainActivity:ComponentActivity() {
         val connectionText=TransferRoute.connectionSummary(s)
         route.text=connectionText.orEmpty()
         route.visibility=if(connectionText!=null)View.VISIBLE else View.GONE
-        val preparing=s.optBoolean("preparing")
-        val total=s.optLong(if(preparing)"prepTotal" else "total");val done=s.optLong(if(preparing)"prepDone" else "done")
-        val speed=s.optDouble(if(preparing)"prepSpeed" else "speed").takeIf{it.isFinite() && it>=0} ?: 0.0
-        val percent=if(total>0 || s.optInt("filesTotal")>0)ProgressEvents.percent(done,total,s.optInt("filesDone"),s.optInt("filesTotal")) else s.optInt("percent")
-        val permille=if(total>0 || s.optInt("filesTotal")>0)ProgressEvents.permille(done,total,s.optInt("filesDone"),s.optInt("filesTotal")) else (percent*10).coerceIn(0,1000)
-        val percentText=if(total>0 || s.optInt("filesTotal")>0)ProgressEvents.percentLabel(done,total,s.optInt("filesDone"),s.optInt("filesTotal")) else "$percent%"
-        val progress=if(total>0 || s.optInt("filesTotal")>0)"$percentText · ${ProgressEvents.size(done)} of ${ProgressEvents.size(total)}" else if(s.has("percent"))"$percentText · ${s.optString("progress")}" else s.optString("progress")
-        val rate=if(running && speed>0)"${ProgressEvents.size(speed.toLong())}/s"+ (ProgressEvents.eta(done,total,speed)?.let{" · $it left"} ?: "") else ""
+        val m=ProgressEvents.metrics(s)
+        val progress=if(m.total>0 || s.optInt("filesTotal")>0)"${m.percentText} · ${ProgressEvents.size(m.done)} of ${ProgressEvents.size(m.total)}" else if(s.has("percent"))"${m.percentText} · ${s.optString("progress")}" else s.optString("progress")
+        val rate=if(running && m.speed>0)"${ProgressEvents.size(m.speed.toLong())}/s"+ (ProgressEvents.eta(m.done,m.total,m.speed)?.let{" · $it left"} ?: "") else ""
         val files=if(s.optInt("filesTotal")>0)"${s.optInt("filesDone")} / ${s.optInt("filesTotal")} files" else ""
         val names=s.optJSONArray("payloadNames")?.let{a->(0 until a.length()).joinToString("\n"){a.optString(it)}}.orEmpty()
         val skipped=s.optInt("skippedDuplicateFiles").takeIf{it>0}?.let{if(it==1)"Skipped 1 identical file" else "Skipped $it identical files"}.orEmpty()
         detail.text=if(s.optString("status")=="complete")listOf(names,skipped,TransferLabels.message(s),TransferTiming.elapsedText(s)).filter{it.isNotEmpty()}.joinToString("\n")
             else listOf(TransferLabels.message(s,showedRetainedSelection),names,skipped,progress,files,rate,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n")
-        bar.isIndeterminate=running && total==0L && !s.has("percent") && s.optInt("filesTotal")==0
-        bar.progress=permille
+        bar.isIndeterminate=running && m.total==0L && !s.has("percent") && s.optInt("filesTotal")==0
+        bar.progress=m.permille
         bar.visibility=if(running || paused || stopping || s.optString("status")=="stopped")View.VISIBLE else View.GONE
-        lockConfiguration(configurationLocked())
+        val locked=configurationLocked(s)
+        lockConfiguration(locked)
         pause.visibility=if(running || stopping)View.VISIBLE else View.GONE;pause.isEnabled=!stopping;pause.text=if(receiving)"Pause" else "Stop sharing"
         resumeButton.visibility=if(paused && receiving)View.VISIBLE else View.GONE
         resend.visibility=if(TransferLabels.canResend(s))View.VISIBLE else View.GONE
@@ -2040,15 +2049,15 @@ class MainActivity:ComponentActivity() {
         sharing.visibility=if(running && !receiving)View.VISIBLE else View.GONE
         if(s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
         relayNotice.text=s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
-        sendmeFallback.visibility=if(s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!configurationLocked()
-        crocFallback.visibility=if(s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!configurationLocked()
+        sendmeFallback.visibility=if(s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
+        crocFallback.visibility=if(s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
         val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();sendCode.setText(replacement);lastReplacement=replacement}
         ticket.text=if(running && !receiving && !s.optBoolean("troubleshooting"))
             s.optString(if(s.optString("mode")=="Sendme")"ticket" else "code") else ""
         openReceived.visibility=if(receiving && s.optString("status")=="complete" && ((s.optJSONObject("published")?.length() ?: 0)>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0))View.VISIBLE else View.GONE
         receivedText.text=if(receiving)s.optString("text") else "";receivedText.visibility=if(receivedText.text.isEmpty())View.GONE else View.VISIBLE;receivedTextTitle.visibility=receivedText.visibility
         copyReceivedText.visibility=receivedText.visibility
-        detectedTextTicket=if(receiving)s.optString("text").splitToSequence(Regex("\\s+")).map{it.trim('"','\'','`')}.firstOrNull{it.startsWith("blob") && NativeBridge.hash(it).isNotEmpty()}.orEmpty() else ""
+        detectedTextTicket=if(receiving)s.optString("text").splitToSequence(whitespaceRegex).map{it.trim('"','\'','`')}.firstOrNull{it.startsWith("blob") && NativeBridge.hash(it).isNotEmpty()}.orEmpty() else ""
         receiveTextTicket.visibility=if(detectedTextTicket.isNotEmpty() && !running && !stopping)View.VISIBLE else View.GONE
     }
 

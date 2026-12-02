@@ -72,7 +72,8 @@ def bundle(image: Path, update_info: str | None = None):
     executable = appdir / 'usr/bin/databeam'
     if not executable.is_file():
         raise RuntimeError(f'Expected cargo-bundle staging directory: {appdir}')
-    header = image.read_bytes()[:20]
+    with image.open('rb') as header_file:
+        header = header_file.read(20)
     machine = struct.unpack('<H', header[18:20])[0]
     if header[:4] != b'\x7fELF' or machine not in (62, 183):
         raise RuntimeError('Expected x64 or ARM64 ELF AppImage')
@@ -88,8 +89,10 @@ def bundle(image: Path, update_info: str | None = None):
     for soname, package in LIBRARIES.items():
         matches = [Path(line.split('=>', 1)[1].strip()) for line in cache.splitlines()
                    if '=>' in line and line.split()[0] == soname]
-        source = next((path for path in matches
-                       if struct.unpack('<H', path.read_bytes()[18:20])[0] == machine), None)
+        def _matches_machine(path: Path) -> bool:
+            with path.open('rb') as f:
+                return struct.unpack('<H', f.read(20)[18:20])[0] == machine
+        source = next((path for path in matches if _matches_machine(path)), None)
         if source is None:
             raise RuntimeError(f'Missing native {soname}; install {package} before packaging')
         shutil.copy2(source, library_dir / soname)

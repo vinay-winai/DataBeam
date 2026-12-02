@@ -44,8 +44,10 @@ def main():
     if not archive.exists():
         url = 'https://codeload.github.com/schollz/croc/zip/refs/tags/' + RECIPE['upstream_tag']
         with urllib.request.urlopen(url, timeout=120) as response:
-            archive.write_bytes(response.read())
-    source_bytes = archive.read_bytes()
+            source_bytes = response.read()
+        archive.write_bytes(source_bytes)
+    else:
+        source_bytes = archive.read_bytes()
     if hashlib.sha256(source_bytes).hexdigest() != RECIPE['source_sha256']:
         raise SystemExit('Croc source SHA-256 mismatch; refusing to build')
     with tempfile.TemporaryDirectory(prefix='source-', dir=work) as directory:
@@ -87,6 +89,13 @@ def main():
         run('go', 'test', './internal/tailcat', './src/tailcattransport', './src/croc', './src/tcp', './src/utils', *test_flags, '-run',
             'Test(DataBeam|ReceiveControlFrame|FormatTransferDirection|LocalRelay|RunWithListener|SendingTextOffer|ReceiveStdinNamedFileCollision|StagedTransport|Tailcat|ServerStartWaitsForDERP|ClientPingRetries|PathTracker|AcceptTimeout|ConfigValidation|DerivedRole|ValidateOffer|BundleCounts|ListenerRejects|ExpectedClose)', '-count=1',
             '-timeout', '60s', cwd=source, env=test_env)
+        patch_hashes = dict(
+            patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['patch']).read_bytes()).hexdigest(),
+            receive_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['receive_patch']).read_bytes()).hexdigest(),
+            downloads_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['downloads_patch']).read_bytes()).hexdigest(),
+            revision_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['revision_patch']).read_bytes()).hexdigest(),
+            tailcat_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['tailcat_patch']).read_bytes()).hexdigest(),
+        )
         for target in args.target:
             goos, goarch = TARGETS[target]
             output = args.output.resolve() / target
@@ -99,11 +108,7 @@ def main():
             data = binary.read_bytes()
             payload = gzip.compress(data, compresslevel=9, mtime=0)
             metadata = dict(version=RECIPE['engine_version'], target=target,
-                patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['patch']).read_bytes()).hexdigest(),
-                receive_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['receive_patch']).read_bytes()).hexdigest(),
-                downloads_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['downloads_patch']).read_bytes()).hexdigest(),
-                revision_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['revision_patch']).read_bytes()).hexdigest(),
-                tailcat_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['tailcat_patch']).read_bytes()).hexdigest(),
+                **patch_hashes,
                 binary_sha256=hashlib.sha256(data).hexdigest(),
                 gzip_sha256=hashlib.sha256(payload).hexdigest())
             # Publish metadata last; build.rs verifies both identity and bytes.

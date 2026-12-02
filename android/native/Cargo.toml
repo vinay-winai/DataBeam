@@ -19,6 +19,10 @@ rustls-platform-verifier = "=0.7.1"
 [features]
 descriptor-sources = ["sendme/descriptor-sources"]
 [profile.release]
+panic = "abort"
+opt-level = 3
+codegen-units = 1
+lto = true
 strip = true
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

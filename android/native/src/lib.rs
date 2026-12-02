@@ -26,8 +26,15 @@ fn event(kind: &str, payload: &str) {
 }
 fn queue_event(q: &mut Vec<Value>, kind: &str, payload: &str) {
     if matches!(kind, "receive-progress" | "transfer-progress" | "preparation-progress") {
-        let samples: Vec<_> = q.iter().enumerate().filter(|(_, e)| e["kind"] == kind).map(|(i, _)| i).collect();
-        if let Some(&last) = samples.last() {
+        let mut count = 0usize;
+        let mut last_idx = None;
+        for (i, e) in q.iter().enumerate() {
+            if e["kind"] == kind {
+                count += 1;
+                last_idx = Some(i);
+            }
+        }
+        if let Some(last) = last_idx {
             let previous = q[last]["payload"].as_str().unwrap_or("");
             if previous.split(':').next() == payload.split(':').next() {
                 q[last]["payload"] = json!(payload);
@@ -36,7 +43,7 @@ fn queue_event(q: &mut Vec<Value>, kind: &str, payload: &str) {
             // Keep the baseline, first advancing sample (first-byte timing),
             // and latest sample. Coalesce later samples without reordering any
             // route changes or completion events relative to the latest one.
-            if samples.len() >= 3 { q.remove(last); }
+            if count >= 3 { q.remove(last); }
         }
     }
     if q.len() >= 256 {
@@ -67,6 +74,17 @@ mod event_queue_tests {
         assert!(q.iter().any(|e| e["kind"] == "transfer-completed"));
     }
 }
+static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+
+fn shared_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Runtime::new().map_err(|e| format!("Failed to create runtime: {e}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(err) => Err(anyhow::anyhow!("{err}")),
+    }
+}
+
 struct Emitter;
 #[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_inspectCache(
@@ -75,7 +93,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_inspectCache(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Value> {
         let ticket: String = env.get_string(&ticket)?.into();
         let base: String = env.get_string(&base)?.into();
-        let cache = tokio::runtime::Runtime::new()?.block_on(sendme::core::cache::inspect(&ticket, std::path::Path::new(&base)))?;
+        let cache = shared_runtime()?.block_on(sendme::core::cache::inspect(&ticket, std::path::Path::new(&base)))?;
         Ok(serde_json::to_value(cache)?)
     }));
     let value = match result {
@@ -86,7 +104,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_inspectCache(
     env.new_string(value.to_string()).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 fn check_sendme_relay() -> anyhow::Result<Value> {
-    tokio::runtime::Runtime::new()?.block_on(async {
+    shared_runtime()?.block_on(async {
         let endpoint=iroh::Endpoint::builder(iroh::endpoint::presets::N0).bind().await?;
         let online=tokio::time::timeout(Duration::from_secs(12),endpoint.online()).await;
         let relays=endpoint.addr().relay_urls().map(ToString::to_string).collect::<Vec<_>>();
@@ -298,7 +316,7 @@ fn run(c: Config) -> anyhow::Result<Value> {
         }
     }
     let _guard = Clear;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = shared_runtime()?;
     rt.block_on(async {
         let app: sendme::AppHandle = Some(Arc::new(Emitter));
         if c.action == "send" {

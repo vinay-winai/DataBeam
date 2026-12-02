@@ -1,9 +1,9 @@
 """Phone UI checks for engine visibility, Resume choices and file-manager reuse."""
 from pathlib import Path
-import hashlib,json,re,subprocess,uuid,xml.etree.ElementTree as ET
+import hashlib,json,os,re,subprocess,uuid,xml.etree.ElementTree as ET
 
 ROOT=Path(__file__).resolve().parents[2]
-ADB='X:/asproj/platform-tools/adb.exe';APP='com.vinaywinai.databeam'
+ADB='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 
 def main():
     work=ROOT/'android/.tools/smoke/settings-flow'/str(uuid.uuid4());work.mkdir(parents=True)
@@ -14,7 +14,7 @@ def main():
         return p
     for name in ('settings.xml','transfer.xml','permissions.xml','troubleshoot-news.xml'):
         p=adb('exec-out','run-as',APP,'cat','shared_prefs/'+name,check=False)
-        if p.returncode:
+        if p.returncode or not p.stdout.lstrip().startswith(b'<?xml'):
             if b'No such file or directory' not in p.stdout+p.stderr:raise RuntimeError((p.stdout+p.stderr).decode(errors='replace'))
             saved[name]=None
         else:ET.fromstring(p.stdout);saved[name]=p.stdout;(work/name).write_bytes(p.stdout)
@@ -40,7 +40,7 @@ def main():
                 found=re.search(r':documentLaunchMode\([^\n]*=([^\s]+)',block)
                 launch_mode=int(found.group(1),0) if found else 0;break
         (work/'folder-policy.json').write_text(json.dumps(dict(component=handler,documentLaunchMode=launch_mode)))
-        p=adb('shell','am','instrument','-w','-e','settings_flow_test','true','-e','folder_handler',handler,'-e','folder_document_mode',launch_mode,'-e','ticket',ticket,APP+'.test/'+APP+'.SmokeInstrumentation',timeout=90)
+        p=adb('shell','am','instrument','-w','-e','settings_flow_test','true','-e','folder_handler',handler,'-e','folder_document_mode',launch_mode,'-e','ticket',ticket,RUNNER,timeout=90)
         output=p.stdout.decode(errors='replace');(work/'phone.out').write_text(output)
         print(output[-4500:],flush=True)
         for name in ('settings-engines-test.png','easy-resume-prompt-test.png'):

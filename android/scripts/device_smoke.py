@@ -6,9 +6,10 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 WORK=ROOT/'android/.tools/smoke'
 ADB='X:/asproj/platform-tools/adb.exe'
+APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
 CROC=str(ROOT/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 PEER=str(ROOT/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')
-RUNNER='com.vinaywinai.databeam.test/com.vinaywinai.databeam.SmokeInstrumentation'
+RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 def instrument(c):
  payload=base64.b64encode(json.dumps(c).encode()).decode()
  return [ADB,'shell','am','instrument','-w','-e','config',payload,RUNNER]
@@ -17,7 +18,7 @@ def main():
  WORK.mkdir(parents=True,exist_ok=True)
  fixture=WORK/'fixture.bin';fixture.write_bytes(bytes(i%251 for i in range(32768))*32)
  digest=hashlib.sha256(fixture.read_bytes()).hexdigest();token=uuid.uuid4().hex[:10]
- cfg=dict(id='smoke-'+token,mode=args.mode,action=args.direction,code='dbtest-'+token,relay='127.0.0.1:39009')
+ cfg=dict(id='smoke-'+token,mode=args.mode,action=args.direction,code=('dbtest-'+token+'-esm' if args.mode=='EasySendMe' else 'dbtest-'+token),relay='127.0.0.1:39009')
  procs=[];files=[];reverse=[]
  def spawn(cmd,name,env=None):
   f=(WORK/(token+'-'+name+'.log')).open('w');files.append(f)
@@ -68,7 +69,7 @@ def main():
     payload=list(dest.rglob('smoke-fixture.bin'));assert payload and hashlib.sha256(payload[0].read_bytes()).hexdigest()==digest
   print('PASS',args.mode,args.direction,'SHA256',digest,flush=True)
  finally:
-  subprocess.run([ADB,"shell","am","force-stop","com.vinaywinai.databeam"],capture_output=True)
+  subprocess.run([ADB,"shell","am","force-stop",APP],capture_output=True)
   for p in reversed(procs):
    if p.poll() is None:p.terminate()
   for p in procs:

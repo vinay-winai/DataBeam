@@ -384,25 +384,12 @@ async fn import(
     cancel: Option<&AtomicBool>,
     app_handle: &AppHandle,
 ) -> anyhow::Result<(TempTag, u64, Collection, Vec<u64>)> {
-    let directories = super::directories::collect(
-        paths.iter().filter(|path| !source_files.contains_key(*path)),
-        cancel,
-    )?;
-    let data_sources = build_virtual_data_sources(paths, &payload_root, source_files, cancel)?;
-    anyhow::ensure!(!data_sources.is_empty() || !directories.is_empty(), "no valid files or folders to share");
+    let (sized_sources, directories) =
+        collect_sources_and_empty_dirs(paths, &payload_root, source_files, cancel)?;
+    anyhow::ensure!(!sized_sources.is_empty() || !directories.is_empty(), "no valid files or folders to share");
     let manifest_name = format!("{payload_root}/{}", super::directories::NAME);
-    anyhow::ensure!(!data_sources.iter().any(|(name, _)| name == &manifest_name), "{} is reserved for DataBeam folder metadata; rename that file before sharing", super::directories::NAME);
-    let mut sized_sources = Vec::with_capacity(data_sources.len());
-    let mut total = 0_u64;
-    for (name, path) in data_sources {
-        check_cancelled(cancel)?;
-        let size = match source_files.get(&path) {
-            Some(file) => file.metadata()?.len(),
-            None => std::fs::metadata(&path)?.len(),
-        };
-        total = total.saturating_add(size);
-        sized_sources.push((name, path, size));
-    }
+    anyhow::ensure!(!sized_sources.iter().any(|(name, _, _)| name == &manifest_name), "{} is reserved for DataBeam folder metadata; rename that file before sharing", super::directories::NAME);
+    let total = sized_sources.iter().fold(0_u64, |acc, (_, _, size)| acc.saturating_add(*size));
     let progress = std::sync::Arc::new(std::sync::Mutex::new(PreparationProgress {
         done: 0,
         total,
@@ -507,13 +494,14 @@ async fn import(
     Ok((temp_tag, size, collection, sizes))
 }
 
-fn build_virtual_data_sources(
+fn collect_sources_and_empty_dirs(
     paths: Vec<PathBuf>,
     payload_root: &str,
     source_files: &SourceFiles,
     cancel: Option<&AtomicBool>,
-) -> anyhow::Result<Vec<(String, PathBuf)>> {
-    let mut data_sources = Vec::new();
+) -> anyhow::Result<(Vec<(String, PathBuf, u64)>, Vec<String>)> {
+    let mut sized_sources = Vec::new();
+    let mut empty_dirs = Vec::new();
 
     for source in paths {
         check_cancelled(cancel)?;
@@ -533,10 +521,21 @@ fn build_virtual_data_sources(
             .context("shared path has no file name")?;
         let source_name = canonicalized_path_to_string(Path::new(source_name), true)?;
 
-        if registered || canonical.is_file() {
-            data_sources.push((format!("{payload_root}/{source_name}"), canonical));
+        if let Some(file) = source_files.get(&canonical) {
+            sized_sources.push((format!("{payload_root}/{source_name}"), canonical, file.metadata()?.len()));
             continue;
         }
+        if canonical.is_file() {
+            let size = std::fs::metadata(&canonical)?.len();
+            sized_sources.push((format!("{payload_root}/{source_name}"), canonical, size));
+            continue;
+        }
+
+        let dir_parent = (!alias).then(|| {
+            canonical
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("folder has no parent"))
+        }).transpose()?;
 
         for entry in WalkDir::new(&canonical).into_iter() {
             check_cancelled(cancel)?;
@@ -547,12 +546,30 @@ fn build_virtual_data_sources(
                     continue;
                 }
             };
-            let regular = entry.file_type().is_file() || source_files.contains_key(entry.path());
+            if let Some(parent) = dir_parent {
+                if entry.file_type().is_dir() && std::fs::read_dir(entry.path())?.next().is_none() {
+                    empty_dirs.push(canonicalized_path_to_string(
+                        entry.path().strip_prefix(parent)?,
+                        true,
+                    )?);
+                    continue;
+                }
+            }
+            let is_registered = source_files.contains_key(entry.path());
+            #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+            let mut regular = entry.file_type().is_file() || is_registered;
             #[cfg(target_os = "android")]
-            let regular = regular || (android_fd_alias(entry.path()) && entry.path().is_file());
+            if !regular && android_fd_alias(entry.path()) {
+                regular = entry.path().is_file();
+            }
             if !regular {
                 continue;
             }
+            let size = if let Some(file) = source_files.get(entry.path()) {
+                file.metadata()?.len()
+            } else {
+                entry.metadata()?.len()
+            };
             let path = entry.into_path();
             let relative = match path.strip_prefix(&canonical) {
                 Ok(r) => r,
@@ -568,11 +585,13 @@ fn build_virtual_data_sources(
                     continue;
                 }
             };
-            data_sources.push((format!("{payload_root}/{source_name}/{relative}"), path));
+            sized_sources.push((format!("{payload_root}/{source_name}/{relative}"), path, size));
         }
     }
 
-    Ok(data_sources)
+    empty_dirs.sort();
+    empty_dirs.dedup();
+    Ok((sized_sources, empty_dirs))
 }
 
 #[cfg(target_os = "android")]
@@ -1210,6 +1229,7 @@ async fn show_provide_progress_with_logging(
                             let mut transfer_started = false;
                             let mut request_completed = false;
                             let mut payload_started = false;
+                            let mut last_progress_emit: Option<Instant> = None;
                             let current_receiver = || {
                                 !complete_on_first_receiver
                                     || *latest_receiver.lock().unwrap() == Some(connection_id)
@@ -1333,7 +1353,9 @@ async fn show_provide_progress_with_logging(
                                             transfer_started = true;
                                         }
 
-                                        let (payload, done_bytes, speed_bps) = {
+                                        let should_emit = last_progress_emit
+                                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(80));
+                                        let progress_update = {
                                             let mut tracker = progress_tracker_task.lock().await;
                                             if tracker.started_at.is_none() {
                                                 tracker.started_at = Some(Instant::now());
@@ -1352,25 +1374,30 @@ async fn show_provide_progress_with_logging(
                                             state.last_offset = state
                                                 .last_offset
                                                 .max(msg.end_offset.min(state.total_size));
-                                            let payload = SenderRequestProgressPayload {
-                                                connection_id,
-                                                request_id,
-                                                done_bytes: state.last_offset,
-                                            };
                                             let index = state.item_index;
                                             let offset = state.last_offset;
+                                            let payload = should_emit.then_some(SenderRequestProgressPayload {
+                                                connection_id,
+                                                request_id,
+                                                done_bytes: offset,
+                                            });
                                             tracker.resume.advance(connection_id, request_id, index, offset);
-                                            let (done_bytes, speed_bps) =
-                                                snapshot_progress(&tracker, total_bytes);
-                                            (payload, done_bytes, speed_bps)
+                                            payload.map(|p| {
+                                                let (done_bytes, speed_bps) =
+                                                    snapshot_progress(&tracker, total_bytes);
+                                                (p, done_bytes, speed_bps)
+                                            })
                                         };
 
-                                        emit_event_with_payload(
-                                            &app_handle_task,
-                                            "sender-request-progress",
-                                            &payload,
-                                        );
-                                        emit_progress_event(&app_handle_task, done_bytes, total_bytes, speed_bps);
+                                        if let Some((payload, done_bytes, speed_bps)) = progress_update {
+                                            last_progress_emit = Some(Instant::now());
+                                            emit_event_with_payload(
+                                                &app_handle_task,
+                                                "sender-request-progress",
+                                                &payload,
+                                            );
+                                            emit_progress_event(&app_handle_task, done_bytes, total_bytes, speed_bps);
+                                        }
                                     }
                                     iroh_blobs::provider::events::RequestUpdate::Completed(_msg) => {
                                         if transfer_started && !request_completed {

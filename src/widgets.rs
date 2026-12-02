@@ -516,7 +516,7 @@ pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, 
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(11.0).color(p.text_secondary));
+                ui.label(RichText::new(label).size(11.0).color(Color32::BLACK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if accent_button_sized(ui, btn_text, color, Vec2::new(76.0, 24.0)).clicked() {
                         let current_time = ui.input(|i| i.time);
@@ -531,18 +531,18 @@ pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, 
             // Truncate code based on available width so small windows stay usable.
             let width = ui.available_width().max(120.0);
             let budget = ((width / 8.0) as usize).clamp(20, 72);
-            let display_code = truncate_middle_for_ui(code, budget);
+            let display_code = truncate_middle(code, budget);
             let base = if marked { display_code.strip_suffix("esm") } else { None };
             if let Some(base) = base {
                 let font_id = egui::FontId::monospace(13.0);
                 let mut text = egui::text::LayoutJob::default();
-                text.append(base, 0.0, egui::TextFormat::simple(font_id.clone(), p.text_primary));
+                text.append(base, 0.0, egui::TextFormat::simple(font_id.clone(), Color32::BLACK));
                 text.append("esm", 0.0, egui::TextFormat {
                     font_id, color: Color32::BLACK, background: color, ..Default::default()
                 });
                 ui.label(text);
             } else {
-                ui.label(RichText::new(&display_code).monospace().size(13.0).color(p.text_primary));
+                ui.label(RichText::new(&display_code).monospace().size(13.0).color(Color32::BLACK));
             }
         });
 
@@ -559,7 +559,7 @@ fn lighten(color: Color32, amount: u8) -> Color32 {
     )
 }
 
-fn truncate_middle_for_ui(value: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_middle(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_string();
     }

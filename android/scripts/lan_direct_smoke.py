@@ -2,7 +2,7 @@
 from pathlib import Path
 import subprocess,os,base64,json,uuid,hashlib,re,sys,xml.etree.ElementTree as ET
 sys.stdout.reconfigure(encoding='utf-8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation';C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 token=uuid.uuid4().hex[:8];code='lan-'+token
 mib=int(sys.argv[1]) if len(sys.argv)>1 else 1
 while hashlib.sha256(code.encode()).digest()[-1]%4!=0:code+='x'
@@ -13,7 +13,7 @@ try:
  cfg=dict(id='lan-'+token,mode='Croc',action='send',code=code,relay='1.getcroc.com:9009',fixture=True,fixtureMiB=mib,backgroundTest='--background' in sys.argv)
  encoded=base64.b64encode(json.dumps(cfg).encode()).decode()
  try:
-  result=subprocess.run([A,'shell','am','instrument','-w','-e','config',encoded,'com.vinaywinai.databeam.test/com.vinaywinai.databeam.SmokeInstrumentation'],capture_output=True,text=True,encoding='utf-8',timeout=135)
+  result=subprocess.run([A,'shell','am','instrument','-w','-e','config',encoded,RUNNER],capture_output=True,text=True,encoding='utf-8',timeout=135)
  except subprocess.TimeoutExpired as e:
   (W/('lan-'+token+'-phone.log')).write_bytes(e.stdout or b'')
   raise
@@ -33,9 +33,9 @@ finally:
  if receiver.poll() is None:receiver.terminate()
  log.close()
  # Never leave a timed-out test looking like a user's active transfer.
- raw=subprocess.run([A,'shell','run-as','com.vinaywinai.databeam','cat','shared_prefs/transfer.xml'],capture_output=True,text=True).stdout
+ raw=subprocess.run([A,'shell','run-as',APP,'cat','shared_prefs/transfer.xml'],capture_output=True,text=True).stdout
  if raw:
   saved=json.loads(next((n.text for n in ET.fromstring(raw) if n.get('name')=='state'),'{}'))
   if saved.get('id')=='lan-'+token:
-   subprocess.run([A,'shell','am','force-stop','com.vinaywinai.databeam'],capture_output=True)
-   subprocess.run([A,'shell','run-as','com.vinaywinai.databeam','rm','shared_prefs/transfer.xml'],capture_output=True)
+   subprocess.run([A,'shell','am','force-stop',APP],capture_output=True)
+   subprocess.run([A,'shell','run-as',APP,'rm','shared_prefs/transfer.xml'],capture_output=True)

@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess,sys,os,time,json,base64,uuid,hashlib,xml.etree.ElementTree as ET
 sys.stdout.reconfigure(encoding='utf-8')
 R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe'
-P='com.vinaywinai.databeam';RUN=P+'.test/'+P+'.SmokeInstrumentation'
+P=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUN=P+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 PEER=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')
 fixture=W/'background-512MiB.bin'
@@ -15,13 +15,14 @@ with fixture.open('rb') as f: expected=hashlib.file_digest(f,'sha256').hexdigest
 def adb(*args,check=True):
  return subprocess.run([A,*args],capture_output=True,text=True,encoding='utf-8',errors='replace',check=check,timeout=20).stdout.strip()
 def state():
- xml=adb('shell','run-as',P,'cat','shared_prefs/transfer.xml')
- if not xml: return {}
+ xml=adb('shell','run-as',P,'cat','shared_prefs/transfer.xml',check=False)
+ if not xml or not xml.lstrip().startswith('<?xml'): return {}
  return json.loads(next((n.text for n in ET.fromstring(xml) if n.get('name')=='state'),'{}'))
 checks=sys.argv[1:] or ['doze:Croc','doze:Sendme','doze:EasySendMe','network:Sendme','kill:Sendme']
 for check in checks:
  scenario,mode=check.split(':');token='recovery-'+uuid.uuid4().hex[:8];code=token
- while hashlib.sha256(code.encode()).digest()[-1]%4!=0:code+='x'
+ while hashlib.sha256((code+('-esm' if mode=='EasySendMe' else '')).encode()).digest()[-1]%4!=0:code+='x'
+ if mode=='EasySendMe':code+='-esm'
  procs=[];handles=[];mobile=adb('shell','settings','get','global','mobile_data')
  wifi=adb('shell','settings','get','global','wifi_on');record=dict(scenario=scenario,mode=mode)
  def spawn(args,name,pipe=False,env=None):

@@ -5,9 +5,10 @@ import java.io.File
 
 /** Every operation is restricted to the exact content hash inside private receive stores. */
 object ReceiveCache {
+    private val hexHashRegex=Regex("[0-9a-f]{64}")
     private fun stores(root:File,ticket:String):List<File> {
         val hash=NativeBridge.hash(ticket)
-        require(hash.matches(Regex("[0-9a-f]{64}"))){"Invalid Sendme ticket"}
+        require(hash.matches(hexHashRegex)){"Invalid Sendme ticket"}
         val canonical=root.canonicalFile
         val bases=listOf(canonical)+(canonical.listFiles()?.filter{it.isDirectory && it.canonicalFile.parentFile==canonical} ?: emptyList())
         return bases.map{File(it,".sendme-recv-$hash")}.filter{it.isDirectory && it.canonicalFile==File(it.parentFile.canonicalFile,it.name)}

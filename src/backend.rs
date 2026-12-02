@@ -60,14 +60,39 @@ pub(crate) fn new_hidden_command(program: impl AsRef<OsStr>) -> Command {
     }
 }
 
+fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("Failed to create native sendme runtime: {error}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn restore_bundled_croc_to(output: &Path, gzip: &[u8], expected_sha256: &str) -> Result<PathBuf, String> {
     if gzip.is_empty() {
         return Err("This development build has no patched Croc payload. Run scripts/prepare_croc.py and rebuild DataBeam.".to_string());
     }
-    let hash = |bytes: &[u8]| -> String {
-        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-    };
-    if fs::read(output).ok().is_some_and(|bytes| hash(&bytes) == expected_sha256) {
+    if file_sha256(output).ok().is_some_and(|digest| digest == expected_sha256) {
         set_executable_permissions(output);
         return Ok(output.to_path_buf());
     }
@@ -78,7 +103,8 @@ fn restore_bundled_croc_to(output: &Path, gzip: &[u8], expected_sha256: &str) ->
         .map_err(|e| format!("Stage bundled Croc: {e}"))?;
     let mut bytes = Vec::new();
     GzDecoder::new(gzip).read_to_end(&mut bytes).map_err(|e| format!("Decode bundled Croc: {e}"))?;
-    if hash(&bytes) != expected_sha256 {
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if digest != expected_sha256 {
         return Err("Bundled Croc SHA-256 mismatch".to_string());
     }
     staged.write_all(&bytes).map_err(|e| format!("Write bundled Croc: {e}"))?;
@@ -1067,25 +1093,29 @@ fn sender_blob_base_dir(base_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn derive_payload_root_name(paths: &[PathBuf], cancel: &AtomicBool) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Transfer cancelled".into());
+    }
     if paths.is_empty() {
         return Err("No paths provided".to_string());
     }
 
     let mut largest_item = &paths[0];
-    let mut largest_size = 0u64;
-
-    for p in paths {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Transfer cancelled".into());
-        }
-        let size = if p.is_dir() {
-            get_dir_size(p, cancel)?
-        } else {
-            fs::metadata(p).map(|m| m.len()).unwrap_or(0)
-        };
-        if size > largest_size {
-            largest_size = size;
-            largest_item = p;
+    if paths.len() > 1 {
+        let mut largest_size = 0u64;
+        for p in paths {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Transfer cancelled".into());
+            }
+            let size = match fs::symlink_metadata(p) {
+                Ok(meta) if meta.is_dir() => get_dir_size(p, cancel)?,
+                Ok(meta) => meta.len(),
+                Err(_) => 0,
+            };
+            if size > largest_size {
+                largest_size = size;
+                largest_item = p;
+            }
         }
     }
 
@@ -1602,8 +1632,9 @@ fn read_lines_cr_aware(
                     pending_cr = false;
                 } else {
                     buf.push(byte[0]);
-                    // Check for prompts that don't end in newline (like "Overwrite? (y/N)")
-                    if buf.len() >= 9 {
+                    // Check for prompts that don't end in newline (like "Overwrite? (y/N)").
+                    // Prefilter in-place on raw bytes so normal output avoids per-byte ANSI/UTF-8 work.
+                    if buf.len() >= 9 && buf.windows(5).any(|w| w.eq_ignore_ascii_case(b"(y/n)")) {
                         let partial = String::from_utf8_lossy(&buf);
                         let lower = strip_ansi(&partial).to_lowercase();
                         // Wait for the choices so the destination name has arrived.
@@ -1651,6 +1682,9 @@ impl CrocAttemptOutput {
         self.payload_started |= parse_croc_direction(line).is_some();
         if !is_stdout && line.starts_with("Receiving text message (") {
             self.receiving_text = true;
+        }
+        if line.starts_with("DATABEAM_") {
+            return;
         }
         let lower = line.to_lowercase();
         if lower.contains("could not connect")
@@ -1878,8 +1912,7 @@ pub fn check_public_croc_relays() -> mpsc::Receiver<Vec<PublicRelayStatus>> {
 pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let result = tokio::runtime::Runtime::new()
-            .map_err(|error| error.to_string())
+        let result = shared_tokio_runtime()
             .and_then(|runtime| runtime.block_on(sendme_native::check_public_relay()).map_err(|error| error.to_string()));
         let _ = tx.send(result);
     });
@@ -2514,16 +2547,10 @@ fn spawn_sendme_sender(
             }
         };
 
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        let runtime = match shared_tokio_runtime() {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = tx.send(TransferMsg::Error(format!(
-                    "Failed to create native sendme runtime: {}",
-                    e
-                )));
+                let _ = tx.send(TransferMsg::Error(e));
                 return;
             }
         };
@@ -2598,6 +2625,7 @@ fn spawn_sendme_sender(
         }
         let mut sender_activity_emitted = false;
         let mut last_progress_emit = Instant::now();
+        let mut last_sender_progress_emit: Option<Instant> = None;
         let mut last_request_emit = Instant::now();
         let mut sender_progress_max: f32 = 0.0;
         let mut last_logged_done: u64 = 0;
@@ -2648,8 +2676,11 @@ fn spawn_sendme_sender(
                     last_seen_speed_bps = speed_bps;
 
                     let progress = (aggregate_done as f32 / current_total as f32).clamp(0.0, 1.0);
-                    if progress > sender_progress_max || progress >= 0.999 {
+                    let elapsed_ok = last_sender_progress_emit
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(90));
+                    if (progress > sender_progress_max && elapsed_ok) || progress >= 0.999 {
                         sender_progress_max = sender_progress_max.max(progress);
+                        last_sender_progress_emit = Some(Instant::now());
                         let _ = tx.send(TransferMsg::SendmeSenderProgress {
                             done: aggregate_done,
                             total: current_total,
@@ -2898,11 +2929,15 @@ fn get_dir_size(path: &Path, cancel: &AtomicBool) -> Result<u64, String> {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Transfer cancelled".into());
             }
-            let p = entry.path();
-            if p.is_dir() {
-                total += get_dir_size(&p, cancel)?;
-            } else if let Ok(m) = entry.metadata() {
-                total += m.len();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                total += get_dir_size(&entry.path(), cancel)?;
+            } else if ft.is_file() {
+                if let Ok(m) = entry.metadata() {
+                    total += m.len();
+                }
             }
         }
     }
@@ -2982,16 +3017,10 @@ fn spawn_sendme_receiver(
         }
         let _ = tx.send(TransferMsg::Started);
 
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        let runtime = match shared_tokio_runtime() {
             Ok(rt) => rt,
             Err(e) => {
-                let _ = tx.send(TransferMsg::Error(format!(
-                    "Failed to create native sendme runtime: {}",
-                    e
-                )));
+                let _ = tx.send(TransferMsg::Error(e));
                 return;
             }
         };
@@ -3192,14 +3221,10 @@ pub fn sendme_check_local(
         }
         let _ = tx.send(TransferMsg::Started);
 
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        let runtime = match shared_tokio_runtime() {
             Ok(rt) => rt,
             Err(e) => {
-                let _ =
-                    tx.send(TransferMsg::Error(format!("Failed to create runtime: {}", e)));
+                let _ = tx.send(TransferMsg::Error(e));
                 return;
             }
         };
@@ -3388,9 +3413,11 @@ fn parse_croc_output(
         return;
     }
 
-    let lower = trimmed.to_lowercase();
-    if lower.contains("overwrite") || lower.contains("--overwrite")
-        || (lower.starts_with("resume ") && lower.contains("(y/n)"))
+    if contains_ascii_case_insensitive(trimmed, b"overwrite")
+        || contains_ascii_case_insensitive(trimmed, b"--overwrite")
+        || (trimmed.len() >= 7
+            && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"resume ")
+            && contains_ascii_case_insensitive(trimmed, b"(y/n)"))
     {
         let detail = trimmed.split_once(' ').and_then(|(action, rest)| {
             if action.eq_ignore_ascii_case("overwrite") || action.eq_ignore_ascii_case("resume") {
@@ -3426,10 +3453,23 @@ fn parse_croc_output(
     let _ = tx.send(TransferMsg::Output(trimmed.to_string()));
 }
 
-fn extract_croc_code(trimmed: &str) -> Option<String> {
-    let lower = trimmed.to_lowercase();
+fn find_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+        .filter(|&idx| haystack.is_char_boundary(idx))
+}
 
-    if let Some(idx) = lower.find("code is") {
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    find_ascii_case_insensitive(haystack, needle).is_some()
+}
+
+fn extract_croc_code(trimmed: &str) -> Option<String> {
+    if let Some(idx) = find_ascii_case_insensitive(trimmed, b"code is") {
         let suffix = trimmed.get(idx..)?.trim();
         if let Some((_, rest)) = suffix.split_once(':') {
             let code = rest.trim();
@@ -3439,7 +3479,7 @@ fn extract_croc_code(trimmed: &str) -> Option<String> {
         }
     }
 
-    if let Some(idx) = lower.find("croc_secret=") {
+    if let Some(idx) = find_ascii_case_insensitive(trimmed, b"croc_secret=") {
         let suffix = trimmed.get(idx + "croc_secret=".len()..)?.trim();
         if let Some(stripped) = suffix.strip_prefix('"') {
             if let Some(end) = stripped.find('"') {
@@ -3529,10 +3569,13 @@ fn parse_croc_route_event(line: &str) -> Option<CrocRoute> {
 }
 
 pub fn parse_croc_direction(line: &str) -> Option<CrocRoute> {
-    let lower = line.to_lowercase();
-    let rest = lower
-        .strip_prefix("sending (")
-        .or_else(|| lower.strip_prefix("receiving ("))?;
+    let rest = if line.len() >= 9 && line.as_bytes()[..9].eq_ignore_ascii_case(b"sending (") {
+        &line[9..]
+    } else if line.len() >= 11 && line.as_bytes()[..11].eq_ignore_ascii_case(b"receiving (") {
+        &line[11..]
+    } else {
+        return None;
+    };
     let rest = rest.trim_start();
     // Arrow first means the relay shape (`->peer` / `<-peer`).
     if rest.starts_with("->") || rest.starts_with("<-") {
@@ -3552,8 +3595,15 @@ pub fn parse_croc_direction(line: &str) -> Option<CrocRoute> {
     Some(CrocRoute::Direct)
 }
 
-/// Strip ANSI escape sequences from a string
-fn strip_ansi(s: &str) -> String {
+/// Strip ANSI escape sequences from a string without allocating on clean lines.
+fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s
+        .as_bytes()
+        .iter()
+        .any(|&b| b == 0x1b || (b < 0x20 && b != b'\t' && b != b'\n'))
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
     let mut result = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -3576,7 +3626,7 @@ fn strip_ansi(s: &str) -> String {
             result.push(c);
         }
     }
-    result
+    std::borrow::Cow::Owned(result)
 }
 
 // ── Process Handle ─────────────────────────────────────────────────

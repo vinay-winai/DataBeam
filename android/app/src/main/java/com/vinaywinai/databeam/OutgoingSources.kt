@@ -91,10 +91,19 @@ class OutgoingSources(private val context:Context,val directory:File,private val
         } else {
             context.contentResolver.query(
                 D.buildChildDocumentsUriUsingTree(uri, D.getDocumentId(uri)),
-                arrayOf(D.Document.COLUMN_DOCUMENT_ID), null, null, null,
+                arrayOf(D.Document.COLUMN_DOCUMENT_ID, D.Document.COLUMN_DISPLAY_NAME, D.Document.COLUMN_MIME_TYPE),
+                null, null, null,
             )!!.use { cursor ->
                 buildList {
-                    while (cursor.moveToNext()) add(document(D.buildDocumentUriUsingTree(uri, cursor.getString(0))))
+                    while (cursor.moveToNext()) {
+                        val childUri = D.buildDocumentUriUsingTree(uri, cursor.getString(0))
+                        if (cursor.isNull(1) || cursor.isNull(2)) {
+                            add(document(childUri))
+                        } else {
+                            check(!stopped()) { "Stopped" }
+                            add(Entry(childUri, safe(cursor.getString(1)), cursor.getString(2) == D.Document.MIME_TYPE_DIR))
+                        }
+                    }
                 }
             }
         }

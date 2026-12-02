@@ -22,7 +22,7 @@ def main():
         return p
     for name in ('transfer.xml','settings.xml','permissions.xml','troubleshoot-news.xml'):
         p=adb('exec-out','run-as',APP,'cat','shared_prefs/'+name,check=False)
-        if p.returncode:
+        if p.returncode or not p.stdout.lstrip().startswith(b'<?xml'):
             if b'No such file or directory' not in p.stdout+p.stderr:raise RuntimeError((p.stdout+p.stderr).decode(errors='replace'))
             snap[name]=None
         else:ET.fromstring(p.stdout);snap[name]=p.stdout;(work/name).write_bytes(p.stdout)

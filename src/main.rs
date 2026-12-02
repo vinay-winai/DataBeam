@@ -165,20 +165,24 @@ struct SendDraft {
 impl SendDraft {
     fn store(&self, path: &Path) -> std::io::Result<()> {
         let parent = path.parent().ok_or_else(|| std::io::Error::other("Missing settings directory"))?;
-        fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut temp, self)?;
-        temp.as_file().sync_all()?;
-        temp.persist(path)?;
-        Ok(())
+        croc_history::write_json_atomic(parent, path, self)
     }
 }
 
 impl SendItem {
     fn new(path: PathBuf) -> Self {
-        let is_dir = path.is_dir();
-        let size = cached_path_size(&path);
-        Self { path, size, is_dir }
+        match fs::metadata(&path) {
+            Ok(meta) => Self {
+                path,
+                size: meta.is_file().then_some(meta.len()),
+                is_dir: meta.is_dir(),
+            },
+            Err(_) => Self {
+                path,
+                size: None,
+                is_dir: false,
+            },
+        }
     }
 }
 
@@ -481,6 +485,15 @@ struct DataBeamApp {
     app_updater: app_update::AppUpdater,
     theme_mode: ThemeMode,
     online_check: fn() -> bool,
+    history_cache_dirty: bool,
+    history_cache_dir: Option<PathBuf>,
+    history_cache_loaded_at: Option<Instant>,
+    cached_receive_history: Vec<(croc_history::ReceiveEntry, String)>,
+    cached_send_history: Vec<croc_history::SendEntry>,
+    cached_resume_can_change_code: Option<(String, bool)>,
+    cached_blob_dir_size: Option<(String, Option<PathBuf>, u64, Instant)>,
+    settings_dirty_at: Option<Instant>,
+    updater_manual_click: bool,
 }
 
 const OFFLINE_TRANSFER_TOAST: &str =
@@ -517,6 +530,9 @@ fn is_private_or_local_host(endpoint: &str) -> bool {
 
 impl Drop for DataBeamApp {
     fn drop(&mut self) {
+        if self.settings_dirty_at.is_some() {
+            self.persist_user_settings();
+        }
         if let Some(handle) = &self.transfer_handle {
             handle.cancel_on_exit();
         }
@@ -707,6 +723,15 @@ impl Default for DataBeamApp {
             online_check: || true,
             #[cfg(not(test))]
             online_check: app_update::has_internet_route,
+            history_cache_dirty: true,
+            history_cache_dir: None,
+            history_cache_loaded_at: None,
+            cached_receive_history: Vec::new(),
+            cached_send_history: Vec::new(),
+            cached_resume_can_change_code: None,
+            cached_blob_dir_size: None,
+            settings_dirty_at: None,
+            updater_manual_click: false,
         }
     }
 }
@@ -747,9 +772,10 @@ impl DataBeamApp {
 
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::configure_fonts(&cc.egui_ctx);
-        theme::apply_theme(&cc.egui_ctx);
 
         let mut app = Self::default();
+        app.load_user_settings();
+        theme::apply_theme_mode(&cc.egui_ctx, app.theme_mode);
         let (size_tx, size_rx) = mpsc::channel();
         app.size_update_tx = Some(size_tx);
         app.size_update_rx = Some(size_rx);
@@ -777,8 +803,6 @@ impl DataBeamApp {
         // or macOS quarantine handling for an already-cached croc.
         app.tool_statuses = detect_tool_paths(app.bundled_croc.as_ref());
         app.start_tool_detection(&cc.egui_ctx);
-        app.load_user_settings();
-        theme::apply_theme_mode(&cc.egui_ctx, app.theme_mode);
 
         // Capture the HWND unconditionally: a later toggle-time init needs
         // it for the direct Win32 wake even when no tray init runs now.
@@ -829,11 +853,16 @@ impl DataBeamApp {
         }
         #[cfg(not(test))]
         {
-            let base = dirs::config_dir()
-                .or_else(dirs::data_local_dir)
-                .or_else(dirs::cache_dir)
-                .or_else(dirs::home_dir)?;
-            Some(base.join("databeam").join("settings.json"))
+            static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+            CACHED
+                .get_or_init(|| {
+                    let base = dirs::config_dir()
+                        .or_else(dirs::data_local_dir)
+                        .or_else(dirs::cache_dir)
+                        .or_else(dirs::home_dir)?;
+                    Some(base.join("databeam").join("settings.json"))
+                })
+                .clone()
         }
     }
 
@@ -965,6 +994,7 @@ impl DataBeamApp {
                 let keep_id = entry.id.clone();
                 croc_history::cap_sends(&dir, HISTORY_CAP_PER_DIRECTION, Some(keep_id.as_str()));
             }
+            self.invalidate_history_cache();
         }
     }
 
@@ -1131,13 +1161,27 @@ impl DataBeamApp {
         self.tray_debug_log = cfg!(target_os = "windows") && settings.tray_debug_log;
         tray::set_debug_enabled(self.tray_debug_log);
         // Limit map size to 20 entries (keep newest)
-        // Accept the full map; 20 entries is tiny for JSON anyway.
         self.eazysendme_code_ticket_map = settings.eazysendme_code_ticket_map;
+        Self::trim_eazy_ticket_map(&mut self.eazysendme_code_ticket_map);
         self.troubleshoot_news = settings.troubleshoot_news;
         self.theme_mode = settings.theme_mode;
     }
 
-    fn persist_user_settings(&self) {
+    fn trim_eazy_ticket_map(map: &mut HashMap<String, EazyCacheEntry>) {
+        if map.len() <= 20 {
+            return;
+        }
+        let mut keys: Vec<_> = map.iter().map(|(k, v)| (v.timestamp, k.clone())).collect();
+        keys.sort_by_key(|(ts, _)| *ts);
+        let to_remove = map.len() - 20;
+        for (_, key) in keys.into_iter().take(to_remove) {
+            map.remove(&key);
+        }
+    }
+
+    fn persist_user_settings(&mut self) {
+        self.settings_dirty_at = None;
+        Self::trim_eazy_ticket_map(&mut self.eazysendme_code_ticket_map);
         let Some(path) = Self::settings_file_path() else {
             return;
         };
@@ -1223,9 +1267,22 @@ impl DataBeamApp {
     }
 
     fn effective_receive_folder(&self) -> Option<PathBuf> {
-        self.receive_output_dir
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
+        self.receive_output_dir.clone().or_else(|| {
+            static STARTUP_CWD: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+            STARTUP_CWD.get_or_init(|| std::env::current_dir().ok()).clone()
+        })
+    }
+
+    fn cached_download_dir() -> Option<PathBuf> {
+        #[cfg(not(test))]
+        {
+            static DOWNLOAD_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+            DOWNLOAD_DIR.get_or_init(dirs::download_dir).clone()
+        }
+        #[cfg(test)]
+        {
+            dirs::download_dir()
+        }
     }
 
     fn effective_sendme_blob_dir(&self) -> Option<PathBuf> {
@@ -1268,7 +1325,31 @@ impl DataBeamApp {
         });
     }
 
-    fn apply_transfer_history_cap(&self) {
+    fn invalidate_history_cache(&mut self) {
+        self.history_cache_dirty = true;
+    }
+
+    fn ensure_history_cache(&mut self, directory: &Path, force_running_refresh: bool) {
+        let dir_changed = self.history_cache_dir.as_deref() != Some(directory);
+        let running_refresh = force_running_refresh
+            && self.history_cache_loaded_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+        if self.history_cache_dirty || dir_changed || running_refresh {
+            let receive_entries = croc_history::entries(directory);
+            self.cached_receive_history = receive_entries
+                .into_iter()
+                .map(|entry| {
+                    let title = entry.title(directory);
+                    (entry, title)
+                })
+                .collect();
+            self.cached_send_history = croc_history::send_entries(&directory.join("send"));
+            self.history_cache_dir = Some(directory.to_path_buf());
+            self.history_cache_dirty = false;
+            self.history_cache_loaded_at = Some(Instant::now());
+        }
+    }
+
+    fn apply_transfer_history_cap(&mut self) {
         if !self.transfer_history_cap {
             return;
         }
@@ -1284,6 +1365,7 @@ impl DataBeamApp {
                 .flatten();
             croc_history::cap_receives(&history, HISTORY_CAP_PER_DIRECTION, active_receive);
         }
+        self.invalidate_history_cache();
     }
 
     fn clear_aged_transfers(&mut self) {
@@ -1319,6 +1401,7 @@ impl DataBeamApp {
                 entry.ticket.as_deref().and_then(native_ticket_to_hex_hash)));
         }
         blob_cleanup::clear_expired(self.sendme_blob_scan_roots(), &kept, cutoff);
+        self.invalidate_history_cache();
         if present != self.eazysendme_code_ticket_map.len() {
             self.persist_user_settings();
         }
@@ -1659,7 +1742,6 @@ impl DataBeamApp {
             && matches!(tool, SelectedTool::Sendme | SelectedTool::EazySendme);
         self.selected_tool = tool;
         self.croc_browser_send = false;
-        self.persist_user_settings();
         if !within_sendme {
             self.send_items.clear();
         }
@@ -1667,11 +1749,12 @@ impl DataBeamApp {
         self.reset_transfer();
     }
 
-    fn launch_picker(&mut self, request: PickerRequest) {
+    fn launch_picker(&mut self, ctx: &egui::Context, request: PickerRequest) {
         if self.picker_in_flight {
             return;
         }
         let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
         self.picker_in_flight = true;
         self.picker_rx = Some(rx);
         self.picker_block_until = self.animation_time + 0.15;
@@ -1691,6 +1774,7 @@ impl DataBeamApp {
                 }
             };
             let _ = tx.send(result);
+            wake.request_repaint();
         });
     }
 
@@ -1707,9 +1791,7 @@ impl DataBeamApp {
                         self.add_path(path);
                     }
                     PickerResult::SendFiles(Some(paths)) => {
-                        for path in paths {
-                            self.add_path(path);
-                        }
+                        self.add_paths(paths);
                     }
                     PickerResult::ReceiveFolder(Some(path)) => {
                         self.native_receive_draft = None;
@@ -1737,7 +1819,10 @@ impl DataBeamApp {
         }
     }
 
-    fn add_path(&mut self, path: PathBuf) {
+    fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
         if self.selected_tool == SelectedTool::Croc && self.croc_text_mode {
             self.show_toast(
                 "Disable Croc text mode to add files/folders".to_string(),
@@ -1745,24 +1830,35 @@ impl DataBeamApp {
             );
             return;
         }
-        if !self.send_items.iter().any(|item| item.path == path) {
-            if self.transfer_state != TransferState::Idle
-                && self.transfer_state != TransferState::Running
-            {
-                self.reset_transfer();
-            }
-            let item = SendItem::new(path.clone());
-            let needs_dir_size = item.is_dir && item.size.is_none();
-            self.send_items.push(item);
-            if needs_dir_size {
-                if let Some(tx) = self.size_update_tx.clone() {
-                    thread::spawn(move || {
-                        let size = dir_size_capped(&path, 0, 64);
-                        let _ = tx.send((path, size));
-                    });
+        let mut seen: std::collections::HashSet<PathBuf> =
+            self.send_items.iter().map(|item| item.path.clone()).collect();
+        let mut reset_done = false;
+        for path in paths {
+            if seen.insert(path.clone()) {
+                if !reset_done
+                    && self.transfer_state != TransferState::Idle
+                    && self.transfer_state != TransferState::Running
+                {
+                    self.reset_transfer();
+                    reset_done = true;
+                }
+                let item = SendItem::new(path.clone());
+                let needs_dir_size = item.is_dir && item.size.is_none();
+                self.send_items.push(item);
+                if needs_dir_size {
+                    if let Some(tx) = self.size_update_tx.clone() {
+                        thread::spawn(move || {
+                            let size = dir_size_capped(&path, 0, 64);
+                            let _ = tx.send((path, size));
+                        });
+                    }
                 }
             }
         }
+    }
+
+    fn add_path(&mut self, path: PathBuf) {
+        self.add_paths(vec![path]);
     }
 
     fn total_size(&self) -> u64 {
@@ -1790,6 +1886,8 @@ impl DataBeamApp {
         self.native_receive_entry = None;
         self.recorded_send_active = false;
         self.history_review_entry = None;
+        self.cached_blob_dir_size = None;
+        self.cached_resume_can_change_code = None;
         if let Some(handle) = &self.transfer_handle {
             handle.request_cancel();
         }
@@ -2005,9 +2103,10 @@ impl DataBeamApp {
         }
         self.tray_startup_pending = false;
         if self.minimize_to_tray {
-            // Reuse the toggle path on the app thread, after winit startup.
+            // Reuse the toggle path on the app thread, after winit startup,
+            // without rewriting settings.json when already enabled.
             self.minimize_to_tray = false;
-            self.set_minimize_to_tray(ctx, true);
+            self.apply_minimize_to_tray(ctx, true, false);
         }
     }
 
@@ -2039,6 +2138,10 @@ impl DataBeamApp {
 
     /// Toggle close-to-tray from the settings popup (persisted).
     fn set_minimize_to_tray(&mut self, ctx: &egui::Context, enabled: bool) {
+        self.apply_minimize_to_tray(ctx, enabled, true);
+    }
+
+    fn apply_minimize_to_tray(&mut self, ctx: &egui::Context, enabled: bool, persist: bool) {
         let enabled = tray::supported() && enabled;
         #[cfg(target_os = "linux")]
         if enabled && !self.linux_tray_window_supported {
@@ -2051,6 +2154,7 @@ impl DataBeamApp {
             return;
         }
         self.minimize_to_tray = enabled;
+        let mut changed_on_error = false;
         if enabled && self.tray_state.is_none() {
             // No frame handle here; prefer the startup-captured HWND so the
             // direct Win32 wake works even when no prior tray init ran.
@@ -2064,6 +2168,7 @@ impl DataBeamApp {
                 self.tray_action_rx = Some(rx);
             } else {
                 self.minimize_to_tray = false;
+                changed_on_error = true;
                 let message = if cfg!(target_os = "linux") {
                     "System tray unavailable. Enable your desktop's AppIndicator/StatusNotifier support."
                 } else {
@@ -2076,7 +2181,9 @@ impl DataBeamApp {
             self.tray_state.take();
             self.tray_action_rx = None;
         }
-        self.persist_user_settings();
+        if persist || changed_on_error {
+            self.persist_user_settings();
+        }
     }
 
     fn cancel_transfer(&mut self) {
@@ -2415,13 +2522,16 @@ impl DataBeamApp {
                 self.native_receive_draft = None;
                 croc_history::finish_native(&history, entry, blob_cleanup::absolute(&path), wrapped, self.always_unwrap)
             }
-            None => entry.save(&history),
+            None => entry.save_progress(&history),
         };
         if let Err(error) = result {
             self.show_toast(format!("Receive history: {error}"), ERROR);
-        } else if finished && self.transfer_history_cap {
-            let keep_id = self.native_receive_entry.as_ref().map(|e| e.id.as_str());
-            croc_history::cap_receives(&history, HISTORY_CAP_PER_DIRECTION, keep_id);
+        } else if finished {
+            if self.transfer_history_cap {
+                let keep_id = self.native_receive_entry.as_ref().map(|e| e.id.as_str());
+                croc_history::cap_receives(&history, HISTORY_CAP_PER_DIRECTION, keep_id);
+            }
+            self.invalidate_history_cache();
         }
     }
 
@@ -3167,8 +3277,8 @@ impl DataBeamApp {
     /// Decide whether a periodic (or startup) check is due. Called every frame;
     /// cheap no-op most of the time.
     fn maybe_trigger_croc_update_check(&mut self, ctx: &egui::Context) {
-        // Automatic update checks are Windows-only. macOS/Linux remain manual-only.
-        if !cfg!(target_os = "windows") {
+        // Automatic update checks are Windows-only and skipped when pinned.
+        if !cfg!(target_os = "windows") || backend::CROC_COMPATIBILITY_PINNED {
             return;
         }
         if self.croc_update_phase != CrocUpdatePhase::Idle {
@@ -4238,9 +4348,7 @@ impl DataBeamApp {
             if self.view != AppView::Send {
                 self.view = AppView::Send;
             }
-            for path in dropped {
-                self.add_path(path);
-            }
+            self.add_paths(dropped);
             let count = self.send_items.len();
             self.show_toast(
                 format!("{} item{} ready", count, if count == 1 { "" } else { "s" }),
@@ -4659,7 +4767,11 @@ impl DataBeamApp {
                             );
                         });
                 });
-            ctx.request_repaint();
+            if elapsed > 2.0 {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64((2.0 - elapsed).max(0.01)));
+            }
         }
     }
 
@@ -4842,11 +4954,19 @@ impl DataBeamApp {
                 egui::CollapsingHeader::new("Relays").show(ui, |ui| {
                     ui.label("Custom Croc relay");
                     ui.horizontal(|ui| {
-                        let changed = ui.add(egui::TextEdit::singleline(&mut self.croc_custom_relay)
-                            .hint_text("host:port").desired_width(225.0)).changed();
+                        let response = ui.add(egui::TextEdit::singleline(&mut self.croc_custom_relay)
+                            .hint_text("host:port").desired_width(225.0));
                         let cleared = ui.add_enabled(!self.croc_custom_relay.is_empty(), egui::Button::new("Clear")).clicked();
-                        if cleared { self.croc_custom_relay.clear(); }
-                        if changed || cleared { self.persist_user_settings(); }
+                        if cleared {
+                            self.croc_custom_relay.clear();
+                            self.persist_user_settings();
+                        } else if response.lost_focus() {
+                            if self.settings_dirty_at.is_some() {
+                                self.persist_user_settings();
+                            }
+                        } else if response.changed() {
+                            self.settings_dirty_at = Some(Instant::now());
+                        }
                     });
                     ui.label(RichText::new("Leave blank for automatic public relay selection. Use the same endpoint on both devices. Send to browser uses a public relay.").size(11.0).color(p.text_muted));
                     ui.separator();
@@ -4963,8 +5083,13 @@ impl DataBeamApp {
             return;
         }
         let mut close_modal = false;
-        let entries: Vec<_> = Self::croc_history_path().into_iter().flat_map(|history| croc_history::entries(&history))
-            .filter(|entry| entry.native_cache().is_some_and(|path| self.cleanup_targets.contains(&path)))
+        if let Some(history) = Self::croc_history_path() {
+            self.ensure_history_cache(&history, false);
+        }
+        let target_set: std::collections::HashSet<&PathBuf> = self.cleanup_targets.iter().collect();
+        let entries: Vec<_> = self.cached_receive_history.iter()
+            .filter(|(entry, _)| entry.native_cache().as_ref().is_some_and(|path| target_set.contains(path)))
+            .map(|(entry, _)| entry.clone())
             .collect();
         let mut codes = self.cleanup_receive_codes();
         codes.retain(|code| !entries.iter().any(|entry| entry.code.as_ref() == Some(code)));
@@ -5187,8 +5312,10 @@ impl DataBeamApp {
 
 impl eframe::App for DataBeamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.show_croc_history(ctx);
         self.animation_time = ctx.input(|i| i.time);
+        if self.settings_dirty_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(400)) {
+            self.persist_user_settings();
+        }
         // One-shot launch repair: a poisoned persisted rect (saved while
         // tiny/iconic) would otherwise open small every launch. A static
         // tiny window generates no further updates, so this cannot wait.
@@ -5265,8 +5392,15 @@ impl eframe::App for DataBeamApp {
         }
 
         self.poll_picker_results();
+        if self.animation_time < self.picker_block_until {
+            let remaining = (self.picker_block_until - self.animation_time).clamp(0.01, 0.25);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        }
         self.handle_dropped_files(ctx);
         self.poll_size_updates();
+        if !self.total_size_complete() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let was_running = self.transfer_state == TransferState::Running;
         self.poll_transfer();
         if self.transfer_state == TransferState::Running {
@@ -5274,7 +5408,12 @@ impl eframe::App for DataBeamApp {
         }
         self.clear_aged_transfers();
         if was_running && self.transfer_state != TransferState::Running {
-            self.apply_transfer_history_cap();
+            self.cached_blob_dir_size = None;
+            if self.selected_tool == SelectedTool::Croc {
+                self.apply_transfer_history_cap();
+            } else {
+                self.invalidate_history_cache();
+            }
         }
         if was_running && self.transfer_state == TransferState::Completed {
             if self.recorded_send_active {
@@ -5292,6 +5431,12 @@ impl eframe::App for DataBeamApp {
             self.tray_action_rx = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
+        }
+        if self.updater_manual_click && !self.app_updater.busy() && !self.app_updater.installing {
+            self.updater_manual_click = false;
+            if self.app_updater.status.as_deref() == Some(app_update::OFFLINE_CHECK_MESSAGE) {
+                self.show_toast(app_update::OFFLINE_CHECK_MESSAGE.to_owned(), WARNING);
+            }
         }
         // Automatic checks are Windows-only; macOS/Linux remain manual-only.
         self.poll_tool_detection();
@@ -5317,18 +5462,21 @@ impl eframe::App for DataBeamApp {
             }
         }
 
-        if self.transfer_state == TransferState::Running || self.eazy_next_retry_time.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-
         #[cfg(not(target_os = "macos"))]
         let tray_ui_hidden = self.window_in_tray;
         #[cfg(target_os = "macos")]
         let tray_ui_hidden = self.macos_tray_is_hidden();
+
+        if !tray_ui_hidden && (self.transfer_state == TransferState::Running || self.eazy_next_retry_time.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if tray_ui_hidden && self.transfer_state == TransferState::Running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
         if tray_ui_hidden {
             // Poll background work above; hidden UI widgets must not animate.
             return;
         }
+        self.show_croc_history(ctx);
 
         let p = Palette::for_ctx(ctx);
         self.show_top_bar(ctx);
@@ -5360,8 +5508,13 @@ impl eframe::App for DataBeamApp {
                         );
                         if update_button
                             .on_hover_text(tooltip).clicked() {
+                            self.updater_manual_click = true;
                             self.app_updater.install(ctx);
-                            if self.app_updater.status.as_deref() == Some(app_update::OFFLINE_CHECK_MESSAGE) {
+                            if !self.app_updater.busy()
+                                && !self.app_updater.installing
+                                && self.app_updater.status.as_deref() == Some(app_update::OFFLINE_CHECK_MESSAGE)
+                            {
+                                self.updater_manual_click = false;
                                 self.show_toast(app_update::OFFLINE_CHECK_MESSAGE.to_owned(), WARNING);
                             }
                         }
@@ -5783,7 +5936,6 @@ impl DataBeamApp {
             ui.label("Transfer history is unavailable.");
             return;
         };
-        let send_directory = directory.join("send");
         let busy = self.transfer_state == TransferState::Running;
         let mut selected_native = None;
         let mut resend_entry: Option<croc_history::SendEntry> = None;
@@ -5835,10 +5987,21 @@ impl DataBeamApp {
         });
         ui.add_space(6.0);
 
+        enum HistoryAction {
+            OpenFolder(PathBuf),
+            Unwrap(usize),
+            ResumeCroc(usize),
+            ResumeNative(usize),
+            DiscardReceive(usize),
+            Resend(usize),
+            DiscardSend(usize),
+        }
+        let mut action: Option<HistoryAction> = None;
+
+        self.ensure_history_cache(&directory, busy);
         match self.history_tab {
             croc_history::HistoryDirection::Receive => {
-                let entries = croc_history::entries(&directory);
-                if entries.iter().any(|e| e.complete) {
+                if self.cached_receive_history.iter().any(|(e, _)| e.complete) {
                     ui.add_enabled_ui(!busy, |ui| {
                         if ui.button("Clear completed").clicked() {
                             self.history_clear_completed = Some(croc_history::HistoryDirection::Receive);
@@ -5846,25 +6009,15 @@ impl DataBeamApp {
                     });
                     ui.add_space(4.0);
                 }
-                let filtered = croc_history::filter_history(
-                    &entries,
-                    self.history_status_filter,
-                    self.history_engine_filter,
-                );
-                if entries.is_empty() {
-                    card_frame(ui, |ui| {
-                        ui.label("Received files and unfinished downloads will appear here.");
-                    });
-                } else if filtered.is_empty() {
-                    card_frame(ui, |ui| {
-                        ui.label("No matching receive transfers.");
-                    });
-                }
-                for entry_ref in filtered {
-                    let mut entry = entry_ref.clone();
-                    ui.push_id(&entry.id.clone(), |ui| {
+                let mut any_matching = false;
+                for (index, (entry, title)) in self.cached_receive_history.iter().enumerate() {
+                    if !croc_history::item_matches(entry, self.history_status_filter, self.history_engine_filter) {
+                        continue;
+                    }
+                    any_matching = true;
+                    ui.push_id(&entry.id, |ui| {
                         card_frame(ui, |ui| {
-                            ui.label(RichText::new(entry.title(&directory)).strong());
+                            ui.label(RichText::new(title).strong());
                             let status = if entry.complete { "Received" }
                                 else if entry.ready_to_save { "Ready to save" }
                                 else { "Interrupted" };
@@ -5891,35 +6044,38 @@ impl DataBeamApp {
                             ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
                                 if entry.complete {
                                     if ui.button("Open folder").clicked() {
-                                        if let Err(error) = open::that(entry.location()) {
-                                            self.show_toast(error.to_string(), ERROR);
-                                        }
+                                        action = Some(HistoryAction::OpenFolder(entry.location().to_path_buf()));
                                     }
                                     if entry.wrapper.is_some() && ui.button("Unwrap").clicked() {
-                                        if let Err(error) = croc_history::unwrap(&directory, &mut entry) {
-                                            self.show_toast(error.to_string(), ERROR);
-                                        }
+                                        action = Some(HistoryAction::Unwrap(index));
                                     }
                                 } else if ui.button("Resume").clicked() {
                                     if entry.mode == croc_history::ReceiveMode::Croc {
-                                        self.history_code = entry.code.clone().unwrap_or_default();
-                                        self.history_resume = Some(entry.clone());
+                                        action = Some(HistoryAction::ResumeCroc(index));
                                     } else {
-                                        selected_native = Some(entry.clone());
+                                        action = Some(HistoryAction::ResumeNative(index));
                                     }
                                 }
                                 if ui.button(if entry.complete { "Remove from history" } else { "Discard partial files" }).clicked() {
-                                    self.history_discard = Some(entry.clone());
+                                    action = Some(HistoryAction::DiscardReceive(index));
                                 }
                             }));
                         });
                         ui.add_space(4.0);
                     });
                 }
+                if self.cached_receive_history.is_empty() {
+                    card_frame(ui, |ui| {
+                        ui.label("Received files and unfinished downloads will appear here.");
+                    });
+                } else if !any_matching {
+                    card_frame(ui, |ui| {
+                        ui.label("No matching receive transfers.");
+                    });
+                }
             }
             croc_history::HistoryDirection::Send => {
-                let entries = croc_history::send_entries(&send_directory);
-                if entries.iter().any(|e| e.complete) {
+                if self.cached_send_history.iter().any(|e| e.complete) {
                     ui.add_enabled_ui(!busy, |ui| {
                         if ui.button("Clear completed").clicked() {
                             self.history_clear_completed = Some(croc_history::HistoryDirection::Send);
@@ -5927,23 +6083,13 @@ impl DataBeamApp {
                     });
                     ui.add_space(4.0);
                 }
-                let filtered = croc_history::filter_history(
-                    &entries,
-                    self.history_status_filter,
-                    self.history_engine_filter,
-                );
-                if entries.is_empty() {
-                    card_frame(ui, |ui| {
-                        ui.label("Sent files and unfinished shares will appear here.");
-                    });
-                } else if filtered.is_empty() {
-                    card_frame(ui, |ui| {
-                        ui.label("No matching send transfers.");
-                    });
-                }
-                for entry_ref in filtered {
-                    let entry = entry_ref.clone();
-                    ui.push_id(&entry.id.clone(), |ui| {
+                let mut any_matching = false;
+                for (index, entry) in self.cached_send_history.iter().enumerate() {
+                    if !croc_history::item_matches(entry, self.history_status_filter, self.history_engine_filter) {
+                        continue;
+                    }
+                    any_matching = true;
+                    ui.push_id(&entry.id, |ui| {
                         card_frame(ui, |ui| {
                             ui.label(RichText::new(&entry.title).strong());
                             let status = if entry.complete { "Sent" } else { "Incomplete" };
@@ -5968,17 +6114,64 @@ impl DataBeamApp {
                             ui.add_space(4.0);
                             ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
                                 if entry.can_resend() && ui.button("Resend").clicked() {
-                                    resend_entry = Some(entry.clone());
+                                    action = Some(HistoryAction::Resend(index));
                                 }
                                 if ui.button("Remove from history").clicked() {
-                                    self.history_send_discard = Some(entry.clone());
+                                    action = Some(HistoryAction::DiscardSend(index));
                                 }
                             }));
                         });
                         ui.add_space(4.0);
                     });
                 }
+                if self.cached_send_history.is_empty() {
+                    card_frame(ui, |ui| {
+                        ui.label("Sent files and unfinished shares will appear here.");
+                    });
+                } else if !any_matching {
+                    card_frame(ui, |ui| {
+                        ui.label("No matching send transfers.");
+                    });
+                }
             }
+        }
+
+        match action {
+            Some(HistoryAction::OpenFolder(location)) => {
+                if let Err(error) = open::that(location) {
+                    self.show_toast(error.to_string(), ERROR);
+                }
+            }
+            Some(HistoryAction::Unwrap(index)) => {
+                if let Some((entry, _)) = self.cached_receive_history.get_mut(index) {
+                    let outcome = croc_history::unwrap(&directory, entry);
+                    match outcome {
+                        Err(error) => self.show_toast(error.to_string(), ERROR),
+                        Ok(()) => self.invalidate_history_cache(),
+                    }
+                }
+            }
+            Some(HistoryAction::ResumeCroc(index)) => {
+                if let Some((entry, _)) = self.cached_receive_history.get(index) {
+                    self.history_code = entry.code.clone().unwrap_or_default();
+                    self.cached_resume_can_change_code =
+                        Some((entry.id.clone(), entry.can_change_code(&directory)));
+                    self.history_resume = Some(entry.clone());
+                }
+            }
+            Some(HistoryAction::ResumeNative(index)) => {
+                selected_native = self.cached_receive_history.get(index).map(|(entry, _)| entry.clone());
+            }
+            Some(HistoryAction::DiscardReceive(index)) => {
+                self.history_discard = self.cached_receive_history.get(index).map(|(entry, _)| entry.clone());
+            }
+            Some(HistoryAction::Resend(index)) => {
+                resend_entry = self.cached_send_history.get(index).cloned();
+            }
+            Some(HistoryAction::DiscardSend(index)) => {
+                self.history_send_discard = self.cached_send_history.get(index).cloned();
+            }
+            None => {}
         }
 
         if let Some(entry) = selected_native {
@@ -6040,6 +6233,8 @@ impl DataBeamApp {
                     if let Some(apply) = answer.or_else(|| (!open).then_some(false)) {
                         if let Err(error) = croc_history::answer_review(&directory, &entry_id, &review.id, apply) {
                             self.show_toast(error.to_string(), ERROR);
+                        } else {
+                            self.history_review_entry = None;
                         }
                     }
                 }
@@ -6048,9 +6243,20 @@ impl DataBeamApp {
             self.history_review_entry = None;
         }
         if let Some(entry) = self.history_resume.clone() {
+            let can_change = if entry.ready_to_save {
+                false
+            } else {
+                match &self.cached_resume_can_change_code {
+                    Some((cached_id, allowed)) if cached_id == &entry.id => *allowed,
+                    _ => {
+                        let allowed = entry.can_change_code(&directory);
+                        self.cached_resume_can_change_code = Some((entry.id.clone(), allowed));
+                        allowed
+                    }
+                }
+            };
             egui::Window::new("Resume Croc receive").collapsible(false).resizable(false).show(ctx, |ui| {
                 if !entry.ready_to_save {
-                    let can_change = entry.can_change_code(&directory);
                     ui.label(if can_change { "Enter the sender’s current code. You’ll review any changes to the file list." }
                         else { "Ask the sender to share the same files using the original code." });
                     ui.add_enabled(can_change, egui::TextEdit::singleline(&mut self.history_code));
@@ -6064,7 +6270,10 @@ impl DataBeamApp {
                     }
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() { self.history_resume = None; }
+                    if ui.button("Cancel").clicked() {
+                        self.history_resume = None;
+                        self.cached_resume_can_change_code = None;
+                    }
                     let valid_code = entry.ready_to_save || self.history_code.trim().len() >= 7;
                     if ui.add_enabled(!busy && valid_code, egui::Button::new("Resume")).clicked() {
                         if !entry.ready_to_save
@@ -6102,7 +6311,9 @@ impl DataBeamApp {
                                 self.transfer_state = TransferState::Running;
                                 self.transfer_start_time = Some(self.animation_time);
                                 self.history_resume = None;
+                                self.cached_resume_can_change_code = None;
                                 self.history_review_entry = Some(review_entry);
+                                self.invalidate_history_cache();
                             }
                             Err(error) => self.show_toast(error.to_string(), ERROR),
                         }
@@ -6119,7 +6330,10 @@ impl DataBeamApp {
                     if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
                         if let Err(error) = croc_history::discard(&directory, &entry) {
                             self.show_toast(error.to_string(), ERROR);
-                        } else { self.history_discard = None; }
+                        } else {
+                            self.history_discard = None;
+                            self.invalidate_history_cache();
+                        }
                     }
                 });
             });
@@ -6141,6 +6355,7 @@ impl DataBeamApp {
                             self.show_toast(error.to_string(), ERROR);
                         } else {
                             self.history_clear_completed = None;
+                            self.invalidate_history_cache();
                         }
                     }
                 });
@@ -6156,6 +6371,7 @@ impl DataBeamApp {
                             self.show_toast(error.to_string(), ERROR);
                         } else {
                             self.history_send_discard = None;
+                            self.invalidate_history_cache();
                         }
                     }
                 });
@@ -6452,30 +6668,19 @@ impl DataBeamApp {
                         );
                     }
 
-                    if !self.croc_recent_codes.is_empty() {
-                        let recent_codes = self.croc_recent_codes.clone();
-                        ui.add_space(3.0);
-                        egui::ComboBox::from_label("Recent codes")
-                            .selected_text("Select recent")
-                            .show_ui(ui, |ui| {
-                                for code in recent_codes {
-                                    let text = truncate_middle(&code, 34);
-                                    if ui.selectable_label(false, text).clicked() {
-                                        self.croc_custom_code = code;
-                                    }
-                                }
-                            });
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Overwrite with latest").clicked() {
-                                if let Some(latest) = self.croc_recent_codes.first() {
-                                    self.croc_custom_code = latest.clone();
-                                }
-                            }
-                            if ui.small_button("Clear recent").clicked() {
-                                self.croc_recent_codes.clear();
-                                self.persist_user_settings();
-                            }
-                        });
+                    match show_recent_codes_ui(
+                        ui,
+                        egui::Id::new("croc_send_recent"),
+                        "Select recent",
+                        &self.croc_recent_codes,
+                        true,
+                    ) {
+                        Some(RecentCodeAction::Pick(code)) => self.croc_custom_code = code,
+                        Some(RecentCodeAction::Clear) => {
+                            self.croc_recent_codes.clear();
+                            self.persist_user_settings();
+                        }
+                        None => {}
                     }
 
                     ui.label(
@@ -6556,7 +6761,7 @@ impl DataBeamApp {
                         )
                         .clicked()
                         {
-                            self.launch_picker(PickerRequest::SendmeBlobFolder);
+                            self.launch_picker(ui.ctx(), PickerRequest::SendmeBlobFolder);
                         }
                         if self.sendme_blob_custom_dir.is_some()
                             && accent_button_sized(
@@ -6667,22 +6872,17 @@ impl DataBeamApp {
                     }
                     if self.eazysendme_random_code {
                         ui.label(RichText::new("A three-word code with an esm suffix is generated when you send.").size(11.0).color(p.text_muted));
-                        if !self.eazysendme_recent_codes.is_empty() {
-                            let recent = self.eazysendme_recent_codes.clone();
-                            ui.add_space(3.0);
-                            egui::ComboBox::from_id_salt("eazy_recent_codes")
-                                .selected_text("Recent codes")
-                                .show_ui(ui, |ui| {
-                                    for code in recent {
-                                        let text = truncate_middle(&code, 34);
-                                        if ui.selectable_label(false, text).clicked() {
-                                            self.eazysendme_random_code = false;
-                                            self.eazysendme_custom_code =
-                                                strip_easy_sendme_wire_suffix(&code).to_owned();
-                                            self.persist_user_settings();
-                                        }
-                                    }
-                                });
+                        if let Some(RecentCodeAction::Pick(code)) = show_recent_codes_ui(
+                            ui,
+                            egui::Id::new("eazy_recent_codes"),
+                            "Recent codes",
+                            &self.eazysendme_recent_codes,
+                            false,
+                        ) {
+                            self.eazysendme_random_code = false;
+                            self.eazysendme_custom_code =
+                                strip_easy_sendme_wire_suffix(&code).to_owned();
+                            self.persist_user_settings();
                         }
                         return;
                     }
@@ -6719,32 +6919,22 @@ impl DataBeamApp {
                         );
                     }
 
-                    if !self.eazysendme_recent_codes.is_empty() {
-                        let recent = self.eazysendme_recent_codes.clone();
-                        ui.add_space(3.0);
-                        egui::ComboBox::from_id_salt("eazy_recent_codes")
-                            .selected_text("Recent codes")
-                            .show_ui(ui, |ui| {
-                                for code in recent {
-                                    let text = truncate_middle(&code, 34);
-                                    if ui.selectable_label(false, text).clicked() {
-                                        self.eazysendme_custom_code =
-                                            strip_easy_sendme_wire_suffix(&code).to_owned();
-                                    }
-                                }
-                            });
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Overwrite with latest").clicked() {
-                                if let Some(latest) = self.eazysendme_recent_codes.first() {
-                                    self.eazysendme_custom_code =
-                                        strip_easy_sendme_wire_suffix(latest).to_owned();
-                                }
-                            }
-                            if ui.small_button("Clear recent").clicked() {
-                                self.eazysendme_recent_codes.clear();
-                                self.persist_user_settings();
-                            }
-                        });
+                    match show_recent_codes_ui(
+                        ui,
+                        egui::Id::new("eazy_recent_codes"),
+                        "Recent codes",
+                        &self.eazysendme_recent_codes,
+                        true,
+                    ) {
+                        Some(RecentCodeAction::Pick(code)) => {
+                            self.eazysendme_custom_code =
+                                strip_easy_sendme_wire_suffix(&code).to_owned();
+                        }
+                        Some(RecentCodeAction::Clear) => {
+                            self.eazysendme_recent_codes.clear();
+                            self.persist_user_settings();
+                        }
+                        None => {}
                     }
                     ui.label(
                         RichText::new("Must use more than 6 characters.")
@@ -6813,7 +7003,7 @@ impl DataBeamApp {
                         && accent_button_sized(ui, "+ Folder", accent, Vec2::new(70.0, 22.0))
                             .clicked()
                     {
-                        self.launch_picker(PickerRequest::SendFolder);
+                        self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
                         picker_used_this_frame = true;
                     }
                     if !send_locked
@@ -6823,7 +7013,7 @@ impl DataBeamApp {
                         && accent_button_sized(ui, "+ File", accent, Vec2::new(60.0, 22.0))
                             .clicked()
                     {
-                        self.launch_picker(PickerRequest::SendFiles);
+                        self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
                     }
                     match self.send_items.is_empty() {
                         true => {} // No clear button if empty
@@ -7114,33 +7304,23 @@ impl DataBeamApp {
             });
 
             // Recent codes for Croc / EazySendme receivers
-            let show_recent = (self.selected_tool == SelectedTool::Croc
-                || self.selected_tool == SelectedTool::EazySendme)
-                && !self.croc_receive_recent_codes.is_empty();
-            if show_recent {
-                let recent = self.croc_receive_recent_codes.clone();
-                ui.add_space(3.0);
-                egui::ComboBox::from_id_salt("croc_receive_recent")
-                    .selected_text("Recent codes")
-                    .show_ui(ui, |ui| {
-                        for code in recent {
-                            let text = truncate_middle(&code, 34);
-                            if ui.selectable_label(false, text).clicked() {
-                                self.receive_code = code;
-                            }
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    if ui.small_button("Overwrite with latest").clicked() {
-                        if let Some(latest) = self.croc_receive_recent_codes.first() {
-                            self.receive_code = latest.clone();
-                        }
-                    }
-                    if ui.small_button("Clear recent").clicked() {
+            if self.selected_tool == SelectedTool::Croc
+                || self.selected_tool == SelectedTool::EazySendme
+            {
+                match show_recent_codes_ui(
+                    ui,
+                    egui::Id::new("croc_receive_recent"),
+                    "Recent codes",
+                    &self.croc_receive_recent_codes,
+                    true,
+                ) {
+                    Some(RecentCodeAction::Pick(code)) => self.receive_code = code,
+                    Some(RecentCodeAction::Clear) => {
                         self.croc_receive_recent_codes.clear();
                         self.persist_user_settings();
                     }
-                });
+                    None => {}
+                }
             }
 
             ui.add_space(3.0);
@@ -7158,10 +7338,25 @@ impl DataBeamApp {
                     };
 
                     if let Some(tick) = ticket_to_check {
-                        let disk_size = crate::backend::get_sendme_blob_directory_size(
-                            &tick,
-                            self.effective_sendme_blob_dir().as_deref(),
-                        );
+                        let blob_dir = self.effective_sendme_blob_dir();
+                        let disk_size = match &self.cached_blob_dir_size {
+                            Some((cached_tick, cached_dir, cached_size, loaded_at))
+                                if cached_tick == &tick
+                                    && cached_dir == &blob_dir
+                                    && loaded_at.elapsed() < std::time::Duration::from_secs(2) =>
+                            {
+                                *cached_size
+                            }
+                            _ => {
+                                let size = crate::backend::get_sendme_blob_directory_size(
+                                    &tick,
+                                    blob_dir.as_deref(),
+                                );
+                                self.cached_blob_dir_size =
+                                    Some((tick, blob_dir, size, Instant::now()));
+                                size
+                            }
+                        };
                         if disk_size > 0 {
                             (
                                 true,
@@ -7225,7 +7420,7 @@ impl DataBeamApp {
                 let has_draft = draft.is_some();
                 let folder = draft.map(|entry| entry.destination.clone())
                     .or_else(|| self.receive_output_dir.clone())
-                    .or_else(|| (self.selected_tool != SelectedTool::Croc).then(dirs::download_dir).flatten());
+                    .or_else(|| (self.selected_tool != SelectedTool::Croc).then(Self::cached_download_dir).flatten());
                 let dir_text = folder.as_ref()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| "Current directory".into());
@@ -7246,7 +7441,7 @@ impl DataBeamApp {
                     if accent_button_sized(ui, "📂", self.engine_color(), Vec2::new(32.0, 22.0))
                         .clicked()
                     {
-                        self.launch_picker(PickerRequest::ReceiveFolder);
+                        self.launch_picker(ui.ctx(), PickerRequest::ReceiveFolder);
                     }
                     if (has_draft || self.receive_output_dir.is_some())
                         && accent_button_sized(
@@ -7885,8 +8080,7 @@ impl DataBeamApp {
 
 // Shared by the desktop widget and interoperability fixtures. Include the QR
 // quiet zone and rasterize whole pixels instead of anti-aliased vector modules.
-fn desktop_qr_image(code: &str, module_pixels: usize) -> Result<egui::ColorImage, qrcode::types::QrError> {
-    let qr = QrCode::new(code.as_bytes())?;
+fn desktop_qr_image_from_code(qr: &QrCode, module_pixels: usize) -> egui::ColorImage {
     let side = qr.width();
     let scale = module_pixels.max(1);
     let width = (side + 8) * scale;
@@ -7903,26 +8097,93 @@ fn desktop_qr_image(code: &str, module_pixels: usize) -> Result<egui::ColorImage
             }
         }
     }
-    Ok(image)
+    image
+}
+
+#[cfg(test)]
+fn desktop_qr_image(code: &str, module_pixels: usize) -> Result<egui::ColorImage, qrcode::types::QrError> {
+    let qr = QrCode::new(code.as_bytes())?;
+    Ok(desktop_qr_image_from_code(&qr, module_pixels))
 }
 
 fn render_qr_blocks(ui: &mut egui::Ui, code: &str, max_side: f32) {
-    let Ok(qr) = QrCode::new(code.as_bytes()) else { ui.label("Unable to generate QR"); return; };
     let ppp = ui.ctx().pixels_per_point();
-    let scale = ((max_side.min(ui.available_width()) * ppp) / (qr.width() + 8) as f32).floor().max(1.0) as usize;
+    let avail = max_side.min(ui.available_width());
+    let scale_for = |qr_width: usize| -> usize {
+        ((avail * ppp) / (qr_width + 8) as f32).floor().max(1.0) as usize
+    };
     let id = egui::Id::new("desktop-transfer-qr-texture");
-    let cached = ui.ctx().data_mut(|d| d.get_temp::<(String, usize, egui::TextureHandle)>(id));
+    let cached = ui.ctx().data_mut(|d| {
+        d.get_temp::<(String, usize, usize, egui::TextureHandle)>(id)
+    });
     let texture = match cached {
-        Some((old, old_scale, texture)) if old == code && old_scale == scale => texture,
+        Some((old, qr_width, old_scale, texture))
+            if old == code && old_scale == scale_for(qr_width) =>
+        {
+            texture
+        }
         _ => {
-            let Ok(image) = desktop_qr_image(code, scale) else { return; };
-            let texture = ui.ctx().load_texture("DataBeam sharing QR", image, egui::TextureOptions::NEAREST);
-            ui.ctx().data_mut(|d| d.insert_temp(id, (code.to_owned(), scale, texture.clone())));
+            let Ok(qr) = QrCode::new(code.as_bytes()) else {
+                ui.label("Unable to generate QR");
+                return;
+            };
+            let qr_width = qr.width();
+            let scale = scale_for(qr_width);
+            let image = desktop_qr_image_from_code(&qr, scale);
+            let texture = ui.ctx().load_texture(
+                "DataBeam sharing QR",
+                image,
+                egui::TextureOptions::NEAREST,
+            );
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(id, (code.to_owned(), qr_width, scale, texture.clone()))
+            });
             texture
         }
     };
     let size = texture.size_vec2() / ppp;
     ui.image((texture.id(), size));
+}
+
+enum RecentCodeAction {
+    Pick(String),
+    Clear,
+}
+
+fn show_recent_codes_ui(
+    ui: &mut egui::Ui,
+    id_salt: egui::Id,
+    selected_text: &str,
+    codes: &[String],
+    show_actions: bool,
+) -> Option<RecentCodeAction> {
+    if codes.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    ui.add_space(3.0);
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_text)
+        .show_ui(ui, |ui| {
+            for code in codes {
+                if ui.selectable_label(false, truncate_middle(code, 34)).clicked() {
+                    action = Some(RecentCodeAction::Pick(code.clone()));
+                }
+            }
+        });
+    if show_actions {
+        ui.horizontal(|ui| {
+            if ui.small_button("Overwrite with latest").clicked() {
+                if let Some(latest) = codes.first() {
+                    action = Some(RecentCodeAction::Pick(latest.clone()));
+                }
+            }
+            if ui.small_button("Clear recent").clicked() {
+                action = Some(RecentCodeAction::Clear);
+            }
+        });
+    }
+    action
 }
 
 fn is_masked_croc_code(code: &str) -> bool {
@@ -7944,27 +8205,6 @@ fn databeam_icon() -> egui::IconData {
         width,
         height,
     }
-}
-
-fn truncate_middle(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_string();
-    }
-    if max_chars <= 10 {
-        return value.chars().take(max_chars).collect();
-    }
-    let head = (max_chars.saturating_sub(1) * 2) / 3;
-    let tail = max_chars.saturating_sub(head + 1);
-    let start: String = value.chars().take(head).collect();
-    let end: String = value
-        .chars()
-        .rev()
-        .take(tail)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    format!("{start}…{end}")
 }
 
 fn parse_total_size_hint(line: &str) -> Option<u64> {
@@ -8842,15 +9082,6 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Compute path size once (cached in SendItem, not called every frame)
-fn cached_path_size(path: &std::path::Path) -> Option<u64> {
-    if path.is_file() {
-        Some(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
-    } else {
-        None
-    }
-}
-
 /// Recursively compute directory size in a background worker.
 fn dir_size_capped(path: &std::path::Path, depth: u32, max_depth: u32) -> u64 {
     if depth > max_depth {
@@ -8860,15 +9091,10 @@ fn dir_size_capped(path: &std::path::Path, depth: u32, max_depth: u32) -> u64 {
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok())
-                .map(|e| {
-                    let p = e.path();
-                    if p.is_file() {
-                        std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
-                    } else if p.is_dir() {
-                        dir_size_capped(&p, depth + 1, max_depth)
-                    } else {
-                        0
-                    }
+                .map(|e| match e.file_type() {
+                    Ok(ft) if ft.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+                    Ok(ft) if ft.is_dir() => dir_size_capped(&e.path(), depth + 1, max_depth),
+                    _ => 0,
                 })
                 .sum()
         })

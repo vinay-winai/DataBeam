@@ -5,8 +5,8 @@ import xml.etree.ElementTree as ET
 
 ROOT=Path(__file__).resolve().parents[2]
 ADB='X:/asproj/platform-tools/adb.exe'
-APP='com.vinaywinai.databeam'
-RUNNER=APP+'.test/'+APP+'.SmokeInstrumentation'
+APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
+RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 CROC=ROOT/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe'
 PEER=ROOT/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe'
 

@@ -36,9 +36,15 @@ object TransferCleanup {
     }
     fun remove(root:File,relative:String):Long {
         val file=target(root,relative);if(!file.exists())return 0
-        val bytes=size(file)
+        var bytes=0L
         Files.walkFileTree(file.toPath(),object:SimpleFileVisitor<java.nio.file.Path>(){
-            override fun visitFile(path:java.nio.file.Path,attributes:BasicFileAttributes):FileVisitResult {Files.delete(path);return FileVisitResult.CONTINUE}
+            override fun visitFile(path:java.nio.file.Path,attributes:BasicFileAttributes):FileVisitResult {
+                if(!attributes.isSymbolicLink){
+                    bytes+=runCatching{android.system.Os.lstat(path.toString()).st_blocks*512}.getOrDefault(attributes.size())
+                }
+                Files.delete(path)
+                return FileVisitResult.CONTINUE
+            }
             override fun postVisitDirectory(path:java.nio.file.Path,error:java.io.IOException?):FileVisitResult {if(error!=null)throw error;Files.delete(path);return FileVisitResult.CONTINUE}
         })
         return bytes
@@ -218,7 +224,9 @@ object TransferCleanup {
             (it.optJSONArray("payloadNames")?.length() ?: 0) > 0
     }
 
-    fun crocReceiveHistory(c:Context)=receiveHistory(c).filter{it.optString("mode")=="Croc"}
+    fun crocReceiveHistory(c:Context)=historyRecords(c,"receive"){
+        it.optString("mode")=="Croc" && (it.optString("status")!="complete" || it.optBoolean("workingCleaned"))
+    }
 
     private fun toHistoryOffer(offer:JSONObject):HistoryOffer {
         val items=offer.optJSONArray("entries")
@@ -471,12 +479,12 @@ object TransferCleanup {
             for(entry in known.values.filter{it.optString("action")=="receive" && it.optString("status")=="complete" && it.optBoolean("workingCleaned")}){
                 val id=entry.optString("id");if(validId.matches(id)){idle();reclaimed+=remove(c.filesDir,"blobs/$id")}
             }
+            val protectedSet=protected(c,extra).toMutableSet()
             for(kind in namespaces)for(directory in File(c.filesDir,kind).listFiles().orEmpty()){
                 idle();if(!validId.matches(directory.name))continue
                 val relative="$kind/${directory.name}";val checked=runCatching{target(c.filesDir,relative)}.getOrNull() ?: continue
                 if(!checked.isDirectory)continue
-                val protected=protected(c,extra)
-                if(relative in protected){kept+=size(checked);continue}
+                if(relative in protectedSet){kept+=size(checked);continue}
                 var entry=known[directory.name]
                 if(kind=="received" && migrate){
                     if(entry==null)entry=migratePublished(c,checked,::idle)

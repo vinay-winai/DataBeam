@@ -106,18 +106,20 @@ pub(super) fn prepare(update: &AvailableUpdate) -> Result<PreparedUpdate, String
         .path()
         .canonicalize()
         .map_err(|error| error.to_string())?;
-    let package = download_verified(update, &workspace)?;
-    let payload = if update.kind == PackageKind::MacDmg {
-        prepare_mac_bundle(&package, &workspace, &update.version)?
+    let (package, package_digest) = download_verified(update, &workspace)?;
+    let (payload, payload_digest) = if update.kind == PackageKind::MacDmg {
+        let bundle = prepare_mac_bundle(&package, &workspace, &update.version)?;
+        let digest = if bundle.is_file() {
+            Some(file_digest(&bundle)?)
+        } else {
+            None
+        };
+        (bundle, digest)
     } else {
-        package
+        // download_verified already hashed and verified package on disk.
+        (package, Some(package_digest))
     };
     set_executable(&payload)?;
-    let payload_digest = if payload.is_file() {
-        Some(file_digest(&payload)?)
-    } else {
-        None
-    };
     let helper = workspace.join(if cfg!(windows) {
         "updater.exe"
     } else {

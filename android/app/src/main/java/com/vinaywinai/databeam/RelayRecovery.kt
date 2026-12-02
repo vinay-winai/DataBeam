@@ -14,6 +14,7 @@ object RelayRecovery {
     @Volatile private var words=emptyList<String>()
     @Volatile private var wordSet=emptySet<String>()
     fun initializeWordList(text:String) {
+        if(words.isNotEmpty())return
         val parsed=text.lineSequence().map{it.trim()}.filter{it.isNotEmpty()}.toList()
         require(parsed.size==1296 && parsed.distinct().size==1296){"Invalid Croc word list"}
         words=parsed
