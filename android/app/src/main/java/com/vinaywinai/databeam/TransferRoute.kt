@@ -53,4 +53,27 @@ object TransferRoute {
         }
         return if(known.isNotEmpty() && routes.any{it !in known})"$result · other connection pending" else result
     }
+
+    fun connectionSummary(s:org.json.JSONObject):String? {
+        val receiving=s.optString("action")=="receive"
+        val running=s.optString("status")=="running"
+        val stopping=s.optString("status")=="stopping"
+        val completedSender=TransferLabels.senderFinished(s)
+        val prefix=if(completedSender || (!running && !stopping))"Connection used" else "Connection"
+        if(!receiving && s.optString("mode")!="Croc"){
+            val paths=if(completedSender || (!running && !stopping))
+                s.optJSONObject("lastSenderRoutes") ?: s.optJSONObject("senderRoutes")
+            else s.optJSONObject("senderRoutes")
+            val lastPaths=s.optJSONObject("lastSenderRoutes")
+            val pathValues=paths?.keys()?.asSequence()?.map{
+                paths.optString(it).takeIf{v->v in listOf("direct","relay")}
+                    ?: lastPaths?.optString(it,"unknown") ?: "unknown"
+            }?.toList() ?: emptyList()
+            if(pathValues.none{it in listOf("direct","relay")})return null
+            return "$prefix · ${label(pathValues)}"
+        }
+        val crocRoute=s.optString("route","unknown")
+        if(crocRoute !in listOf("direct","relay"))return null
+        return "$prefix · ${label(listOf(crocRoute))}"
+    }
 }

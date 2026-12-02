@@ -51,4 +51,38 @@ class TransferRouteTest {
         assertEquals("Connecting…",TransferRoute.label(listOf("unknown")))
         assertEquals("Relay · other connection pending",TransferRoute.label(listOf("relay","unknown")))
     }
+
+    @Test fun connectionSummaryStaysHiddenUntilActualRouteIsKnown(){
+        val preparingSend=org.json.JSONObject()
+            .put("mode","EasySendMe")
+            .put("action","send")
+            .put("status","running")
+            .put("preparing",true)
+            .put("phase","Preparing")
+        assertNull(TransferRoute.connectionSummary(preparingSend))
+
+        val waitingSend=org.json.JSONObject()
+            .put("mode","Sendme")
+            .put("action","send")
+            .put("status","running")
+            .put("phase","Waiting for receiver")
+        assertNull(TransferRoute.connectionSummary(waitingSend))
+
+        val waitingCroc=org.json.JSONObject()
+            .put("mode","Croc")
+            .put("action","send")
+            .put("status","running")
+            .put("phase","Waiting for receiver")
+        assertNull(TransferRoute.connectionSummary(waitingCroc))
+
+        waitingSend.put("senderRoutes",org.json.JSONObject().put("peer1","direct"))
+        assertEquals("Connection · Direct",TransferRoute.connectionSummary(waitingSend))
+
+        val completedCroc=org.json.JSONObject()
+            .put("mode","Croc")
+            .put("action","send")
+            .put("status","complete")
+            .put("route","relay")
+        assertEquals("Connection used · Relay",TransferRoute.connectionSummary(completedCroc))
+    }
 }

@@ -206,9 +206,8 @@ object UiControlsRegression {
                 check(AppSettings.isProProfile(c))
                 check(AppSettings.modes(c)==EngineOptions.all){"Pro profile should enable all engines"}
                 check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_DIRECT){"Pro profile should set Croc routing to Prefer Direct"}
-                val batteryUnrestricted=c.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName)
                 val noticeVis=(field("backgroundNotice") as View).visibility
-                check(if(batteryUnrestricted) noticeVis==View.GONE else noticeVis==View.VISIBLE){"Pro profile should control unrestricted battery warning"}
+                check(noticeVis==View.GONE){"Battery warning should currently stay hidden in Pro profile too"}
                 (field("settingsProfileSwitch") as Switch).isChecked=false
                 check(!AppSettings.isProProfile(c))
                 check(AppSettings.modes(c)==listOf("EasySendMe")){"Casual profile should restore default engines"}

@@ -116,6 +116,21 @@ class MainActivity:ComponentActivity() {
     private var detectedTextTicket=""
     private lateinit var screenScroll:ScrollView
     private lateinit var screenLayout:LinearLayout
+    private var offlineToast:Toast?=null
+    private fun showOfflineToast(messageText:String){
+        offlineToast?.cancel()
+        offlineToast=Toast.makeText(this,messageText,Toast.LENGTH_LONG).also{it.show()}
+    }
+    private fun ensureOnlineForTransfer(allowLanCroc:Boolean=false):Boolean{
+        if(allowLanCroc || NetworkStatus.isDeviceOnline(this))return true
+        showOfflineToast(NetworkStatus.OFFLINE_TRANSFER_MESSAGE)
+        return false
+    }
+    private fun ensureOnlineForAction():Boolean{
+        if(NetworkStatus.isDeviceOnline(this))return true
+        showOfflineToast(NetworkStatus.OFFLINE_ACTION_MESSAGE)
+        return false
+    }
     private lateinit var topToast:TextView
     private val hideTopToast=Runnable{if(::topToast.isInitialized)topToast.visibility=View.GONE}
     private fun showTopToast(messageText:String){
@@ -561,10 +576,13 @@ class MainActivity:ComponentActivity() {
             stateListAnimator=null;elevation=0f;translationZ=0f
             text="?";textSize=20f;isAllCaps=false;setTextColor(ink);setPadding(0,0,0,0);background=rounded(Color.rgb(28,28,28));contentDescription="Troubleshoot"
             help.addView(this,FrameLayout.LayoutParams(-1,-1))
-            setOnClickListener{runCatching{
-                startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(TroubleshootNews.GUIDE_URL)))
-                TroubleshootNews.markRead(this@MainActivity);updateTroubleshootBadge()
-            }.onFailure{alert("Could not open troubleshooting guidance")}}
+            setOnClickListener{
+                if(!ensureOnlineForAction())return@setOnClickListener
+                runCatching{
+                    startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(TroubleshootNews.GUIDE_URL)))
+                    TroubleshootNews.markRead(this@MainActivity);updateTroubleshootBadge()
+                }.onFailure{alert("Could not open troubleshooting guidance")}
+            }
         }
         troubleshootBadge=View(this).apply{
             background=rounded(accent);visibility=View.GONE;elevation=dp(4).toFloat();importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -723,7 +741,7 @@ class MainActivity:ComponentActivity() {
         batteryButton?.text=if(battery)"Manage battery settings" else "Allow unrestricted battery use"
         notificationsButton?.text=if(notifications)"Manage notifications" else "Enable transfer notifications"
         if(::backgroundNotice.isInitialized){
-            val showBatteryWarning=!battery && AppSettings.isProProfile(this)
+            val showBatteryWarning=false
             backgroundNotice.visibility=if(!showBatteryWarning && notifications)View.GONE else View.VISIBLE
             backgroundNotice.text="For better background transfers: "+listOfNotNull(if(showBatteryWarning)"allow unrestricted battery use" else null,if(!notifications)"enable notifications" else null).joinToString(" and ")+". Tap to open Settings."
         }
@@ -949,6 +967,20 @@ class MainActivity:ComponentActivity() {
             storage.addView(this)
         })
         label(storage,"Saved files are kept.").textSize=12f
+        settingsConfiguration.add(Switch(this).apply{
+            text="Cap transfer history (20 send, 20 receive)"
+            isChecked=AppSettings.historyCapEnabled(this@MainActivity)
+            setTextColor(ink);storage.addView(this)
+            setOnCheckedChangeListener{_,checked->
+                if(resettingDefaults || configurationLocked())return@setOnCheckedChangeListener
+                AppSettings.setHistoryCapEnabled(this@MainActivity,checked)
+                if(checked)Thread{
+                    TransferCleanup.capHistory(applicationContext)
+                    runOnUiThread{if(!isDestroyed)refreshHistoryPanel(true)}
+                }.start()
+            }
+        })
+        label(storage,"Keeps the 20 most recent send and 20 most recent receive entries.").textSize=12f
         settingsConfiguration.add(button(storage,"Review and clean transfer storage"){showStorageCleanup(true)})
 
         val background=section("background","Background transfers")
@@ -984,6 +1016,7 @@ class MainActivity:ComponentActivity() {
         val results=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
         val check=button(relays,"Check Croc public relays"){}
         check.setOnClickListener{
+            if(!ensureOnlineForAction())return@setOnClickListener
             check.isEnabled=false;results.visibility=View.VISIBLE;results.text="Checking Croc public relays…"
             Thread{
                 val outcome=runCatching{RelayRecovery.healthy(stopped={isDestroyed})}
@@ -1001,6 +1034,7 @@ class MainActivity:ComponentActivity() {
         val sendmeResults=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
         val checkSendme=button(relays,"Check Sendme public relay"){}
         checkSendme.setOnClickListener{
+            if(!ensureOnlineForAction())return@setOnClickListener
             checkSendme.isEnabled=false;sendmeResults.visibility=View.VISIBLE;sendmeResults.text="Connecting to a Sendme public relay…"
             Thread{
                 val outcome=runCatching{JSONObject(NativeBridge.checkSendmeRelay())}
@@ -1016,6 +1050,7 @@ class MainActivity:ComponentActivity() {
             }.start()
         }
         button(panel,"Privacy policy"){
+            if(!ensureOnlineForAction())return@button
             runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(PRIVACY_POLICY_URL)))}.onFailure{alert("Could not open privacy policy")}
         }.apply{(layoutParams as? LinearLayout.LayoutParams)?.topMargin=dp(12)}
         settingsConfiguration.add(button(panel,"Reset to defaults"){
@@ -1077,6 +1112,7 @@ class MainActivity:ComponentActivity() {
         }.start()
     }
     private fun continueSavedReceive(receives:List<TransferCleanup.ReceiveDraft>){
+        if(!ensureOnlineForTransfer(false))return
         fun populate(draft:TransferCleanup.ReceiveDraft){
             if(configurationLocked() || TransferService.isBusy())return
             val restored=TransferCleanup.savedReceive(this,draft.id)
@@ -1343,6 +1379,14 @@ class MainActivity:ComponentActivity() {
     }
     override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
     private fun launch(action:String) {
+        val rawInput=code.text.toString().trim()
+        val effectiveMode=if(action=="receive" && QrSharing.easySendMeCode(QrSharing.newEasySendMeCode(rawInput))!=null)"EasySendMe" else selectedMode()
+        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(
+            mode=effectiveMode,
+            browserSend=action=="send" && effectiveMode=="Croc" && browserSend,
+            customRelay=AppSettings.relay(this),
+        )
+        if(!ensureOnlineForTransfer(allowLanCroc))return
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
         val state=TransferService.state(this)
         require(!configurationLocked()){"Stop or pause the active transfer first"}
@@ -1404,6 +1448,12 @@ class MainActivity:ComponentActivity() {
     }.getOrDefault(false)
 
     private fun restoreSendPayload(saved:JSONObject=TransferService.state(this),allowCompleted:Boolean=false){
+        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(
+            mode=saved.optString("mode"),
+            browserSend=saved.optBoolean("browserSend"),
+            customRelay=saved.optString("relay").ifBlank{AppSettings.relay(this)},
+        )
+        if(!ensureOnlineForTransfer(allowLanCroc))return
         require(!configurationLocked()){"Stop the active transfer first"}
         if(allowCompleted)require(saved.optString("action")=="send" && TransferLabels.hasSendPayload(saved)){"There is no send payload to restore."}
         else require(TransferLabels.canResend(saved)){"There is no interrupted send to restore."}
@@ -1441,6 +1491,12 @@ class MainActivity:ComponentActivity() {
     private fun showResume(){
         val saved=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
         if(saved.optBoolean("nativeReadyToSave")){start(saved);return}
+        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(
+            mode=saved.optString("mode"),
+            browserSend=false,
+            customRelay=saved.optString("relay").ifBlank{AppSettings.relay(this)},
+        )
+        if(!ensureOnlineForTransfer(allowLanCroc))return
         if(saved.optString("mode")=="Croc"){
             if(saved.optBoolean("connectionRetained"))resume(false) else showCrocResume(saved)
             return
@@ -1718,6 +1774,8 @@ class MainActivity:ComponentActivity() {
     private fun showCrocResume(entry:JSONObject,draft:String?=null){
         require(!TransferService.isBusy() && !configurationLocked()){"Finish or end the active transfer first"}
         if(entry.optBoolean("crocReadyToSave")){start(JSONObject(entry.toString()).put("resumingCroc",true));return}
+        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entry.optString("relay").ifBlank{AppSettings.relay(this)})
+        if(!ensureOnlineForTransfer(allowLanCroc))return
         val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
         val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
         val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),0,dp(20),0)}
@@ -1731,6 +1789,7 @@ class MainActivity:ComponentActivity() {
         crocHistoryDialog=AlertDialog.Builder(this).setTitle("Resume Croc receive")
             .setMessage(if(canChange)"Enter the sender’s current code. You’ll review any changes to the file list." else "Ask the sender to share the original files with the original code.")
             .setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Resume"){_,_->
+                if(!ensureOnlineForTransfer(allowLanCroc))return@setPositiveButton
                 runCatching{
                     val entered=crocResumeCode(input.text.toString())
                     start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true))
@@ -1812,6 +1871,8 @@ class MainActivity:ComponentActivity() {
     }
     private fun resume(replace:Boolean) {
         val c=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
+        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(c.optString("mode"),false,c.optString("relay").ifBlank{AppSettings.relay(this)})
+        if(!ensureOnlineForTransfer(allowLanCroc))return
         require(c.has("id")){"No interrupted transfer"}
         require(c.optString("status") !in listOf("running","stopping")){"Transfer is still running"}
         if(replace) {
@@ -1829,6 +1890,7 @@ class MainActivity:ComponentActivity() {
                 "Ask the sender to share the exact same files again, then enter their ${if(ticketMode)"new ticket" else "current code (it can be unchanged)"}. Matching saved data continues automatically."
             reconnectInput=entry;reconnectTicketMode=ticketMode
             reconnectDialog=AlertDialog.Builder(this).setTitle(if(ticketMode)"New Sendme ticket" else "Current EasySendMe code").setMessage(guidance).setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Receive"){_,_->
+                if(!ensureOnlineForTransfer(allowLanCroc))return@setPositiveButton
                 if(entry.text.isNotBlank()) {
                     val next=entry.text.toString().trim()
                     if(ticketMode){
@@ -1948,26 +2010,9 @@ class MainActivity:ComponentActivity() {
         sendRecent.visibility=if(AppSettings.recent(this,selectedMode(),"send").isNotEmpty())View.VISIBLE else View.GONE
         receiveRecent.visibility=if(selectedMode()!="Sendme" && AppSettings.recent(this,selectedMode(),"receive").isNotEmpty())View.VISIBLE else View.GONE
         status.text=TransferLabels.title(s)
-        val completedSender=TransferLabels.senderFinished(s)
-        val paths=if(completedSender || (!running && !stopping))s.optJSONObject("lastSenderRoutes") ?: s.optJSONObject("senderRoutes") else s.optJSONObject("senderRoutes")
-        val pathValues=paths?.keys()?.asSequence()?.map{paths.optString(it).takeIf{v->v in listOf("direct","relay")} ?: s.optJSONObject("lastSenderRoutes")?.optString(it,"unknown") ?: "unknown"}?.toList() ?: emptyList()
-        val activeRoute=if(s.optString("mode")!="Croc" && !receiving) {
-            if(pathValues.isEmpty())"Waiting for receiver" else TransferRoute.label(pathValues)
-        } else {
-            val crocRoute=s.optString("route","unknown")
-            if(!receiving && crocRoute !in listOf("direct","relay")) {
-                when(s.optString("phase")) {
-                    "Waiting for receiver"->"Waiting for receiver to connect"
-                    "Opening transfer channels"->"Testing direct / relay paths…"
-                    "Resolving relay DNS","Resolving relay DNS (DoH)"->"Resolving relay DNS…"
-                    else->"Connecting to relay…"
-                }
-            } else TransferRoute.label(listOf(crocRoute))
-        }
-        route.text="${if(completedSender || (!running && !stopping))"Connection used" else "Connection"} · $activeRoute"
-        val routeKnown=activeRoute !in listOf("Waiting for receiver","Waiting for receiver to connect","Connecting…","Connecting to relay…","Resolving relay DNS…","Testing direct / relay paths…","Unknown")
-        route.visibility=if((routeKnown && (s.has("route") || pathValues.isNotEmpty())) ||
-            (!receiving && (running || stopping)))View.VISIBLE else View.GONE
+        val connectionText=TransferRoute.connectionSummary(s)
+        route.text=connectionText.orEmpty()
+        route.visibility=if(connectionText!=null)View.VISIBLE else View.GONE
         val preparing=s.optBoolean("preparing")
         val total=s.optLong(if(preparing)"prepTotal" else "total");val done=s.optLong(if(preparing)"prepDone" else "done")
         val speed=s.optDouble(if(preparing)"prepSpeed" else "speed").takeIf{it.isFinite() && it>=0} ?: 0.0

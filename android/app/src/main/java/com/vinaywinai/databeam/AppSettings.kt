@@ -32,7 +32,8 @@ object AppSettings {
     private fun prefs(c:Context)=c.getSharedPreferences("settings",Context.MODE_PRIVATE)
     private val transferDefaultKeys=listOf(
         "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","crocRoutePreference",
-        "sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme","transferCleanupDays"
+        "sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme","transferCleanupDays",
+        "transferHistoryCap"
     )
     @Synchronized fun resetDefaults(c:Context) {
         val settings=prefs(c)
@@ -122,6 +123,8 @@ object AppSettings {
     fun setSkipDuplicateFiles(c:Context,value:Boolean){prefs(c).edit().putBoolean("skipDuplicateFiles",value).apply()}
     fun cleanupDays(c:Context)=prefs(c).getInt("transferCleanupDays",7).takeIf{it==7 || it==30} ?: 0
     fun setCleanupDays(c:Context,days:Int){prefs(c).edit().putInt("transferCleanupDays",days).apply()}
+    fun historyCapEnabled(c:Context)=prefs(c).getBoolean("transferHistoryCap",true)
+    fun setHistoryCapEnabled(c:Context,enabled:Boolean){prefs(c).edit().putBoolean("transferHistoryCap",enabled).apply()}
     fun folder(c:Context)=prefs(c).getString("saveFolder","")!!
     fun folderLabel(c:Context)=prefs(c).getString("saveFolderLabel","Downloads / DataBeam")!!
     fun setFolder(c:Context,uri:Uri?,label:String="Downloads / DataBeam"){

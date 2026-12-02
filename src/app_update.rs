@@ -14,6 +14,200 @@ const API_URL: &str = "https://api.github.com/repos/vinay-winai/DataBeam/release
 const DOWNLOAD_ROOT: &str = "https://github.com/vinay-winai/DataBeam/releases/download/";
 const CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 const MAX_PACKAGE_SIZE: u64 = 512 * 1024 * 1024;
+pub const OFFLINE_CHECK_MESSAGE: &str = "Device is offline, please check your internet connection.";
+
+/// Synchronous kernel route check (zero packets sent, < 1 ms).
+/// Returns `false` when no non-loopback route to the public internet exists.
+fn has_socket_route() -> bool {
+    let ipv4 = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| socket.connect("1.1.1.1:80"))
+        .is_ok();
+    if ipv4 {
+        return true;
+    }
+    std::net::UdpSocket::bind("[::]:0")
+        .and_then(|socket| socket.connect("[2606:4700:4700::1111]:80"))
+        .is_ok()
+}
+
+/// Queries Windows NCSI (`INetworkListManager::get_IsConnectedToInternet`) synchronously.
+/// Catches cases where a local router/VPN/virtual adapter still exposes a route with no WAN access.
+#[cfg(windows)]
+fn windows_is_connected_to_internet() -> Option<bool> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, coinit: u32) -> i32;
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            outer: *const c_void,
+            cls_context: u32,
+            riid: *const Guid,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn CoUninitialize();
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_ALL: u32 = 23;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
+    const CLSID_NETWORK_LIST_MANAGER: Guid = Guid {
+        data1: 0xDCB0_0C01,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+    const IID_INETWORK_LIST_MANAGER: Guid = Guid {
+        data1: 0xDCB0_0000,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+
+    unsafe {
+        let init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
+        let should_uninit = init == S_OK || init == S_FALSE;
+        if init < 0 && init != RPC_E_CHANGED_MODE {
+            return None;
+        }
+        let mut manager: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_NETWORK_LIST_MANAGER,
+            std::ptr::null(),
+            CLSCTX_ALL,
+            &IID_INETWORK_LIST_MANAGER,
+            &mut manager,
+        );
+        let result = if hr >= 0 && !manager.is_null() {
+            let vtbl = *(manager as *const *const *const c_void);
+            let get_connected: unsafe extern "system" fn(*mut c_void, *mut i16) -> i32 =
+                std::mem::transmute(*vtbl.add(11));
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            let mut connected: i16 = 0;
+            let hr_conn = get_connected(manager, &mut connected);
+            release(manager);
+            (hr_conn >= 0).then_some(connected != 0)
+        } else {
+            None
+        };
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_linux_nm_connectivity(output: &str) -> Option<bool> {
+    match output.trim().to_ascii_lowercase().as_str() {
+        "full" => Some(true),
+        "none" | "limited" | "portal" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_linux_busctl_connectivity(output: &str) -> Option<bool> {
+    match output.trim() {
+        "u 4" => Some(true),
+        "u 1" | "u 2" | "u 3" => Some(false),
+        _ => None,
+    }
+}
+
+/// Queries Linux NetworkManager connectivity state cleanly via `nmcli` or `busctl` without network probes.
+/// Returns `None` (`fail-open`) if NetworkManager is absent or connectivity checking is disabled (`unknown`).
+#[cfg(target_os = "linux")]
+fn linux_is_connected_to_internet() -> Option<bool> {
+    if let Ok(output) = std::process::Command::new("nmcli")
+        .args(["-t", "-f", "CONNECTIVITY", "general"])
+        .output()
+    {
+        if output.status.success() {
+            if let Some(connected) =
+                parse_linux_nm_connectivity(&String::from_utf8_lossy(&output.stdout))
+            {
+                return Some(connected);
+            }
+        }
+    }
+    if let Ok(output) = std::process::Command::new("busctl")
+        .args([
+            "--system",
+            "get-property",
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.NetworkManager",
+            "Connectivity",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            return parse_linux_busctl_connectivity(&String::from_utf8_lossy(&output.stdout));
+        }
+    }
+    None
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn parse_macos_nwi_reachable(output: &str) -> Option<bool> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.to_ascii_lowercase().contains("no network") {
+        return Some(false);
+    }
+    if !trimmed.contains("reach :") {
+        return None;
+    }
+    Some(trimmed.contains("(Reachable"))
+}
+
+/// Queries macOS `scutil --nwi` (`configd` network/DNS reachability state, zero packets).
+#[cfg(target_os = "macos")]
+fn macos_is_connected_to_internet() -> Option<bool> {
+    let output = std::process::Command::new("scutil")
+        .arg("--nwi")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_macos_nwi_reachable(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Fast synchronous online check (`zero network packets`).
+pub fn has_internet_route() -> bool {
+    if !has_socket_route() {
+        return false;
+    }
+    #[cfg(windows)]
+    if let Some(connected) = windows_is_connected_to_internet() {
+        return connected;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(connected) = linux_is_connected_to_internet() {
+        return connected;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(connected) = macos_is_connected_to_internet() {
+        return connected;
+    }
+    true
+}
 
 pub fn managed_by_flatpak() -> bool {
     cfg!(target_os = "linux") && (std::env::var_os("FLATPAK_ID").is_some()
@@ -156,11 +350,25 @@ fn curl(url: &str, max_bytes: u64, timeout_secs: u64) -> std::process::Command {
     command
 }
 
+fn is_offline_curl_output(output: &std::process::Output) -> bool {
+    if matches!(output.status.code(), Some(6 | 7 | 28)) {
+        return true;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    stderr.contains("could not resolve host")
+        || stderr.contains("failed to connect")
+        || stderr.contains("network is unreachable")
+        || stderr.contains("no route to host")
+}
+
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     let output = curl(url, 1024 * 1024, 20)
         .output()
         .map_err(|error| curl_start_error("Update check", error))?;
     if !output.status.success() {
+        if is_offline_curl_output(&output) {
+            return Err(OFFLINE_CHECK_MESSAGE.into());
+        }
         return Err(format!(
             "Update check failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
@@ -249,6 +457,9 @@ fn download_verified(update: &AvailableUpdate, directory: &Path) -> Result<PathB
     .output()
     .map_err(|error| curl_start_error("Update download", error))?;
     if !output.status.success() {
+        if is_offline_curl_output(&output) {
+            return Err(OFFLINE_CHECK_MESSAGE.into());
+        }
         return Err(format!(
             "Update download failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
@@ -279,11 +490,21 @@ pub struct AppUpdater {
     pub installing: bool,
     pending: Option<mpsc::Receiver<Event>>,
     next_check: Option<Instant>,
+    online_probe: Option<fn() -> bool>,
 }
 
 impl AppUpdater {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.online_probe.map_or_else(has_internet_route, |probe| probe())
+    }
+
+    #[cfg(test)]
+    pub fn set_online_probe(&mut self, probe: fn() -> bool) {
+        self.online_probe = Some(probe);
     }
 
     pub fn check(&mut self, ctx: &egui::Context) {
@@ -294,8 +515,12 @@ impl AppUpdater {
         if self.busy() || self.installing {
             return;
         }
-        self.status = Some("Checking for updates…".into());
         self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+        if !self.is_online() {
+            self.status = Some(OFFLINE_CHECK_MESSAGE.into());
+            return;
+        }
+        self.status = Some("Checking for updates…".into());
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let wake = ctx.clone();
@@ -311,6 +536,11 @@ impl AppUpdater {
             return;
         }
         if self.busy() || self.installing {
+            return;
+        }
+        if !self.is_online() {
+            self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+            self.status = Some(OFFLINE_CHECK_MESSAGE.into());
             return;
         }
         let Some(update) = self.available.clone() else {
@@ -350,7 +580,11 @@ impl AppUpdater {
                 Ok(Event::Checked(Err(error))) => self.status = Some(error),
                 Ok(Event::Prepared(Ok(()))) => return true,
                 Ok(Event::Prepared(Err(error))) => {
-                    self.status = Some(format!("Update failed: {error}"));
+                    self.status = Some(if error == OFFLINE_CHECK_MESSAGE {
+                        error
+                    } else {
+                        format!("Update failed: {error}")
+                    });
                     self.installing = false;
                 }
                 Err(mpsc::TryRecvError::Empty) => self.pending = Some(rx),
@@ -572,6 +806,7 @@ mod tests {
     #[test]
     fn offline_checks_keep_an_available_update_and_do_not_spin() {
         let mut updater = AppUpdater::default();
+        updater.set_online_probe(|| false);
         updater.available =
             select_update(release("v0.7.0"), "0.6.6", "windows", "x86_64", false).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -582,6 +817,87 @@ mod tests {
         assert!(updater.available.is_some());
         assert!(!updater.busy());
         assert_eq!(CHECK_INTERVAL, Duration::from_secs(10800));
+    }
+
+    #[test]
+    fn offline_startup_scheduled_and_manual_update_skip_curl_with_exact_status() {
+        let ctx = egui::Context::default();
+        let mut updater = AppUpdater::default();
+        updater.set_online_probe(|| false);
+
+        // Startup check via poll() (next_check == None) hits offline check immediately.
+        assert!(!updater.poll(&ctx));
+        assert!(!updater.busy());
+        assert_eq!(updater.status.as_deref(), Some(OFFLINE_CHECK_MESSAGE));
+        assert!(updater.next_check.is_some());
+
+        // Subsequent poll while still before CHECK_INTERVAL does not re-check or spin.
+        updater.status = None;
+        assert!(!updater.poll(&ctx));
+        assert_eq!(updater.status, None);
+
+        // Simulated 3h scheduled check firing again sets offline status cleanly.
+        updater.next_check = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!updater.poll(&ctx));
+        assert!(!updater.busy());
+        assert_eq!(updater.status.as_deref(), Some(OFFLINE_CHECK_MESSAGE));
+
+        // Clicking Update (install) while offline also skips downloading and keeps available update.
+        updater.available =
+            select_update(release("v0.7.0"), "0.6.6", "windows", "x86_64", false).unwrap();
+        updater.status = None;
+        updater.install(&ctx);
+        assert!(!updater.installing);
+        assert!(!updater.busy());
+        assert!(updater.available.is_some());
+        assert_eq!(updater.status.as_deref(), Some(OFFLINE_CHECK_MESSAGE));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_curl_output_classification_matches_network_failures_only() {
+        use std::os::windows::process::ExitStatusExt;
+        let output = |code: u32, stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+        };
+        assert!(is_offline_curl_output(&output(6, b"curl: (6) Could not resolve host: api.github.com")));
+        assert!(is_offline_curl_output(&output(7, b"curl: (7) Failed to connect")));
+        assert!(is_offline_curl_output(&output(28, b"curl: (28) Connection timed out")));
+        assert!(!is_offline_curl_output(&output(22, b"curl: (22) The requested URL returned error: 404")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_network_list_manager_queries_connectivity_cleanly() {
+        assert!(windows_is_connected_to_internet().is_some());
+    }
+
+    #[test]
+    fn linux_and_macos_connectivity_parsers_classify_states_cleanly() {
+        assert_eq!(parse_linux_nm_connectivity("full\n"), Some(true));
+        assert_eq!(parse_linux_nm_connectivity("limited\n"), Some(false));
+        assert_eq!(parse_linux_nm_connectivity("portal\n"), Some(false));
+        assert_eq!(parse_linux_nm_connectivity("none\n"), Some(false));
+        assert_eq!(parse_linux_nm_connectivity("unknown\n"), None);
+
+        assert_eq!(parse_linux_busctl_connectivity("u 4\n"), Some(true));
+        assert_eq!(parse_linux_busctl_connectivity("u 3\n"), Some(false));
+        assert_eq!(parse_linux_busctl_connectivity("u 2\n"), Some(false));
+        assert_eq!(parse_linux_busctl_connectivity("u 1\n"), Some(false));
+        assert_eq!(parse_linux_busctl_connectivity("u 0\n"), None);
+
+        assert_eq!(
+            parse_macos_nwi_reachable("IPv4 network interface information:\n     en0 : flags : 0x5 (IPv4,DNS)\n            reach : 0x00000002 (Reachable)\n"),
+            Some(true),
+        );
+        assert_eq!(
+            parse_macos_nwi_reachable("IPv4 network interface information:\n     en0 : flags : 0x1\n            reach : 0x00000000 (Not Reachable)\n"),
+            Some(false),
+        );
+        assert_eq!(parse_macos_nwi_reachable("No network information\n"), Some(false));
+        assert_eq!(parse_macos_nwi_reachable(""), None);
     }
 
     #[test]

@@ -15,7 +15,56 @@ LIBRARIES = {
 }
 
 
-def bundle(image: Path):
+def embed_update_information(runtime: bytes, update_info: str) -> bytes:
+    """Write an AppImage update information string into the ELF64 .upd_info section."""
+    if not update_info or not update_info.startswith(('gh-releases-zsync|', 'zsync|')):
+        raise ValueError(f'Unsupported AppImage update information string: {update_info!r}')
+    if len(runtime) < 64 or runtime[:4] != b'\x7fELF' or runtime[4] != 2 or runtime[5] != 1:
+        raise RuntimeError('Expected little-endian ELF64 AppImage runtime')
+    e_shoff = struct.unpack_from('<Q', runtime, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', runtime, 58)
+    if e_shoff == 0 or e_shnum == 0 or e_shstrndx >= e_shnum:
+        raise RuntimeError('AppImage runtime is missing valid ELF section headers')
+    if e_shoff + e_shnum * e_shentsize > len(runtime):
+        raise RuntimeError('AppImage runtime section headers extend past runtime boundary')
+
+    shstr_base = e_shoff + e_shstrndx * e_shentsize
+    shstr_off, shstr_size = struct.unpack_from('<QQ', runtime, shstr_base + 24)
+    if shstr_off + shstr_size > len(runtime):
+        raise RuntimeError('Invalid ELF section string table')
+    strtab = runtime[shstr_off : shstr_off + shstr_size]
+
+    upd_section = None
+    for index in range(e_shnum):
+        entry_base = e_shoff + index * e_shentsize
+        sh_name, _type, _flags, _addr, sh_offset, sh_size = struct.unpack_from(
+            '<IIQQQQ', runtime, entry_base
+        )
+        if sh_name >= len(strtab):
+            continue
+        name = strtab[sh_name:].split(b'\x00', 1)[0].decode('ascii', 'replace')
+        if name == '.upd_info':
+            upd_section = (sh_offset, sh_size)
+            break
+
+    if upd_section is None:
+        raise RuntimeError('AppImage runtime does not contain a .upd_info section')
+    sh_offset, sh_size = upd_section
+    if sh_offset + sh_size > len(runtime):
+        raise RuntimeError('.upd_info section extends past runtime boundary')
+
+    encoded = update_info.encode('utf-8')
+    if len(encoded) >= sh_size:
+        raise RuntimeError(
+            f'Update information ({len(encoded)} bytes) exceeds .upd_info section ({sh_size} bytes)'
+        )
+
+    patched = bytearray(runtime)
+    patched[sh_offset : sh_offset + sh_size] = encoded + b'\x00' * (sh_size - len(encoded))
+    return bytes(patched)
+
+
+def bundle(image: Path, update_info: str | None = None):
     if platform.system() != 'Linux':
         raise RuntimeError('AppImage runtime packaging requires native Linux')
     image = image.resolve(strict=True)
@@ -84,6 +133,8 @@ exec "$appdir/usr/bin/databeam" "$@"
         for soname in LIBRARIES:
             if f'/usr/lib/{soname}' not in listing:
                 raise RuntimeError(f'Packaged filesystem is missing {soname}')
+        if update_info:
+            runtime = embed_update_information(runtime, update_info)
         result = temporary / 'DataBeam.AppImage'
         with result.open('wb') as output, filesystem.open('rb') as payload:
             output.write(runtime)
@@ -91,6 +142,14 @@ exec "$appdir/usr/bin/databeam" "$@"
         result.chmod(0o755)
         if int(subprocess.check_output([str(result), '--appimage-offset'], text=True)) != offset:
             raise RuntimeError('AppImage runtime changed during repackaging')
+        if update_info:
+            reported = subprocess.check_output(
+                [str(result), '--appimage-updateinformation'], text=True
+            ).strip()
+            if reported != update_info:
+                raise RuntimeError(
+                    f'Embedded update information mismatch: expected {update_info!r}, got {reported!r}'
+                )
         os.replace(result, image)
         # Exercise the final wrapper and ELF without a display or FUSE. The
         # helper mode must start and report the intentionally missing plan.
@@ -108,4 +167,6 @@ exec "$appdir/usr/bin/databeam" "$@"
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
-    bundle(parser.parse_args().image)
+    parser.add_argument('--update-info', default=None)
+    args = parser.parse_args()
+    bundle(args.image, update_info=args.update_info)

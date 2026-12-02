@@ -94,7 +94,8 @@ object TransferLabels {
                     if(raw.isNotBlank()) raw else "Looking up Croc relay IP${if(relayHost.isNotEmpty())" ($relayHost)" else ""}…"
                 s.optString("phase") in listOf("Connecting","Connecting to relay")->
                     if(raw.isNotBlank() && raw !in listOf("Preparing…","Complete")) raw
-                    else "Connecting to Croc relay${if(relayHost.isNotEmpty())" ($relayHost)" else ""}. Keep the sender sharing."
+                    else if(receiving) "Connecting to Croc relay${if(relayHost.isNotEmpty())" ($relayHost)" else ""}. Keep the sender sharing."
+                    else "Connecting to Croc relay${if(relayHost.isNotEmpty())" ($relayHost)" else ""}…"
                 s.optString("phase")=="Finding sender"->"Connected to the Croc relay; waiting for the sender to join this code."
                 s.optString("phase")=="Waiting for sender"->"Joined the relay room; waiting for the sender to offer files."
                 s.optString("phase")=="Authenticating code"->"Sender found on relay; verifying the shared code."

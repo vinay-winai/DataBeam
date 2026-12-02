@@ -17,6 +17,7 @@ import java.util.concurrent.locks.ReentrantLock
 object TransferCleanup {
     val lock=ReentrantLock()
     const val DAY_MS=24L*60*60*1000
+    const val HISTORY_CAP_PER_DIRECTION=20
     data class Candidate(val relative:String,val bytes:Long,val kind:String)
     data class ReceiveDraft(val id:String,val mode:String,val input:String,val updatedAt:Long)
     data class Report(val reclaimed:Long,val candidates:List<Candidate>,val protectedBytes:Long,val receives:List<ReceiveDraft>)
@@ -59,56 +60,103 @@ object TransferCleanup {
         }
         val file=File(catalog(c),"$id.json");val temp=File(file.parentFile,"$id.tmp")
         synchronized(this){temp.writeText(value.toString());check(temp.renameTo(file)){"Cannot record transfer cleanup state"}}
+        if(status !in listOf("running","stopping") && AppSettings.historyCapEnabled(c) && (catalog(c).list()?.size ?: 0)>HISTORY_CAP_PER_DIRECTION){
+            capHistory(c)
+        }
     }
 
-    fun clearAgedTransfers(c:Context):Long {
-        val days=AppSettings.cleanupDays(c)
-        if(days==0 || TransferService.isBusy() || !lock.tryLock())return 0L
+    private fun isUnsavedReceiveExport(entry:JSONObject):Boolean {
+        val receiving=entry.optString("action")=="receive"
+        return receiving && !entry.optBoolean("workingCleaned") &&
+            (entry.optBoolean("crocReadyToSave") || entry.optBoolean("nativeReadyToSave") || entry.has("published") || entry.optString("status")=="complete")
+    }
+
+    fun overflowIdsToPrune(entriesDescending:List<JSONObject>,limit:Int,protectedId:String?=null):List<String> =
+        entriesDescending.drop(limit).filter { entry->
+            val id=entry.optString("id")
+            validId.matches(id) && id!=protectedId && !isUnsavedReceiveExport(entry)
+        }.map { it.getString("id") }
+
+    private fun blobsOf(entry:JSONObject,blobRoot:File):Set<String> = buildSet {
+        entry.optString("id").takeIf(validId::matches)?.let(::add)
+        entry.optString("cacheBase").takeIf(String::isNotBlank)?.let { path->
+            val candidate=File(path).absoluteFile
+            if(candidate.parentFile==blobRoot && validId.matches(candidate.name))add(candidate.name)
+        }
+    }
+
+    private fun deleteRecordArtifacts(c:Context,id:String,entry:JSONObject,keptBlobs:Set<String>,currentId:String):Long {
+        if(entry.optString("mode")=="Croc" && entry.optString("action")=="receive"){
+            if(entry.optString("status")!="complete" && entry.optBoolean("crocDirect") && entry.optString("crocWrapper").isNotEmpty()){
+                CrocDownloads.discard(c,entry.getString("crocWrapper"),entry.optJSONObject("crocPending") ?: JSONObject())
+            }
+            CrocBatchReview.clear(c,id)
+        }
+        var removed=remove(c.filesDir,"received/$id")+remove(c.filesDir,"outgoing/$id")
+        val blobRoot=File(c.filesDir.canonicalFile,"blobs")
+        for(blob in blobsOf(entry,blobRoot)-keptBlobs)removed+=remove(c.filesDir,"blobs/$blob")
+        val receipt=File(catalog(c),"$id.json")
+        check(!receipt.exists() || receipt.delete()){"Could not clear transfer history"}
+        if(id==currentId)c.getSharedPreferences("transfer",0).edit().remove("state").commit()
+        return removed
+    }
+
+    fun capHistory(c:Context,limit:Int=HISTORY_CAP_PER_DIRECTION):Long {
+        if(!AppSettings.historyCapEnabled(c) || !lock.tryLock())return 0L
         try {
-            if(TransferService.isBusy())return 0L
-            val cutoff=System.currentTimeMillis()-days*DAY_MS
             val saved=records(c)
             val current=TransferService.state(c)
             val currentId=current.optString("id")
-            val expired=saved.filter { (id,entry)->
-                val age=entry.optLong("completedAt",entry.optLong("updatedAt"))
-                val receiving=entry.optString("action")=="receive"
-                val unsavedExport=receiving && !entry.optBoolean("workingCleaned") &&
-                    (entry.optBoolean("crocReadyToSave") || entry.optBoolean("nativeReadyToSave") || entry.has("published") || entry.optString("status")=="complete")
-                validId.matches(id) && age>0L && age<=cutoff && !unsavedExport
-            }
-            if(expired.isEmpty())return 0L
+            val activeId=if(TransferService.isBusy() || current.optBoolean("connectionRetained") || current.optString("status") in listOf("running","stopping")) currentId.takeIf(String::isNotBlank) else null
+            val sendEntries=saved.values.filter{it.optString("action")=="send" && (TransferLabels.hasSendPayload(it) || (it.optJSONArray("paths")?.length() ?: 0)>0 || (it.optJSONArray("payloadNames")?.length() ?: 0)>0)}
+                .sortedByDescending{it.optLong("updatedAt")}
+            val receiveEntries=saved.values.filter{it.optString("action")=="receive" && when {
+                it.optString("status")=="complete" -> it.optBoolean("workingCleaned")
+                it.optString("mode")=="Croc" || it.optBoolean("nativeReadyToSave") -> true
+                else -> isSavedNativeReceive(c,it)
+            }}.sortedByDescending{it.optLong("updatedAt")}
+            val pruneIds=(overflowIdsToPrune(sendEntries,limit,activeId)+overflowIdsToPrune(receiveEntries,limit,activeId)).toSet()
+            if(pruneIds.isEmpty())return 0L
             val blobRoot=File(c.filesDir.canonicalFile,"blobs")
-            fun blobs(entry:JSONObject):Set<String> = buildSet {
-                entry.optString("id").takeIf(validId::matches)?.let(::add)
-                entry.optString("cacheBase").takeIf(String::isNotBlank)?.let { path->
-                    val candidate=File(path).absoluteFile
-                    if(candidate.parentFile==blobRoot && validId.matches(candidate.name))add(candidate.name)
-                }
-            }
-            val keptBlobs=saved.filterKeys{it !in expired}.values.flatMapTo(mutableSetOf(),::blobs)
-            if(currentId !in expired)keptBlobs.addAll(blobs(current))
+            val keptBlobs=saved.filterKeys{it !in pruneIds}.values.flatMapTo(mutableSetOf()){blobsOf(it,blobRoot)}
+            if(currentId !in pruneIds)keptBlobs.addAll(blobsOf(current,blobRoot))
             var reclaimed=0L
-            for((id,entry) in expired){
-                if(TransferService.isBusy())break
-                val result=runCatching {
-                    if(entry.optString("mode")=="Croc" && entry.optString("action")=="receive"){
-                        if(entry.optString("status")!="complete" && entry.optBoolean("crocDirect") && entry.optString("crocWrapper").isNotEmpty()){
-                            CrocDownloads.discard(c,entry.getString("crocWrapper"),entry.optJSONObject("crocPending") ?: JSONObject())
-                        }
-                        CrocBatchReview.clear(c,id)
-                    }
-                    var removed=remove(c.filesDir,"received/$id")+remove(c.filesDir,"outgoing/$id")
-                    for(blob in blobs(entry)-keptBlobs)removed+=remove(c.filesDir,"blobs/$blob")
-                    val receipt=File(catalog(c),"$id.json")
-                    check(!receipt.exists() || receipt.delete()){"Could not clear transfer history"}
-                    if(id==currentId)c.getSharedPreferences("transfer",0).edit().remove("state").commit()
-                    removed
-                }
-                reclaimed+=result.getOrDefault(0L)
+            for(id in pruneIds){
+                val entry=saved[id] ?: continue
+                reclaimed+=runCatching{deleteRecordArtifacts(c,id,entry,keptBlobs,currentId)}.getOrDefault(0L)
             }
             return reclaimed
         }finally{lock.unlock()}
+    }
+
+    fun clearAgedTransfers(c:Context):Long {
+        var reclaimed=0L
+        val days=AppSettings.cleanupDays(c)
+        if(days!=0 && !TransferService.isBusy() && lock.tryLock()){
+            try {
+                if(!TransferService.isBusy()){
+                    val cutoff=System.currentTimeMillis()-days*DAY_MS
+                    val saved=records(c)
+                    val current=TransferService.state(c)
+                    val currentId=current.optString("id")
+                    val expired=saved.filter { (id,entry)->
+                        val age=entry.optLong("completedAt",entry.optLong("updatedAt"))
+                        validId.matches(id) && age>0L && age<=cutoff && !isUnsavedReceiveExport(entry)
+                    }
+                    if(expired.isNotEmpty()){
+                        val blobRoot=File(c.filesDir.canonicalFile,"blobs")
+                        val keptBlobs=saved.filterKeys{it !in expired}.values.flatMapTo(mutableSetOf()){blobsOf(it,blobRoot)}
+                        if(currentId !in expired)keptBlobs.addAll(blobsOf(current,blobRoot))
+                        for((id,entry) in expired){
+                            if(TransferService.isBusy())break
+                            reclaimed+=runCatching{deleteRecordArtifacts(c,id,entry,keptBlobs,currentId)}.getOrDefault(0L)
+                        }
+                    }
+                }
+            }finally{lock.unlock()}
+        }
+        reclaimed+=capHistory(c)
+        return reclaimed
     }
     private fun records(c:Context):Map<String,JSONObject> = catalog(c).listFiles()?.filter{it.extension=="json"}?.mapNotNull{file->runCatching{JSONObject(file.readText())}.getOrNull()?.let{it.optString("id") to it}}?.toMap() ?: emptyMap()
     fun recoverEasyReceive(c:Context,state:JSONObject):JSONObject {

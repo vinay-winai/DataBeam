@@ -88,6 +88,10 @@ class TransferLabelsTest {
         val connecting=state("receive","running","Connecting to relay").put("mode","Croc").put("relayHost","1.getcroc.com")
         assertEquals("Connecting to relay",TransferLabels.title(connecting))
         assertTrue(TransferLabels.message(connecting).contains("1.getcroc.com"))
+        assertTrue(TransferLabels.message(connecting).contains("Keep the sender sharing"))
+        val connectingSend=state("send","running","Connecting to relay").put("mode","EasySendMe").put("relayHost","2.getcroc.com")
+        assertTrue(TransferLabels.message(connectingSend).contains("2.getcroc.com"))
+        assertFalse(TransferLabels.message(connectingSend).contains("Keep the sender sharing"))
     }
     @Test fun easySendMeDistinguishesCrocLookupTimeoutFromNativeTicketTimeout(){
         val crocDns=TransferLabels.receiveTimeoutReason("EasySendMe","Resolving relay DNS","",false,"3.getcroc.com",crocLookup=true)

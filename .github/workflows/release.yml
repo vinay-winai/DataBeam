@@ -249,7 +249,8 @@ jobs:
             libxrandr-dev \
             mesa-common-dev \
             patchelf \
-            squashfs-tools
+            squashfs-tools \
+            zsync
 
       - name: Update Cargo.toml version
         shell: bash
@@ -281,9 +282,13 @@ jobs:
             find target/release -maxdepth 6 -type f | sort
             exit 1
           fi
-          python scripts/bundle_appimage_runtime.py "${appimage_path}"
           appimage_arch="${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}"
-          cp "${appimage_path}" "dist/DataBeam-${appimage_arch}.AppImage"
+          appimage_name="DataBeam-${appimage_arch}.AppImage"
+          update_info="gh-releases-zsync|vinay-winai|DataBeam|latest|${appimage_name}.zsync"
+          python scripts/bundle_appimage_runtime.py "${appimage_path}" --update-info "${update_info}"
+          cp "${appimage_path}" "dist/${appimage_name}"
+          (cd dist && zsyncmake -u "${appimage_name}" "${appimage_name}")
+          test -s "dist/${appimage_name}.zsync"
 
       - name: Verify updater asset selection
         run: cargo test --locked --bin databeam correct_assets_are_selected_on_all_shipping_platforms

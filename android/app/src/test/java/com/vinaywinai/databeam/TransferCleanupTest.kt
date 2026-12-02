@@ -25,4 +25,21 @@ class TransferCleanupTest {
             assertEquals(0,TransferCleanup.remove(root,"received/absent"))
         }finally{root.deleteRecursively()}
     }
+
+    @Test fun overflowIdsToPruneKeepsRecent20AndProtectsActiveAndUnsaved(){
+        val entries=(25 downTo 1).map { index->
+            org.json.JSONObject()
+                .put("id","rec_$index")
+                .put("action","receive")
+                .put("status",if(index==2)"complete" else "interrupted")
+                .put("workingCleaned",index!=2)
+                .put("updatedAt",1000L+index)
+        }
+        val prune=TransferCleanup.overflowIdsToPrune(entries,limit=20,protectedId="rec_1")
+        assertFalse("rec_25" in prune)
+        assertFalse("rec_6" in prune)
+        assertFalse("rec_1" in prune)
+        assertFalse("rec_2" in prune)
+        assertEquals(listOf("rec_5","rec_4","rec_3"),prune)
+    }
 }

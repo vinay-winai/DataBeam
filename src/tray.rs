@@ -341,7 +341,7 @@ pub fn init_tray(
         // menu. Linux tray hosts choose the gesture: Ubuntu/GNOME opens
         // the menu on single-click and sends activation on double-click.
         .with_menu_on_left_click(false)
-        .with_tooltip("DataBeam — Secure & Fast Transfer");
+        .with_tooltip("DataBeam — Encrypted & Fast Transfer");
     // macOS uses the ring/arrow mask above, tinted by the system for either
     // menu-bar appearance. Other platforms retain the full-color app icon.
     #[cfg(target_os = "macos")]

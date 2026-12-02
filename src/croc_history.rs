@@ -296,6 +296,15 @@ pub fn clear_expired_sends(send_dir: &Path, cutoff: u64) {
     }
 }
 
+pub fn cap_sends(send_dir: &Path, limit: usize, exclude_id: Option<&str>) {
+    for entry in send_entries(send_dir).into_iter().skip(limit) {
+        if exclude_id == Some(entry.id.as_str()) {
+            continue;
+        }
+        let _ = discard_send(send_dir, &entry.id);
+    }
+}
+
 #[derive(Deserialize)]
 pub struct BatchReview {
     pub id: String,
@@ -543,6 +552,15 @@ pub fn clear_expired(history: &Path, cutoff: u64) {
                 remove_if_present(&entry.receipt(history))
             };
         }
+    }
+}
+
+pub fn cap_receives(history: &Path, limit: usize, exclude_id: Option<&str>) {
+    for entry in entries(history).into_iter().skip(limit) {
+        if entry.ready_to_save || exclude_id == Some(entry.id.as_str()) {
+            continue;
+        }
+        let _ = discard(history, &entry);
     }
 }
 
@@ -1551,6 +1569,80 @@ mod tests {
         assert_eq!(send_entries(&send_dir).len(), 1);
         discard_send(&send_dir, &id_partial).unwrap();
         assert!(send_entries(&send_dir).is_empty());
+    }
+
+    #[test]
+    fn cap_sends_and_receives_keep_newest_entries_and_preserve_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let send_dir = dir.path().join("send");
+        let recv_dir = dir.path().join("receive");
+        let dest = dir.path().join("downloads");
+        fs::create_dir_all(&dest).unwrap();
+
+        let protected_send = format!("{:032x}", 1);
+        for index in 1..=25u32 {
+            let id = format!("{:032x}", index);
+            let mut entry = SendEntry {
+                id,
+                mode: TransferEngine::Croc,
+                title: format!("file-{index}.bin"),
+                paths: vec![],
+                text: None,
+                code: Some("alpha-beta-gamma".into()),
+                ticket: None,
+                broadcast: false,
+                total: 100,
+                complete: true,
+                updated: 0,
+                updated_subsec_nanos: 0,
+                completed_at: Some(1_000 + u64::from(index)),
+                elapsed_ms: Some(10),
+                route: Some(CrocRoute::Direct),
+                error: String::new(),
+            };
+            save_send(&send_dir, &mut entry).unwrap();
+            entry.updated = 1_000 + u64::from(index);
+            write_json_atomic(&send_dir, &send_dir.join(format!("{}.json", entry.id)), &entry).unwrap();
+        }
+        cap_sends(&send_dir, 20, Some(&protected_send));
+        let kept_sends: Vec<_> = send_entries(&send_dir).into_iter().map(|e| e.id).collect();
+        assert_eq!(kept_sends.len(), 21);
+        assert!(kept_sends.contains(&protected_send));
+        assert!(kept_sends.contains(&format!("{:032x}", 25)));
+        assert!(!kept_sends.contains(&format!("{:032x}", 2)));
+
+        let protected_recv = format!("{:032x}", 101);
+        for index in 1..=23u32 {
+            let id = format!("{:032x}", 100 + index);
+            let entry = ReceiveEntry {
+                id: id.clone(),
+                mode: ReceiveMode::Sendme,
+                destination: dest.clone(),
+                original_code: None,
+                code: None,
+                ticket: Some(format!("ticket-{index}")),
+                blob_root: None,
+                wrapper: None,
+                complete: true,
+                ready_to_save: index == 2,
+                unwrap_on_save: false,
+                updated: 2_000 + u64::from(index),
+                completed_at: Some(2_000 + u64::from(index)),
+                elapsed_ms: Some(10),
+                route: Some(CrocRoute::Relay),
+                done: 100,
+                total: 100,
+                name: String::new(),
+                error: String::new(),
+            };
+            write_json_atomic(&recv_dir, &entry.receipt(&recv_dir), &entry).unwrap();
+        }
+        cap_receives(&recv_dir, 20, Some(&protected_recv));
+        let kept_recvs: Vec<_> = entries(&recv_dir).into_iter().map(|e| e.id).collect();
+        assert_eq!(kept_recvs.len(), 22);
+        assert!(kept_recvs.contains(&protected_recv));
+        assert!(kept_recvs.contains(&format!("{:032x}", 102)));
+        assert!(!kept_recvs.contains(&format!("{:032x}", 103)));
     }
 
     #[test]

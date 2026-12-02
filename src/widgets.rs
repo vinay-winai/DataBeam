@@ -19,26 +19,27 @@ pub fn received_text_card(
     max_height: f32,
     id: &'static str,
 ) -> ReceivedTextActions {
+    let p = Palette::for_ui(ui);
     let mut actions = ReceivedTextActions::default();
     egui::Frame::NONE
-        .fill(BG_INPUT)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .fill(p.bg_input)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .corner_radius(INPUT_ROUNDING)
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("TEXT RECEIVED").size(11.0).strong().color(TEXT_PRIMARY));
+                    ui.label(RichText::new("TEXT RECEIVED").size(11.0).strong().color(p.text_primary));
                     ui.label(RichText::new(crate::backend::format_size_unit(text.len() as u64))
-                        .size(10.0).color(TEXT_MUTED));
+                        .size(10.0).color(p.text_muted));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let button = egui::Button::new(
-                        RichText::new(if copied { "✓ Copied" } else { "Copy text" })
-                            .size(12.0).color(if copied { Color32::BLACK } else { TEXT_PRIMARY })
+                        RichText::new(if copied { "✅ Copied" } else { "Copy text" })
+                            .size(12.0).color(if copied { Color32::BLACK } else { p.text_primary })
                     ).min_size(Vec2::new(88.0, 30.0))
-                        .fill(if copied { SUCCESS } else { BG_CARD })
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE));
+                        .fill(if copied { SUCCESS } else { p.bg_card })
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle));
                     if ui.add(button).on_hover_text("Copy the complete original message").clicked() {
                         ui.ctx().copy_text(text.to_owned());
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
@@ -66,7 +67,7 @@ pub fn received_text_card(
                     ui.add(egui::TextEdit::multiline(&mut display)
                         .id_salt((id, "text"))
                         .font(FontId::monospace(13.0))
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(p.text_primary)
                         .desired_width(f32::INFINITY)
                         .desired_rows(1)
                         .cursor_at_end(false)
@@ -123,17 +124,18 @@ pub fn toggle_button_sized(
     color: Color32,
     size: Vec2,
 ) -> egui::Response {
+    let p = Palette::for_ui(ui);
     ui.allocate_ui_with_layout(
         size,
         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
         |ui| {
             ui.add(
                 egui::Button::new(RichText::new(text).size(12.0).color(
-                    if selected { Color32::BLACK } else { TEXT_SECONDARY },
+                    if selected { Color32::BLACK } else { p.text_secondary },
                 ))
                 .selected(selected)
-                .fill(if selected { color } else { BG_CARD })
-                .stroke(Stroke::new(1.0_f32, if selected { color } else { BORDER_SUBTLE }))
+                .fill(if selected { color } else { p.bg_card })
+                .stroke(Stroke::new(1.0_f32, if selected { color } else { p.border_subtle }))
                 .corner_radius(BUTTON_ROUNDING)
                 .min_size(size),
             )
@@ -142,10 +144,11 @@ pub fn toggle_button_sized(
 }
 
 pub fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let p = Palette::for_ui(ui);
     egui::Frame::NONE
-        .fill(BG_CARD)
+        .fill(p.bg_card)
         .corner_radius(CARD_ROUNDING)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             add_contents(ui);
@@ -162,6 +165,7 @@ pub fn status_badge_width(ui: &egui::Ui, text: &str) -> f32 {
 }
 
 pub fn history_button(ui: &mut egui::Ui, height: f32, selected: bool) -> egui::Response {
+    let p = Palette::for_ui(ui);
     let button = ui.add_sized(
         Vec2::new(28.0, height),
         egui::Button::new("").selected(selected),
@@ -170,7 +174,7 @@ pub fn history_button(ui: &mut egui::Ui, height: f32, selected: bool) -> egui::R
         egui::WidgetType::Button, true, "Transfer history",
     ));
     let center = button.rect.center();
-    let stroke = Stroke::new(1.4_f32, if selected { Color32::BLACK } else { TEXT_SECONDARY });
+    let stroke = Stroke::new(1.4_f32, if selected { Color32::BLACK } else { p.text_secondary });
     let points: Vec<_> = (0..=16)
         .map(|step| {
             let angle = std::f32::consts::PI + step as f32 * std::f32::consts::TAU * (5.0 / 96.0);
@@ -216,6 +220,7 @@ pub fn status_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 // ── Progress Bar ───────────────────────────────────────────────────
 
 pub fn animated_progress_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
+    let p = Palette::for_ui(ui);
     let desired_size = Vec2::new(ui.available_width(), 5.0);
     let (rect, _) = ui.allocate_exact_size(desired_size, Sense::hover());
 
@@ -226,7 +231,7 @@ pub fn animated_progress_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
         ui.painter().rect_filled(
             rect,
             rounding,
-            Color32::from_rgba_premultiplied(255, 255, 255, 10),
+            p.progress_track,
         );
 
         // Fill
@@ -240,6 +245,7 @@ pub fn animated_progress_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
 
 /// An indeterminate/pulsing progress bar for when we don't know the progress
 pub fn pulsing_progress_bar(ui: &mut egui::Ui, time: f64, color: Color32) {
+    let p = Palette::for_ui(ui);
     let desired_size = Vec2::new(ui.available_width(), 5.0);
     let (rect, _) = ui.allocate_exact_size(desired_size, Sense::hover());
 
@@ -250,7 +256,7 @@ pub fn pulsing_progress_bar(ui: &mut egui::Ui, time: f64, color: Color32) {
         ui.painter().rect_filled(
             rect,
             rounding,
-            Color32::from_rgba_premultiplied(255, 255, 255, 10),
+            p.progress_track,
         );
 
         // Pulsing segment
@@ -291,13 +297,14 @@ pub struct CrocPanelData {
 /// Accurate transfer panel in the style of getcroc.com: title + byte counter,
 /// thick bar with right-aligned percentage, file detail row, RATE | ETA box.
 pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color32) {
+    let p = Palette::for_ui(ui);
     // Row 1: title left, transferred/total right.
     ui.horizontal(|ui| {
         ui.add(
             egui::Label::new(
                 RichText::new(&data.title)
                     .size(12.0)
-                    .color(TEXT_PRIMARY)
+                    .color(p.text_primary)
                     .strong(),
             )
             .truncate(),
@@ -306,7 +313,7 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
             ui.label(
                 RichText::new(&data.transferred_label)
                     .size(11.0)
-                    .color(TEXT_MUTED)
+                    .color(p.text_muted)
                     .monospace(),
             );
         });
@@ -321,7 +328,7 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
         ui.painter().rect_filled(
             rect,
             rounding,
-            Color32::from_rgba_premultiplied(255, 255, 255, 14),
+            p.progress_track,
         );
         let fill_width = rect.width() * data.progress.clamp(0.0, 1.0);
         if fill_width > 0.5 {
@@ -338,7 +345,7 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
             ui.label(
                 RichText::new(&data.percent_label)
                     .size(10.0)
-                    .color(TEXT_SECONDARY)
+                    .color(p.text_secondary)
                     .monospace(),
             );
         });
@@ -347,7 +354,7 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
     // File detail row: "4/7 path/file.pdf".
     if let Some(detail) = &data.detail_left {
         ui.add_space(2.0);
-        ui.add(egui::Label::new(RichText::new(detail).size(10.0).color(TEXT_SECONDARY)).truncate());
+        ui.add(egui::Label::new(RichText::new(detail).size(10.0).color(p.text_secondary)).truncate());
     }
     ui.add_space(6.0);
 
@@ -356,11 +363,11 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
     let height = 54.0;
     let (box_rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if ui.is_rect_visible(box_rect) {
-        ui.painter().rect_filled(box_rect, INPUT_ROUNDING, BG_INPUT);
+        ui.painter().rect_filled(box_rect, INPUT_ROUNDING, p.bg_input);
         ui.painter().rect_stroke(
             box_rect,
             INPUT_ROUNDING,
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, p.border_subtle),
             StrokeKind::Inside,
         );
         let mid_x = box_rect.left() + box_rect.width() / 2.0;
@@ -369,7 +376,7 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
                 Pos2::new(mid_x, box_rect.top() + 8.0),
                 Pos2::new(mid_x, box_rect.bottom() - 8.0),
             ],
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, p.border_subtle),
         );
 
         let draw_cell = |label: &str, value: &str, cell_left: f32| {
@@ -378,14 +385,14 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
                 egui::Align2::LEFT_TOP,
                 label.to_uppercase(),
                 FontId::new(9.0, FontFamily::Proportional),
-                TEXT_MUTED,
+                p.text_muted,
             );
             ui.painter().text(
                 Pos2::new(cell_left + 10.0, box_rect.center().y + 3.0),
                 egui::Align2::LEFT_CENTER,
                 value,
                 FontId::new(14.0, FontFamily::Monospace),
-                TEXT_PRIMARY,
+                p.text_primary,
             );
         };
         draw_cell("rate", &data.rate_value, box_rect.left());
@@ -396,9 +403,10 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
 // ── Section Header ─────────────────────────────────────────────────
 
 pub fn section_header(ui: &mut egui::Ui, icon: &str, text: &str) {
+    let p = Palette::for_ui(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon).size(15.0));
-        ui.label(RichText::new(text).size(14.0).color(TEXT_PRIMARY).strong());
+        ui.label(RichText::new(text).size(14.0).color(p.text_primary).strong());
     });
 }
 
@@ -413,28 +421,29 @@ pub fn tool_card(
     color: Color32,
     selected: bool,
 ) -> egui::Response {
+    let p = Palette::for_ui(ui);
     let mut card = egui::Frame::NONE
-        .fill(if selected { BG_CARD_HOVER } else { BG_CARD })
-        .stroke(Stroke::new(1.0_f32, if selected { color } else { BORDER_SUBTLE }))
+        .fill(if selected { p.bg_card_hover } else { p.bg_card })
+        .stroke(Stroke::new(1.0_f32, if selected { color } else { p.border_subtle }))
         .corner_radius(CARD_ROUNDING)
         .inner_margin(egui::Margin::symmetric(14, 10))
         .begin(ui);
     let content = &mut card.content_ui;
     content.set_min_width(content.available_width());
     content.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(name).size(14.0).strong().color(TEXT_PRIMARY));
+        ui.label(RichText::new(name).size(14.0).strong().color(p.text_primary));
         if !available {
-            ui.label(RichText::new("Unavailable").size(11.0).color(WARNING));
+            ui.label(RichText::new("Unavailable").size(11.0).color(p.warning_text));
         } else if let Some(version) = version {
-            ui.label(RichText::new(version).monospace().size(10.0).color(TEXT_MUTED));
+            ui.label(RichText::new(version).monospace().size(10.0).color(p.text_muted));
         }
     });
     content.add_space(2.0);
-    content.label(RichText::new(description).size(12.0).color(TEXT_SECONDARY));
+    content.label(RichText::new(description).size(12.0).color(p.text_secondary));
 
     let response = card.allocate_space(ui).interact(Sense::click());
     if available && (response.hovered() || response.has_focus()) {
-        card.frame.fill = BG_CARD_HOVER;
+        card.frame.fill = p.bg_card_hover;
         card.frame.stroke.color = color;
     }
     card.paint(ui);
@@ -444,10 +453,11 @@ pub fn tool_card(
 // ── Log Output Area ────────────────────────────────────────────────
 
 pub fn log_area(ui: &mut egui::Ui, lines: &[String], max_height: f32, stick_bottom: bool) {
+    let p = Palette::for_ui(ui);
     egui::Frame::NONE
-        .fill(BG_INPUT)
+        .fill(p.bg_input)
         .corner_radius(INPUT_ROUNDING)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -460,16 +470,16 @@ pub fn log_area(ui: &mut egui::Ui, lines: &[String], max_height: f32, stick_bott
                     for line in &lines[start..] {
                         let lower = line.to_lowercase();
                         let color = if lower.contains("error") || lower.contains("fail") {
-                            ERROR
+                            p.error_text
                         } else if lower.contains("warn") {
-                            WARNING
+                            p.warning_text
                         } else if lower.contains("100%")
                             || lower.contains("complete")
                             || lower.contains("done")
                         {
-                            SUCCESS
+                            p.success_text
                         } else {
-                            TEXT_MUTED
+                            p.text_muted
                         };
                         ui.label(RichText::new(line).monospace().size(10.0).color(color));
                     }
@@ -481,6 +491,7 @@ pub fn log_area(ui: &mut egui::Ui, lines: &[String], max_height: f32, stick_bott
 
 /// Display a code/ticket with a copy button. Long tickets are truncated.
 pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, marked: bool) -> bool {
+    let p = Palette::for_ui(ui);
     let mut copied = false;
     let id = ui.id().with(code);
     let mut btn_text = "📋 Copy";
@@ -495,17 +506,17 @@ pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, 
             color.r(),
             color.g(),
             color.b(),
-            10,
+            if p.dark { 10 } else { 18 },
         ))
         .corner_radius(CARD_ROUNDING)
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_premultiplied(color.r(), color.g(), color.b(), 30),
+            Color32::from_rgba_premultiplied(color.r(), color.g(), color.b(), if p.dark { 30 } else { 70 }),
         ))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(11.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new(label).size(11.0).color(p.text_secondary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if accent_button_sized(ui, btn_text, color, Vec2::new(76.0, 24.0)).clicked() {
                         let current_time = ui.input(|i| i.time);
@@ -525,13 +536,13 @@ pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, 
             if let Some(base) = base {
                 let font_id = egui::FontId::monospace(13.0);
                 let mut text = egui::text::LayoutJob::default();
-                text.append(base, 0.0, egui::TextFormat::simple(font_id.clone(), TEXT_PRIMARY));
+                text.append(base, 0.0, egui::TextFormat::simple(font_id.clone(), p.text_primary));
                 text.append("esm", 0.0, egui::TextFormat {
                     font_id, color: Color32::BLACK, background: color, ..Default::default()
                 });
                 ui.label(text);
             } else {
-                ui.label(RichText::new(&display_code).monospace().size(13.0).color(Color32::BLACK));
+                ui.label(RichText::new(&display_code).monospace().size(13.0).color(p.text_primary));
             }
         });
 

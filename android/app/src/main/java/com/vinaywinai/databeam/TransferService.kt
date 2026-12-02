@@ -318,7 +318,8 @@ class TransferService : Service() {
                                 val ticket=synchronized(this){state.optString("ticket")}
                                 if(ticket.isNotEmpty() && !advertised) {
                                     croc(config,"send",ticket);advertised=true
-                                    if(!sentSuccessfully.get())update("running","Waiting for receiver")
+                                    val stillWaiting=synchronized(this){state.optString("phase")!="Transferring"}
+                                    if(!sentSuccessfully.get() && stillWaiting)update("running","Waiting for receiver")
                                 }
                                 Thread.sleep(100)
                             }
@@ -919,6 +920,10 @@ class TransferService : Service() {
                     if(event.prepared){state.put("preparing",false).put("phase","Waiting for receiver").put("speed",0);state.remove("percent");state.put("progress","")}
                 };persist();return
             }
+            if(c.optString("mode")=="EasySendMe" && action=="send" && ProgressEvents.croc(line)?.prepared==true){
+                synchronized(this){if(state.optString("phase")!="Transferring")state.put("preparing",false).put("phase","Waiting for receiver")}
+                persist()
+            }
             if(c.optString("mode")=="Croc"){
                 TransferRoute.crocEvent(line)?.let{route->
                     synchronized(this){state.put("route",route)};explicitRoute.set(true);persist();return
@@ -926,6 +931,11 @@ class TransferService : Service() {
                 if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persist()}
             }
             if(c.optString("mode")=="Croc")ProgressEvents.crocPhase(line)?.let{phase->synchronized(this){state.put("phase",phase).put("preparing",false)};persist()}
+            else if(c.optString("mode")=="EasySendMe" && action=="receive"){
+                ProgressEvents.crocPhase(line)?.takeIf{it!="Transferring"}?.let{phase->
+                    synchronized(this){state.put("phase",phase).put("preparing",false)};persist()
+                }
+            }
             val percent=Regex("(\\d{1,3})%.*?\\(([^)]*)\\)").find(line)
             if(percent!=null && c.optString("mode")=="Croc" && !line.trimStart().startsWith("Hashing ")){synchronized(this){if(!state.optBoolean("overallProgress"))state.put("preparing",false).put("phase","Transferring").put("percent",percent.groupValues[1].toInt().coerceIn(0,100)).put("progress",percent.groupValues[2])};persist()}
             if(line.startsWith("Sending (") || line.startsWith("Receiving ("))payloadStarted.set(true)
