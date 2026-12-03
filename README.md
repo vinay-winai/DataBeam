@@ -40,7 +40,7 @@ receiver route reporting. See the [upstream synchronization notes](investigation
 
 ## VirusTotal Report (Windows EXE)
 
-- **Windows EXE scan:** [View VirusTotal Report](https://www.virustotal.com/gui/file/17c01fa2081a31f940c4fbee0454238b997f79d3b8ab81b594a5aa4e487e1338?nocache=1) (`SHA-256: 17c01fa2081a31f940c4fbee0454238b997f79d3b8ab81b594a5aa4e487e1338`)
+- **Windows EXE scan:** [View VirusTotal Report](https://www.virustotal.com/gui/file/a51afef87b657046ed4d5f9f767ec36b3144b864f8f7631b13c01c05f232e873) (`v0.9.10`, 2026-12-03, `SHA-256: a51afef87b657046ed4d5f9f767ec36b3144b864f8f7631b13c01c05f232e873`)
 
 ## Screenshot gallery
 
