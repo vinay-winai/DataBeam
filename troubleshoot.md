@@ -1,6 +1,8 @@
 # News
 
-## Databeam 0.9.8 released
+## DataBeam 0.9.10 released
+
+Desktop `v0.9.10` updates the default theme to **Follow system** (now with Linux system theme detection and live tracking), refreshes code banner styling in Light and Dark themes, and follows `v0.9.9`'s instant WAN-drop offline detection and efficiency updates. Android remains on `0.9.9` (`versionCode` 815).
 
 ## DataBeam for Android
 
