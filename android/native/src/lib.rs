@@ -162,6 +162,8 @@ struct Config {
     dest_same_as_internal: bool,
     #[serde(default = "default_true", rename = "destDirectCroc")]
     dest_direct_croc: bool,
+    #[serde(default, rename = "downloadsDirectCroc")]
+    downloads_direct_croc: bool,
     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
     #[serde(default, rename = "sourceRoot")]
     source_root: PathBuf,
@@ -239,6 +241,7 @@ fn evaluate_android_sendme_storage(
     dest_free: Option<u64>,
     dest_same_as_internal: bool,
     dest_direct_croc: bool,
+    downloads_direct_croc: bool,
     payload_size: u64,
     local_bytes: u64,
 ) -> Result<(), sendme::StoragePreflightError> {
@@ -246,7 +249,13 @@ fn evaluate_android_sendme_storage(
         return Ok(());
     }
     let remaining_blob = payload_size.saturating_sub(local_bytes);
-    let needed_internal = remaining_blob.saturating_add(payload_size);
+    // Internal Downloads / primary SAF still stream-copies staged files on /data (2x),
+    // while moving blobs -> staging in place keeps external SD/USB saves at 1x internal.
+    let needed_internal = if dest_same_as_internal {
+        remaining_blob.saturating_add(payload_size)
+    } else {
+        remaining_blob
+    };
     if !dest_same_as_internal {
         if let Some(d_free) = dest_free {
             if d_free < payload_size {
@@ -269,9 +278,20 @@ fn evaluate_android_sendme_storage(
             } else {
                 ext_ok && i_free >= payload_size
             };
+            let switch_folder_and_croc = dest_same_as_internal
+                && !dest_direct_croc
+                && downloads_direct_croc
+                && i_free >= payload_size;
             let message = if recommend_croc {
                 format!(
                     "Not enough free space for Sendme (needs {}; {} available). Switch to Croc instead, which only needs {}.",
+                    format_space_bytes(needed_internal),
+                    format_space_bytes(i_free),
+                    format_space_bytes(payload_size),
+                )
+            } else if switch_folder_and_croc {
+                format!(
+                    "Not enough free space when copying to a custom folder (needs {}; {} available). Switch save location to Downloads / DataBeam and use Croc instead, which only needs {}, or free up space.",
                     format_space_bytes(needed_internal),
                     format_space_bytes(i_free),
                     format_space_bytes(payload_size),
@@ -351,7 +371,8 @@ fn run(c: Config) -> anyhow::Result<Value> {
             let dest_free = c.dest_free_bytes;
             let dest_same = c.dest_same_as_internal;
             let dest_direct = c.dest_direct_croc;
-            let storage_check = sendme::StorageCheck(Some(Arc::new(move |payload_size, local_bytes| {
+            let downloads_direct = c.downloads_direct_croc;
+            let storage_check = sendme::StorageCheck(Some(Arc::new(move |info| {
                 let live_internal = live_internal_free_bytes(&cache_for_check).or(internal_fallback);
                 let live_dest = if dest_same { live_internal.or(dest_free) } else { dest_free };
                 evaluate_android_sendme_storage(
@@ -359,8 +380,9 @@ fn run(c: Config) -> anyhow::Result<Value> {
                     live_dest,
                     dest_same,
                     dest_direct,
-                    payload_size,
-                    local_bytes,
+                    downloads_direct,
+                    info.payload_size,
+                    info.local_bytes,
                 )
             })));
             match sendme::download(
@@ -498,16 +520,48 @@ mod storage_tests {
             Some(150 * 1024 * 1024),
             true,
             true,
+            true,
             size,
             0,
         )
         .unwrap_err();
         assert!(err.recommend_croc);
 
+        // Custom primary internal folder on Android 10+ with 1x-only space: tell the user
+        // to switch save location back to Downloads / DataBeam AND use Croc instead.
+        let err = evaluate_android_sendme_storage(
+            Some(150 * 1024 * 1024),
+            Some(150 * 1024 * 1024),
+            true,
+            false,
+            true,
+            size,
+            0,
+        )
+        .unwrap_err();
+        assert!(!err.recommend_croc);
+        assert!(err.message.contains("Downloads / DataBeam"), "{}", err.message);
+        assert!(err.message.contains("use Croc instead"), "{}", err.message);
+
+        // Pre-Android 10 without direct Downloads Croc falls back to generic space prompt.
+        let err = evaluate_android_sendme_storage(
+            Some(150 * 1024 * 1024),
+            Some(150 * 1024 * 1024),
+            true,
+            false,
+            false,
+            size,
+            0,
+        )
+        .unwrap_err();
+        assert!(!err.recommend_croc);
+        assert!(!err.message.contains("Croc"), "{}", err.message);
+
         // Under 1x: neither fits.
         let err = evaluate_android_sendme_storage(
             Some(80 * 1024 * 1024),
             Some(80 * 1024 * 1024),
+            true,
             true,
             true,
             size,
@@ -522,21 +576,36 @@ mod storage_tests {
             Some(150 * 1024 * 1024),
             true,
             true,
+            true,
             size,
             60 * 1024 * 1024,
         )
         .unwrap();
 
-        // External SD save folder with enough SD space (150 MiB) and 1x internal (150 MiB < 200 MiB) recommends Croc.
+        // External SD save folder with 1x SD space and 1x internal space now passes
+        // because blobs -> internal staging moves in place before copying to SD.
+        evaluate_android_sendme_storage(
+            Some(150 * 1024 * 1024),
+            Some(150 * 1024 * 1024),
+            false,
+            false,
+            true,
+            size,
+            0,
+        )
+        .unwrap();
+
+        // External SD with < 1x internal space fails (neither fits).
         let err = evaluate_android_sendme_storage(
-            Some(150 * 1024 * 1024),
+            Some(80 * 1024 * 1024),
             Some(150 * 1024 * 1024),
             false,
             false,
+            true,
             size,
             0,
         )
         .unwrap_err();
-        assert!(err.recommend_croc);
+        assert!(!err.recommend_croc);
     }
 }

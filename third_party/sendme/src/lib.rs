@@ -12,8 +12,12 @@ pub use core::{
         ticket_ip_addrs, ticket_to_hex_hash,
     },
     send::start_share,
+    storage::{
+        existing_storage_ancestor, hide_staging_dir, is_staging_store_dir,
+        remove_dir_sync_with_retries, same_storage_volume,
+    },
     types::{
         AddrInfoOptions, AppHandle, EventEmitter, ReceiveOptions, ReceiveResult, RelayModeOption,
-        SendOptions, SendResult, StorageCheck, StoragePreflightError,
+        SendOptions, SendResult, StorageCheck, StorageCheckInfo, StoragePreflightError,
     },
 };

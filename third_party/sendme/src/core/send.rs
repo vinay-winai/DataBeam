@@ -145,19 +145,8 @@ pub async fn start_share(
     }
 
     let suffix = rand::rng().random::<[u8; 16]>();
-    let temp_base = {
-        let base = options.blob_dir.clone().unwrap_or_else(std::env::temp_dir);
-        let _ = std::fs::create_dir_all(&base);
-        base
-    };
-    let blobs_data_dir = temp_base.join(format!(".sendme-send-{}", HEXLOWER.encode(&suffix)));
-    if blobs_data_dir.exists() {
-        anyhow::bail!(
-            "can not share twice from the same directory: {}",
-            temp_base.display(),
-        );
-    }
-    let blobs_data_dir2 = blobs_data_dir.clone();
+    let dir_name = format!(".sendme-send-{}", HEXLOWER.encode(&suffix));
+    let requested_blob_dir = options.blob_dir.clone();
     let (progress_tx, progress_rx) = mpsc::channel(32);
     let app_handle_clone = app_handle.clone();
     anyhow::ensure!(!paths.is_empty(), "no valid paths to share");
@@ -178,11 +167,9 @@ pub async fn start_share(
     let mut setup_endpoint = None;
     let mut setup_store = None;
     let mut setup_router = None;
+    let mut setup_blobs_dir = None;
     let setup_result = async {
         let t0 = Instant::now();
-        // Finish initialization before observing cancellation so an abandoned
-        // filesystem task cannot create a store after its directory was removed.
-        tokio::fs::create_dir_all(&blobs_data_dir2).await?;
         check_cancelled(cancel.as_deref())?;
 
         let endpoint = builder.bind().await?;
@@ -191,13 +178,23 @@ pub async fn start_share(
         check_cancelled(cancel.as_deref())?;
 
         #[cfg(feature = "descriptor-sources")]
-        let store = {
-            let store_options = iroh_blobs::store::fs::options::Options::new(&blobs_data_dir2)
-                .with_source_files(Arc::clone(&options.source_files));
-            FsStore::load_with_opts(blobs_data_dir2.join("blobs.db"), store_options).await?
+        let (store, blobs_data_dir2) = {
+            let sources = Arc::clone(&options.source_files);
+            super::storage::open_send_store(&dir_name, requested_blob_dir.as_deref(), move |dir| {
+                let store_options = iroh_blobs::store::fs::options::Options::new(&dir)
+                    .with_source_files(Arc::clone(&sources));
+                FsStore::load_with_opts(dir.join("blobs.db"), store_options)
+            })
+            .await?
         };
         #[cfg(not(feature = "descriptor-sources"))]
-        let store = FsStore::load(&blobs_data_dir2).await?;
+        let (store, blobs_data_dir2) = super::storage::open_send_store(
+            &dir_name,
+            requested_blob_dir.as_deref(),
+            |dir| FsStore::load(dir),
+        )
+        .await?;
+        setup_blobs_dir = Some(blobs_data_dir2.clone());
         setup_store = Some(store.clone());
         check_cancelled(cancel.as_deref())?;
 
@@ -274,7 +271,7 @@ pub async fn start_share(
         router,
         (temp_tag, size, _collection, _sizes),
         _dt,
-        _blobs_data_dir,
+        blobs_data_dir,
         store,
         progress_handle,
         network_handle,
@@ -288,16 +285,15 @@ pub async fn start_share(
                 if let Some(endpoint) = setup_endpoint {
                     endpoint.close().await;
                 }
-                if let Some(store) = setup_store {
+                if let Some(store) = setup_store.take() {
                     if let Err(error) = store.shutdown().await {
                         tracing::warn!("Failed to close cancelled Sendme store: {error:#}");
                     }
                 }
             }
-            if let Err(error) = tokio::fs::remove_dir_all(&blobs_data_dir).await {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(e.context(format!("remove Sendme preparation cache: {error}")));
-                }
+            drop(setup_store);
+            if let Some(dir) = setup_blobs_dir {
+                super::storage::remove_dir_with_retries(&dir).await;
             }
             return Err(e);
         }
@@ -537,7 +533,12 @@ fn collect_sources_and_empty_dirs(
                 .ok_or_else(|| anyhow::anyhow!("folder has no parent"))
         }).transpose()?;
 
-        for entry in WalkDir::new(&canonical).into_iter() {
+        let walk = WalkDir::new(&canonical).into_iter().filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || !super::storage::is_staging_store_dir(entry.path())
+        });
+        for entry in walk {
             check_cancelled(cancel)?;
             let entry = match entry {
                 Ok(e) => e,

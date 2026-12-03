@@ -48,6 +48,7 @@ class MainActivity:ComponentActivity() {
     private var cleanupScanned=false
     private var cleanupDialog:AlertDialog?=null
     private var settingsFolder:TextView?=null
+    private var settingsFolderWarning:TextView?=null
     private var settingsBackground:TextView?=null
     private var batteryButton:Button?=null
     private var notificationsButton:Button?=null
@@ -65,6 +66,7 @@ class MainActivity:ComponentActivity() {
             val label=Storage.name(this,doc)
             AppSettings.setFolder(this,uri,label)
             updateSaveLocation()
+            StorageSpace.customInternalFolderWarning(uri.toString(),StorageSpace.inspectDestination(this,uri.toString()).sameAsInternal)?.let{alert(it)}
         }.onFailure{alert(it.message ?: "Could not use this folder")}
     }
     private val scanner=registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->
@@ -755,12 +757,23 @@ class MainActivity:ComponentActivity() {
     private fun updateSaveLocation(){
         if(::saveLocation.isInitialized)saveLocation.text="Files save automatically to ${AppSettings.folderLabel(this)}"
         settingsFolder?.text=AppSettings.folderLabel(this)
+        settingsFolderWarning?.let{view->
+            val note=StorageSpace.inspectFolderSpaceNote(this,AppSettings.folder(this))
+            if(note==null){
+                view.visibility=View.GONE
+                view.text=""
+            }else{
+                view.text=note.first
+                view.setTextColor(if(note.second)Color.rgb(255,205,110) else Color.LTGRAY)
+                view.visibility=View.VISIBLE
+            }
+        }
     }
     private fun showSettings()=showSettings(null)
 
     private fun showSettings(focusSection:String?){
         settingsConfiguration.clear()
-        settingsFolder=null;settingsBackground=null;batteryButton=null;notificationsButton=null
+        settingsFolder=null;settingsFolderWarning=null;settingsBackground=null;batteryButton=null;notificationsButton=null
         settingsProfileSwitch=null;settingsProfileInfo=null
         sendmeEngineToggle=null;crocEngineToggle=null;easySendMeEngineToggle=null;defaultEngineButton=null
         val panel=settingsPanel
@@ -952,6 +965,8 @@ class MainActivity:ComponentActivity() {
         settingsConfiguration.add(button(storage,"Change folder…"){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
         settingsConfiguration.add(button(storage,"Use Downloads / DataBeam"){AppSettings.setFolder(this,null);updateSaveLocation()})
         label(storage,"Folder changes apply to new transfers.").textSize=12f
+        settingsFolderWarning=label(storage,"").apply{textSize=12f;visibility=View.GONE}
+        updateSaveLocation()
         settingsConfiguration.add(Switch(this).apply{
             text="Always unwrap payload after download"
             isChecked=AppSettings.unwrapPayload(this@MainActivity)

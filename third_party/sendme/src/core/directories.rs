@@ -32,7 +32,11 @@ pub fn collect<'a>(
         let parent = canonical
             .parent()
             .ok_or_else(|| anyhow::anyhow!("folder has no parent"))?;
-        for entry in walkdir::WalkDir::new(&canonical) {
+        for entry in walkdir::WalkDir::new(&canonical).into_iter().filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || !super::storage::is_staging_store_dir(entry.path())
+        }) {
             super::send::check_cancelled(cancel)?;
             let entry = entry?;
             if entry.file_type().is_dir() && std::fs::read_dir(entry.path())?.next().is_none() {

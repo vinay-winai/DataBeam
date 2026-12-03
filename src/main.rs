@@ -196,8 +196,8 @@ struct EazyCacheEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum SendmeBlobDirMode {
-    #[default]
     SystemTemp,
+    #[default]
     DownloadDir,
     Custom,
 }
@@ -593,7 +593,7 @@ impl Default for DataBeamApp {
             receive_output_dir: None,
             always_unwrap: true,
             croc_custom_relay: String::new(),
-            sendme_blob_dir_mode: SendmeBlobDirMode::SystemTemp,
+            sendme_blob_dir_mode: SendmeBlobDirMode::DownloadDir,
             sendme_blob_custom_dir: None,
             sendme_blob_cleanup_dirs: Vec::new(),
             transfer_state: TransferState::Idle,
@@ -971,7 +971,7 @@ impl DataBeamApp {
         if let Some(route) = self.croc_route.or_else(|| {
             self.sendme_route.map(|r| match r {
                 SendmeRoute::Direct => CrocRoute::Direct,
-                SendmeRoute::Relay => CrocRoute::Relay,
+                SendmeRoute::Relay | SendmeRoute::DirectAndRelay => CrocRoute::Relay,
             })
         }) {
             entry.route = Some(route);
@@ -1301,6 +1301,18 @@ impl DataBeamApp {
         }
     }
 
+    /// Sends only need small metadata/outboard hashes; keep sender caches out of
+    /// the user's Downloads folder unless a dedicated Custom folder was chosen.
+    fn effective_sendme_send_blob_dir(&self) -> Option<PathBuf> {
+        match self.sendme_blob_dir_mode {
+            SendmeBlobDirMode::Custom => self
+                .sendme_blob_custom_dir
+                .clone()
+                .filter(|p| !p.as_os_str().is_empty()),
+            SendmeBlobDirMode::SystemTemp | SendmeBlobDirMode::DownloadDir => None,
+        }
+    }
+
     fn sendme_blob_scan_roots(&self) -> Vec<PathBuf> {
         let mut roots = self.sendme_blob_cleanup_dirs.clone();
         for path in [std::env::temp_dir(), self.effective_sendme_blob_dir().unwrap_or_else(std::env::temp_dir)] {
@@ -1434,14 +1446,17 @@ impl DataBeamApp {
         }
     }
 
-    fn sendme_blob_dir_summary(&self) -> String {
-        match self.sendme_blob_dir_mode {
-            SendmeBlobDirMode::SystemTemp => std::env::temp_dir().to_string_lossy().to_string(),
-            SendmeBlobDirMode::DownloadDir => self
+    fn sendme_blob_dir_summary(&self, for_send: bool) -> String {
+        match (for_send, self.sendme_blob_dir_mode) {
+            (_, SendmeBlobDirMode::SystemTemp) => std::env::temp_dir().to_string_lossy().to_string(),
+            (true, SendmeBlobDirMode::DownloadDir) => {
+                format!("{} (receives use Downloads)", std::env::temp_dir().to_string_lossy())
+            }
+            (false, SendmeBlobDirMode::DownloadDir) => self
                 .effective_receive_folder()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Same as download folder".to_string()),
-            SendmeBlobDirMode::Custom => self
+            (_, SendmeBlobDirMode::Custom) => self
                 .sendme_blob_custom_dir
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
@@ -1982,6 +1997,7 @@ impl DataBeamApp {
         self.sendme_stream_last_done = None;
         self.sendme_stream_last_total = None;
         self.sendme_sender_payload_complete = false;
+        self.sendme_route = None;
     }
 
     /// Clears Send payload and Send/Receive code inputs after a transfer succeeds.
@@ -2519,7 +2535,7 @@ impl DataBeamApp {
         entry.elapsed_ms = self.transfer_payload_start_time.map(|start| ((self.animation_time - start).max(0.0) * 1000.0) as u64);
         entry.route = self.sendme_route.map(|route| match route {
             SendmeRoute::Direct => CrocRoute::Direct,
-            SendmeRoute::Relay => CrocRoute::Relay,
+            SendmeRoute::Relay | SendmeRoute::DirectAndRelay => CrocRoute::Relay,
         });
         let finished = output.is_some();
         let result = match output {
@@ -3942,34 +3958,46 @@ impl DataBeamApp {
                                             self.transfer_done_bytes = Some(total);
                                         }
                                         self.update_send_history(true, None);
-                                        // Standalone Sendme receive does not keep local blob cache
-                                        // after a successful export.
-                                        if self.selected_tool == SelectedTool::Sendme
-                                            && self.view == AppView::Receive
-                                        {
-                                            if let Some(ticket) = self.transfer_code.clone() {
-                                                crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
-                                                    &ticket,
-                                                    self.native_receive_entry.as_ref().and_then(|entry| entry.blob_root.clone())
-                                                        .or_else(|| self.effective_sendme_blob_dir()).as_deref(),
-                                                );
-                                            }
-                                        }
-                                         
-                                                                                 // Once extraction completes successfully, remove the cache artifact immediately so it doesn't leave orphaned blob dirs.
+                                         // Standalone Sendme / EasySendMe receives do not keep local blob cache
+                                         // after a successful export.
+                                         let blob_cleanup_dir = self.native_receive_entry.as_ref()
+                                             .and_then(|entry| entry.blob_root.clone())
+                                             .or_else(|| self.effective_sendme_blob_dir());
+                                         if self.selected_tool == SelectedTool::Sendme
+                                             && self.view == AppView::Receive
+                                         {
+                                             if let Some(ticket) = self.transfer_code.clone() {
+                                                 crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
+                                                     &ticket,
+                                                     blob_cleanup_dir.as_deref(),
+                                                 );
+                                             }
+                                         }
                                          let code_key = self.easy_receive_code().to_owned();
+                                         let mut cleaned_easy = false;
                                          if let Some(entry) = self.eazysendme_code_ticket_map.get(&code_key).cloned() {
                                              if let Some(hash) = native_ticket_to_hex_hash(&entry.ticket) {
                                                  self.cleanup_eazy_cache_by_hash(&hash, true);
+                                                 cleaned_easy = true;
                                              } else {
-                                                 // Fallback
                                                  self.eazysendme_code_ticket_map.remove(&code_key);
                                                  crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
                                                      &entry.ticket,
-                                                     self.effective_sendme_blob_dir().as_deref(),
+                                                     blob_cleanup_dir.as_deref(),
                                                  );
+                                                 cleaned_easy = true;
                                                  self.persist_user_settings();
-                                              }
+                                             }
+                                         }
+                                         if !cleaned_easy {
+                                             if let Some(ticket) = self.eazysendme_ticket.as_deref()
+                                                 .or_else(|| self.native_receive_entry.as_ref().and_then(|e| e.ticket.as_deref()))
+                                             {
+                                                 crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
+                                                     ticket,
+                                                     blob_cleanup_dir.as_deref(),
+                                                 );
+                                             }
                                          }
                                          self.clear_completed_inputs();
                                     }
@@ -4504,7 +4532,7 @@ impl DataBeamApp {
                 let opts = SendmeSendOptions {
                     paths: self.send_paths(),
                     one_shot: self.sendme_one_shot,
-                    blob_dir: self.effective_sendme_blob_dir(),
+                    blob_dir: self.effective_sendme_send_blob_dir(),
                 };
                 self.record_send_draft(None, None);
                 self.begin_send_history(None, None, known_total.unwrap_or(0), is_auto);
@@ -4531,7 +4559,7 @@ impl DataBeamApp {
                 let opts = SendmeSendOptions {
                     paths: self.send_paths(),
                     one_shot: true,
-                    blob_dir: self.effective_sendme_blob_dir(),
+                    blob_dir: self.effective_sendme_send_blob_dir(),
                 };
                 let code = (!self.eazysendme_random_code).then(|| self.eazysendme_custom_code.trim().to_owned());
                 if !self.eazysendme_random_code {
@@ -6702,7 +6730,7 @@ impl DataBeamApp {
         });
     }
 
-    fn show_sendme_blob_dir_setup(&mut self, ui: &mut egui::Ui, locked: bool) {
+    fn show_sendme_blob_dir_setup(&mut self, ui: &mut egui::Ui, locked: bool, for_send: bool) {
         if self.selected_tool != SelectedTool::Sendme
             && self.selected_tool != SelectedTool::EazySendme
         {
@@ -6719,7 +6747,7 @@ impl DataBeamApp {
                         .size(13.0),
                 );
                 ui.label(
-                    RichText::new(truncate_middle(&self.sendme_blob_dir_summary(), 46))
+                    RichText::new(truncate_middle(&self.sendme_blob_dir_summary(for_send), 46))
                         .color(p.text_muted)
                         .size(11.0),
                 );
@@ -6730,15 +6758,15 @@ impl DataBeamApp {
                 changed |= ui
                     .radio_value(
                         &mut self.sendme_blob_dir_mode,
-                        SendmeBlobDirMode::SystemTemp,
-                        "Use OS temp folder",
+                        SendmeBlobDirMode::DownloadDir,
+                        "Use same folder as downloads (1x space)",
                     )
                     .changed();
                 changed |= ui
                     .radio_value(
                         &mut self.sendme_blob_dir_mode,
-                        SendmeBlobDirMode::DownloadDir,
-                        "Use same folder as downloads",
+                        SendmeBlobDirMode::SystemTemp,
+                        "Use OS temp folder",
                     )
                     .changed();
                 changed |= ui
@@ -6782,7 +6810,7 @@ impl DataBeamApp {
                             .clicked()
                         {
                             self.sendme_blob_custom_dir = None;
-                            self.sendme_blob_dir_mode = SendmeBlobDirMode::SystemTemp;
+                            self.sendme_blob_dir_mode = SendmeBlobDirMode::default();
                             changed = true;
                         }
                     });
@@ -6794,7 +6822,7 @@ impl DataBeamApp {
             });
             ui.label(
                 RichText::new(
-                    "Used for Sendme and EazySendme temporary blob/cache data on both send and receive.",
+                    "Used for Sendme/EazySendme staging. Receives using the downloads folder move files in place (~1x space) and fall back to OS temp if unsupported; sends use OS temp unless a Custom folder is chosen.",
                 )
                 .color(p.text_muted)
                 .size(10.0),
@@ -6956,7 +6984,7 @@ impl DataBeamApp {
         }
 
         // ── File list ──
-        self.show_sendme_blob_dir_setup(ui, send_locked);
+        self.show_sendme_blob_dir_setup(ui, send_locked, true);
         if self.selected_tool == SelectedTool::Sendme
             || self.selected_tool == SelectedTool::EazySendme
         {
@@ -7471,6 +7499,7 @@ impl DataBeamApp {
         self.show_sendme_blob_dir_setup(
             ui,
             self.transfer_state == TransferState::Running,
+            false,
         );
         if self.selected_tool == SelectedTool::Sendme
             || self.selected_tool == SelectedTool::EazySendme
@@ -10541,6 +10570,74 @@ mod parse_tests {
     }
 
     #[test]
+    fn sendme_sender_route_persists_to_completed_state_and_history_and_clears_on_waiting() {
+        use super::{CrocRoute, SendmeRoute};
+
+        for tool in [SelectedTool::Sendme, SelectedTool::EazySendme] {
+            let mut app = DataBeamApp::default();
+            app.selected_tool = tool;
+            app.view = AppView::Send;
+            app.transfer_state = TransferState::Running;
+            app.transfer_phase = TransferPhase::WaitingForReceiver;
+            app.sendme_one_shot = true;
+            app.transfer_total_bytes = Some(1024);
+            app.active_send_entry = Some(crate::croc_history::SendEntry {
+                id: "send-route-test".into(),
+                mode: match tool {
+                    SelectedTool::EazySendme => crate::croc_history::TransferEngine::EasySendMe,
+                    _ => crate::croc_history::TransferEngine::Sendme,
+                },
+                title: "payload.bin".into(),
+                paths: Vec::new(),
+                text: None,
+                code: None,
+                ticket: None,
+                broadcast: false,
+                total: 1024,
+                complete: false,
+                updated: 0,
+                updated_subsec_nanos: 0,
+                completed_at: None,
+                elapsed_ms: None,
+                route: None,
+                error: String::new(),
+            });
+            let (tx, rx) = mpsc::channel();
+            app.transfer_rx = Some(rx);
+
+            tx.send(TransferMsg::SendmeRoute(Some(SendmeRoute::Direct))).unwrap();
+            tx.send(TransferMsg::SenderTransferActivity).unwrap();
+            tx.send(TransferMsg::SendmeSenderProgress {
+                done: 1024,
+                total: 1024,
+                speed_bps: 1024.0,
+            })
+            .unwrap();
+            tx.send(TransferMsg::PeerDisconnected).unwrap();
+            app.poll_transfer();
+
+            assert_eq!(app.transfer_state, TransferState::Completed);
+            assert_eq!(app.sendme_route, Some(SendmeRoute::Direct));
+            assert_eq!(
+                app.active_send_entry.as_ref().and_then(|e| e.route),
+                Some(CrocRoute::Direct)
+            );
+            assert!(app.transfer_log.iter().any(|line| line == "Transfer mode: Direct"));
+
+            // In Broadcast (!one_shot), returning to WaitingForReceiver clears the previous cycle's route.
+            app.transfer_state = TransferState::Running;
+            app.sendme_one_shot = false;
+            app.sendme_had_transfer = true;
+            app.sendme_route = Some(SendmeRoute::Relay);
+            let (btx, brx) = mpsc::channel();
+            app.transfer_rx = Some(brx);
+            btx.send(TransferMsg::WaitingForReceiver).unwrap();
+            app.poll_transfer();
+            assert_eq!(app.sendme_route, None);
+        }
+    }
+
+    #[test]
     fn croc_route_events_override_the_initial_direction_and_follow_upgrades() {
         use super::CrocRoute;
 
@@ -11158,6 +11255,21 @@ mod parse_tests {
         restored.transfer_state = TransferState::Running;
         restored.apply_blob_cleanup_scan(crate::blob_cleanup::scan(vec![new.clone()], false));
         assert!(restored.sendme_blob_cleanup_dirs.contains(&new), "do not prune a receiver's directory before its store is created");
+    }
+
+    #[test]
+    fn default_blob_cache_is_download_dir_for_receives_only() {
+        let mut app = DataBeamApp::default();
+        assert_eq!(app.sendme_blob_dir_mode, super::SendmeBlobDirMode::DownloadDir);
+        let dl = std::path::PathBuf::from("dummy-downloads");
+        let custom = std::path::PathBuf::from("dummy-custom");
+        app.receive_output_dir = Some(dl.clone());
+        app.sendme_blob_custom_dir = Some(custom.clone());
+        assert_eq!(app.effective_sendme_blob_dir().as_ref(), Some(&dl));
+        assert_eq!(app.effective_sendme_send_blob_dir(), None);
+        app.sendme_blob_dir_mode = super::SendmeBlobDirMode::Custom;
+        assert_eq!(app.effective_sendme_blob_dir().as_ref(), Some(&custom));
+        assert_eq!(app.effective_sendme_send_blob_dir().as_ref(), Some(&custom));
     }
 
     #[test]

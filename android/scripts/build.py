@@ -24,9 +24,9 @@ def apply_croc_patch(source, stamp_name, patch_file, stale_message):
 def prepare_iroh_blobs():
     # Match android/native/Cargo.lock. The path override preserves the locked
     # dependency graph and applies only to this Android engine build.
-    version = '0.103.1'
+    version = '0.104.1'
     crate = f'iroh-blobs-{version}'
-    sha256 = 'a3148ad01585eb6b7cfb641e4100564f4f56db644f4cbed8c10ab2478663161f'
+    sha256 = '4f0c0f527363afa91564f82080fc5d31dd463e1831df0b546ff9594bbfa3cb60'
     patch = ROOT / 'patches' / f'iroh-blobs-v{version}-android-sources.patch'
     patch_hash = hashlib.sha256(patch.read_bytes()).hexdigest()
     work = ANDROID / '.tools/iroh-blobs'

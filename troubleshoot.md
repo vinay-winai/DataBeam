@@ -1,8 +1,8 @@
 # News
 
-## DataBeam 0.9.10 released
+## DataBeam 0.9.11 preview
 
-Desktop `v0.9.10` updates the default theme to **Follow system** (now with Linux system theme detection and live tracking), refreshes code banner styling in Light and Dark themes, and follows `v0.9.9`'s instant WAN-drop offline detection and efficiency updates. Android remains on `0.9.9` (`versionCode` 815).
+`v0.9.11` (pre-release for Desktop and Android `versionCode` 816) reduces peak storage usage and duplicate disk writes in Sendme and EasySendMe with same-filesystem reference export, updates Android storage preflight and custom-folder Settings warnings, adds Desktop `Direct` / `Relay` / `Direct + Relay` send route tracking, and updates Android `iroh-blobs` to `0.104.1` while keeping the Android `GSO`-disabled reliability fix.
 
 ## DataBeam for Android
 
@@ -50,7 +50,7 @@ Always prefer this order:
 ## Suggestions
 
 - EasySendMe / Sendme recommended for sensitive data transfers.
-- If your device is low on storage space or you want fewer disk writes, use **Croc**, as it has lower peak storage requirements (most times ~1x the payload size) whereas **Sendme** and **EasySendMe** need a minimum of 2x space at peak.
+- If your device is low on storage space or you want fewer disk writes, use **Croc** on **Android** (or if Desktop Sendme falls back to cross-drive copy mode), as Croc uses ~1x peak space whereas Sendme/EasySendMe need ~2x at peak there. On **Desktop**, Sendme and EasySendMe stage in your save folder by default and move files into place (~1x peak space on supported drives).
 - **Android settings profiles:** **Casual** (default) shows only **EasySendMe** in the home view and sets the Croc path preference to **Prefer Relay (keep LAN)**. **Pro** makes all engines selectable in the home view and sets the Croc path preference to **Prefer Direct**.
 
 - **Croc**

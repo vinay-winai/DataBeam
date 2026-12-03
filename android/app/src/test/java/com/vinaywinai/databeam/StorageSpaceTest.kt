@@ -30,4 +30,25 @@ class StorageSpaceTest {
         assertTrue(problem?.contains(ProgressEvents.size(2 * total)) == true)
         assertNull(StorageSpace.evaluateCrocReceive(total, 50 * mib, direct = false, customFolder = false, internalFree = free, destFree = free, destSameAsInternal = true))
     }
+
+    @Test fun customInternalFolderWarnsOn2xAndExternalShows1xPlus1xNote() {
+        assertNull(StorageSpace.folderSpaceNote("", sameAsInternal = true, apiLevel = 34))
+
+        val internalWarn = StorageSpace.folderSpaceNote("content://tree/primary:Docs", sameAsInternal = true, apiLevel = 34)
+        assertNotNull(internalWarn)
+        assertTrue(internalWarn!!.second)
+        assertTrue(internalWarn.first.contains("2× free phone space"))
+        assertTrue(internalWarn.first.contains("Downloads / DataBeam"))
+        assertTrue(internalWarn.first.contains("Croc"))
+
+        val legacyWarn = StorageSpace.folderSpaceNote("content://tree/primary:Docs", sameAsInternal = true, apiLevel = 28)
+        assertNotNull(legacyWarn)
+        assertTrue(legacyWarn!!.second)
+        assertFalse(legacyWarn.first.contains("Croc"))
+
+        val extNote = StorageSpace.folderSpaceNote("content://tree/AC8D-0D4C:test", sameAsInternal = false, apiLevel = 34)
+        assertNotNull(extNote)
+        assertFalse(extNote!!.second)
+        assertTrue(extNote.first.contains("1× temporary internal"))
+    }
 }

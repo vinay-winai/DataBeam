@@ -152,4 +152,33 @@ object StorageSpace {
         }
         return null
     }
+
+    fun customInternalFolderWarning(
+        saveFolder: String,
+        sameAsInternal: Boolean,
+        apiLevel: Int = Build.VERSION.SDK_INT,
+    ): String? {
+        if (saveFolder.isEmpty() || !sameAsInternal) return null
+        return if (apiLevel >= 29) {
+            "Custom internal folders need 2× free phone space to copy files after download. For 1× space on large files, use Downloads / DataBeam with Croc."
+        } else {
+            "Custom internal folders need 2× free phone space to copy files after download."
+        }
+    }
+
+    fun folderSpaceNote(
+        saveFolder: String,
+        sameAsInternal: Boolean,
+        apiLevel: Int = Build.VERSION.SDK_INT,
+    ): Pair<String, Boolean>? {
+        if (saveFolder.isEmpty()) return null
+        customInternalFolderWarning(saveFolder, sameAsInternal, apiLevel)?.let { return it to true }
+        return "External destination: needs 1× temporary internal phone space + 1× destination space." to false
+    }
+
+    fun inspectFolderSpaceNote(c: Context, saveFolder: String): Pair<String, Boolean>? {
+        if (saveFolder.isEmpty()) return null
+        val dest = inspectDestination(c, saveFolder)
+        return folderSpaceNote(saveFolder, dest.sameAsInternal)
+    }
 }

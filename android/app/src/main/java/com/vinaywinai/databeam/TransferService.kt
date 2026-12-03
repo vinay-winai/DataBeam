@@ -555,6 +555,7 @@ class TransferService : Service() {
             dest.freeBytes?.let{nativeConfig.put("destFreeBytes",it)}
             nativeConfig.put("destSameAsInternal",dest.sameAsInternal)
             nativeConfig.put("destDirectCroc",dest.directCroc)
+            nativeConfig.put("downloadsDirectCroc",android.os.Build.VERSION.SDK_INT >= 29)
         }
         if(c.optString("action")=="send"){
             val paths=c.getJSONArray("paths")

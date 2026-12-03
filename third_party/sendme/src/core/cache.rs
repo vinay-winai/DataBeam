@@ -17,7 +17,7 @@ pub struct CachedReceive {
 pub async fn inspect(ticket: &str, base: &Path) -> anyhow::Result<Option<CachedReceive>> {
     let ticket = BlobTicket::from_str(ticket)?;
     let directory = base.join(format!(".sendme-recv-{}", ticket.hash().to_hex()));
-    if !directory.is_dir() {
+    if !directory.is_dir() || directory.join(super::storage::EXPORT_MOVED_MARKER).exists() {
         return Ok(None);
     }
     let db = FsStore::load(directory).await?;
@@ -106,6 +106,8 @@ mod tests {
             1,
             "Inspection must not export files"
         );
+        std::fs::write(target.join(crate::core::storage::EXPORT_MOVED_MARKER), b"moving")?;
+        assert!(inspect(&ticket, &base).await?.is_none());
         Ok(())
     }
 }

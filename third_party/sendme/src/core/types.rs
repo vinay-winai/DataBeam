@@ -67,8 +67,17 @@ impl std::fmt::Display for StoragePreflightError {
 
 impl std::error::Error for StoragePreflightError {}
 
+/// Resolved staging context and sizes passed to storage preflight checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageCheckInfo {
+    pub payload_size: u64,
+    pub local_bytes: u64,
+    pub blob_dir: PathBuf,
+    pub zero_copy_move: bool,
+}
+
 /// Callback invoked once payload and local-cache sizes are known, before payload download or export.
-pub type StorageCheckFn = Arc<dyn Fn(u64, u64) -> Result<(), StoragePreflightError> + Send + Sync>;
+pub type StorageCheckFn = Arc<dyn Fn(&StorageCheckInfo) -> Result<(), StoragePreflightError> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct StorageCheck(pub Option<StorageCheckFn>);

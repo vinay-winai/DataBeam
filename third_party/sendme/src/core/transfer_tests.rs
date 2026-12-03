@@ -668,8 +668,8 @@ async fn storage_check_aborts_before_downloading_payload_bytes() -> anyhow::Resu
                 output_dir: Some(output_dir.clone()),
                 blob_dir: Some(dir.path().join("cache")),
                 relay_mode: RelayModeOption::Disabled,
-                storage_check: StorageCheck(Some(Arc::new(move |payload_size, local_bytes| {
-                    observed_check.lock().unwrap().push((payload_size, local_bytes));
+                storage_check: StorageCheck(Some(Arc::new(move |info| {
+                    observed_check.lock().unwrap().push((info.payload_size, info.local_bytes));
                     Err(StoragePreflightError {
                         message: "Not enough free space for Sendme".into(),
                         recommend_croc: true,
@@ -691,6 +691,291 @@ async fn storage_check_aborts_before_downloading_payload_bytes() -> anyhow::Resu
         assert!(!recorded.iter().any(|(kind, _)| kind == "receive-progress" || kind == "receive-export-started"));
         drop(recorded);
         share.router.shutdown().await?;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn same_volume_download_uses_zero_copy_move_and_handles_twins() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("twins");
+        std::fs::create_dir_all(&source)?;
+        let big: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 241) as u8).collect();
+        std::fs::write(source.join("twin_a.bin"), &big)?;
+        std::fs::write(source.join("twin_b.bin"), &big)?;
+        std::fs::write(source.join("small.txt"), b"tiny")?;
+
+        let share = start_share(
+            vec![source],
+            "payload".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Disabled,
+                magic_ipv4_addr: Some("127.0.0.1:0".parse()?),
+                blob_dir: Some(dir.path().join("sender")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        let addr = EndpointAddr::new(share.router.endpoint().id()).with_ip_addr(
+            share.router.endpoint().bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let ticket = BlobTicket::new(addr, share.temp_tag.hash(), BlobFormat::HashSeq).to_string();
+        let output_dir = dir.path().join("received");
+        std::fs::create_dir_all(&output_dir)?;
+
+        let checked = Arc::new(Mutex::new(None));
+        let checked_cb = checked.clone();
+        let res = download(
+            ticket.clone(),
+            ReceiveOptions {
+                output_dir: Some(output_dir.clone()),
+                blob_dir: Some(output_dir.clone()),
+                relay_mode: RelayModeOption::Disabled,
+                storage_check: StorageCheck(Some(Arc::new(move |info| {
+                    *checked_cb.lock().unwrap() = Some((info.blob_dir.clone(), info.zero_copy_move));
+                    Ok(())
+                }))),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+        let info = checked.lock().unwrap().clone().expect("storage check should run");
+        assert_eq!(info.0, output_dir);
+        assert!(info.1, "expected same-volume download to enable zero_copy_move");
+        assert_eq!(std::fs::read(res.file_path.join("twins/twin_a.bin"))?, big);
+        assert_eq!(std::fs::read(res.file_path.join("twins/twin_b.bin"))?, big);
+        assert_eq!(std::fs::read(res.file_path.join("twins/small.txt"))?, b"tiny");
+
+        // Owned >inline data blobs were moved out of the store (leaving no .data file behind).
+        let store_dir = output_dir.join(format!(".sendme-recv-{}", share.temp_tag.hash().to_hex()));
+        assert!(!store_dir.join(super::storage::EXPORT_MOVED_MARKER).exists());
+        let data_dir = store_dir.join("data");
+        let remaining_data_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "data"))
+            .collect();
+        assert!(
+            remaining_data_files.is_empty(),
+            "expected moved blobs out of {data_dir:?}, still had {remaining_data_files:?}"
+        );
+
+        share.router.shutdown().await?;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn unusable_blob_dir_falls_back_to_temp_and_preserves_siblings() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("fallback.bin");
+        let bytes: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 199) as u8).collect();
+        std::fs::write(&source, &bytes)?;
+
+        let share = start_share(
+            vec![source],
+            "fallback".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Disabled,
+                magic_ipv4_addr: Some("127.0.0.1:0".parse()?),
+                blob_dir: Some(dir.path().join("sender")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        let addr = EndpointAddr::new(share.router.endpoint().id()).with_ip_addr(
+            share.router.endpoint().bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let ticket = BlobTicket::new(addr, share.temp_tag.hash(), BlobFormat::HashSeq).to_string();
+        let hash_hex = share.temp_tag.hash().to_hex();
+
+        let requested_dir = dir.path().join("blocked-cache");
+        std::fs::create_dir_all(&requested_dir)?;
+        // A regular file where `.sendme-recv-<hash>` should go forces store open to fail.
+        let blocker = requested_dir.join(format!(".sendme-recv-{hash_hex}"));
+        std::fs::write(&blocker, b"not a directory")?;
+        let output_dir = dir.path().join("received");
+
+        let used_blob_dir = Arc::new(Mutex::new(None));
+        let used_cb = used_blob_dir.clone();
+        let res = download(
+            ticket.clone(),
+            ReceiveOptions {
+                output_dir: Some(output_dir.clone()),
+                blob_dir: Some(requested_dir.clone()),
+                relay_mode: RelayModeOption::Disabled,
+                storage_check: StorageCheck(Some(Arc::new(move |info| {
+                    *used_cb.lock().unwrap() = Some(info.blob_dir.clone());
+                    Ok(())
+                }))),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+        assert_eq!(std::fs::read(&blocker)?, b"not a directory");
+        assert_eq!(used_blob_dir.lock().unwrap().as_ref(), Some(&std::env::temp_dir()));
+        assert_eq!(std::fs::read(res.file_path.join("fallback.bin"))?, bytes);
+        super::receive::cleanup_sendme_receive_artifacts_for_ticket(&ticket);
+
+        // Verify sibling paused caches are preserved rather than wiped when starting a receive.
+        let dl_cache = dir.path().join("downloads");
+        std::fs::create_dir_all(&dl_cache)?;
+        let sibling = dl_cache.join(format!(".sendme-recv-{}", "f".repeat(64)));
+        std::fs::create_dir_all(&sibling)?;
+        std::fs::write(sibling.join("partial.bin"), b"keep-me")?;
+        let _ = download(
+            ticket.clone(),
+            ReceiveOptions {
+                output_dir: Some(dir.path().join("out2")),
+                blob_dir: Some(dl_cache.clone()),
+                relay_mode: RelayModeOption::Disabled,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(std::fs::read(sibling.join("partial.bin"))?, b"keep-me");
+        super::receive::cleanup_sendme_receive_artifacts_for_ticket_in(&ticket, Some(dl_cache));
+
+        share.router.shutdown().await?;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn sending_folder_skips_staging_dirs_and_failed_move_cleans_store() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir()?;
+        let downloads = dir.path().join("Downloads");
+        std::fs::create_dir_all(&downloads)?;
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 223) as u8).collect();
+        std::fs::write(downloads.join("photo.bin"), &payload)?;
+        let paused_recv = downloads.join(format!(".sendme-recv-{}", "a".repeat(64)));
+        std::fs::create_dir_all(&paused_recv)?;
+        std::fs::write(paused_recv.join("blobs.db"), b"internal")?;
+        let sender_wrap = downloads.join("databeam_sender_stuff").join(format!(".sendme-send-{}", "b".repeat(32)));
+        std::fs::create_dir_all(&sender_wrap)?;
+        std::fs::write(sender_wrap.join("blobs.db"), b"internal")?;
+        // A user folder not matching internal hex format must still be shared.
+        let custom_dot = downloads.join(".sendme-recv-mine");
+        std::fs::create_dir_all(&custom_dot)?;
+        std::fs::write(custom_dot.join("keep.txt"), b"user file")?;
+
+        let share = start_share(
+            vec![downloads],
+            "payload".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Disabled,
+                magic_ipv4_addr: Some("127.0.0.1:0".parse()?),
+                blob_dir: Some(dir.path().join("sender")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        let addr = EndpointAddr::new(share.router.endpoint().id()).with_ip_addr(
+            share.router.endpoint().bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let ticket = BlobTicket::new(addr, share.temp_tag.hash(), BlobFormat::HashSeq).to_string();
+        let recv_dir = dir.path().join("received");
+        let res = download(
+            ticket.clone(),
+            ReceiveOptions {
+                output_dir: Some(recv_dir.clone()),
+                blob_dir: Some(recv_dir.clone()),
+                relay_mode: RelayModeOption::Disabled,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(std::fs::read(res.file_path.join("Downloads/photo.bin"))?, payload);
+        assert_eq!(std::fs::read(res.file_path.join("Downloads/.sendme-recv-mine/keep.txt"))?, b"user file");
+        assert!(!res.file_path.join(format!("Downloads/.sendme-recv-{}", "a".repeat(64))).exists());
+        assert!(!res.file_path.join("Downloads/databeam_sender_stuff").exists());
+        super::receive::cleanup_sendme_receive_artifacts_for_ticket_in(&ticket, Some(recv_dir));
+
+        // Now place a blocking file so second file export fails mid-move -> store must be wiped.
+        let broken_src = dir.path().join("broken");
+        std::fs::create_dir_all(broken_src.join("sub"))?;
+        std::fs::write(broken_src.join("a.bin"), &payload)?;
+        std::fs::write(broken_src.join("sub/b.bin"), &payload)?;
+        let share2 = start_share(
+            vec![broken_src],
+            "broken".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Disabled,
+                magic_ipv4_addr: Some("127.0.0.1:0".parse()?),
+                blob_dir: Some(dir.path().join("sender2")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        let addr2 = EndpointAddr::new(share2.router.endpoint().id()).with_ip_addr(
+            share2.router.endpoint().bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let ticket2 = BlobTicket::new(addr2, share2.temp_tag.hash(), BlobFormat::HashSeq).to_string();
+        let fail_out = dir.path().join("fail_out");
+        std::fs::create_dir_all(&fail_out)?;
+        // Block `sub/b.bin` only once `receive-export-started` fires (after destination
+        // resolution picked `fail_out/broken` and right before `export()` writes files).
+        struct BlockSecondFile(std::path::PathBuf);
+        impl EventEmitter for BlockSecondFile {
+            fn emit_event(&self, name: &str) -> Result<(), String> {
+                if name == "receive-export-started" {
+                    let parent = self.0.join("broken/broken");
+                    let _ = std::fs::create_dir_all(&parent);
+                    let _ = std::fs::write(parent.join("sub"), b"block");
+                }
+                Ok(())
+            }
+            fn emit_event_with_payload(&self, _: &str, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let err = download(
+            ticket2.clone(),
+            ReceiveOptions {
+                output_dir: Some(fail_out.clone()),
+                blob_dir: Some(fail_out.clone()),
+                relay_mode: RelayModeOption::Disabled,
+                ..Default::default()
+            },
+            Some(Arc::new(BlockSecondFile(fail_out.clone()))),
+        )
+        .await;
+        assert!(err.is_err());
+        let staged = fail_out.join(format!(".sendme-recv-{}", share2.temp_tag.hash().to_hex()));
+        assert!(!staged.exists(), "half-moved store must be removed on export failure");
+
+        // Half-moved crash marker prevents local export from trusting an interrupted store.
+        std::fs::create_dir_all(&staged)?;
+        std::fs::write(staged.join(super::storage::EXPORT_MOVED_MARKER), b"moving")?;
+        assert!(!super::receive::check_and_export_local_in(
+            &ticket2,
+            Some(fail_out.clone()),
+            None,
+            Some(fail_out),
+            true,
+            None,
+        ).await?);
+        assert!(!staged.exists());
+
+        share.router.shutdown().await?;
+        share2.router.shutdown().await?;
         anyhow::Ok(())
     })
     .await?

@@ -18,9 +18,10 @@ use rand::seq::IndexedRandom;
 use sendme_native::{
     check_and_export_local_in_with_check as native_check_and_export_local_in_with_check,
     cleanup_sendme_receive_artifacts_for_ticket_in as native_cleanup_sendme_receive_artifacts_for_ticket_in,
-    download as native_sendme_download,
+    download as native_sendme_download, existing_storage_ancestor,
     local_ticket_size_on_disk as native_local_ticket_size_on_disk,
     local_ticket_size_on_disk_in as native_local_ticket_size_on_disk_in,
+    remove_dir_sync_with_retries, same_storage_volume,
     start_share as native_sendme_start_share,
     cleanup_sendme_receive_artifacts_for_ticket as native_cleanup_sendme_receive_artifacts_for_ticket,
     AddrInfoOptions as NativeAddrInfoOptions, AppHandle as NativeSendmeAppHandle,
@@ -1002,6 +1003,7 @@ pub struct CrocProgress {
 pub enum SendmeRoute {
     Direct,
     Relay,
+    DirectAndRelay,
 }
 
 impl SendmeRoute {
@@ -1009,6 +1011,7 @@ impl SendmeRoute {
         match self {
             Self::Direct => "Direct",
             Self::Relay => "Relay",
+            Self::DirectAndRelay => "Direct + Relay",
         }
     }
 }
@@ -1155,6 +1158,20 @@ struct NativeSenderRequestCompleted {
     request_id: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeSenderRouteValue {
+    Direct,
+    Relay,
+    Unknown,
+    Closed,
+}
+
+#[derive(Debug, Clone)]
+struct NativeSenderRouteEvent {
+    connection: String,
+    route: NativeSenderRouteValue,
+}
+
 #[derive(Debug, Clone)]
 enum NativeSendmeEvent {
     ReceiveReadingMetadata,
@@ -1165,6 +1182,7 @@ enum NativeSendmeEvent {
         total: u64,
         speed_bps: f64,
     },
+    SendRoute(NativeSenderRouteEvent),
     SenderRequestStarted(NativeSenderRequestStarted),
     SenderRequestProgress(NativeSenderRequestProgress),
     SenderRequestCompleted(NativeSenderRequestCompleted),
@@ -1240,6 +1258,27 @@ impl NativeSendmeEventEmitter for NativeSendmeEmitter {
                 "unknown" => None,
                 _ => return Ok(()),
             }),
+            "send-route" => {
+                #[derive(Deserialize)]
+                struct Payload {
+                    connection: String,
+                    route: String,
+                }
+                let Ok(parsed) = serde_json::from_str::<Payload>(payload) else {
+                    return Ok(());
+                };
+                let route = match parsed.route.as_str() {
+                    "direct" => NativeSenderRouteValue::Direct,
+                    "relay" => NativeSenderRouteValue::Relay,
+                    "unknown" => NativeSenderRouteValue::Unknown,
+                    "closed" => NativeSenderRouteValue::Closed,
+                    _ => return Ok(()),
+                };
+                NativeSendmeEvent::SendRoute(NativeSenderRouteEvent {
+                    connection: parsed.connection,
+                    route,
+                })
+            }
             "transfer-progress" => {
                 let Some((done, total, speed_bps)) = parse_native_progress_payload(payload) else {
                     return Ok(());
@@ -1360,16 +1399,74 @@ impl SenderCycleState {
     }
 }
 
-pub(crate) fn existing_storage_ancestor(path: &Path) -> std::io::Result<PathBuf> {
-    for candidate in path.ancestors() {
-        if candidate.as_os_str().is_empty() {
-            continue;
+#[derive(Default)]
+struct SenderRouteTracker {
+    active: HashMap<String, Option<SendmeRoute>>,
+    last_known: HashMap<String, SendmeRoute>,
+    last_emitted: Option<SendmeRoute>,
+}
+
+impl SenderRouteTracker {
+    fn reset(&mut self) {
+        self.active.clear();
+        self.last_known.clear();
+        self.last_emitted = None;
+    }
+
+    fn update(&mut self, event: NativeSenderRouteEvent) -> Option<SendmeRoute> {
+        match event.route {
+            NativeSenderRouteValue::Direct => {
+                self.active
+                    .insert(event.connection.clone(), Some(SendmeRoute::Direct));
+                self.last_known
+                    .insert(event.connection, SendmeRoute::Direct);
+            }
+            NativeSenderRouteValue::Relay => {
+                self.active
+                    .insert(event.connection.clone(), Some(SendmeRoute::Relay));
+                self.last_known
+                    .insert(event.connection, SendmeRoute::Relay);
+            }
+            NativeSenderRouteValue::Unknown => {
+                self.active.entry(event.connection).or_insert(None);
+            }
+            NativeSenderRouteValue::Closed => {
+                self.active.remove(&event.connection);
+                if self.active.is_empty() {
+                    // Keep the resolved route visible for completion/history across teardown.
+                    return None;
+                }
+            }
         }
-        if fs::symlink_metadata(candidate).is_ok() {
-            return Ok(candidate.to_path_buf());
+
+        let mut has_direct = false;
+        let mut has_relay = false;
+        for (conn, route) in &self.active {
+            match route.or_else(|| self.last_known.get(conn).copied()) {
+                Some(SendmeRoute::Direct) => has_direct = true,
+                Some(SendmeRoute::Relay) => has_relay = true,
+                Some(SendmeRoute::DirectAndRelay) => {
+                    has_direct = true;
+                    has_relay = true;
+                }
+                None => {}
+            }
+        }
+
+        let aggregate = match (has_direct, has_relay) {
+            (true, true) => SendmeRoute::DirectAndRelay,
+            (true, false) => SendmeRoute::Direct,
+            (false, true) => SendmeRoute::Relay,
+            (false, false) => return None,
+        };
+
+        if self.last_emitted != Some(aggregate) {
+            self.last_emitted = Some(aggregate);
+            Some(aggregate)
+        } else {
+            None
         }
     }
-    std::env::current_dir()
 }
 
 #[cfg(windows)]
@@ -1418,45 +1515,9 @@ pub(crate) fn available_disk_space(path: &Path) -> std::io::Result<u64> {
     Ok((stat.f_bavail as u64).saturating_mul(block_size))
 }
 
-#[cfg(windows)]
-pub(crate) fn same_storage_volume(a: &Path, b: &Path) -> bool {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetVolumePathNameW(
-            file_name: *const u16,
-            volume_path_name: *mut u16,
-            buffer_length: u32,
-        ) -> i32;
-    }
-    fn volume_root(path: &Path) -> Option<String> {
-        let target = existing_storage_ancestor(path).ok()?;
-        let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut buf = vec![0u16; 1024];
-        if unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } != 0 {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            return Some(std::ffi::OsString::from_wide(&buf[..len]).to_string_lossy().to_lowercase());
-        }
-        let canonical = fs::canonicalize(target).ok()?;
-        canonical.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-    }
-    volume_root(a).zip(volume_root(b)).is_some_and(|(va, vb)| va == vb)
-}
-
-#[cfg(unix)]
-pub(crate) fn same_storage_volume(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(ma) = existing_storage_ancestor(a).and_then(|p| fs::metadata(p)) else {
-        return false;
-    };
-    let Ok(mb) = existing_storage_ancestor(b).and_then(|p| fs::metadata(p)) else {
-        return false;
-    };
-    ma.dev() == mb.dev()
-}
-
 pub(crate) fn evaluate_sendme_storage(
     same_volume: bool,
+    zero_copy_move: bool,
     blob_free: u64,
     output_free: u64,
     payload_size: u64,
@@ -1467,9 +1528,13 @@ pub(crate) fn evaluate_sendme_storage(
     }
     let remaining_blob = payload_size.saturating_sub(local_bytes);
     if same_volume {
-        let needed = remaining_blob.saturating_add(payload_size);
+        let needed = if zero_copy_move {
+            remaining_blob
+        } else {
+            remaining_blob.saturating_add(payload_size)
+        };
         if output_free < needed {
-            let recommend_croc = output_free >= payload_size;
+            let recommend_croc = !zero_copy_move && output_free >= payload_size;
             let message = if recommend_croc {
                 format!(
                     "Not enough free space for Sendme (needs {}; {} available). Switch to Croc instead, which only needs {}.",
@@ -1528,25 +1593,28 @@ pub(crate) fn evaluate_sendme_storage(
     Ok(())
 }
 
-fn desktop_sendme_storage_check(
-    blob_dir: Option<PathBuf>,
-    output_dir: Option<PathBuf>,
-) -> NativeStorageCheck {
-    let resolved_blob = blob_dir.unwrap_or_else(std::env::temp_dir);
+fn desktop_sendme_storage_check(output_dir: Option<PathBuf>) -> NativeStorageCheck {
     let resolved_output = output_dir.unwrap_or_else(|| {
         dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     });
-    NativeStorageCheck(Some(Arc::new(move |payload_size, local_bytes| {
+    NativeStorageCheck(Some(Arc::new(move |info| {
         let Ok(out_free) = available_disk_space(&resolved_output) else {
             return Ok(());
         };
-        let same_vol = same_storage_volume(&resolved_blob, &resolved_output);
+        let same_vol = same_storage_volume(&info.blob_dir, &resolved_output);
         let blob_free = if same_vol {
             out_free
         } else {
-            available_disk_space(&resolved_blob).unwrap_or(out_free)
+            available_disk_space(&info.blob_dir).unwrap_or(out_free)
         };
-        evaluate_sendme_storage(same_vol, blob_free, out_free, payload_size, local_bytes)
+        evaluate_sendme_storage(
+            same_vol,
+            same_vol && info.zero_copy_move,
+            blob_free,
+            out_free,
+            info.payload_size,
+            info.local_bytes,
+        )
     })))
 }
 
@@ -2659,6 +2727,7 @@ fn spawn_sendme_sender(
         let mut waiting_for_new_connection = false;
         let mut waiting_seen_zero_connections = false;
         let mut cycle = SenderCycleState::default();
+        let mut route_tracker = SenderRouteTracker::default();
 
         loop {
             if cancel2.load(Ordering::Relaxed) {
@@ -2672,6 +2741,20 @@ fn spawn_sendme_sender(
                 .unwrap_or_else(|| evt_rx.recv_timeout(Duration::from_millis(150)))
             {
                 Ok(NativeSendmeEvent::PreparationProgress(_)) => {}
+                Ok(NativeSendmeEvent::SendRoute(route_evt)) => {
+                    if !opts.one_shot
+                        && waiting_for_new_connection
+                        && matches!(
+                            route_evt.route,
+                            NativeSenderRouteValue::Unknown | NativeSenderRouteValue::Closed
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(route) = route_tracker.update(route_evt) {
+                        let _ = tx.send(TransferMsg::SendmeRoute(Some(route)));
+                    }
+                }
                 Ok(NativeSendmeEvent::TransferStarted) => {
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
@@ -2842,10 +2925,12 @@ fn spawn_sendme_sender(
                         // receiver can start directly with a payload request.
                         waiting_seen_zero_connections = true;
                         cycle.reset();
+                        route_tracker.reset();
                     }
                 }
                 Ok(NativeSendmeEvent::TransferInterrupted) if opts.one_shot => {
                     cycle.reset();
+                    route_tracker.reset();
                     let _ = tx.send(TransferMsg::ReceiverDisconnected);
                 }
                 Ok(NativeSendmeEvent::TransferFailed | NativeSendmeEvent::TransferInterrupted) => {
@@ -2868,6 +2953,7 @@ fn spawn_sendme_sender(
                         waiting_for_new_connection = true;
                         waiting_seen_zero_connections = false;
                         cycle.reset();
+                        route_tracker.reset();
                         continue;
                     }
                 }
@@ -2910,7 +2996,7 @@ fn spawn_sendme_sender(
         });
         let share_dir = share.blobs_data_dir.clone();
         drop(share);
-        let _ = fs::remove_dir_all(&share_dir);
+        remove_dir_sync_with_retries(&share_dir);
         // A cancelled transfer must never clean a different sender's new cache.
         if !cancel2.load(Ordering::Relaxed) {
             if let Some(blob_base) = sender_blob_dir.as_ref() {
@@ -3030,7 +3116,7 @@ fn spawn_sendme_receiver(
 
         let (evt_tx, evt_rx) = mpsc::channel::<NativeSendmeEvent>();
         let app_handle: NativeSendmeAppHandle = Some(Arc::new(NativeSendmeEmitter::new(evt_tx)));
-        let storage_check = desktop_sendme_storage_check(opts.blob_dir.clone(), opts.output_dir.clone());
+        let storage_check = desktop_sendme_storage_check(opts.output_dir.clone());
         let task = runtime.spawn(native_sendme_download(
             opts.ticket.clone(),
             NativeReceiveOptions {
@@ -3126,6 +3212,7 @@ fn spawn_sendme_receiver(
                 Ok(NativeSendmeEvent::PreparationProgress(_))
                 | Ok(NativeSendmeEvent::TransferStarted)
                 | Ok(NativeSendmeEvent::TransferProgress { .. })
+                | Ok(NativeSendmeEvent::SendRoute(_))
                 | Ok(NativeSendmeEvent::SenderRequestStarted(_))
                 | Ok(NativeSendmeEvent::SenderRequestProgress(_))
                 | Ok(NativeSendmeEvent::SenderRequestCompleted(_))
@@ -3240,7 +3327,7 @@ pub fn sendme_check_local(
         let output_dir = opts.output_dir.clone();
         let blob_dir = opts.blob_dir.clone();
         let overwrite = opts.overwrite;
-        let storage_check = desktop_sendme_storage_check(blob_dir.clone(), output_dir.clone());
+        let storage_check = desktop_sendme_storage_check(output_dir.clone());
         let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
         let task = runtime.spawn(async move {
             native_check_and_export_local_in_with_check(
@@ -5419,23 +5506,33 @@ mod tests {
         use super::evaluate_sendme_storage;
 
         let size = 100 * 1024 * 1024;
-        // Same volume needs 2x (200 MB). With 150 MB free, 1x fits -> recommend Croc.
-        let err = evaluate_sendme_storage(true, 150 * 1024 * 1024, 150 * 1024 * 1024, size, 0).unwrap_err();
+        // Zero-copy same volume needs 1x (100 MB). With 150 MB free -> passes!
+        evaluate_sendme_storage(true, true, 150 * 1024 * 1024, 150 * 1024 * 1024, size, 0).unwrap();
+
+        // Zero-copy same volume with < 1x (50 MB): fails without recommending Croc.
+        let err = evaluate_sendme_storage(true, true, 50 * 1024 * 1024, 50 * 1024 * 1024, size, 0).unwrap_err();
+        assert!(!err.recommend_croc, "{}", err.message);
+
+        // Zero-copy resuming with 60 MB cached only needs 40 MB -> passes with 50 MB free.
+        evaluate_sendme_storage(true, true, 50 * 1024 * 1024, 50 * 1024 * 1024, size, 60 * 1024 * 1024).unwrap();
+
+        // Copy mode on same volume needs 2x (200 MB). With 150 MB free, 1x fits -> recommend Croc.
+        let err = evaluate_sendme_storage(true, false, 150 * 1024 * 1024, 150 * 1024 * 1024, size, 0).unwrap_err();
         assert!(err.recommend_croc, "{}", err.message);
         assert!(err.message.contains("Croc"), "{}", err.message);
 
-        // Under 1x (50 MB): neither fits -> do not recommend Croc.
-        let err = evaluate_sendme_storage(true, 50 * 1024 * 1024, 50 * 1024 * 1024, size, 0).unwrap_err();
+        // Copy mode under 1x (50 MB): neither fits -> do not recommend Croc.
+        let err = evaluate_sendme_storage(true, false, 50 * 1024 * 1024, 50 * 1024 * 1024, size, 0).unwrap_err();
         assert!(!err.recommend_croc, "{}", err.message);
 
-        // Resuming with 60 MB already cached needs 40 MB + 100 MB = 140 MB -> passes with 150 MB free.
-        evaluate_sendme_storage(true, 150 * 1024 * 1024, 150 * 1024 * 1024, size, 60 * 1024 * 1024).unwrap();
+        // Copy mode resuming with 60 MB cached needs 40 MB + 100 MB = 140 MB -> passes with 150 MB free.
+        evaluate_sendme_storage(true, false, 150 * 1024 * 1024, 150 * 1024 * 1024, size, 60 * 1024 * 1024).unwrap();
 
         // Separate drives: blob drive short (20 MB < 100 MB) while output drive has 1x (120 MB) -> recommend Croc.
-        let err = evaluate_sendme_storage(false, 20 * 1024 * 1024, 120 * 1024 * 1024, size, 0).unwrap_err();
+        let err = evaluate_sendme_storage(false, false, 20 * 1024 * 1024, 120 * 1024 * 1024, size, 0).unwrap_err();
         assert!(err.recommend_croc, "{}", err.message);
 
-        let err = evaluate_sendme_storage(false, 120 * 1024 * 1024, 20 * 1024 * 1024, size, 0).unwrap_err();
+        let err = evaluate_sendme_storage(false, false, 120 * 1024 * 1024, 20 * 1024 * 1024, size, 0).unwrap_err();
         assert!(!err.recommend_croc, "{}", err.message);
         assert!(err.message.contains("save folder"), "{}", err.message);
     }
@@ -5460,5 +5557,131 @@ mod tests {
         // Zero baseline still waits for non-zero progress, while non-zero cached baseline emits immediately.
         assert!(!cycle.should_emit_progress(0.0));
         assert!(cycle.should_emit_progress(0.016));
+    }
+
+    #[test]
+    fn sender_route_tracker_handles_teardown_switches_and_broadcast_mix() {
+        use std::sync::mpsc;
+        use super::{
+            NativeSendmeEmitter, NativeSendmeEvent, NativeSendmeEventEmitter, SendmeRoute,
+            SenderRouteTracker,
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let emitter = NativeSendmeEmitter::new(tx);
+        for (conn, route) in [
+            ("1", "unknown"),
+            ("1", "direct"),
+            ("1", "unknown"),
+            ("1", "closed"),
+            ("2", "relay"),
+            ("3", "direct"),
+            ("2", "closed"),
+            ("3", "closed"),
+        ] {
+            let payload = serde_json::json!({ "connection": conn, "route": route }).to_string();
+            emitter.emit_event_with_payload("send-route", &payload).unwrap();
+        }
+        drop(emitter);
+
+        let mut tracker = SenderRouteTracker::default();
+        let mut observed = Vec::new();
+        for event in rx {
+            if let NativeSendmeEvent::SendRoute(route_evt) = event {
+                if let Some(route) = tracker.update(route_evt) {
+                    observed.push(route);
+                }
+            }
+        }
+        assert_eq!(
+            observed,
+            vec![
+                SendmeRoute::Direct,
+                SendmeRoute::Relay,
+                SendmeRoute::DirectAndRelay,
+                SendmeRoute::Direct,
+            ]
+        );
+
+        tracker.reset();
+        let next = tracker.update(super::NativeSenderRouteEvent {
+            connection: "4".into(),
+            route: super::NativeSenderRouteValue::Relay,
+        });
+        assert_eq!(next, Some(SendmeRoute::Relay));
+    }
+
+    #[test]
+    fn sendme_sender_reports_direct_route_on_loopback_one_shot() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("sender-route.bin");
+        let bytes = vec![0x5a; 256 * 1024];
+        fs::write(&source, &bytes).unwrap();
+        let (sender_rx, sender) = spawn_sendme_sender(
+            SendmeSendOptions {
+                paths: vec![source],
+                one_shot: true,
+                blob_dir: Some(temp.path().join("sender-cache")),
+            },
+            false,
+            NativeRelayModeOption::Disabled,
+        );
+        let _sender = StopSendmeOnDrop(sender);
+        let ticket = loop {
+            match sender_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("sender ticket")
+            {
+                TransferMsg::Code(ticket) => break ticket,
+                TransferMsg::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        };
+
+        let output = temp.path().join("received");
+        let (receiver_rx, receiver) = spawn_sendme_receiver(
+            SendmeReceiveOptions {
+                ticket,
+                output_dir: Some(output.clone()),
+                blob_dir: Some(temp.path().join("receiver-cache")),
+                overwrite: true,
+                verification_deadline: None,
+            },
+            NativeRelayModeOption::Disabled,
+        );
+        let _receiver = StopSendmeOnDrop(receiver);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match receiver_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("loopback receive")
+            {
+                TransferMsg::Completed => break,
+                TransferMsg::Error(error) | TransferMsg::SendmeSenderUnavailable(error) => {
+                    panic!("{error}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            fs::read(output.join("sender-route.bin_databeam/sender-route.bin")).unwrap(),
+            bytes
+        );
+
+        let mut sender_route = None;
+        loop {
+            match sender_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("loopback sender finish")
+            {
+                TransferMsg::SendmeRoute(route) => sender_route = route,
+                TransferMsg::PeerDisconnected => break,
+                TransferMsg::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(sender_route, Some(SendmeRoute::Direct));
     }
 }

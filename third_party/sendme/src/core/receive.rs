@@ -1,5 +1,6 @@
-use crate::core::types::{get_or_create_secret, AppHandle, ReceiveOptions, ReceiveResult, StorageCheck};
-use anyhow::Context;
+use crate::core::types::{
+    get_or_create_secret, AppHandle, ReceiveOptions, ReceiveResult, StorageCheck, StorageCheckInfo,
+};
 use iroh::{
     address_lookup::dns::DnsAddressLookup,
     endpoint::{
@@ -16,7 +17,6 @@ use iroh_blobs::{
     },
     format::collection::Collection,
     get::{request::get_hash_seq_and_sizes, GetError, Stats},
-    store::fs::FsStore,
     ticket::BlobTicket,
 };
 use n0_future::StreamExt;
@@ -217,36 +217,23 @@ pub async fn download(
     let endpoint = before_verification_idle(verification_idle, builder.bind()).await??;
     let _network_handle = super::network::watch_endpoint(endpoint.clone());
 
-    // Stable blob store directory name based on ticket hash.
-    // Uses user-configured blob_dir if set, otherwise system temp dir.
-    let dir_name = format!(".sendme-recv-{}", ticket.hash().to_hex());
-    let blob_base = {
-        let base = options.blob_dir.clone().unwrap_or_else(std::env::temp_dir);
-        let _ = std::fs::create_dir_all(&base);
-        base
-    };
-
-    // Clean up OTHER .sendme-recv-* dirs, preserving the current one.
-    let dir_name_clone = dir_name.clone();
-    let blob_base_clone = blob_base.clone();
-    tokio::spawn(async move {
-        if let Ok(mut entries) = tokio::fs::read_dir(&blob_base_clone).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with(".sendme-recv-") && name != dir_name_clone.as_str() {
-                        // Ignore errors; directories currently in use by parallel instances
-                        // will gracefully fail to delete due to OS-level file locks.
-                        let _ = tokio::fs::remove_dir_all(&path).await;
-                    }
-                }
-            }
-        }
+    // Open or fall back to OS temp on Desktop if the chosen folder cannot host the store.
+    let output_dir_base = options.output_dir.clone().unwrap_or_else(|| {
+        dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap())
     });
-    let _iroh_data_dir = blob_base.join(&dir_name);
-    let db = FsStore::load(&_iroh_data_dir).await?;
+    let dir_name = format!(".sendme-recv-{}", ticket.hash().to_hex());
+    let opened = super::storage::open_recv_store(&dir_name, options.blob_dir.as_deref()).await?;
+    let iroh_data_dir = opened.store_dir;
+    let blob_base = opened.blob_base;
+    let zero_copy_move = super::storage::same_storage_volume(&blob_base, &output_dir_base);
+    let db = opened.store;
     let db2 = db.clone();
     let endpoint_close = endpoint.clone();
+    let moved_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_out_inner = moved_out.clone();
+    let iroh_data_dir_inner = iroh_data_dir.clone();
+    let blob_base_check = blob_base.clone();
+    let output_dir_base_inner = output_dir_base.clone();
 
     let cancelled = async {
         let Some(flag) = cancel.as_ref() else {
@@ -259,9 +246,10 @@ pub async fn download(
 
     let storage_check = options.storage_check.clone();
 
-    let fut = async move {
-        let hash_and_format = ticket.hash_and_format();
-        let local = db.remote().local(hash_and_format).await?;
+    let (outcome, moved) = {
+        let fut = async move {
+            let hash_and_format = ticket.hash_and_format();
+            let local = db.remote().local(hash_and_format).await?;
 
         let (stats, total_files, payload_size, checked_storage) = if !local.is_complete() {
             // Emit receive-started event
@@ -349,7 +337,13 @@ pub async fn download(
             let local_size = local.local_bytes();
 
             if let Some(check) = storage_check.0.as_ref() {
-                check(payload_size, local_size).map_err(anyhow::Error::new)?;
+                check(&StorageCheckInfo {
+                    payload_size,
+                    local_bytes: local_size,
+                    blob_dir: blob_base_check.clone(),
+                    zero_copy_move,
+                })
+                .map_err(anyhow::Error::new)?;
             }
 
             // Emit initial progress event right away with our resumed progress
@@ -428,7 +422,13 @@ pub async fn download(
         }
         if !checked_storage {
             if let Some(check) = storage_check.0.as_ref() {
-                check(final_payload_size, final_payload_size).map_err(anyhow::Error::new)?;
+                check(&StorageCheckInfo {
+                    payload_size: final_payload_size,
+                    local_bytes: final_payload_size,
+                    blob_dir: blob_base_check.clone(),
+                    zero_copy_move,
+                })
+                .map_err(anyhow::Error::new)?;
             }
         }
 
@@ -452,9 +452,7 @@ pub async fn download(
         }
 
         // Determine output directory
-        let output_dir_base = options.output_dir.clone().unwrap_or_else(|| {
-            dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap())
-        });
+        let output_dir_base = &output_dir_base_inner;
 
         // 1. Calculate Content Hash (Collection Hash)
         // We use the ticket's data hash as the unique signature for this specific payload.
@@ -499,8 +497,18 @@ pub async fn download(
         }
 
         emit_event(&app_handle, "receive-export-started");
+        let export_mode = if zero_copy_move {
+            ExportMode::TryReference
+        } else {
+            ExportMode::Copy
+        };
+        if export_mode == ExportMode::TryReference {
+            let marker = iroh_data_dir_inner.join(super::storage::EXPORT_MOVED_MARKER);
+            let _ = tokio::fs::write(&marker, b"moving").await;
+            moved_out_inner.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let allow_overwrite = options.overwrite || collection_root(&collection).is_some();
-        export(&db, collection, &final_output_dir, &app_handle, &content_hash, allow_overwrite).await?;
+        export(&db, collection, &final_output_dir, &app_handle, &content_hash, allow_overwrite, export_mode).await?;
 
         // Remove the smart-overwrite signature file now that export is finished
         if use_signature {
@@ -513,49 +521,68 @@ pub async fn download(
         emit_event(&app_handle, "receive-completed");
 
         anyhow::Ok((total_files, payload_size, stats, final_output_dir, wrapped))
-    };
+        };
 
-    let (total_files, payload_size, _stats, output_dir, wrapped) = select! {
-        biased;
-        _ = cancelled => {
-            // Dropping the download future stops its reads first. Keep the
-            // store alive long enough to save partial ranges and pending writes.
-            endpoint_close.close().await;
-            db2.shutdown().await.context("Save partial download before cancellation")?;
-            anyhow::bail!("Operation cancelled");
-        },
-        x = fut => match x {
-            Ok(x) => {
-                let _ = endpoint_close.close().await;
-                db2.shutdown().await?;
-                x
+        let outcome: anyhow::Result<(u64, u64, Stats, PathBuf, bool)> = select! {
+            biased;
+            _ = cancelled => {
+                endpoint_close.close().await;
+                Err(anyhow::anyhow!("Operation cancelled"))
             }
-            Err(e) => {
-                let _ = endpoint_close.close().await;
-                tracing::error!("Download operation failed: {}", e);
-                // make sure we shutdown the db before exiting
-                db2.shutdown().await?;
-                // WE DO NOT DELETE the cache here, so it can be resumed later!
-                if verification_deadline.is_some() && e.is::<SenderUnavailable>() {
-                    return Err(anyhow::Error::msg(TICKET_VERIFICATION_GUIDANCE).context(SenderUnavailable));
+            x = fut => match x {
+                Ok(x) => {
+                    let _ = endpoint_close.close().await;
+                    Ok(x)
                 }
-                return Err(e.context("Sendme receive failed"));
+                Err(e) => {
+                    let _ = endpoint_close.close().await;
+                    tracing::error!("Download operation failed: {}", e);
+                    if verification_deadline.is_some() && e.is::<SenderUnavailable>() {
+                        Err(anyhow::Error::msg(TICKET_VERIFICATION_GUIDANCE).context(SenderUnavailable))
+                    } else {
+                        Err(e.context("Sendme receive failed"))
+                    }
+                }
+            },
+            _ = tokio::signal::ctrl_c() => {
+                let _ = endpoint_close.close().await;
+                tracing::warn!("Operation cancelled by user");
+                Err(anyhow::anyhow!("Operation cancelled"))
             }
-        },
-        _ = tokio::signal::ctrl_c() => {
-            let _ = endpoint_close.close().await;
-            tracing::warn!("Operation cancelled by user");
-            db2.shutdown().await?;
-            // WE DO NOT DELETE the cache here, so it can be resumed later!
-            anyhow::bail!("Operation cancelled");
-        }
+        };
+        (outcome, moved_out.load(std::sync::atomic::Ordering::SeqCst))
     };
 
-    Ok(ReceiveResult {
-        message: format!("Downloaded {} files, {} bytes", total_files, payload_size),
-        file_path: output_dir,
-        wrapped,
-    })
+    let shutdown_res = db2.shutdown().await;
+    drop(db2);
+    match outcome {
+        Ok((total_files, payload_size, _stats, output_dir, wrapped)) => {
+            shutdown_res?;
+            if zero_copy_move {
+                let _ = tokio::fs::remove_file(
+                    iroh_data_dir.join(super::storage::EXPORT_MOVED_MARKER),
+                )
+                .await;
+            }
+            Ok(ReceiveResult {
+                message: format!("Downloaded {} files, {} bytes", total_files, payload_size),
+                file_path: output_dir,
+                wrapped,
+            })
+        }
+        Err(err) => {
+            if let Err(shutdown_err) = shutdown_res {
+                if err.to_string() == "Operation cancelled" {
+                    return Err(anyhow::Error::new(shutdown_err).context("Save partial download before cancellation"));
+                }
+                return Err(shutdown_err.into());
+            }
+            if moved {
+                super::storage::remove_dir_with_retries(&iroh_data_dir).await;
+            }
+            Err(err)
+        }
+    }
 }
 
 // GUI senders share a common wrapper directory; CLI collections can contain
@@ -632,6 +659,7 @@ async fn export(
     app_handle: &AppHandle,
     content_hash: &str,
     overwrite: bool,
+    mode: ExportMode,
 ) -> anyhow::Result<()> {
     // Ensure the output directory exists
     tokio::fs::create_dir_all(output_dir).await?;
@@ -671,84 +699,108 @@ async fn export(
         if target.exists() && !overwrite {
             anyhow::bail!("File already exists: {}", target.display());
         }
-        let mut last_error: Option<String> = None;
-        const MAX_ATTEMPTS: u32 = 5;
-        for attempt in 1..=MAX_ATTEMPTS {
-            if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+        export_file_with_retries(db, *hash, &target, name, mode, app_handle).await?;
+    }
+
+    Ok(())
+}
+
+async fn export_blob_once(
+    db: &Store,
+    hash: iroh_blobs::Hash,
+    target: &Path,
+    mode: ExportMode,
+    app_handle: &AppHandle,
+) -> anyhow::Result<()> {
+    let mut stream = db
+        .export_with_opts(ExportOptions {
+            hash,
+            target: target.to_path_buf(),
+            mode,
+        })
+        .stream()
+        .await;
+    let mut current_size = 0u64;
+    let mut last_log_offset = 0u64;
+    while let Some(item) = stream.next().await {
+        match item {
+            ExportProgressItem::Size(size) => {
+                current_size = size;
             }
-            let mut stream = db
-                .export_with_opts(ExportOptions {
-                    hash: *hash,
-                    target: target.clone(),
-                    mode: ExportMode::Copy,
-                })
-                .stream()
-                .await;
-
-            let mut current_size = 0u64;
-            let mut last_log_offset = 0u64;
-            let mut failed: Option<anyhow::Error> = None;
-
-            while let Some(item) = stream.next().await {
-                match item {
-                    ExportProgressItem::Size(size) => {
-                        current_size = size;
-                    }
-                    ExportProgressItem::CopyProgress(offset) => {
-                        if offset - last_log_offset > 1_000_000 {
-                            last_log_offset = offset;
-                            let payload = format!("{}:{}", offset, current_size);
-                            emit_event_with_payload(
-                                app_handle,
-                                "receive-export-progress",
-                                &payload,
-                            );
-                        }
-                    }
-                    ExportProgressItem::Done => {
-                        if current_size > 0 {
-                            let payload = format!("{}:{}", current_size, current_size);
-                            emit_event_with_payload(
-                                app_handle,
-                                "receive-export-progress",
-                                &payload,
-                            );
-                        }
-                    }
-                    ExportProgressItem::Error(cause) => {
-                        failed = Some(anyhow::Error::new(cause));
-                        break;
-                    }
+            ExportProgressItem::CopyProgress(offset) => {
+                if offset - last_log_offset > 1_000_000 {
+                    last_log_offset = offset;
+                    let payload = format!("{}:{}", offset, current_size);
+                    emit_event_with_payload(app_handle, "receive-export-progress", &payload);
                 }
             }
+            ExportProgressItem::Done => {
+                if current_size > 0 {
+                    let payload = format!("{}:{}", current_size, current_size);
+                    emit_event_with_payload(app_handle, "receive-export-progress", &payload);
+                }
+                return Ok(());
+            }
+            ExportProgressItem::Error(cause) => {
+                return Err(anyhow::Error::new(cause));
+            }
+        }
+    }
+    anyhow::bail!("Export stream ended before completion")
+}
 
-            if let Some(err) = failed {
+async fn export_file_with_mode(
+    db: &Store,
+    hash: iroh_blobs::Hash,
+    target: &Path,
+    name: &str,
+    mode: ExportMode,
+    app_handle: &AppHandle,
+) -> anyhow::Result<()> {
+    const MAX_ATTEMPTS: u32 = 5;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        match export_blob_once(db, hash, target, mode, app_handle).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
                 let details = format!("{err:#}");
+                let lower = details.to_lowercase();
                 let retryable = attempt < MAX_ATTEMPTS
-                    && (details.to_lowercase().contains("os error 2")
-                        || details.to_lowercase().contains("os error 3")
-                        || details.to_lowercase().contains("os error 32"));
-                last_error = Some(details.clone());
+                    && (lower.contains("os error 2")
+                        || lower.contains("os error 3")
+                        || lower.contains("os error 32"));
                 if retryable {
-                    let _ = tokio::fs::remove_file(&target).await;
-                    // Exponential backoff: 250ms, 500ms, 750ms, 1000ms
+                    let _ = tokio::fs::remove_file(target).await;
                     tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
                     continue;
                 }
                 return Err(err.context(format!("Export {name} to {}", target.display())));
             }
-
-            last_error = None;
-            break;
-        }
-
-        if let Some(err) = last_error {
-            anyhow::bail!("error exporting {}: {}", name, err);
         }
     }
+    unreachable!("loop returns on Ok or non-retryable/final Err")
+}
 
-    Ok(())
+async fn export_file_with_retries(
+    db: &Store,
+    hash: iroh_blobs::Hash,
+    target: &Path,
+    name: &str,
+    mode: ExportMode,
+    app_handle: &AppHandle,
+) -> anyhow::Result<()> {
+    if mode == ExportMode::TryReference {
+        match export_file_with_mode(db, hash, target, name, ExportMode::TryReference, app_handle).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                tracing::warn!("Move export failed for {name}, falling back to copy: {err:#}");
+                let _ = tokio::fs::remove_file(target).await;
+            }
+        }
+    }
+    export_file_with_mode(db, hash, target, name, ExportMode::Copy, app_handle).await
 }
 
 fn get_export_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
@@ -824,7 +876,7 @@ pub fn cleanup_sendme_receive_artifacts_for_ticket_in(
         }
         for candidate in candidates {
             if candidate.exists() {
-                let _ = std::fs::remove_dir_all(candidate);
+                super::storage::remove_dir_sync_with_retries(&candidate);
             }
         }
     }
@@ -884,12 +936,22 @@ pub async fn check_and_export_local_in_with_check(
         }
         v
     };
-    let iroh_data_dir = match candidates.into_iter().find(|p| p.exists()) {
-        Some(p) => p,
-        None => return Ok(false),
+    let mut iroh_data_dir = None;
+    for candidate in candidates {
+        if candidate.join(super::storage::EXPORT_MOVED_MARKER).exists() {
+            super::storage::remove_dir_with_retries(&candidate).await;
+            continue;
+        }
+        if candidate.exists() {
+            iroh_data_dir = Some(candidate);
+            break;
+        }
+    }
+    let Some(iroh_data_dir) = iroh_data_dir else {
+        return Ok(false);
     };
 
-    let db = match FsStore::load(&iroh_data_dir).await {
+    let db = match super::storage::open_store_checked(&iroh_data_dir).await {
         Ok(db) => db,
         Err(_) => return Ok(false),
     };
@@ -898,7 +960,7 @@ pub async fn check_and_export_local_in_with_check(
     let local = db.remote().local(hash_and_format).await?;
 
     if !local.is_complete() {
-        db.shutdown().await?;
+        let _ = db.shutdown().await;
         return Ok(false); // partial download, need to reconnect to sender
     }
 
@@ -906,6 +968,11 @@ pub async fn check_and_export_local_in_with_check(
     let output_dir = output_dir.unwrap_or_else(|| {
         dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap())
     });
+    let actual_blob_base = iroh_data_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let zero_copy_move = super::storage::same_storage_volume(&actual_blob_base, &output_dir);
 
     // Load collection from local store
     let collection = wrap_unwrapped_collection(
@@ -914,7 +981,12 @@ pub async fn check_and_export_local_in_with_check(
 
     if let Some(check) = storage_check.0.as_ref() {
         let payload_size = collection_payload_size(db.as_ref(), &collection).await;
-        if let Err(err) = check(payload_size, payload_size) {
+        if let Err(err) = check(&StorageCheckInfo {
+            payload_size,
+            local_bytes: payload_size,
+            blob_dir: actual_blob_base,
+            zero_copy_move,
+        }) {
             let _ = db.shutdown().await;
             return Err(anyhow::Error::new(err));
         }
@@ -969,24 +1041,55 @@ pub async fn check_and_export_local_in_with_check(
     emit_event(&app_handle, "receive-export-started");
     let wrapped = collection_root(&collection).is_some();
     let allow_overwrite = overwrite || wrapped;
-    let export_fut = export(&db, collection, &final_output_dir, &app_handle, &content_hash, allow_overwrite);
-
-    if let Some(mut cancel_rx) = cancel_token {
-        tokio::select! {
-            res = export_fut => {
-                res?;
-            }
-            _ = &mut cancel_rx => {
-                tracing::warn!("Local export cancelled by token");
-                anyhow::bail!("Operation cancelled");
-            }
-        }
+    let export_mode = if zero_copy_move {
+        ExportMode::TryReference
     } else {
-        export_fut.await?;
+        ExportMode::Copy
+    };
+    let mut moved_out = false;
+    if export_mode == ExportMode::TryReference {
+        let _ = tokio::fs::write(
+            iroh_data_dir.join(super::storage::EXPORT_MOVED_MARKER),
+            b"moving",
+        )
+        .await;
+        moved_out = true;
     }
 
-    // Release Windows database handles before removing the completed cache.
-    db.shutdown().await?;
+    let export_res = {
+        let export_fut = export(
+            &db,
+            collection,
+            &final_output_dir,
+            &app_handle,
+            &content_hash,
+            allow_overwrite,
+            export_mode,
+        );
+        if let Some(mut cancel_rx) = cancel_token {
+            tokio::select! {
+                res = export_fut => res,
+                _ = &mut cancel_rx => {
+                    tracing::warn!("Local export cancelled by token");
+                    Err(anyhow::anyhow!("Operation cancelled"))
+                }
+            }
+        } else {
+            export_fut.await
+        }
+    };
+
+    // Release database handles before removing or preserving the store directory.
+    let shutdown_res = db.shutdown().await;
+    drop(db);
+
+    if let Err(err) = export_res {
+        if moved_out {
+            super::storage::remove_dir_with_retries(&iroh_data_dir).await;
+        }
+        return Err(err);
+    }
+    shutdown_res?;
 
     emit_receive_output(&app_handle, &final_output_dir, wrapped);
     emit_event(&app_handle, "receive-completed");
@@ -1008,8 +1111,8 @@ pub async fn check_and_export_local_in_with_check(
                 cleanup_targets.push(custom_target);
             }
         }
-        for iroh_data_dir in cleanup_targets {
-            let _ = tokio::fs::remove_dir_all(&iroh_data_dir).await;
+        for target in cleanup_targets {
+            super::storage::remove_dir_with_retries(&target).await;
         }
     }
 

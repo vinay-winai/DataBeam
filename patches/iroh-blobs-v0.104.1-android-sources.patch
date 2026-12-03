@@ -125,12 +125,25 @@
      };
 --- a/src/store/fs/bao_file.rs
 +++ b/src/store/fs/bao_file.rs
-@@ -593,7 +593,7 @@
-                         let Some(path) = paths.into_iter().next() else {
-                             return Err(io::Error::other("no external data path"));
-                         };
--                        let file = std::fs::File::open(&path)?;
-+                        let file = options.open_source_file(&path)?;
+@@ -98,10 +98,10 @@
+ /// Fails with `NotFound` only if all files are missing. Otherwise the first
+ /// error that is not `NotFound` is returned, so real IO faults stay visible.
+ /// An empty list never happens in normal use and is reported as corrupt metadata.
+-fn open_external(paths: &[PathBuf]) -> io::Result<File> {
++fn open_external(options: &Options, paths: &[PathBuf]) -> io::Result<File> {
+     let mut error: Option<io::Error> = None;
+     for path in paths {
+-        match File::open(path) {
++        match options.open_source_file(path) {
+             Ok(file) => return Ok(file),
+             Err(cause) => {
+                 debug!(
+@@ -620,7 +620,7 @@
+                         MemOrFile::File(FixedSize::new(file, size))
+                     }
+                     DataLocation::External(paths, size) => {
+-                        let file = open_external(&paths)?;
++                        let file = open_external(options, &paths)?;
                          MemOrFile::File(FixedSize::new(file, size))
                      }
                  };
