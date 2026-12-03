@@ -11839,9 +11839,9 @@ mod parse_tests {
     }
 
     #[test]
-    fn old_settings_default_to_light_theme_and_theme_mode_roundtrips() {
+    fn old_settings_default_to_follow_system_theme_and_theme_mode_roundtrips() {
         let legacy: super::UserSettings = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(legacy.theme_mode, crate::theme::ThemeMode::Light);
+        assert_eq!(legacy.theme_mode, crate::theme::ThemeMode::System);
 
         for mode in crate::theme::ThemeMode::ALL {
             let serialized = serde_json::json!({ "theme_mode": mode });

@@ -8,14 +8,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
-    #[default]
     Light,
     Dark,
+    #[default]
     System,
 }
 
 impl ThemeMode {
-    pub const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -677,13 +677,14 @@ mod tests {
     }
 
     #[test]
-    fn light_theme_is_default_and_system_falls_back_to_light() {
+    fn follow_system_theme_is_default_and_falls_back_to_light() {
+        assert_eq!(ThemeMode::default(), ThemeMode::System);
         let ctx = egui::Context::default();
         apply_theme(&ctx);
         assert_eq!(ctx.theme(), Theme::Light);
         assert!(!ctx.style().visuals.dark_mode);
 
-        apply_theme_mode(&ctx, ThemeMode::System);
+        apply_theme_mode(&ctx, ThemeMode::Light);
         assert_eq!(ctx.theme(), Theme::Light);
 
         apply_theme_mode(&ctx, ThemeMode::Dark);
