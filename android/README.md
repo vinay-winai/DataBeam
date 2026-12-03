@@ -98,15 +98,4 @@ Stage the stable engine with `python scripts/build.py --sdk <SDK path>` from `an
 
 Development APKs installed during USB testing use the development certificate. Install development updates over that installation to preserve its settings and partial data. The public APK uses the same dedicated release certificate as the public beta.
 
-Because the maintainer Windows PC does not have the `gh` CLI installed, upload `DataBeam_android-arm64.apk` to the GitHub release via the GitHub Releases REST API using a token in `$env:GITHUB_TOKEN` (after CI finishes promoting the release):
-
-```powershell
-$rel = Invoke-RestMethod "https://api.github.com/repos/vinay-winai/DataBeam/releases/tags/$tag"
-Invoke-RestMethod -Method Post `
-  -Uri "https://uploads.github.com/repos/vinay-winai/DataBeam/releases/$($rel.id)/assets?name=DataBeam_android-arm64.apk" `
-  -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN"; Accept = "application/vnd.github+json" } `
-  -ContentType "application/vnd.android.package-archive" `
-  -InFile ".\.tools\releases\$tag\DataBeam_android-arm64.apk"
-```
-
 Guide badge refresh now runs on every foreground resume, bypassing the ordinary cooldown and HTTP cache; concurrent checks are coalesced. The read revision persists across APK updates. The dot draws above the native button rather than relying on child insertion order.

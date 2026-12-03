@@ -43,13 +43,6 @@ on:
 permissions:
   contents: write
 
-# Note: Desktop artifacts and release promotion are published by CI above.
-# Signed Android builds (DataBeam_android-arm64.apk) are built locally on the
-# maintainer Windows PC (which does not have `gh` CLI installed). To attach
-# or replace the APK from PowerShell/scripts, upload directly via the GitHub
-# Releases REST API (`POST https://uploads.github.com/repos/vinay-winai/DataBeam/releases/<release_id>/assets?name=DataBeam_android-arm64.apk`)
-# using a Bearer token (`$env:GITHUB_TOKEN` or `$env:GH_TOKEN`), after CI completes.
-
 env:
   RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.tag }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
