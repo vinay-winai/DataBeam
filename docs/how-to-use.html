@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>How to Use DataBeam | Guide &amp; Engine Comparison</title>
+    <meta name="description" content="How to use DataBeam: quick start, when to choose Croc, Sendme, or EasySendMe, Pros and Cons, 2FA, resume, and network tips.">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+    <link rel="icon" type="image/x-icon" href="favicon.ico">
+    <style>
+        .guide-wrap {
+            max-width: 880px;
+            margin: 24px auto 64px;
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 40px;
+            backdrop-filter: var(--blur);
+        }
+        .guide-wrap h1 {
+            font-size: 2.25rem;
+            margin-bottom: 8px;
+            letter-spacing: -0.02em;
+        }
+        .guide-meta {
+            color: var(--text-muted);
+            font-size: 0.95rem;
+            margin-bottom: 28px;
+        }
+        .guide-wrap h2 {
+            font-size: 1.3rem;
+            margin-top: 32px;
+            margin-bottom: 12px;
+            color: var(--accent);
+        }
+        .guide-wrap h3 {
+            font-size: 1.05rem;
+            margin-top: 18px;
+            margin-bottom: 6px;
+            color: var(--text-main);
+        }
+        .guide-wrap p, .guide-wrap li {
+            color: var(--text-muted);
+            margin-bottom: 10px;
+        }
+        .guide-wrap ul, .guide-wrap ol {
+            padding-left: 20px;
+            margin-bottom: 14px;
+        }
+        .guide-wrap a {
+            color: #ff8c00;
+        }
+        .engine-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 16px;
+            margin: 18px 0 24px;
+        }
+        .engine-box {
+            background: rgba(255, 255, 255, 0.03);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 18px;
+        }
+        .engine-box h3 {
+            margin-top: 0;
+            margin-bottom: 8px;
+        }
+        .tag-pros {
+            color: #73dc82;
+            font-size: 0.82rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            margin-top: 10px;
+            margin-bottom: 6px;
+        }
+        .tag-cons {
+            color: #ffcd6e;
+            font-size: 0.82rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            margin-top: 12px;
+            margin-bottom: 6px;
+        }
+        .guide-note {
+            background: rgba(255, 140, 0, 0.08);
+            border-left: 3px solid var(--accent);
+            border-radius: 6px;
+            padding: 12px 16px;
+            margin: 16px 0;
+            color: var(--text-main);
+        }
+        @media (max-width: 640px) {
+            .guide-wrap { padding: 24px; }
+        }
+    </style>
+</head>
+<body>
+    <div class="background-effects">
+        <div class="glow glow-1"></div>
+        <div class="glow glow-2"></div>
+    </div>
+
+    <div class="container">
+        <header class="header">
+            <div class="logo">
+                <a href="./" style="display:flex;align-items:center;gap:12px;color:inherit;text-decoration:none;">
+                    <svg width="32" height="32" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <circle cx="50" cy="50" r="48" fill="#000000" />
+                        <circle cx="50" cy="50" r="42" stroke="#ff4500" stroke-width="6" fill="none" />
+                        <path d="M35 65 L65 35 M65 35 L48 35 M65 35 L65 52" stroke="#ff4500" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <span>DataBeam</span>
+                </a>
+            </div>
+            <nav class="nav">
+                <a href="./">Home</a>
+                <a href="how-to-use.html">How to use</a>
+                <a href="privacy.html">Privacy</a>
+                <a href="https://github.com/vinay-winai/DataBeam" target="_blank">GitHub</a>
+            </nav>
+        </header>
+
+        <main class="guide-wrap">
+            <h1>How to Use DataBeam</h1>
+            <p class="guide-meta">Quick guide for Desktop and Android · Choosing the right engine, resuming, security &amp; network tips</p>
+
+            <h2>1. Quick Start</h2>
+            <ol>
+                <li><strong>Pick an engine:</strong> EasySendMe is enabled by default for fast short-code transfers. On Android, turn on <strong>Settings &rarr; Pro</strong> (or use Quick actions) to switch directly between <strong>Croc</strong>, <strong>Sendme</strong>, and <strong>EasySendMe</strong>.</li>
+                <li><strong>Send:</strong> Select files, a folder, or text (Croc only), optionally enable <strong>2FA</strong> (Verify 2 code words), and tap Send. Share the generated code/ticket or QR with the receiver.</li>
+                <li><strong>Receive:</strong> Enter the code/ticket or scan the QR, check <strong>2FA</strong> if desired, and start download. If 2FA is enabled on either side, confirm both devices show the same 2 code words.</li>
+                <li><strong>Resume if interrupted:</strong> Open <strong>History</strong> to resume incomplete transfers without losing already downloaded data.</li>
+            </ol>
+
+            <h2>2. Which Engine to Use in Which Scenario</h2>
+            <div class="engine-grid">
+                <div class="engine-box">
+                    <h3>Croc</h3>
+                    <p>Best when you want faster public relays, lowest disk usage, text/browser sharing, or editable resume batches.</p>
+                    <div class="tag-pros">Pros</div>
+                    <ul>
+                        <li>Faster free public relays</li>
+                        <li>Resumes even when files change (shows review prompt)</li>
+                        <li>Supports text transfers &amp; browser peer (<code>getcroc.com</code>)</li>
+                        <li>Fewest disk writes &amp; lowest storage space needed</li>
+                    </ul>
+                    <div class="tag-cons">Cons</div>
+                    <ul>
+                        <li>Weak custom codes without 2FA can be guessed (browser peer has no 2FA)</li>
+                        <li>Underperforms Sendme on direct connections</li>
+                        <li>Default relay/direct path is fixed at start (cannot roam mid-stream)</li>
+                        <li>Unstable/changing networks may drop transfer, requiring resume</li>
+                    </ul>
+                </div>
+
+                <div class="engine-box">
+                    <h3>Sendme</h3>
+                    <p>Best for direct P2P speed, roaming across Wi-Fi/cellular, multiple receivers, and zero-2FA default security.</p>
+                    <div class="tag-pros">Pros</div>
+                    <ul>
+                        <li>Strongest default security without 2FA (Ed25519 + BLAKE3)</li>
+                        <li>Best on unstable and changing networks (upgrades relay &rarr; direct)</li>
+                        <li>Best performance on direct paths</li>
+                        <li>Broadcast mode for multiple receivers</li>
+                    </ul>
+                    <div class="tag-cons">Cons</div>
+                    <ul>
+                        <li>Requires sharing a long ticket or QR</li>
+                        <li>Modifying files restarts resume from 0%</li>
+                        <li>More disk writes &amp; up to ~2x temp space (Android / cross-drive)</li>
+                    </ul>
+                </div>
+
+                <div class="engine-box">
+                    <h3>EasySendMe</h3>
+                    <p>Everyday choice: combines Croc's short code with Sendme's fast direct P2P and network resilience.</p>
+                    <div class="tag-pros">Pros</div>
+                    <ul>
+                        <li>Sendme's direct speed &amp; unstable-network resilience</li>
+                        <li>Croc's short code (+ optional 2FA) instead of long tickets</li>
+                    </ul>
+                    <div class="tag-cons">Cons</div>
+                    <ul>
+                        <li>Same weak-code security con as Croc if 2FA is off</li>
+                        <li>Same fixed-payload resume &amp; ~2x temp disk overhead as Sendme</li>
+                    </ul>
+                </div>
+            </div>
+
+            <h2>3. Quick Scenario Picks</h2>
+            <ul>
+                <li><strong>Everyday phone &harr; PC transfer:</strong> Use <strong>EasySendMe</strong> (turn on 2FA if you pick a custom code).</li>
+                <li><strong>Sending on Wi-Fi while moving to mobile data:</strong> Use <strong>EasySendMe</strong> or <strong>Sendme</strong>.</li>
+                <li><strong>Remote transfer stuck on a slow Sendme relay (&ge; 5 MiB/s connection):</strong> Switch to <strong>Croc</strong> (default <em>Prefer Relay (keep LAN)</em> uses Croc's faster public relays).</li>
+                <li><strong>Low storage space or minimal SSD/flash wear:</strong> Use <strong>Croc</strong>.</li>
+                <li><strong>Send then realize you forgot/removed a file:</strong> Use <strong>Croc</strong> — resume from History with the sender's new code and review the changes while keeping partial files.</li>
+                <li><strong>Quick text snippet or receiver has no app installed:</strong> Use <strong>Croc</strong> (Text mode or <code>getcroc.com</code>).</li>
+                <li><strong>Share one folder to multiple devices at once:</strong> Use <strong>Sendme</strong> with Broadcast enabled (or Android Quick actions &rarr; Broadcast).</li>
+            </ul>
+
+            <h2>4. Security, 2FA &amp; Routing Tips</h2>
+            <ul>
+                <li><strong>Custom codes &amp; 2FA:</strong> Avoid easy-to-guess codes like <code>1234567</code>. When using <strong>Croc</strong> or <strong>EasySendMe</strong> with custom codes, enable <strong>Verify 2 code words before transfer (2FA)</strong> — checking it on one side prompts both devices to verify before files transfer.</li>
+                <li><strong>2FA stays checked on retries:</strong> Once enabled, the 2FA checkbox remains checked across stops, failures, and restarts until a transfer completes, you uncheck it manually, or you tap Clear all.</li>
+                <li><strong>Route labels:</strong> <code>Direct</code> means peer-to-peer / LAN; <code>DERP relay</code> means Croc Tailcat via Tailscale DERP relays; <code>Relay</code> means Croc or Iroh public relays.</li>
+                <li><strong>Storage cleanup:</strong> You can delete old incomplete transfer caches anytime in <strong>Settings &rarr; Files and storage</strong>.</li>
+            </ul>
+
+            <div class="guide-note">
+                <strong>Need troubleshooting help?</strong> Tap the <strong>?</strong> button in the app's top bar at any time to open the live troubleshooting guide &amp; release notes, or visit the <a href="https://github.com/vinay-winai/DataBeam/blob/main/troubleshoot.md" target="_blank">Troubleshooting guide on GitHub</a>.
+            </div>
+        </main>
+
+        <footer class="footer">
+            <p>&copy; GNU Affero General Public License v3.0 | DataBeam. Built around Croc and Sendme.</p>
+        </footer>
+    </div>
+</body>
+</html>

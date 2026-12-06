@@ -40,6 +40,9 @@ object GuideBadgeRegression {
             }catch(e:Throwable){failure=e}}
             failure?.let{throw it}
             runner.waitForIdleSync();Thread.sleep(1000)
+            var dismissedCleanup=false
+            runner.runOnMainSync{(field("cleanupDialog") as? android.app.AlertDialog)?.let{it.dismiss();dismissedCleanup=true}}
+            if(dismissedCleanup){runner.waitForIdleSync();Thread.sleep(350)}
             runner.runOnMainSync{(field("screenScroll") as android.widget.ScrollView).fullScroll(View.FOCUS_DOWN)}
             runner.waitForIdleSync();Thread.sleep(500)
             val location=IntArray(2);var radius=0

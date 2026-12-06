@@ -168,6 +168,8 @@ pub struct ReceiveEntry {
     pub route: Option<CrocRoute>,
     #[serde(default)]
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas_resume_token: Option<String>,
     #[serde(default)]
     pub error: String,
 }
@@ -218,6 +220,8 @@ pub struct SendEntry {
     pub elapsed_ms: Option<u64>,
     #[serde(default)]
     pub route: Option<CrocRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas_resume_token: Option<String>,
     #[serde(default)]
     pub error: String,
 }
@@ -228,19 +232,56 @@ impl SendEntry {
     }
 }
 
-pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, target: &Path, value: &T) -> io::Result<()> {
-    write_json_atomic_with_sync(dir, target, value, true)
+fn key_dir_for_history(dir: &Path) -> &Path {
+    if dir.file_name().is_some_and(|n| n == "send")
+        && dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "croc-receives")
+    {
+        return dir
+            .parent()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+    }
+    if dir.file_name().is_some_and(|n| n == "croc-receives") {
+        return dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+    }
+    if dir.as_os_str().is_empty() {
+        return Path::new(".");
+    }
+    dir
 }
 
+#[cfg(test)]
+pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, target: &Path, value: &T) -> io::Result<()> {
+    write_json_atomic_with_sync(dir, target, value, true, false)
+}
+
+#[cfg(test)]
 fn write_json_atomic_with_sync<T: Serialize>(
     dir: &Path,
     target: &Path,
     value: &T,
     sync: bool,
+    pretty: bool,
 ) -> io::Result<()> {
     fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(temp.as_file_mut(), value).map_err(io::Error::other)?;
+    if pretty {
+        serde_json::to_writer_pretty(temp.as_file_mut(), value).map_err(io::Error::other)?;
+    } else {
+        serde_json::to_writer(temp.as_file_mut(), value).map_err(io::Error::other)?;
+    }
     if sync {
         temp.as_file().sync_all()?;
     }
@@ -248,13 +289,15 @@ fn write_json_atomic_with_sync<T: Serialize>(
     Ok(())
 }
 
-fn load_json_entries<T: for<'de> Deserialize<'de>>(
+fn load_json_entries<T: Serialize + for<'de> Deserialize<'de>>(
     dir: &Path,
+    kind: &str,
     entry_id: impl Fn(&T) -> &str,
 ) -> Vec<T> {
     let Ok(files) = fs::read_dir(dir) else {
         return Vec::new();
     };
+    let key_dir = key_dir_for_history(dir);
     files
         .flatten()
         .filter_map(|file| {
@@ -266,9 +309,26 @@ fn load_json_entries<T: for<'de> Deserialize<'de>>(
             if !valid_id(id) {
                 return None;
             }
-            let entry: T = serde_json::from_reader(fs::File::open(&path).ok()?).ok()?;
+            let aad = format!("databeam:history-{kind}:{id}");
+            let (entry, was_legacy) = crate::secure_storage::read_encrypted_or_legacy_json::<T>(
+                key_dir,
+                &path,
+                aad.as_bytes(),
+            )
+            .ok()?;
             if entry_id(&entry) != id {
                 return None;
+            }
+            if was_legacy {
+                let _ = crate::secure_storage::write_encrypted_json_atomic(
+                    key_dir,
+                    dir,
+                    &path,
+                    &entry,
+                    aad.as_bytes(),
+                    false,
+                    false,
+                );
             }
             Some(entry)
         })
@@ -282,11 +342,20 @@ pub fn save_send(send_dir: &Path, entry: &mut SendEntry) -> io::Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     entry.updated = now.as_secs();
     entry.updated_subsec_nanos = now.subsec_nanos();
-    write_json_atomic(send_dir, &send_dir.join(format!("{}.json", entry.id)), entry)
+    let aad = format!("databeam:history-send:{}", entry.id);
+    crate::secure_storage::write_encrypted_json_atomic(
+        key_dir_for_history(send_dir),
+        send_dir,
+        &send_dir.join(format!("{}.json", entry.id)),
+        entry,
+        aad.as_bytes(),
+        true,
+        false,
+    )
 }
 
 pub fn send_entries(send_dir: &Path) -> Vec<SendEntry> {
-    let mut entries = load_json_entries(send_dir, |entry: &SendEntry| &entry.id);
+    let mut entries = load_json_entries(send_dir, "send", |entry: &SendEntry| &entry.id);
     entries.sort_by(|a, b| {
         (b.updated, b.updated_subsec_nanos, &b.id).cmp(&(a.updated, a.updated_subsec_nanos, &a.id))
     });
@@ -388,14 +457,32 @@ impl ReceiveEntry {
             return Err(io::Error::other("Invalid receive record"));
         }
         self.updated = now_seconds();
-        write_json_atomic_with_sync(history, &self.receipt(history), self, true)
+        let aad = format!("databeam:history-recv:{}", self.id);
+        crate::secure_storage::write_encrypted_json_atomic(
+            key_dir_for_history(history),
+            history,
+            &self.receipt(history),
+            self,
+            aad.as_bytes(),
+            true,
+            false,
+        )
     }
     pub fn save_progress(&mut self, history: &Path) -> io::Result<()> {
         if !valid_id(&self.id) {
             return Err(io::Error::other("Invalid receive record"));
         }
         self.updated = now_seconds();
-        write_json_atomic_with_sync(history, &self.receipt(history), self, false)
+        let aad = format!("databeam:history-recv:{}", self.id);
+        crate::secure_storage::write_encrypted_json_atomic(
+            key_dir_for_history(history),
+            history,
+            &self.receipt(history),
+            self,
+            aad.as_bytes(),
+            false,
+            false,
+        )
     }
     pub fn title(&self, history: &Path) -> String {
         if !self.name.is_empty() {
@@ -455,6 +542,7 @@ pub fn remember_native(
         elapsed_ms: None,
         route: None,
         name: String::new(),
+        sas_resume_token: None,
         error: String::new(),
     });
     entry.ticket = Some(ticket);
@@ -508,7 +596,7 @@ pub fn filter_present_receive_entries(entries: Vec<ReceiveEntry>) -> Vec<Receive
 }
 
 fn read_entries(history: &Path) -> Vec<ReceiveEntry> {
-    let mut entries = load_json_entries(history, |entry: &ReceiveEntry| &entry.id);
+    let mut entries = load_json_entries(history, "recv", |entry: &ReceiveEntry| &entry.id);
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated));
     entries
 }
@@ -555,6 +643,88 @@ pub fn clear_completed_receive(history: &Path) -> io::Result<usize> {
         }
     }
     Ok(removed)
+}
+
+pub fn clear_all_receive_sas_tokens(history: &Path) -> io::Result<()> {
+    for mut entry in read_entries(history) {
+        if entry.sas_resume_token.take().is_some() {
+            let aad = format!("databeam:history-recv:{}", entry.id);
+            crate::secure_storage::write_encrypted_json_atomic(
+                key_dir_for_history(history),
+                history,
+                &entry.receipt(history),
+                &entry,
+                aad.as_bytes(),
+                true,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn clear_all_send_sas_tokens(send_dir: &Path) -> io::Result<()> {
+    for mut entry in send_entries(send_dir) {
+        if entry.sas_resume_token.take().is_some() {
+            let aad = format!("databeam:history-send:{}", entry.id);
+            crate::secure_storage::write_encrypted_json_atomic(
+                key_dir_for_history(send_dir),
+                send_dir,
+                &send_dir.join(format!("{}.json", entry.id)),
+                &entry,
+                aad.as_bytes(),
+                true,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn clear_all_for_compat_break(history: &Path, send_dir: &Path, receive_dests: &[PathBuf]) {
+    for entry in entries(history) {
+        let _ = discard(history, &entry);
+    }
+    for entry in send_entries(send_dir) {
+        let _ = discard_send(send_dir, &entry.id);
+    }
+    for dest in receive_dests {
+        let Ok(children) = fs::read_dir(dest) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            let Some(id) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| name.strip_prefix(".databeam-croc-"))
+            else {
+                continue;
+            };
+            if valid_id(id)
+                && fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+    if let Ok(files) = fs::read_dir(history) {
+        for file in files.flatten() {
+            let path = file.path();
+            if path.is_file() {
+                let _ = remove_if_present(&path);
+            }
+        }
+    }
+    if let Ok(files) = fs::read_dir(send_dir) {
+        for file in files.flatten() {
+            let path = file.path();
+            if path.is_file() {
+                let _ = remove_if_present(&path);
+            }
+        }
+    }
 }
 
 pub fn clear_expired(history: &Path, cutoff: u64) {
@@ -911,6 +1081,7 @@ fn wait_for_partial_decision(
     }
 }
 
+#[cfg(test)]
 pub fn start(
     history: PathBuf,
     destination: PathBuf,
@@ -919,6 +1090,27 @@ pub fn start(
     previous: Option<ReceiveEntry>,
     unwrap_on_save: bool,
     relay: Option<String>,
+) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
+    start_with_sas(history, destination, code, binary, previous, unwrap_on_save, relay, false)
+}
+
+fn effective_receive_sas_resume_token(confirm_sas: bool, token: &Option<String>) -> Option<String> {
+    if confirm_sas {
+        token.clone()
+    } else {
+        None
+    }
+}
+
+pub fn start_with_sas(
+    history: PathBuf,
+    destination: PathBuf,
+    code: String,
+    binary: &str,
+    previous: Option<ReceiveEntry>,
+    unwrap_on_save: bool,
+    relay: Option<String>,
+    confirm_sas: bool,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
     fs::create_dir_all(&history)?;
     let is_fresh = previous.is_none();
@@ -952,6 +1144,7 @@ pub fn start(
                 elapsed_ms: None,
                 route: None,
                 name: String::new(),
+                sas_resume_token: None,
                 error: String::new(),
             };
             fs::create_dir(entry.work())?;
@@ -1042,6 +1235,11 @@ pub fn start(
             CrocReceiveOptions {
                 code: code.clone(),
                 output_dir: Some(work),
+                confirm_sas,
+                sas_resume_token: effective_receive_sas_resume_token(
+                    confirm_sas,
+                    &entry.sas_resume_token,
+                ),
             },
             binary,
             entry.offer(&history),
@@ -1088,7 +1286,12 @@ pub fn start(
                     if let Some(decision) = switched.get().filter(|_| entry.id == probe.id) {
                         match decision {
                             SwitchedReceive::Resume(old) => {
+                                let fresh_token = entry.sas_resume_token.take();
                                 entry = old.clone();
+                                if let Some(tok) = fresh_token {
+                                    entry.sas_resume_token = Some(tok);
+                                    let _ = entry.save(&history);
+                                }
                                 elapsed_before = entry.elapsed_ms.unwrap_or(0);
                                 let _ = tx.send(TransferMsg::Output(
                                     "Continuing previous partial Croc transfer...".into(),
@@ -1127,6 +1330,20 @@ pub fn start(
                             entry.ready_to_save = true;
                             entry.save(&history)?;
                             break;
+                        }
+                        TransferMsg::CrocSasPrompt { .. } => {
+                            connect_deadline = None;
+                            let _ = tx.send(event);
+                        }
+                        TransferMsg::CrocSasResumeToken(token) => {
+                            entry.sas_resume_token = Some(token);
+                            let _ = entry.save(&history);
+                        }
+                        TransferMsg::CrocRoute(route) => {
+                            if let Some(route) = route {
+                                entry.route = Some(route);
+                            }
+                            let _ = tx.send(event);
                         }
                         TransferMsg::Error(message) => {
                             entry.error.clone_from(&message);
@@ -1180,6 +1397,7 @@ pub fn start(
                 }
             }
             if entry.ready_to_save {
+                entry.sas_resume_token = None;
                 publish(&history, &mut entry)?;
                 let _ = tx.send(TransferMsg::Completed);
             }
@@ -1223,6 +1441,7 @@ mod tests {
             elapsed_ms: None,
             route: None,
             name: String::new(),
+            sas_resume_token: None,
             error: String::new(),
         };
         let work = entry.work();
@@ -1312,6 +1531,7 @@ mod tests {
                 text_mode: false,
                 text_value: None,
                 route_preference: Default::default(),
+                ..Default::default()
             },
             &binary,
         );
@@ -1375,6 +1595,161 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires DATABEAM_CROC_TEST_BINARY and a reachable Croc relay"]
+    fn managed_croc_resume_changed_payload_with_sas() {
+        use crate::backend::{croc_send, CrocSendOptions};
+        use sha2::{Digest, Sha256};
+        use std::time::Duration;
+
+        let binary = std::env::var("DATABEAM_CROC_TEST_BINARY").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let history = root.path().join("history");
+        let destination = root.path().join("destination");
+        let src_dir = root.path().join("src1");
+        fs::create_dir_all(&destination).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        let keep_data: Vec<u8> = (0..131072).map(|_| rand::random()).collect();
+        let big_data: Vec<u8> = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let keep_file = src_dir.join("keep.bin");
+        let big_file = src_dir.join("big.bin");
+        fs::write(&keep_file, &keep_data).unwrap();
+        fs::write(&big_file, &big_data).unwrap();
+
+        let code1 = std::iter::repeat_with(|| format!("rev-sas1-{:016x}", rand::random::<u64>()))
+            .find(|c| Sha256::digest(c.as_bytes())[31] % 4 == 0)
+            .unwrap();
+        let (s1_rx, s1) = croc_send(
+            CrocSendOptions {
+                paths: vec![keep_file.clone(), big_file],
+                custom_code: Some(code1.clone()),
+                confirm_sas: true,
+                ..Default::default()
+            },
+            &binary,
+        );
+        std::thread::spawn(move || {
+            for msg in s1_rx {
+                if let TransferMsg::CrocSasPrompt { responder, .. } = msg {
+                    if let Some(tx) = responder.lock().unwrap().take() {
+                        let _ = tx.send(true);
+                    }
+                }
+            }
+        });
+        struct CancelOnDrop(ProcessHandle);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.request_cancel();
+            }
+        }
+        let s1_guard = CancelOnDrop(s1);
+        let (r1_rx, r1) = start_with_sas(
+            history.clone(),
+            destination.clone(),
+            code1,
+            &binary,
+            None,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        let r1_guard = CancelOnDrop(r1);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut saw_progress = false;
+        while Instant::now() < deadline {
+            match r1_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(TransferMsg::CrocSasPrompt { responder, .. }) => {
+                    if let Some(tx) = responder.lock().unwrap().take() {
+                        let _ = tx.send(true);
+                    }
+                }
+                Ok(TransferMsg::CrocProgress(p)) if p.done > 0 => {
+                    saw_progress = true;
+                    break;
+                }
+                Ok(TransferMsg::Error(e)) => panic!("attempt 1 error: {e}"),
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_progress || !entries(&history).is_empty());
+        // Stop both sides cleanly before completion, saving partial entry with offer.
+        drop(r1_guard);
+        drop(s1_guard);
+        while r1_rx.recv_timeout(Duration::from_secs(2)).is_ok() {}
+        let partial = entries(&history).into_iter().find(|e| !e.complete).expect("partial entry saved");
+        assert!(partial.can_change_code(&history), "strong SHA256 offer must allow payload change");
+
+        // Second attempt: changed payload (dropped big.bin, added extra.bin) + 2FA enabled on receiver.
+        let extra_file = src_dir.join("extra.bin");
+        let extra_data = b"updated-payload-after-2fa".to_vec();
+        fs::write(&extra_file, &extra_data).unwrap();
+        let code2 = std::iter::repeat_with(|| format!("rev-sas2-{:016x}", rand::random::<u64>()))
+            .find(|c| Sha256::digest(c.as_bytes())[31] % 4 == 0)
+            .unwrap();
+        let (s2_rx, s2) = croc_send(
+            CrocSendOptions {
+                paths: vec![keep_file, extra_file],
+                custom_code: Some(code2.clone()),
+                ..Default::default()
+            },
+            &binary,
+        );
+        std::thread::spawn(move || {
+            for msg in s2_rx {
+                if let TransferMsg::CrocSasPrompt { responder, .. } = msg {
+                    if let Some(tx) = responder.lock().unwrap().take() {
+                        let _ = tx.send(true);
+                    }
+                }
+            }
+        });
+        let _s2_guard = CancelOnDrop(s2);
+        let entry_id = partial.id.clone();
+        let (r2_rx, r2) = start_with_sas(
+            history.clone(),
+            destination.clone(),
+            code2,
+            &binary,
+            Some(partial),
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        let _r2_guard = CancelOnDrop(r2);
+        let mut saw_sas = false;
+        let mut saw_review = false;
+        let deadline2 = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline2 {
+            if let Some(review) = pending_review(&history, &entry_id) {
+                saw_review = true;
+                assert!(review.removed.contains(&"big.bin".to_string()), "{:?}", review.removed);
+                assert!(review.added.contains(&"extra.bin".to_string()), "{:?}", review.added);
+                answer_review(&history, &entry_id, &review.id, true).unwrap();
+            }
+            match r2_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(TransferMsg::CrocSasPrompt { responder, .. }) => {
+                    saw_sas = true;
+                    if let Some(tx) = responder.lock().unwrap().take() {
+                        let _ = tx.send(true);
+                    }
+                }
+                Ok(TransferMsg::Completed) => break,
+                Ok(TransferMsg::Error(e)) => panic!("resume error: {e}"),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("unexpected disconnect"),
+            }
+        }
+        assert!(saw_sas, "expected 2FA SAS prompt on resumed session");
+        assert!(saw_review, "expected DATABEAM_REVIEW_V1 prompt after SAS when payload changed");
+        assert_eq!(fs::read(destination.join("keep.bin")).unwrap(), keep_data);
+        assert_eq!(fs::read(destination.join("extra.bin")).unwrap(), extra_data);
+    }
+
+    #[test]
     fn croc_work_existing_bytes_subtracts_saved_partial_data() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
@@ -1433,6 +1808,7 @@ mod tests {
             elapsed_ms: None,
             route: None,
             name: String::new(),
+            sas_resume_token: None,
             error: String::new(),
         };
 
@@ -1528,6 +1904,7 @@ mod tests {
             completed_at: None,
             elapsed_ms: None,
             route: None,
+            sas_resume_token: None,
             error: "Stopped".into(),
         };
         let mut e2 = SendEntry {
@@ -1546,6 +1923,7 @@ mod tests {
             completed_at: Some(100),
             elapsed_ms: Some(250),
             route: Some(CrocRoute::Direct),
+            sas_resume_token: None,
             error: String::new(),
         };
         save_send(&send_dir, &mut e1).unwrap();
@@ -1613,6 +1991,7 @@ mod tests {
                 completed_at: Some(1_000 + u64::from(index)),
                 elapsed_ms: Some(10),
                 route: Some(CrocRoute::Direct),
+                sas_resume_token: None,
                 error: String::new(),
             };
             save_send(&send_dir, &mut entry).unwrap();
@@ -1648,6 +2027,7 @@ mod tests {
                 done: 100,
                 total: 100,
                 name: String::new(),
+                sas_resume_token: None,
                 error: String::new(),
             };
             write_json_atomic(&recv_dir, &entry.receipt(&recv_dir), &entry).unwrap();
@@ -1719,6 +2099,7 @@ mod tests {
             elapsed_ms: None,
             route: None,
             name: String::new(),
+            sas_resume_token: None,
             error: String::new(),
         };
         fs::create_dir_all(ready.work()).unwrap();
@@ -1775,6 +2156,7 @@ mod tests {
             elapsed_ms: None,
             route: None,
             name: String::new(),
+            sas_resume_token: None,
             error: String::new(),
         };
         let Err(err) = start(history, dest, "c".into(), "croc", Some(invalid), false, None) else {
@@ -1810,6 +2192,7 @@ mod tests {
             elapsed_ms: None,
             route: None,
             name: "item.bin".into(),
+            sas_resume_token: None,
             error: String::new(),
         };
         let done_id = "11111111111141118111111111111111";
@@ -1835,6 +2218,7 @@ mod tests {
             completed_at: complete.then_some(2),
             elapsed_ms: None,
             route: None,
+            sas_resume_token: None,
             complete,
             error: String::new(),
         };
@@ -1844,5 +2228,252 @@ mod tests {
         save_send(&send_dir, &mut s_part).unwrap();
         assert_eq!(clear_completed_send(&send_dir).unwrap(), 1);
         assert_eq!(send_entries(&send_dir).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec![part_id]);
+    }
+
+    #[test]
+    fn key_dir_for_history_handles_bare_relative_paths() {
+        assert_eq!(key_dir_for_history(Path::new("croc-receives")), Path::new("."));
+        assert_eq!(
+            key_dir_for_history(Path::new("croc-receives/send")),
+            Path::new(".")
+        );
+        assert_eq!(key_dir_for_history(Path::new("")), Path::new("."));
+        assert_eq!(
+            key_dir_for_history(Path::new("/tmp/app/croc-receives/send")),
+            Path::new("/tmp/app")
+        );
+    }
+
+    #[test]
+    fn load_json_entries_reencrypts_legacy_plaintext_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("croc-receives");
+        let send_dir = history.join("send");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&send_dir).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let id = "33333333333343338333333333333333";
+        fs::create_dir_all(dest.join(format!(".databeam-croc-{id}"))).unwrap();
+        let recv = ReceiveEntry {
+            id: id.into(),
+            mode: ReceiveMode::Croc,
+            ticket: None,
+            blob_root: None,
+            destination: dest,
+            original_code: None,
+            code: Some("123-alpha-beta".into()),
+            wrapper: None,
+            done: 0,
+            total: 10,
+            complete: false,
+            ready_to_save: false,
+            unwrap_on_save: true,
+            updated: 1,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            name: "item.bin".into(),
+            sas_resume_token: Some("legacy-tok".into()),
+            error: String::new(),
+        };
+        let recv_path = recv.receipt(&history);
+        write_json_atomic(&history, &recv_path, &recv).unwrap();
+        assert!(!fs::read_to_string(&recv_path).unwrap().contains("databeam_enc"));
+
+        let loaded = entries(&history);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].sas_resume_token.as_deref(), Some("legacy-tok"));
+        assert!(fs::read_to_string(&recv_path).unwrap().contains("databeam_enc"));
+
+        let send = SendEntry {
+            id: id.into(),
+            mode: ReceiveMode::Croc,
+            title: "sent.bin".into(),
+            total: 10,
+            paths: Vec::new(),
+            text: Some("secret".into()),
+            code: Some("123-alpha-beta".into()),
+            ticket: None,
+            broadcast: false,
+            updated: 1,
+            updated_subsec_nanos: 0,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            sas_resume_token: Some("send-tok".into()),
+            complete: false,
+            error: String::new(),
+        };
+        let send_path = send_dir.join(format!("{id}.json"));
+        write_json_atomic(&send_dir, &send_path, &send).unwrap();
+        assert!(!fs::read_to_string(&send_path).unwrap().contains("databeam_enc"));
+
+        let loaded_sends = send_entries(&send_dir);
+        assert_eq!(loaded_sends.len(), 1);
+        assert_eq!(loaded_sends[0].sas_resume_token.as_deref(), Some("send-tok"));
+        assert!(fs::read_to_string(&send_path).unwrap().contains("databeam_enc"));
+    }
+
+    #[test]
+    fn start_with_sas_ignores_resume_token_unless_confirm_sas_enabled() {
+        let token = Some("sas-resume".to_string());
+        assert_eq!(effective_receive_sas_resume_token(false, &token), None);
+        assert_eq!(
+            effective_receive_sas_resume_token(true, &token).as_deref(),
+            Some("sas-resume")
+        );
+    }
+
+    #[test]
+    fn clear_all_for_compat_break_removes_partials_and_undecryptable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("croc-receives");
+        let send_dir = history.join("send");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&send_dir).unwrap();
+
+        let id = "44444444444444448444444444444444";
+        let work = dest.join(format!(".databeam-croc-{id}"));
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("part.bin"), b"partial").unwrap();
+
+        ReceiveEntry {
+            id: id.into(),
+            mode: ReceiveMode::Croc,
+            ticket: None,
+            blob_root: None,
+            destination: dest.clone(),
+            original_code: None,
+            code: Some("code".into()),
+            wrapper: None,
+            done: 5,
+            total: 10,
+            complete: false,
+            ready_to_save: false,
+            unwrap_on_save: true,
+            updated: 1,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            name: "item.bin".into(),
+            sas_resume_token: None,
+            error: String::new(),
+        }
+        .save(&history)
+        .unwrap();
+
+        let orphan_id = "55555555555555558555555555555555";
+        let orphan_work = dest.join(format!(".databeam-croc-{orphan_id}"));
+        fs::create_dir_all(&orphan_work).unwrap();
+        fs::write(orphan_work.join("orphan.bin"), b"orphan").unwrap();
+        let unrelated = dest.join(".databeam-croc-keep-nonhex");
+        fs::create_dir_all(&unrelated).unwrap();
+
+        fs::write(history.join("corrupt.json"), b"{bad").unwrap();
+        fs::write(send_dir.join("corrupt-send.json"), b"{bad").unwrap();
+
+        clear_all_for_compat_break(&history, &send_dir, &[dest]);
+        assert!(!work.exists());
+        assert!(!orphan_work.exists());
+        assert!(unrelated.exists());
+        assert!(entries(&history).is_empty());
+        assert!(send_entries(&send_dir).is_empty());
+        assert!(!history.join("corrupt.json").exists());
+        assert!(!send_dir.join("corrupt-send.json").exists());
+    }
+
+    #[test]
+    fn clear_all_sas_tokens_preserves_updated_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("croc-receives");
+        let send_dir = history.join("send");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&send_dir).unwrap();
+
+        let token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let recv_id = "66666666666666668666666666666666";
+        let recv = ReceiveEntry {
+            id: recv_id.into(),
+            mode: ReceiveMode::Croc,
+            ticket: None,
+            blob_root: None,
+            destination: dest,
+            original_code: Some("old-code".into()),
+            code: Some("old-code".into()),
+            wrapper: None,
+            done: 12,
+            total: 24,
+            complete: false,
+            ready_to_save: false,
+            unwrap_on_save: true,
+            updated: 111_222,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            name: "part.bin".into(),
+            sas_resume_token: Some(token.into()),
+            error: String::new(),
+        };
+        fs::create_dir_all(recv.work()).unwrap();
+        let aad_r = format!("databeam:history-recv:{recv_id}");
+        crate::secure_storage::write_encrypted_json_atomic(
+            key_dir_for_history(&history),
+            &history,
+            &recv.receipt(&history),
+            &recv,
+            aad_r.as_bytes(),
+            true,
+            false,
+        )
+        .unwrap();
+
+        let send_id = "77777777777777778777777777777777";
+        let send = SendEntry {
+            id: send_id.into(),
+            mode: TransferEngine::Croc,
+            title: "file.bin".into(),
+            paths: vec![dir.path().join("file.bin")],
+            text: None,
+            code: Some("send-code".into()),
+            ticket: None,
+            broadcast: false,
+            total: 24,
+            complete: false,
+            updated: 333_444,
+            updated_subsec_nanos: 555_666,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            sas_resume_token: Some(token.into()),
+            error: String::new(),
+        };
+        let aad_s = format!("databeam:history-send:{send_id}");
+        crate::secure_storage::write_encrypted_json_atomic(
+            key_dir_for_history(&send_dir),
+            &send_dir,
+            &send_dir.join(format!("{send_id}.json")),
+            &send,
+            aad_s.as_bytes(),
+            true,
+            false,
+        )
+        .unwrap();
+
+        clear_all_receive_sas_tokens(&history).unwrap();
+        clear_all_send_sas_tokens(&send_dir).unwrap();
+
+        let reloaded_recv = entries(&history);
+        assert_eq!(reloaded_recv.len(), 1);
+        assert_eq!(reloaded_recv[0].updated, 111_222);
+        assert!(reloaded_recv[0].sas_resume_token.is_none());
+
+        let reloaded_send = send_entries(&send_dir);
+        assert_eq!(reloaded_send.len(), 1);
+        assert_eq!(reloaded_send[0].updated, 333_444);
+        assert_eq!(reloaded_send[0].updated_subsec_nanos, 555_666);
+        assert!(reloaded_send[0].sas_resume_token.is_none());
     }
 }

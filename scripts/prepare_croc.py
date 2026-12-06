@@ -86,8 +86,8 @@ def main():
             # These upstream cases create symlinks and require Windows developer
             # mode/admin rights. Retain declined-symlink protection coverage.
             test_flags = ['-skip', '^TestReceiveStdinNamedFileCollision/symlink/(approved|overwrite|rename)$']
-        run('go', 'test', './internal/tailcat', './src/tailcattransport', './src/croc', './src/tcp', './src/utils', *test_flags, '-run',
-            'Test(DataBeam|ReceiveControlFrame|FormatTransferDirection|LocalRelay|RunWithListener|SendingTextOffer|ReceiveStdinNamedFileCollision|StagedTransport|Tailcat|ServerStartWaitsForDERP|ClientPingRetries|PathTracker|AcceptTimeout|ConfigValidation|DerivedRole|ValidateOffer|BundleCounts|ListenerRejects|ExpectedClose)', '-count=1',
+        run('go', 'test', './internal/tailcat', './src/tailcattransport', './src/croc', './src/receivefs', './src/tcp', './src/utils', *test_flags, '-run',
+            'Test(DataBeam|ReceiveControlFrame|FormatTransferDirection|LocalRelay|RunWithListener|SendingTextOffer|ReceiveStdinNamedFileCollision|StagedTransport|Tailcat|ServerStartWaitsForDERP|ClientPingRetries|PathTracker|AcceptTimeout|ConfigValidation|DerivedRole|ValidateOffer|BundleCounts|ListenerRejects|ExpectedClose|PublishNew|AndroidInterfacesFallback|PickBestRegion)', '-count=1',
             '-timeout', '60s', cwd=source, env=test_env)
         patch_hashes = dict(
             patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['patch']).read_bytes()).hexdigest(),

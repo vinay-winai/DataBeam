@@ -106,6 +106,30 @@ object UiControlsRegression {
                 check(find(root){it.contentDescription=="DataBeam logo"}!=null){"Arrow branding missing"}
             }
             screenshot("ui-controls-files.png")
+            main {
+                navigationButton(activity,"send").performClick()
+                val infoBtn=find(activity!!.window.decorView){it.contentDescription=="About transfer engines"}!!
+                infoBtn.performClick()
+            }
+            main {
+                val infoDialog=field("engineInfoDialog") as AlertDialog
+                val decor=infoDialog.window!!.decorView
+                check(find(decor){it is TextView && it.text.toString().contains("Faster free public relays")}!=null){"Engine info Pros missing"}
+                check(find(decor){it is TextView && it.text.toString().contains("Strongest default security (no 2FA needed)")}!=null){"Sendme security pro missing"}
+                val consButton=find(decor){it is Button && it.text.toString()=="Cons"} as Button
+                consButton.performClick()
+            }
+            main {
+                val infoDialog=field("engineInfoDialog") as AlertDialog
+                val decor=infoDialog.window!!.decorView
+                check(find(decor){it is TextView && it.text.toString().contains("Default relay/direct path is fixed at start")}!=null){"Engine info Cons missing"}
+                check(find(decor){it is TextView && it.text.toString().contains("Same weak-code security con as Croc if 2FA is off")}!=null){"EasySendMe Con missing"}
+                infoDialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+            }
+            runner.waitForIdleSync()
+            main {
+                check(field("engineInfoDialog")==null){"Engine info dialog did not clear"}
+            }
             fun settingsRoot()=activity!!.window.decorView
             fun header(description:String)=find(settingsRoot()){it.contentDescription==description}
             fun settingsScroll()=field("screenScroll") as ScrollView
@@ -115,7 +139,10 @@ object UiControlsRegression {
             }
             Thread.sleep(250)
             main {
-                check((field("settingsPanel") as View).visibility==View.VISIBLE){"Settings did not open inline"}
+                val panel=field("settingsPanel") as LinearLayout
+                check(panel.visibility==View.VISIBLE){"Settings did not open inline"}
+                val topView=panel.getChildAt(0)
+                check(topView is Button && topView.text.toString()=="How to use DataBeam"){"How to use DataBeam button missing from top of Settings"}
                 check(find(settingsRoot()){it.contentDescription?.startsWith("Version ")==true}!=null){"Version missing from Settings"}
                 check(settingsScroll().scrollY==0){"Settings scrolled with all sections collapsed"}
                 for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
@@ -300,7 +327,7 @@ object UiControlsRegression {
             main{(field("primary") as Button).performClick()}
             val firstSession=waitFor{it.optString("status")=="running" && it.optString("phase")=="Waiting for receiver" && it.optString("text")==text}
             sessions.add(firstSession.getString("id"))
-            val words=c.assets.open("eff-short-wordlist-1.txt").bufferedReader().use{it.readLines().toSet()}
+            val words=c.assets.open("google-english-no-swears.txt").bufferedReader().use{it.readLines().toSet()}
             fun phrase(value:String,count:Int):Boolean=if(count==1)value in words else
                 value.indices.any{index->value[index]=='-' && value.take(index) in words && phrase(value.substring(index+1),count-1)}
             check(phrase(firstSession.optString("code"),3)){"Generated code did not use the desktop word list"}
@@ -343,18 +370,28 @@ object UiControlsRegression {
             waitFor{it.optString("status")=="stopped" && it.optString("id")==restarted.optString("id")}
             main {
                 runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM,first))
+                (field("verifySasSendChoice") as CheckBox).isChecked=true
+                (field("verifySasReceiveChoice") as CheckBox).isChecked=true
+                check(AppSettings.verifySas(c,"send") && AppSettings.verifySas(c,"receive")){"Checking 2FA did not persist"}
                 (field("primary") as Button).performClick()
             }
             val fileSession=waitFor{it.optString("status")=="running" && it.optString("phase")=="Waiting for receiver" && it.optString("text").isEmpty()}
             sessions.add(fileSession.getString("id"))
             check(fileSession.optJSONArray("paths")?.length()==1 && fileSession.optInt("referencedFiles")==1 && fileSession.optInt("copiedFiles")==0){"Seekable file was not referenced"}
+            main {
+                check((field("verifySasSendChoice") as CheckBox).isChecked){"Starting transfer unchecked Send 2FA"}
+                check((field("verifySasReceiveChoice") as CheckBox).isChecked){"Starting transfer unchecked Receive 2FA"}
+            }
             main{(field("pause") as Button).performClick()}
             waitFor{it.optString("status")=="stopped" && it.optString("id")==fileSession.optString("id")}
             main{
+                check((field("verifySasSendChoice") as CheckBox).isChecked){"Stopping transfer unchecked Send 2FA"}
                 check((field("resend") as View).visibility==View.VISIBLE){"Resend missing on stopped file transfer"}
                 check((field("sources") as List<*>)==listOf(first)){"Stopping cleared the file selection"}
                 check((field("detail") as TextView).text.contains("Tap Resend to share the same files"))
                 (field("clearFiles") as Button).performClick()
+                check(!(field("verifySasSendChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"send")){"Clear all did not uncheck Send 2FA"}
+                check((field("verifySasReceiveChoice") as CheckBox).isChecked){"Clear all unchecked Receive 2FA"}
                 (field("resend") as Button).performClick()
                 check((field("sources") as List<*>)==listOf(first)){"Resend did not restore the original URI"}
             }
@@ -381,6 +418,27 @@ object UiControlsRegression {
                 check(clear.visibility==View.VISIBLE)
                 clear.performClick()
                 check((field("sources") as List<*>).isEmpty()){"Clear all retained the selected file"}
+                check((field("verifySasReceiveChoice") as CheckBox).isChecked){"Receive 2FA should stay checked until completion"}
+                transfer.edit().putString("state",JSONObject().put("id","sas-recv-complete-$nonce").put("action","receive").put("mode","Croc").put("status","complete").toString()).commit()
+                invoke("render")
+                check(!(field("verifySasReceiveChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"receive")){"Completed receive did not uncheck Receive 2FA"}
+                (field("verifySasSendChoice") as CheckBox).isChecked=true
+                check(AppSettings.verifySas(c,"send"))
+                transfer.edit().putString("state",JSONObject().put("id","sas-send-complete-$nonce").put("action","send").put("mode","Croc").put("status","complete").toString()).commit()
+                invoke("render")
+                check(!(field("verifySasSendChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"send")){"Completed send did not uncheck Send 2FA"}
+                val selectMode=MainActivity::class.java.getDeclaredMethod("selectMode",String::class.java).apply{isAccessible=true}
+                val selectedMode=MainActivity::class.java.getDeclaredMethod("selectedMode").apply{isAccessible=true}
+                navigationButton(activity,"receive").performClick()
+                selectMode.invoke(activity,"Sendme")
+                (field("verifySasReceiveChoice") as CheckBox).isChecked=true
+                (field("code") as EditText).setText("https://getcroc.com/?code=norm-link-1234")
+                invoke("normalizeInput")
+                check(selectedMode.invoke(activity)=="Croc"){"Pasted Croc link did not normalize from Sendme to Croc"}
+                check((field("code") as EditText).text.toString()=="norm-link-1234"){"Pasted Croc link did not extract code"}
+                check(MainActivity.shouldConfirmSas("receive",selectedMode.invoke(activity) as String,false,false,(field("verifySasReceiveChoice") as CheckBox).isChecked)){"Normalized Croc link bypassed Receive 2FA"}
+                (field("code") as EditText).setText("")
+                (field("verifySasReceiveChoice") as CheckBox).isChecked=false
             }
             result.putString("result","PASS selection controls, engine accents, Settings section memory and bottom scroll, immediate file and text resend, missing-file guard, transfer lock and ongoing notification progress")
         }catch(error:Throwable){code=1;result.putString("error",error.stackTraceToString())}

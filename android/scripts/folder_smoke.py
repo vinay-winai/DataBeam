@@ -3,6 +3,8 @@ from pathlib import Path
 import subprocess,os,time,sys,json,base64,uuid,hashlib,xml.etree.ElementTree as ET,shlex
 from urllib.parse import unquote,urlparse
 sys.stdout.reconfigure(encoding='utf8')
+from _e2e_state import assert_idle, stream_state
+
 R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
 RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe');P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')
@@ -11,9 +13,7 @@ for _ in range(128):large.update(block)
 expected={'large.bin':large.hexdigest(),'zero.bin':hashlib.sha256(b'').hexdigest(),'databeam_hash.txt':hashlib.sha256(b'user-provided file').hexdigest()}
 expected.update({'small-'+str(i)+'.bin':hashlib.sha256(bytes([7])*4096).hexdigest() for i in range(16)})
 def adb(*args):return subprocess.check_output([A,*args],text=True,encoding='utf8').strip()
-def state():
- raw=adb('shell','run-as',APP,'cat','shared_prefs/transfer.xml')
- return json.loads(next(n.text for n in ET.fromstring(raw) if n.get('name')=='state')) if raw else {}
+assert_idle(A,RUNNER,app_id=APP)
 for arg in sys.argv[1:] or [m+':'+d for m in ['Croc','Sendme','EasySendMe'] for d in ['receive','send']]:
  mode,direction=arg.split(':');token='folder-'+uuid.uuid4().hex[:8];procs=[];handles=[];ports=[]
  def spawn(cmd,name,pipe=False,env=None):
@@ -21,7 +21,7 @@ for arg in sys.argv[1:] or [m+':'+d for m in ['Croc','Sendme','EasySendMe'] for 
   p=subprocess.Popen(cmd,stdout=subprocess.PIPE if pipe else log,stderr=log,text=True,encoding='utf8',env=env);procs.append(p);return p
  try:
   code=token+'-esm' if mode=='EasySendMe' else token
-  cfg=dict(id=token,mode=mode,action=direction,code=code,relay='127.0.0.1:39009',testTimeoutSeconds=300)
+  cfg=dict(id=token,mode=mode,action=direction,code=code,relay='127.0.0.1:39009',testTimeoutSeconds=300,streamState=True)
   if mode!='Sendme':
    spawn([C,'relay','--host','127.0.0.1','--ports','39009,39010,39011,39012,39013'],'relay')
    for port in range(39009,39014):adb('reverse',f'tcp:{port}',f'tcp:{port}');ports.append(port)
@@ -44,8 +44,9 @@ for arg in sys.argv[1:] or [m+':'+d for m in ['Croc','Sendme','EasySendMe'] for 
   phone=spawn([A,'shell','am','instrument','-w','-e','config',encoded,RUNNER],'phone')
   if direction=='send':
    deadline=time.monotonic()+45
+   phone_log=W/(token+'-phone.log')
    while time.monotonic()<deadline:
-    s=state()
+    s=stream_state(phone_log)
     if s.get('id')==token and (mode=='Croc' or s.get('ticket')):break
     time.sleep(.2)
    if mode=='EasySendMe':
@@ -61,7 +62,8 @@ for arg in sys.argv[1:] or [m+':'+d for m in ['Croc','Sendme','EasySendMe'] for 
    assert any(d.is_dir() for d in dest.rglob('empty directory')),'Empty directory was lost'
    extra=next(dest.rglob('smoke-extra-*.txt'));assert extra.read_text()=='second selection'
    if mode=='Croc':
-    final=state();files=[f for f in dest.rglob('*') if f.is_file()]
+    phone.wait(timeout=30)
+    final=stream_state(phone_log);files=[f for f in dest.rglob('*') if f.is_file()]
     assert final.get('overallProgress'),'No Croc selection-wide telemetry'
     assert final['done']==final['total']==sum(f.stat().st_size for f in files),'Croc byte totals did not cover the whole selection'
     assert final['filesDone']==final['filesTotal']==len(files),'Croc file count did not cover zero-byte/multiple selections'
@@ -70,7 +72,7 @@ for arg in sys.argv[1:] or [m+':'+d for m in ['Croc','Sendme','EasySendMe'] for 
    log=(W/(token+'-phone.log')).read_text(encoding='utf8')
    assert 'INSTRUMENTATION_CODE: 0' in log,log[-3500:]
    for name,digest in expected.items():assert 'download_hash_'+name+'='+digest in log,name
-   s=state();dirs=s.get('publishedDirectories',{});assert dirs,'No empty directories published'
+   s=stream_state(W/(token+'-phone.log'));dirs=s.get('publishedDirectories',{});assert dirs,'No empty directories published'
    if mode=='Croc':
     assert s.get('overallProgress') and s['done']==s['total']==128*1024*1024+len(b'user-provided file')+16*4096
     assert s['filesDone']==s['filesTotal']==19

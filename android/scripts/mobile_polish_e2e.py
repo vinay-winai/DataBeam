@@ -3,6 +3,8 @@ from pathlib import Path
 import argparse, hashlib, json, os, shutil, socket, subprocess, time, uuid
 import xml.etree.ElementTree as ET
 
+from _e2e_state import assert_idle
+
 ROOT=Path(__file__).resolve().parents[2]
 ADB='X:/asproj/platform-tools/adb.exe'
 APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
@@ -22,15 +24,13 @@ def main():
         p=subprocess.run([ADB,*map(str,args)],input=data,capture_output=True,timeout=30)
         if check and p.returncode:raise RuntimeError((p.stdout+p.stderr).decode(errors='replace'))
         return p.stdout
+    assert_idle(ADB,RUNNER,app_id=APP)
     for name in ('transfer.xml','settings.xml','permissions.xml','troubleshoot-news.xml'):
         p=subprocess.run([ADB,'exec-out','run-as',APP,'cat','shared_prefs/'+name],capture_output=True,timeout=30)
         if p.returncode or not p.stdout.lstrip().startswith(b'<?xml'):
             if b'No such file or directory' not in p.stdout+p.stderr:raise RuntimeError((p.stdout+p.stderr).decode(errors='replace'))
             snap[name]=None
         else:ET.fromstring(p.stdout);snap[name]=p.stdout;(work/name).write_bytes(p.stdout)
-    if snap['transfer.xml']:
-        node=ET.fromstring(snap['transfer.xml']).find("string[@name='state']")
-        assert node is None or json.loads(node.text).get('status') not in ('running','stopping'),'A user transfer is active'
     def spawn(command,label,env=None,stdin=None):
         out=(work/(label+'.out')).open('wb');err=(work/(label+'.err')).open('wb');handles.extend((out,err))
         p=subprocess.Popen(list(map(str,command)),stdin=stdin,stdout=out,stderr=err,env=env,creationflags=0x08000000)

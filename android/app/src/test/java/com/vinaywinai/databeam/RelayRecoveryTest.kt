@@ -14,7 +14,7 @@ class RelayRecoveryTest {
     private fun isPhrase(value:String,count:Int=3):Boolean=if(count==1)value in words else
         value.indices.any{index->value[index]=='-' && value.take(index) in words && isPhrase(value.substring(index+1),count-1)}
     @Before fun loadDesktopWords() {
-        val text=javaClass.getResourceAsStream("/eff-short-wordlist-1.txt")!!.bufferedReader().use{it.readText()}
+        val text=javaClass.getResourceAsStream("/google-english-no-swears.txt")!!.bufferedReader().use{it.readText()}
         words=text.lineSequence().filter{it.isNotBlank()}.toSet()
         RelayRecovery.initializeWordList(text)
     }
@@ -25,7 +25,7 @@ class RelayRecoveryTest {
         assertFalse(RelayRecovery.transportError("room not found"))
     }
     @Test fun generatedCodesUseThreeWordsFromTheDesktopDictionary() {
-        assertEquals(1296,words.size)
+        assertEquals(7223,words.size)
         repeat(100){
             val code=RelayRecovery.newCode()
             assertTrue(code,isPhrase(code))
@@ -39,19 +39,13 @@ class RelayRecoveryTest {
             assertTrue(code,isPhrase(code))
         }
     }
-    @Test fun hyphenatedDictionaryWordsStillCountAsOneWord(){
-        assertTrue("yo-yo" in words)
-        assertTrue(isPhrase("yo-yo-${words.first()}-${words.last()}"))
-        assertFalse(isPhrase("yo-yo-${words.first()}"))
-    }
     @Test fun randomCodeDetectorIdentifiesGeneratedCodesAndSkipsCustomCodes(){
         repeat(50){
             val random=RelayRecovery.newCode()
             assertTrue(random,RelayRecovery.isRandomCode(random))
             assertTrue("$random-esm",RelayRecovery.isRandomCode("$random-esm"))
+            assertTrue("${random.uppercase()}-ESM",RelayRecovery.isRandomCode("${random.uppercase()}-ESM"))
         }
-        assertTrue(RelayRecovery.isRandomCode("yo-yo-swab-yo-yo"))
-        assertTrue(RelayRecovery.isRandomCode("LIP-SWAB-JAB-ESM"))
         for(custom in listOf("my-custom-code","doggydog","doggydog-esm","preserve-this-recent-code","room-42")){
             assertFalse(custom,RelayRecovery.isRandomCode(custom))
         }
@@ -100,5 +94,13 @@ class RelayRecoveryTest {
         assertTrue(direct,direct.contains("local transfer ports"))
         val peerStop=RelayRecovery.failureMessage("peer error: refusing files",1)
         assertTrue(peerStop,peerStop.contains("stopped by the other device"))
+        assertFalse(RelayRecovery.transportError("SAS verification refused"))
+        assertFalse(RelayRecovery.transportError("SAS commitment mismatch"))
+        assertTrue(RelayRecovery.isSasFailure("SAS initialization/reveal timed out"))
+        assertTrue(RelayRecovery.isSasFailure("SAS verification refused"))
+        val sasRefused=RelayRecovery.failureMessage("SAS verification refused",1)
+        assertTrue(sasRefused,sasRefused.contains("2FA code-word verification"))
+        assertTrue(RelayRecovery.failureMessage("SAS commitment mismatch",1).contains("2FA code-word verification"))
+        assertTrue(RelayRecovery.failureMessage("SAS initialization/reveal timed out",1).contains("timed out"))
     }
 }

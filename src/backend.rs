@@ -155,21 +155,21 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
-fn native_sendme_version() -> Option<&'static str> {
-    let mut in_package = false;
+fn sendme_cargo_value(section: &str, target_key: &str) -> Option<&'static str> {
+    let mut in_section = false;
     for line in include_str!("../third_party/sendme/Cargo.toml").lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
+            in_section = trimmed == section;
             continue;
         }
-        if !in_package || trimmed.is_empty() || trimmed.starts_with('#') {
+        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let Some((key, value)) = trimmed.split_once('=') else {
             continue;
         };
-        if key.trim() != "version" {
+        if key.trim() != target_key {
             continue;
         }
         let version = value.trim().trim_matches('"');
@@ -180,10 +180,19 @@ fn native_sendme_version() -> Option<&'static str> {
     None
 }
 
+fn native_sendme_version() -> Option<&'static str> {
+    sendme_cargo_value("[package]", "version")
+}
+
+fn native_iroh_version() -> &'static str {
+    sendme_cargo_value("[dependencies]", "iroh").unwrap_or("1.6.0")
+}
+
 fn detect_native_sendme() -> ToolStatus {
+    let iroh = native_iroh_version();
     let version = native_sendme_version()
-        .map(|version| format!("iroh 1.4.1 (sendme {version})"))
-        .or_else(|| Some("iroh 1.4.1 (native)".to_string()));
+        .map(|version| format!("iroh {iroh} (sendme {version})"))
+        .or_else(|| Some(format!("iroh {iroh} (native)")));
 
     ToolStatus {
         tool: Tool::Sendme,
@@ -945,6 +954,12 @@ pub enum TransferMsg {
     CrocRate(f64),
     CrocProgress(CrocProgress),
     CrocVerifying,
+    CrocSasPrompt {
+        words: [String; 2],
+        session: String,
+        responder: Arc<std::sync::Mutex<Option<mpsc::Sender<bool>>>>,
+    },
+    CrocSasResumeToken(String),
     CrocPartialPrompt {
         summary: String,
         total_bytes: u64,
@@ -1056,19 +1071,23 @@ impl CrocRoutePreference {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CrocSendOptions {
     pub paths: Vec<PathBuf>,
     pub custom_code: Option<String>,
     pub text_mode: bool,
     pub text_value: Option<String>,
     pub route_preference: CrocRoutePreference,
+    pub confirm_sas: bool,
+    pub sas_resume_token: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CrocReceiveOptions {
     pub code: String,
     pub output_dir: Option<PathBuf>,
+    pub confirm_sas: bool,
+    pub sas_resume_token: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1805,6 +1824,7 @@ impl CrocAttemptOutput {
             || lower.starts_with("no saved file list")
             || lower.starts_with("verification failed for")
             || lower.contains("the saved partial transfer was kept")
+            || is_sas_failure_line(&lower)
             || lower == "eof"
         {
             // croc prints its returned error on stdout at exit. A stderr
@@ -1886,8 +1906,9 @@ fn resolve_croc_relay(endpoint: &str) -> Option<String> {
 }
 
 static CROC_CODE_WORDS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
-    include_str!("../assets/wordlists/eff-short-wordlist-1.txt")
+    include_str!("../assets/wordlists/google-english-no-swears.txt")
         .lines()
+        .filter(|word| !word.is_empty())
         .collect()
 });
 
@@ -1904,7 +1925,7 @@ fn is_croc_word_phrase(value: &str, count: usize) -> bool {
     })
 }
 
-/// Returns true when `code` matches DataBeam/croc's three-word EFF random code
+/// Returns true when `code` matches DataBeam/croc's three-word random code
 /// format (including an optional `-esm` EasySendMe suffix).
 pub(crate) fn is_generated_random_code(code: &str) -> bool {
     let clean = code.trim().to_ascii_lowercase();
@@ -1920,9 +1941,10 @@ pub(crate) fn is_generated_random_code(code: &str) -> bool {
 }
 
 pub(crate) fn random_croc_code() -> String {
-    // Match croc's default: three independent, uniformly selected EFF words.
-    // Generate locally so relay selection can use system DNS without croc's
-    // one-second probe race. rand::rng() is seeded from operating-system entropy.
+    // Match croc's current default: three independent, uniformly selected words
+    // from Google English (7,223 words). Generate locally so relay selection
+    // can use system DNS without croc's one-second probe race. rand::rng() is
+    // seeded from operating-system entropy.
     let mut rng = rand::rng();
     let words: [&str; 3] = std::array::from_fn(|_| {
         CROC_CODE_WORDS
@@ -1947,13 +1969,33 @@ fn croc_relay_for_code(code: &str) -> &'static str {
     RELAYS[(digest[digest.len() - 1] % 4) as usize]
 }
 
+#[cfg(test)]
 fn croc_transfer_command(binary: &str, code: Option<&str>, relay: Option<&str>) -> Command {
+    croc_transfer_command_with_sas(binary, code, relay, false, None)
+}
+
+fn croc_transfer_command_with_sas(
+    binary: &str,
+    code: Option<&str>,
+    relay: Option<&str>,
+    confirm_sas: bool,
+    sas_resume_token: Option<&str>,
+) -> Command {
     let mut cmd = new_hidden_command(binary);
     // A GUI must not let croc treat an inherited pipe as the payload instead
     // of the selected files or --text. All these flags are global.
     cmd.args(["--yes", "--ignore-stdin"]);
+    if confirm_sas {
+        cmd.arg("--confirm");
+    }
     cmd.env("DATABEAM_CROC_PROGRESS", "1");
+    cmd.env("DATABEAM_CROC_SAS_GATE", "1");
     cmd.env("CROC_NO_UPDATE_CHECK", "1");
+    if let Some(token) = sas_resume_token.and_then(normalize_sas_resume_token) {
+        cmd.env("DATABEAM_CROC_SAS_RESUME_TOKEN", token);
+    } else {
+        cmd.env_remove("DATABEAM_CROC_SAS_RESUME_TOKEN");
+    }
     let custom_relay = ["CROC_RELAY", "CROC_RELAY6"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
@@ -1973,11 +2015,50 @@ fn croc_transfer_command(binary: &str, code: Option<&str>, relay: Option<&str>) 
     } else {
         cmd.env_remove("CROC_SECRET");
     }
-    cmd.stdin(Stdio::null())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd.current_dir(std::env::temp_dir());
     cmd
+}
+
+pub(crate) fn is_sas_failure_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("sas verification refused")
+        || lower.contains("peer refused sas verification")
+        || lower.contains("sas initialization/reveal timed out")
+        || lower.contains("sas commitment mismatch")
+        || lower.contains("sas verification requires")
+        || lower.contains("--confirm requires sas support")
+}
+
+#[derive(Deserialize)]
+struct CrocSasEvent {
+    #[serde(default)]
+    session: String,
+    words: [String; 2],
+}
+
+fn parse_croc_sas_event(line: &str) -> Option<([String; 2], String)> {
+    let payload = strip_ansi(line);
+    let json = payload.trim().strip_prefix("DATABEAM_SAS_V1 ")?;
+    let event: CrocSasEvent = serde_json::from_str(json).ok()?;
+    if event.words[0].is_empty() || event.words[1].is_empty() {
+        return None;
+    }
+    Some((event.words, event.session))
+}
+
+pub(crate) fn normalize_sas_resume_token(token: &str) -> Option<String> {
+    let trimmed = token.trim();
+    (trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| trimmed.to_ascii_lowercase())
+}
+
+fn parse_croc_sas_resume_token(line: &str) -> Option<String> {
+    let payload = strip_ansi(line);
+    let token = payload.trim().strip_prefix("DATABEAM_SAS_RESUME_TOKEN_V1 ")?;
+    normalize_sas_resume_token(token)
 }
 
 fn public_relay_connection_error(error: &str) -> bool {
@@ -2152,6 +2233,7 @@ where
             // engine's preparation-ready event (or a legacy final summary).
             let code_announced = Arc::new(AtomicBool::new(false));
             let child_exited = Arc::new(AtomicBool::new(false));
+            let sas_rejected = Arc::new(AtomicBool::new(false));
             let gate_abort = Arc::new(std::sync::Mutex::new(None));
             let child_stdin = Arc::new(std::sync::Mutex::new(child.stdin.take()));
             let output = Arc::new(std::sync::Mutex::new(CrocAttemptOutput::default()));
@@ -2172,6 +2254,7 @@ where
                 let tx = tx.clone();
                 let cancel = cancel2.clone();
                 let child_exited = child_exited.clone();
+                let sas_rejected = sas_rejected.clone();
                 let gate_abort = gate_abort.clone();
                 let child_stdin = child_stdin.clone();
                 let offer_gate = offer_gate.clone();
@@ -2200,6 +2283,40 @@ where
                             if !is_stdout {
                                 if let Some(route) = parse_croc_route_event(line) {
                                     let _ = tx.send(TransferMsg::CrocRoute(Some(route)));
+                                    return;
+                                }
+                                if let Some((words, session)) = parse_croc_sas_event(line) {
+                                    let (resp_tx, resp_rx) = mpsc::channel();
+                                    let _ = tx.send(TransferMsg::CrocSasPrompt {
+                                        words,
+                                        session,
+                                        responder: Arc::new(std::sync::Mutex::new(Some(resp_tx))),
+                                    });
+                                    let approved = loop {
+                                        if cancel.load(Ordering::Relaxed) || child_exited.load(Ordering::Relaxed) {
+                                            break false;
+                                        }
+                                        match resp_rx.recv_timeout(Duration::from_millis(50)) {
+                                            Ok(choice) => break choice,
+                                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                            Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                                        }
+                                    };
+                                    if !approved {
+                                        sas_rejected.store(true, Ordering::Relaxed);
+                                    }
+                                    let mut stdin = child_stdin.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(pipe) = stdin.as_mut() {
+                                        let reply = if approved { b"y\n" } else { b"n\n" };
+                                        let _ = pipe.write_all(reply).and_then(|()| pipe.flush());
+                                    }
+                                    if !approved {
+                                        stdin.take();
+                                    }
+                                    return;
+                                }
+                                if let Some(token) = parse_croc_sas_resume_token(line) {
+                                    let _ = tx.send(TransferMsg::CrocSasResumeToken(token));
                                     return;
                                 }
                                 if let Some(offer_arg) = line.trim().strip_prefix("DATABEAM_OFFER_V1 ") {
@@ -2318,6 +2435,23 @@ where
                 return;
             }
             let output = output.lock().unwrap_or_else(|error| error.into_inner());
+            if sas_rejected.load(Ordering::Relaxed)
+                || output.error.as_deref().is_some_and(is_sas_failure_line)
+            {
+                let error = if sas_rejected.load(Ordering::Relaxed) {
+                    output
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "SAS verification refused".to_string())
+                } else {
+                    output
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| format!("Process exited with code: {status}"))
+                };
+                let _ = tx.send(TransferMsg::Error(error));
+                return;
+            }
             if code.is_none() {
                 code = output.code.clone();
             }
@@ -2419,12 +2553,31 @@ pub fn croc_send_with_duplicate_filter(
             } else {
                 opts.paths
             };
+            let text_file = if opts.text_mode {
+                if let Some(text) = &opts.text_value {
+                    let mut file = tempfile::NamedTempFile::new()?;
+                    file.write_all(text.as_bytes())?;
+                    file.flush()?;
+                    Some(Arc::new(file))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             Ok(move |code: Option<&str>, relay: Option<&str>| {
-                let mut cmd = croc_transfer_command(&binary, code, relay);
+                let mut cmd = croc_transfer_command_with_sas(
+                    &binary,
+                    code,
+                    relay,
+                    opts.confirm_sas,
+                    opts.sas_resume_token.as_deref(),
+                );
                 cmd.arg("send");
                 if opts.text_mode {
-                    if let Some(text) = &opts.text_value {
-                        cmd.arg("--text").arg(text);
+                    if let Some(file) = &text_file {
+                        cmd.arg("--text").arg("-");
+                        cmd.env("DATABEAM_CROC_TEXT_FILE", file.path());
                     }
                 } else {
                     cmd.args(opts.route_preference.file_arguments());
@@ -2527,6 +2680,7 @@ pub fn croc_receive_ticket(
     code: String,
     binary_path: &str,
     relay: Option<String>,
+    confirm_sas: bool,
 ) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
     let parent = dirs::cache_dir().unwrap_or_else(std::env::temp_dir)
         .join("databeam").join("ticket-receive");
@@ -2537,7 +2691,12 @@ pub fn croc_receive_ticket(
         .tempdir_in(parent)
         .map_err(|error| format!("Create ticket receive folder: {error}"))?;
     Ok(spawn_croc_receive(
-        CrocReceiveOptions { code, output_dir: None },
+        CrocReceiveOptions {
+            code,
+            output_dir: None,
+            confirm_sas,
+            sas_resume_token: None,
+        },
         binary_path,
         Some(directory),
         None,
@@ -2563,7 +2722,13 @@ fn spawn_croc_receive(
         configured_relay,
         offer_gate,
         move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
-            let mut cmd = croc_transfer_command(&binary, code, relay);
+            let mut cmd = croc_transfer_command_with_sas(
+                &binary,
+                code,
+                relay,
+                opts.confirm_sas,
+                opts.sas_resume_token.as_deref(),
+            );
             if let Some(directory) = ticket_directory.as_ref() {
                 cmd.current_dir(directory.path());
             } else if let Some(directory) = &app_directory {
@@ -3638,6 +3803,7 @@ fn extract_croc_code(trimmed: &str) -> Option<String> {
 #[serde(rename_all = "lowercase")]
 pub enum CrocRoute {
     Relay,
+    Derp,
     Direct,
 }
 
@@ -3645,6 +3811,7 @@ impl CrocRoute {
     pub fn label(self) -> &'static str {
         match self {
             CrocRoute::Relay => "via relay",
+            CrocRoute::Derp => "via DERP relay",
             CrocRoute::Direct => "direct peer link",
         }
     }
@@ -3653,6 +3820,7 @@ impl CrocRoute {
 fn parse_croc_route_event(line: &str) -> Option<CrocRoute> {
     match strip_ansi(line).trim().strip_prefix("DATABEAM_ROUTE_V1 ")?.trim() {
         "direct" => Some(CrocRoute::Direct),
+        "derp" => Some(CrocRoute::Derp),
         "relay" => Some(CrocRoute::Relay),
         _ => None,
     }
@@ -3822,7 +3990,6 @@ mod tests {
     fn assert_croc_word_code(code: &str) {
         let mut remaining = code;
         for index in 0..3 {
-            // "yo-yo" is one upstream word, even though it contains a hyphen.
             let word = super::CROC_CODE_WORDS.iter().find(|word| {
                 remaining == **word || remaining.strip_prefix(**word).is_some_and(|tail| tail.starts_with('-'))
             }).expect("code must use the upstream croc word list");
@@ -3835,14 +4002,14 @@ mod tests {
     #[test]
     fn croc_random_codes_match_the_cli_word_format() {
         use sha2::Digest;
-        assert_eq!(super::CROC_CODE_WORDS.len(), 1296);
+        assert_eq!(super::CROC_CODE_WORDS.len(), 7223);
         let canonical = super::CROC_CODE_WORDS.join("\n") + "\n";
         let checksum: String = super::Sha256::digest(canonical.as_bytes()).iter()
             .map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(checksum,
-            "36ecca49e4fa20ca84b176c32f2e9c82f98f446585190e75f9879a95c08247bf");
-        assert_croc_word_code("lip-swab-jab");
-        assert_croc_word_code("yo-yo-swab-yo-yo");
+            "b407eaf72beeecb8d51a234492c132688fdd562128d9bf2405199e1c50aef2c3");
+        let fixed = format!("{}-{}-{}", super::CROC_CODE_WORDS[0], super::CROC_CODE_WORDS[1], super::CROC_CODE_WORDS[2]);
+        assert_croc_word_code(&fixed);
         for _ in 0..100 { assert_croc_word_code(&super::random_croc_code()); }
     }
 
@@ -3855,9 +4022,11 @@ mod tests {
                 super::is_generated_random_code(&format!("{random}-esm")),
                 "{random}-esm should be detected as random"
             );
+            assert!(
+                super::is_generated_random_code(&format!("{}-ESM", random.to_ascii_uppercase())),
+                "{random}-ESM should be detected case-insensitively"
+            );
         }
-        assert!(super::is_generated_random_code("yo-yo-swab-yo-yo"));
-        assert!(super::is_generated_random_code("LIP-SWAB-JAB-ESM"));
         for custom in ["my-custom-code", "doggydog", "doggydog-esm", "preserve-this-recent-code", "room-42"] {
             assert!(!super::is_generated_random_code(custom), "{custom} should count as custom");
         }
@@ -4446,9 +4615,10 @@ mod tests {
                 text_mode,
                 text_value: text_mode.then(|| text.to_string()),
                 route_preference: Default::default(),
+                ..Default::default()
             };
             let start_receiver = || croc_receive(
-                CrocReceiveOptions { code: code.clone(), output_dir: Some(output.clone()) }, &binary,
+                CrocReceiveOptions { code: code.clone(), output_dir: Some(output.clone()), ..Default::default() }, &binary,
             );
             let waiting_receiver = if receiver_first {
                 let receiver = start_receiver();
@@ -4575,12 +4745,12 @@ mod tests {
         fs::write(output.join(name), &original).unwrap();
         let code = random_croc_code();
         let (receive_rx, receive_handle) = croc_receive(CrocReceiveOptions {
-            code: code.clone(), output_dir: Some(output.clone()),
+            code: code.clone(), output_dir: Some(output.clone()), ..Default::default()
         }, &binary);
         let _receiver = StopOnDrop(receive_handle);
         let (_send_rx, send_handle) = croc_send(CrocSendOptions {
             paths: vec![source], custom_code: Some(code), text_mode: false, text_value: None,
-            route_preference: CrocRoutePreference::Auto,
+            route_preference: CrocRoutePreference::Auto, ..Default::default()
         }, &binary);
         let _sender = StopOnDrop(send_handle);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -4652,13 +4822,14 @@ mod tests {
 
         // Exercise the same receiver-first Croc text handoff used by the GUI.
         let code = random_croc_code();
-        let (receive_rx, receive_handle) = croc_receive_ticket(code.clone(), &binary, None).unwrap();
+        let (receive_rx, receive_handle) = croc_receive_ticket(code.clone(), &binary, None, false).unwrap();
         let _receive_guard = CancelOnDrop(receive_handle);
         thread::sleep(Duration::from_secs(3));
         let (send_rx, send_handle) = croc_send(CrocSendOptions {
             paths: vec![], custom_code: Some(code), text_mode: true,
             text_value: Some(ticket.clone()),
             route_preference: CrocRoutePreference::Auto,
+            ..Default::default()
         }, &binary);
         let _send_guard = CancelOnDrop(send_handle);
         let mut received_ticket = None;
@@ -4982,8 +5153,28 @@ mod tests {
         ) {}
         drop(sender);
 
+        fn partial_payload_bytes(root: &Path) -> u64 {
+            fs::read_dir(root)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".sendme-recv-"))
+                .map(|e| {
+                    fs::read_dir(e.path().join("data"))
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|f| f.ok())
+                        .filter_map(|f| f.metadata().ok().map(|m| m.len()))
+                        .sum::<u64>()
+                })
+                .sum()
+        }
+
         let cached_before = get_sendme_blob_directory_size(&first_ticket, Some(&receiver_cache));
-        assert!(cached_before > 0, "expected partial cache bytes before failed resume");
+        let payload_before = partial_payload_bytes(&receiver_cache);
+        assert!(cached_before > 0 && payload_before > 0, "expected partial cache bytes before failed resume");
 
         let (timeout_rx, timeout_handle) = spawn_sendme_receiver(
             SendmeReceiveOptions {
@@ -5011,9 +5202,10 @@ mod tests {
         drop(_timeout_guard);
         assert!(saw_error, "offline resume did not report a verification timeout or unavailability");
         let cached_after = get_sendme_blob_directory_size(&first_ticket, Some(&receiver_cache));
+        let payload_after = partial_payload_bytes(&receiver_cache);
         assert!(
-            cached_after >= cached_before,
-            "failed resume shrank partial cache: before={cached_before} after={cached_after}"
+            cached_after > 0 && payload_after >= payload_before,
+            "failed resume shrank partial payload cache: payload_before={payload_before} payload_after={payload_after} total_before={cached_before} total_after={cached_after}"
         );
 
         // Restart sender and verify cached bytes still complete the transfer cleanly.
@@ -5072,6 +5264,7 @@ mod tests {
                 super::CrocReceiveOptions {
                     code,
                     output_dir: Some(output.path().to_owned()),
+                    ..Default::default()
                 },
                 &binary,
             )
@@ -5084,6 +5277,7 @@ mod tests {
                     text_mode: file.is_none(),
                     text_value: file.is_none().then(|| text.to_owned()),
                     route_preference: Default::default(),
+                    ..Default::default()
                 },
                 &binary,
             )
@@ -5456,7 +5650,10 @@ mod tests {
         let line = "\u{1b}[32mDATABEAM_ROUTE_V1 direct\u{1b}[0m";
         assert_eq!(parse_croc_route_event(line), Some(CrocRoute::Direct));
         assert_eq!(parse_croc_direction(line), None);
+        assert_eq!(parse_croc_route_event("DATABEAM_ROUTE_V1 derp"), Some(CrocRoute::Derp));
+        assert_eq!(CrocRoute::Derp.label(), "via DERP relay");
         assert_eq!(parse_croc_route_event("DATABEAM_ROUTE_V1 relay"), Some(CrocRoute::Relay));
+        assert_eq!(CrocRoute::Relay.label(), "via relay");
         assert_eq!(parse_croc_route_event("DATABEAM_ROUTE_V1 direct relay"), None);
     }
 
@@ -5683,5 +5880,60 @@ mod tests {
             }
         }
         assert_eq!(sender_route, Some(SendmeRoute::Direct));
+    }
+
+    #[test]
+    fn croc_sas_event_and_resume_token_parse_and_refusal_skips_recovery() {
+        use super::{
+            is_sas_failure_line, parse_croc_sas_event, parse_croc_sas_resume_token,
+            spawn_croc_transfer_with_probe, TransferMsg,
+        };
+
+        let line = "\u{1b}[32mDATABEAM_SAS_V1 {\"format\":\"eff-2\",\"session\":\"deadbeef\",\"words\":[\"anchor\",\"beacon\"]}\u{1b}[0m";
+        assert_eq!(
+            parse_croc_sas_event(line),
+            Some((["anchor".into(), "beacon".into()], "deadbeef".into()))
+        );
+        assert_eq!(parse_croc_sas_event("DATABEAM_SAS_V1 {\"words\":[\"\",\"b\"]}"), None);
+
+        let token_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        assert_eq!(
+            parse_croc_sas_resume_token(&format!("DATABEAM_SAS_RESUME_TOKEN_V1 {token_hex}")),
+            Some(token_hex.to_string())
+        );
+        assert_eq!(parse_croc_sas_resume_token("DATABEAM_SAS_RESUME_TOKEN_V1 tooshort"), None);
+
+        assert!(is_sas_failure_line("SAS verification refused"));
+        assert!(is_sas_failure_line("peer refused SAS verification"));
+        assert!(is_sas_failure_line("SAS commitment mismatch"));
+        assert!(!is_sas_failure_line("could not connect to 1.getcroc.com:9009"));
+
+        let mut observed = super::CrocAttemptOutput::default();
+        observed.observe("SAS commitment mismatch", true);
+        assert_eq!(observed.error.as_deref(), Some("SAS commitment mismatch"));
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let (rx, _handle) = spawn_croc_transfer_with_probe(
+            Some("1234-test-sas".into()),
+            false,
+            move |_, _| {
+                attempts_cb.fetch_add(1, Ordering::Relaxed);
+                fake_croc(&["SAS verification refused"], 1)
+            },
+            |_| None,
+            |_| vec!["1.getcroc.com:9009"],
+        );
+        let events: Vec<_> = rx.iter().collect();
+        assert_eq!(attempts.load(Ordering::Relaxed), 1, "SAS refusal must never retry");
+        assert!(events.iter().any(|m| matches!(m, TransferMsg::Error(e) if e.contains("SAS verification refused"))));
+    }
+
+    #[test]
+    fn native_sendme_version_matches_manifest() {
+        let status = super::detect_native_sendme();
+        let label = status.version.expect("native sendme version");
+        assert!(label.contains(&format!("iroh {}", super::native_iroh_version())), "label={label}");
+        assert!(!label.contains("1.4.1"), "stale iroh version in {label}");
     }
 }

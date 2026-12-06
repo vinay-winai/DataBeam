@@ -42,4 +42,20 @@ class TransferCleanupTest {
         assertFalse("rec_2" in prune)
         assertEquals(listOf("rec_5","rec_4","rec_3"),prune)
     }
+
+    @Test fun buildRecordPayloadPreservesSasTokenWhileIncompleteAndStripsOnComplete(){
+        val base=org.json.JSONObject()
+            .put("id","croc_sas_1")
+            .put("action","send")
+            .put("mode","Croc")
+            .put("code","7777-alpha-beta")
+            .put("crocSasResumeToken","0123456789abcdef0123456789abcdef")
+
+        val interrupted=TransferCleanup.buildRecordPayload(base,status="interrupted",nowMs=42L)!!
+        assertEquals("0123456789abcdef0123456789abcdef",interrupted.optString("crocSasResumeToken"))
+
+        val completed=TransferCleanup.buildRecordPayload(base,status="complete",nowMs=99L)!!
+        assertFalse(completed.has("crocSasResumeToken"))
+        assertEquals("7777-alpha-beta",completed.optString("code"))
+    }
 }

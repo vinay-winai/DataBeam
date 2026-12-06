@@ -181,7 +181,7 @@ index ec08e54..5120a18 100644
  		Logf:    logger.Discard,
  	}
 diff --git a/internal/tailcat/tailcat.go b/internal/tailcat/tailcat.go
-index 77196ed..0b82e50 100644
+index 77196ed..13533d2 100644
 --- a/internal/tailcat/tailcat.go
 +++ b/internal/tailcat/tailcat.go
 @@ -53,7 +53,10 @@ import (
@@ -588,38 +588,38 @@ index 2910b43..6564f3b 100644
 +	clampTailcatConnMTU(left, tailcatNetworkMTU)
 +}
 diff --git a/src/cli/cli.go b/src/cli/cli.go
-index b861a04..9c32429 100644
+index bfdd25f..c292910 100644
 --- a/src/cli/cli.go
 +++ b/src/cli/cli.go
-@@ -95,6 +95,7 @@ func newApp() *cli.App {
- 				&cli.BoolFlag{Name: "zip", Usage: "zip folder before sending"},
+@@ -100,6 +100,7 @@ func newApp() *cli.App {
  				&cli.StringFlag{Name: "code", Aliases: []string{"c"}, Usage: "codephrase used to connect to relay (at least 6 characters)"},
+ 				&cli.BoolFlag{Name: "letters", Usage: "generate three groups of eight random lowercase letters when no code is supplied"},
  				&cli.StringFlag{Name: "transport", Value: string(croc.TransportAuto), Usage: "sender file data transport (auto, derp, relay)"},
 +				&cli.BoolFlag{Name: "prefer-direct", Usage: "try Tailcat for files of any size in auto mode, with relay fallback"},
  				&cli.StringFlag{Name: "hash", Value: "xxhash", Usage: "hash algorithm (xxhash, imohash, md5, highway)"},
  				&cli.StringFlag{Name: "text", Aliases: []string{"t"}, Usage: "send some text"},
  				&cli.BoolFlag{Name: "no-local", Usage: "disable local relay when sending"},
-@@ -678,6 +679,7 @@ func send(c *cli.Context) (err error) {
- 		DisableClipboard:  c.Bool("disable-clipboard"),
+@@ -712,6 +713,7 @@ func send(c *cli.Context) (err error) {
  		ExtendedClipboard: c.Bool("extended-clipboard"),
+ 		NoUpdateCheck:     c.Bool("no-update-check"),
  		Transport:         transport,
 +		PreferDirect:      c.Bool("prefer-direct"),
  	}
  	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
  		crocOptions.RelayAddress6 = ""
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index f468d7e..eeb21d2 100644
+index 9c9c5c6..773a476 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -129,6 +129,7 @@ type Options struct {
- 	DisableClipboard  bool
+@@ -136,6 +136,7 @@ type Options struct {
  	ExtendedClipboard bool
+ 	NoUpdateCheck     bool
  	Transport         TransportMode `json:",omitempty"`
 +	PreferDirect      bool          `json:",omitempty"`
- }
  
- // TransportMode controls how a sender selects the file-data connection after
-@@ -245,6 +246,7 @@ type Client struct {
+ 	// OutDir is the folder a receive writes into; empty means the working
+ 	// directory. Receive opens it once and resolves every receive read and
+@@ -283,6 +284,7 @@ type Client struct {
  	peerProgressiveHash        bool
  	peerChunkedFileInfo        bool
  	peerStagedTransport        bool
@@ -627,7 +627,7 @@ index f468d7e..eeb21d2 100644
  	peerImplicitTailcatReady   bool
  	incomingFileManifest       *incomingFileManifest
  	tailcat                    tailcatClientState
-@@ -301,13 +303,11 @@ type Client struct {
+@@ -342,13 +344,11 @@ type Client struct {
  	senderDataFile           *os.File
  	senderDataWorkers        map[*comm.Comm]struct{}
  	senderWorkerSequence     int
@@ -642,31 +642,23 @@ index f468d7e..eeb21d2 100644
  
  	// ctx.go for graceful shutdown
  	*stop
-@@ -560,10 +560,11 @@ func (e pakeHandshakeError) Unwrap() error {
- }
- 
- type transferAttemptState struct {
--	errc    chan error
--	control *comm.Comm
--	once    sync.Once
--	tailcat tailcatAttemptState
-+	errc         chan error
-+	control      *comm.Comm
-+	once         sync.Once
-+	tailcat      tailcatAttemptState
-+	relayStandby *relayStandby
+@@ -602,6 +602,7 @@ type transferAttemptState struct {
+ 	control        *comm.Comm
+ 	once           sync.Once
+ 	tailcat        tailcatAttemptState
++	relayStandby   *relayStandby
  }
  
  func (a *transferAttemptState) report(err error) {
-@@ -772,6 +773,7 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
+@@ -821,6 +822,7 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
  	c.peerProgressiveHash = false
  	c.peerChunkedFileInfo = false
  	c.peerStagedTransport = false
 +	c.peerPairedRelayStandby = false
  	c.peerImplicitTailcatReady = false
- 	c.clearIncomingFileManifest()
- 	c.tailcat.peerCapable = false
-@@ -779,9 +781,6 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
+ 	c.retainCompletedReceiveIdentities()
+ 	c.bundles = bundleClientState{}
+@@ -831,9 +833,6 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
  	c.tailcat.offerReceived = false
  	c.transportSelectionReceived = false
  	c.selectedDataTransport.Store(selectedTransportUnset)
@@ -676,23 +668,23 @@ index f468d7e..eeb21d2 100644
  	c.tailcat.terminal.Store(false)
  	c.CurrentFileChunkRanges = nil
  	c.CurrentFileChunkCount = 0
-@@ -2230,6 +2229,7 @@ func (c *Client) transfer() (err error) {
+@@ -2424,6 +2423,7 @@ func (c *Client) transfer() (err error) {
+ 		sasDecisions:   make(chan sasDecision, 1),
  	}
- 	defer attempt.closeTailcatPending()
- 	defer attempt.cancelTailcatSetup()
+ 	defer attempt.sas.close()
 +	defer func() { attempt.relayStandby.stop() }()
- 
- 	// if recipient, initialize with sending pake information
- 	log.Debug("ready")
-@@ -2645,6 +2645,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
+ 	attempt.bundles.attempt = attempt
+ 	c.bundles.active = &attempt.bundles
+ 	defer func() {
+@@ -2986,6 +2986,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
  	c.peerProgressiveHash = supportsFeature(m.Features, progressiveFileHashFeature)
  	c.peerChunkedFileInfo = supportsFeature(m.Features, chunkedFileInfoFeature)
  	c.peerStagedTransport = supportsFeature(m.Features, stagedTransportFeature)
 +	c.peerPairedRelayStandby = supportsFeature(m.Features, pairedRelayStandbyFeature)
  	c.peerImplicitTailcatReady = supportsFeature(m.Features, implicitTailcatReadyFeature)
- 	if c.pakeConfirmationPending || c.Key != nil {
- 		return pakeHandshakeError{err: fmt.Errorf("unexpected duplicate PAKE payload")}
-@@ -2794,7 +2795,7 @@ func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err e
+ 	c.bundles.peerHandshake = supportsFeature(m.Features, bundle.Feature)
+ 	c.bundles.peerNative = c.bundles.peerHandshake && supportsFeature(m.Features, bundle.NativeFeature)
+@@ -3141,7 +3142,7 @@ func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err e
  	return c.finishDataTransportActivation()
  }
  
@@ -701,7 +693,7 @@ index f468d7e..eeb21d2 100644
  	var wg sync.WaitGroup
  	relayControlAddress, relayCapability := c.currentRelayControlRoute()
  	if relayControlAddress == "" {
-@@ -2820,7 +2821,7 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
+@@ -3167,7 +3168,7 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
  			server := net.JoinHostPort(relayHost, c.Options.RelayPorts[j])
  			log.Debugf("connecting to %s", server)
  			dataConn, _, _, fast, connErr := tcp.ConnectToTCPServerWithCapabilityContext(
@@ -710,7 +702,7 @@ index f468d7e..eeb21d2 100644
  				server,
  				c.Options.RelayPassword,
  				fmt.Sprintf("%s-%d", c.Options.RoomName, j),
-@@ -2830,6 +2831,18 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
+@@ -3177,6 +3178,18 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
  				errc <- connErr
  				return
  			}
@@ -726,10 +718,10 @@ index f468d7e..eeb21d2 100644
 +				errc <- err
 +				return
 +			}
- 			if !c.installRelayDataConnection(j+1, dataConn) {
- 				return
- 			}
-@@ -2879,6 +2892,13 @@ func (c *Client) sendExternalIP() error {
+ 			attempt.dataMu.Lock()
+ 			if attempt.dataClosed {
+ 				attempt.dataMu.Unlock()
+@@ -3234,6 +3247,13 @@ func (c *Client) sendExternalIP() error {
  }
  
  func (c *Client) finishDataTransportActivation() error {
@@ -744,7 +736,7 @@ index f468d7e..eeb21d2 100644
  		if !c.Options.IsSender {
  			return c.sendExternalIP()
 diff --git a/src/croc/staged_transport.go b/src/croc/staged_transport.go
-index 1e52682..ced209a 100644
+index bb50c53..e51e86f 100644
 --- a/src/croc/staged_transport.go
 +++ b/src/croc/staged_transport.go
 @@ -1,15 +1,32 @@
@@ -1040,7 +1032,7 @@ index 1e52682..ced209a 100644
  	attempt.closeTailcatPending()
  	attempt.cancelTailcatSetup()
 diff --git a/src/croc/staged_transport_test.go b/src/croc/staged_transport_test.go
-index c20ec86..139c51d 100644
+index c20ec86..e8cff45 100644
 --- a/src/croc/staged_transport_test.go
 +++ b/src/croc/staged_transport_test.go
 @@ -45,6 +45,9 @@ func stagedTestClientWithTransport(t *testing.T, provider tailcatDataTransport)
@@ -1419,7 +1411,7 @@ index 35a957c..6c84a20 100644
  	}
  }
 diff --git a/src/croc/tailcat_negotiation.go b/src/croc/tailcat_negotiation.go
-index 1738ff7..5d76fd9 100644
+index 6f6383f..f05288d 100644
 --- a/src/croc/tailcat_negotiation.go
 +++ b/src/croc/tailcat_negotiation.go
 @@ -5,6 +5,8 @@ import (
@@ -1431,7 +1423,7 @@ index 1738ff7..5d76fd9 100644
  	"sync"
  	"sync/atomic"
  	"time"
-@@ -23,8 +25,8 @@ const (
+@@ -25,8 +27,8 @@ const (
  	tailcatStatusFallback           = "fallback"
  	selectedTransportTailcat        = 1
  	autoTailcatThresholdBytes int64 = 128 * 1024 * 1024
@@ -1442,7 +1434,7 @@ index 1738ff7..5d76fd9 100644
  )
  
  type tailcatClientState struct {
-@@ -43,6 +45,8 @@ type tailcatClientState struct {
+@@ -45,6 +47,8 @@ type tailcatClientState struct {
  	prepareCancel    context.CancelFunc
  	prepared         any
  	prepareErr       error
@@ -1451,16 +1443,16 @@ index 1738ff7..5d76fd9 100644
  }
  
  type tailcatAttemptState struct {
-@@ -209,7 +213,7 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
+@@ -211,7 +215,7 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
  }
  
  func (c *Client) pakeFeatures() []string {
--	features := []string{inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature}
-+	features := []string{inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature, pairedRelayStandbyFeature}
+-	features := []string{sas.Feature, inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature, bundle.Feature, bundle.NativeFeature}
++	features := []string{sas.Feature, inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature, pairedRelayStandbyFeature, bundle.Feature, bundle.NativeFeature}
  	if !c.localTailcatSupported() {
  		return features
  	}
-@@ -227,6 +231,12 @@ func (c *Client) localTailcatSupported() bool {
+@@ -229,6 +233,12 @@ func (c *Client) localTailcatSupported() bool {
  	if !c.Options.IsSender || c.Options.Transport == TransportDERP {
  		return true
  	}
@@ -1473,7 +1465,7 @@ index 1738ff7..5d76fd9 100644
  	return c.autoTailcatEligible()
  }
  
-@@ -239,16 +249,18 @@ func (c *Client) tailcatFallbackAllowed() bool {
+@@ -241,16 +251,18 @@ func (c *Client) tailcatFallbackAllowed() bool {
  
  func (c *Client) autoTailcatEligible() bool {
  	transferBytes := c.tailcat.transferBytes.Load()
@@ -1494,7 +1486,7 @@ index 1738ff7..5d76fd9 100644
  			selected,
  		)
  	})
-@@ -287,12 +299,8 @@ func (c *Client) listenTailcatData(ctx context.Context) (tailcatDataListener, er
+@@ -289,12 +301,8 @@ func (c *Client) listenTailcatData(ctx context.Context) (tailcatDataListener, er
  }
  
  func (c *Client) startTailcatPreparation() {
@@ -1509,7 +1501,7 @@ index 1738ff7..5d76fd9 100644
  		return
  	}
  	c.tailcat.prepareOnce.Do(func() {
-@@ -334,11 +342,65 @@ func (c *Client) peerRequiresTailcat() bool {
+@@ -336,11 +344,65 @@ func (c *Client) peerRequiresTailcat() bool {
  	return c.tailcat.peerCapable && c.tailcat.peerRequired
  }
  
@@ -1550,7 +1542,7 @@ index 1738ff7..5d76fd9 100644
 +	if os.Getenv("DATABEAM_CROC_PROGRESS") != "1" {
 +		return
 +	}
-+	if route == "direct" || route == "relay" {
++	if route == "direct" || route == "relay" || route == "derp" {
 +		fmt.Fprintf(os.Stderr, "\nDATABEAM_ROUTE_V1 %s\n", route)
 +	}
 +}
@@ -1575,7 +1567,7 @@ index 1738ff7..5d76fd9 100644
  	safeErr := redact.Error(err, tokenValue, c.Options.SharedSecret)
  	log.Debugf("Tailcat %s failed: %v", stage, safeErr)
  	return fmt.Errorf("%w: %s: %w", ErrDERPConnection, stage, safeErr)
-@@ -360,6 +422,16 @@ func (c *Client) installTailcatBundle(bundle *tailcatDataBundle, cleanup func(),
+@@ -362,6 +424,16 @@ func (c *Client) installTailcatBundle(bundle *tailcatDataBundle, cleanup func(),
  	c.replaceDataConnections(bundle.connections)
  	c.tailcat.bundleMu.Lock()
  	c.tailcat.bundle = bundle
@@ -1585,14 +1577,14 @@ index 1738ff7..5d76fd9 100644
 +			case "direct":
 +				emitDataBeamRoute("direct")
 +			case "derp":
-+				emitDataBeamRoute("relay")
++				emitDataBeamRoute("derp")
 +			}
 +		})
 +	}
  	c.tailcat.bundleMu.Unlock()
  	c.tailcat.terminal.Store(false)
  	attempt.finishTailcatSetup()
-@@ -374,6 +446,9 @@ func (c *Client) installTailcatBundle(bundle *tailcatDataBundle, cleanup func(),
+@@ -376,6 +448,9 @@ func (c *Client) installTailcatBundle(bundle *tailcatDataBundle, cleanup func(),
  func (c *Client) closeTailcatBundle() {
  	c.tailcat.bundleMu.Lock()
  	bundle := c.tailcat.bundle
@@ -1602,7 +1594,7 @@ index 1738ff7..5d76fd9 100644
  	c.tailcat.bundle = nil
  	c.tailcat.bundleMu.Unlock()
  	if bundle != nil {
-@@ -681,6 +756,7 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
+@@ -683,6 +758,7 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
  				}
  			case <-timer.C:
  				cancel()
@@ -1610,7 +1602,7 @@ index 1738ff7..5d76fd9 100644
  				if finishErr := c.finishTailcatReceiverFailure(context.DeadlineExceeded, tokenValue, attempt); finishErr != nil {
  					attempt.report(finishErr)
  				}
-@@ -701,6 +777,7 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
+@@ -703,6 +779,7 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
  		return c.finishTailcatReceiverDial(result.bundle, cancel, tokenValue, attempt)
  	case <-timer.C:
  		cancel()
@@ -1618,7 +1610,7 @@ index 1738ff7..5d76fd9 100644
  		return c.finishTailcatReceiverFailure(context.DeadlineExceeded, tokenValue, attempt)
  	case <-c.stop.ctx.Done():
  		timer.Stop()
-@@ -709,6 +786,18 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
+@@ -711,6 +788,18 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
  	}
  }
  
@@ -1637,7 +1629,7 @@ index 1738ff7..5d76fd9 100644
  func (c *Client) processTransportSelect(m message.Message, attempt *transferAttemptState) error {
  	if c.Options.IsSender {
  		return errors.New("sender rejected a transport selection from the receiver")
-@@ -740,6 +829,9 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
+@@ -742,6 +831,9 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
  			}
  			return errors.New("Tailcat selected without a ready connection")
  		}
@@ -1647,7 +1639,7 @@ index 1738ff7..5d76fd9 100644
  		log.Debug("selected Tailcat data transport")
  		if err := c.installTailcatBundle(bundle, cancel, attempt); err != nil {
  			return err
-@@ -750,7 +842,7 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
+@@ -752,7 +844,7 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
  			return errors.New("peer selected relay when Tailcat fallback is not allowed")
  		}
  		log.Debug("selected croc relay data transport after Tailcat fallback")
@@ -1806,10 +1798,36 @@ index a13f530..56279ce 100644
 +			got = append(got, route)
 +		}
 +	}
-+	if strings.Join(got, ",") != "relay,relay,direct,relay" {
++	if strings.Join(got, ",") != "relay,derp,direct,derp" {
 +		t.Fatalf("managed route events = %v", got)
 +	}
 +}
+diff --git a/src/croc/tailcat_stream_config_default.go b/src/croc/tailcat_stream_config_default.go
+index dd823e7..c3ba926 100644
+--- a/src/croc/tailcat_stream_config_default.go
++++ b/src/croc/tailcat_stream_config_default.go
+@@ -6,7 +6,7 @@ import "github.com/schollz/croc/v11/src/tailcattransport"
+ 
+ // Match the established direct transport's parallelism. A single Tailcat TCP
+ // stream left high-latency direct paths substantially underutilized.
+-const defaultTailcatStreamCount = 8
++const defaultTailcatStreamCount = 16
+ 
+ func tailcatBuildConfig() tailcattransport.Config {
+ 	return tailcattransport.Config{StreamCount: defaultTailcatStreamCount}
+diff --git a/src/croc/tailcat_transfer_test.go b/src/croc/tailcat_transfer_test.go
+index a82bdcf..ff938bc 100644
+--- a/src/croc/tailcat_transfer_test.go
++++ b/src/croc/tailcat_transfer_test.go
+@@ -176,7 +176,7 @@ func TestDefaultTailcatStreamConfigIsValid(t *testing.T) {
+ 	if err := config.Validate(); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if config.StreamCount != 8 {
++	if config.StreamCount != 16 {
+ 		t.Fatalf("production Tailcat stream count = %d", config.StreamCount)
+ 	}
+ }
 diff --git a/src/tailcattransport/bundle_supported.go b/src/tailcattransport/bundle_supported.go
 index 20ea539..35dbd51 100644
 --- a/src/tailcattransport/bundle_supported.go
@@ -2109,30 +2127,6 @@ index 51cda05..d52d708 100644
 +		t.Fatalf("missing expected diag lines in:\n%s", joined)
 +	}
 +}
-diff --git a/src/croc/tailcat_stream_config_default.go b/src/croc/tailcat_stream_config_default.go
---- a/src/croc/tailcat_stream_config_default.go
-+++ b/src/croc/tailcat_stream_config_default.go
-@@ -6,7 +6,7 @@ import "github.com/schollz/croc/v11/src/tailcattransport"
- 
- // Match the established direct transport's parallelism. A single Tailcat TCP
- // stream left high-latency direct paths substantially underutilized.
--const defaultTailcatStreamCount = 8
-+const defaultTailcatStreamCount = 16
- 
- func tailcatBuildConfig() tailcattransport.Config {
- 	return tailcattransport.Config{StreamCount: defaultTailcatStreamCount}
-diff --git a/src/croc/tailcat_transfer_test.go b/src/croc/tailcat_transfer_test.go
---- a/src/croc/tailcat_transfer_test.go
-+++ b/src/croc/tailcat_transfer_test.go
-@@ -159,7 +159,7 @@ func TestDefaultTailcatStreamConfigIsValid(t *testing.T) {
- 	if err := config.Validate(); err != nil {
- 		t.Fatal(err)
- 	}
--	if config.StreamCount != 8 {
-+	if config.StreamCount != 16 {
- 		t.Fatalf("production Tailcat stream count = %d", config.StreamCount)
- 	}
- }
 diff --git a/src/tailcattransport/transport_unsupported.go b/src/tailcattransport/transport_unsupported.go
 index e84220a..dddd6f3 100644
 --- a/src/tailcattransport/transport_unsupported.go

@@ -1,20 +1,8 @@
---- a/src/receivefs/root.go
-+++ b/src/receivefs/root.go
-@@ -37,6 +37,10 @@
- func (r *Root) Close() error { return r.root.Close() }
- func (r *Root) Name() string { return r.name }
- 
-+func (r *Root) Walk(visit fs.WalkDirFunc) error {
-+	return fs.WalkDir(r.root.FS(), ".", visit)
-+}
-+
- // SetManagedFiles installs the Android app's pending Downloads files after
- // the offer has been validated. All unmapped paths retain normal root checks.
- func (r *Root) SetManagedFiles(paths map[string]string) {
+diff --git a/src/croc/databeam_managed_receive.go b/src/croc/databeam_managed_receive.go
+index 99e3f94..afd1a99 100644
 --- a/src/croc/databeam_managed_receive.go
 +++ b/src/croc/databeam_managed_receive.go
-@@ -13,7 +13,9 @@
- 	"path/filepath"
+@@ -15,6 +15,8 @@ import (
  	"reflect"
  	"sort"
  	"strings"
@@ -23,7 +11,7 @@
  )
  
  type managedItem struct {
-@@ -42,11 +44,15 @@
+@@ -42,9 +44,13 @@ func (c *Client) recordManagedOffer() error {
  	if file == "" {
  		return nil
  	}
@@ -38,9 +26,7 @@
  		} else if !os.IsNotExist(err) {
  			return err
  		}
- 		return nil
- 	}
-@@ -116,24 +122,22 @@
+@@ -116,36 +122,61 @@ func (c *Client) recordManagedOffer() error {
  		if !r.Strong && (!managedFullHash(r.Algorithm) || os.Getenv("DATABEAM_CROC_REPLACEMENT_CODE") == "1") {
  			return errors.New("Cannot verify this sender's files for resume. Use the original code with a full-hash sender, or start a separate receive.")
  		}
@@ -73,7 +59,7 @@
  			return err
  		}
  	}
-@@ -141,10 +145,37 @@
+ 	c.managedReceive = &r
  	fmt.Fprintf(os.Stderr, "\nDATABEAM_OFFER_V1 %s\n", file)
  	mapping := os.Getenv("DATABEAM_CROC_DOWNLOAD_MAP")
 -	if mapping == "" {
@@ -115,19 +101,23 @@
 +		return nil
  	}
  	encoded, err := os.ReadFile(mapping)
-@@ -184,6 +215,9 @@
- 	}
- 	root, err := c.receiveFilesystem()
  	if err != nil {
-+		return err
-+	}
-+	if err := verifyManagedWorkspace(root, *r); err != nil {
+@@ -186,6 +217,9 @@ func (c *Client) verifyManagedReceive() error {
+ 	if err != nil {
  		return err
  	}
++	if err := verifyManagedWorkspace(root, *r); err != nil {
++		return err
++	}
  	c.dataBeamVerifying()
+ 	for _, item := range r.Entries {
+ 		if item.Kind != "file" {
+diff --git a/src/croc/databeam_revision.go b/src/croc/databeam_revision.go
+new file mode 100644
+index 0000000..695e8f2
 --- /dev/null
 +++ b/src/croc/databeam_revision.go
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,454 @@
 +package croc
 +
 +import (
@@ -135,6 +125,7 @@
 +	"bytes"
 +	"crypto/rand"
 +	"crypto/sha256"
++	"encoding/binary"
 +	"encoding/hex"
 +	"encoding/json"
 +	"errors"
@@ -148,6 +139,7 @@
 +	"time"
 +
 +	"github.com/schollz/croc/v11/src/comm"
++	"github.com/schollz/croc/v11/src/message"
 +	"github.com/schollz/croc/v11/src/receivefs"
 +)
 +
@@ -262,7 +254,7 @@
 +	return os.Rename(tmp, filename)
 +}
 +
-+// Read only relay keepalives while waiting for a local decision.
++// Read relay keepalives and background preparation control frames while waiting for a local decision.
 +func (c *Client) waitWithKeepalive(disconnectMsg, unexpectedMsg, timeoutMsg string, poll func() (bool, error)) error {
 +	end := time.Now().Add(60 * time.Second)
 +	var conn net.Conn
@@ -282,40 +274,119 @@
 +			}
 +			time.Sleep(25 * time.Millisecond)
 +		}
++		if c.stop != nil {
++			if err := c.ctxErr(); err != nil {
++				return err
++			}
++		}
++		if done, err := poll(); err != nil || done {
++			return err
++		}
 +		return errors.New(timeoutMsg)
 +	}
 +	defer conn.SetReadDeadline(time.Time{})
-+	ping := append(append([]byte(nil), comm.MAGIC_BYTES...), 1, 0, 0, 0, 1)
-+	frame := make([]byte, len(ping))
++	const maxControlFrame = 64 * 1024 * 1024
++	var header [8]byte
 +	used := 0
++	var body []byte
++	bodyUsed := 0
 +	for time.Now().Before(end) {
 +		if c.stop != nil {
 +			if err := c.ctxErr(); err != nil {
 +				return err
 +			}
 +		}
++		if used == 0 && body == nil {
++			done, pollErr := poll()
++			if pollErr != nil || done {
++				return pollErr
++			}
++		}
 +		if err := conn.SetReadDeadline(time.Now().Add(120 * time.Millisecond)); err != nil {
++			if c.stop != nil {
++				if ctxErr := c.ctxErr(); ctxErr != nil {
++					return ctxErr
++				}
++			}
 +			return errors.New(disconnectMsg)
 +		}
-+		n, err := conn.Read(frame[used:])
-+		used += n
++		if body == nil {
++			n, err := conn.Read(header[used:])
++			used += n
++			if err != nil {
++				var timeout net.Error
++				if !errors.As(err, &timeout) || !timeout.Timeout() {
++					if c.stop != nil {
++						if ctxErr := c.ctxErr(); ctxErr != nil {
++							return ctxErr
++						}
++					}
++					return errors.New(disconnectMsg)
++				}
++				continue
++			}
++			if used < len(header) {
++				continue
++			}
++			if !bytes.Equal(header[:4], comm.MAGIC_BYTES) {
++				return errors.New(unexpectedMsg)
++			}
++			frameLen := int(binary.LittleEndian.Uint32(header[4:]))
++			if frameLen <= 0 || frameLen > maxControlFrame {
++				return errors.New(unexpectedMsg)
++			}
++			body = make([]byte, frameLen)
++			bodyUsed = 0
++			used = 0
++			continue
++		}
++		n, err := conn.Read(body[bodyUsed:])
++		bodyUsed += n
 +		if err != nil {
 +			var timeout net.Error
 +			if !errors.As(err, &timeout) || !timeout.Timeout() {
++				if c.stop != nil {
++					if ctxErr := c.ctxErr(); ctxErr != nil {
++						return ctxErr
++					}
++				}
 +				return errors.New(disconnectMsg)
 +			}
-+			if used == 0 {
-+				done, pollErr := poll()
-+				if pollErr != nil || done {
-+					return pollErr
-+				}
-+			}
++			continue
 +		}
-+		if used == len(frame) {
-+			if !bytes.Equal(frame, ping) {
-+				return errors.New(unexpectedMsg)
++		if bodyUsed < len(body) {
++			continue
++		}
++		frame := body
++		body = nil
++		bodyUsed = 0
++		if bytes.Equal(frame, []byte{1}) {
++			continue
++		}
++		m, err := message.Decode(c.Key, frame)
++		if err != nil {
++			return errors.New(unexpectedMsg)
++		}
++		switch m.Type {
++		case message.TypeFilePrepared:
++			if err := c.processMessageFilePrepared(m); err != nil {
++				return err
 +			}
-+			used = 0
++		case message.TypeError:
++			return fmt.Errorf("peer error: %s", m.Message)
++		default:
++			return errors.New(unexpectedMsg)
++		}
++	}
++	if c.stop != nil {
++		if err := c.ctxErr(); err != nil {
++			return err
++		}
++	}
++	if used == 0 && body == nil {
++		done, pollErr := poll()
++		if pollErr != nil || done {
++			return pollErr
 +		}
 +	}
 +	return errors.New(timeoutMsg)
@@ -371,7 +442,11 @@
 +			answer, readErr := os.ReadFile(filename + ".decision")
 +			switch {
 +			case readErr == nil && string(answer) == "apply "+review.ID:
-+				return true, c.ctxErr()
++				var ctxErr error
++				if c.stop != nil {
++					ctxErr = c.ctxErr()
++				}
++				return true, ctxErr
 +			case readErr == nil && string(answer) == "keep "+review.ID:
 +				return true, fmt.Errorf("Updated batch declined. %s", kept)
 +			case readErr != nil && !os.IsNotExist(readErr):
@@ -497,22 +572,31 @@
 +		return nil
 +	})
 +}
+diff --git a/src/croc/databeam_revision_test.go b/src/croc/databeam_revision_test.go
+new file mode 100644
+index 0000000..9806011
 --- /dev/null
 +++ b/src/croc/databeam_revision_test.go
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,303 @@
 +package croc
 +
 +import (
 +	"bufio"
 +	"bytes"
 +	"crypto/sha256"
++	"encoding/binary"
++	"encoding/json"
 +	"io"
++	"net"
 +	"os"
 +	"path/filepath"
 +	"reflect"
 +	"strings"
 +	"testing"
++	"time"
 +
++	"github.com/schollz/croc/v11/src/comm"
++	"github.com/schollz/croc/v11/src/message"
 +	"github.com/schollz/croc/v11/src/receivefs"
 +)
 +
@@ -652,3 +736,163 @@
 +		}
 +	}
 +}
++
++func TestDataBeamWaitWithKeepaliveHandlesFilePrepared(t *testing.T) {
++	serverConn, clientConn := net.Pipe()
++	defer serverConn.Close()
++	defer clientConn.Close()
++
++	key := make([]byte, 32)
++	for i := range key {
++		key[i] = byte(i + 1)
++	}
++	c := &Client{
++		Key:                 key,
++		conn:                []*comm.Comm{comm.New(clientConn)},
++		peerProgressiveHash: true,
++		Options:             Options{HashAlgorithm: progressiveHashAlgorithm},
++		FilesToTransfer: []FileInfo{
++			{Name: "first.bin", Hash: []byte{1, 2}, Prepared: true},
++			{Name: "second.bin", Prepared: false},
++		},
++	}
++	prepared, err := json.Marshal(filePrepared{Index: 1, Hash: []byte{9, 8, 7}, IsCompressed: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	encoded, err := message.Encode(key, message.Message{Type: message.TypeFilePrepared, Bytes: prepared})
++	if err != nil {
++		t.Fatal(err)
++	}
++	doneCh := make(chan struct{})
++	go func() {
++		ping := append(append([]byte(nil), comm.MAGIC_BYTES...), 1, 0, 0, 0, 1)
++		_, _ = serverConn.Write(ping)
++		var hdr [8]byte
++		copy(hdr[:4], comm.MAGIC_BYTES)
++		binary.LittleEndian.PutUint32(hdr[4:], uint32(len(encoded)))
++		_, _ = serverConn.Write(hdr[:])
++		_, _ = serverConn.Write(encoded)
++		close(doneCh)
++	}()
++
++	err = c.waitWithKeepalive("disconnect", "unexpected", "timeout", func() (bool, error) {
++		select {
++		case <-doneCh:
++			return c.FilesToTransfer[1].Prepared, nil
++		default:
++			return false, nil
++		}
++	})
++	if err != nil {
++		t.Fatalf("waitWithKeepalive failed on TypeFilePrepared: %v", err)
++	}
++	if !c.FilesToTransfer[1].Prepared || !c.FilesToTransfer[1].IsCompressed || !bytes.Equal(c.FilesToTransfer[1].Hash, []byte{9, 8, 7}) {
++		t.Fatalf("unexpected FileInfo state after TypeFilePrepared: %+v", c.FilesToTransfer[1])
++	}
++}
++
++func TestDataBeamWaitWithKeepaliveDoesNotStarvePollOnKeepaliveFlood(t *testing.T) {
++	serverConn, clientConn := net.Pipe()
++	defer serverConn.Close()
++	defer clientConn.Close()
++
++	key := make([]byte, 32)
++	c := &Client{Key: key, conn: []*comm.Comm{comm.New(clientConn)}}
++	stopPings := make(chan struct{})
++	defer close(stopPings)
++	go func() {
++		ping := append(append([]byte(nil), comm.MAGIC_BYTES...), 1, 0, 0, 0, 1)
++		ticker := time.NewTicker(10 * time.Millisecond)
++		defer ticker.Stop()
++		for {
++			_, _ = serverConn.Write(ping)
++			select {
++			case <-stopPings:
++				return
++			case <-ticker.C:
++			}
++		}
++	}()
++
++	calls := 0
++	err := c.waitWithKeepalive("disconnect", "unexpected", "timeout", func() (bool, error) {
++		calls++
++		return calls >= 4, nil
++	})
++	if err != nil {
++		t.Fatalf("waitWithKeepalive failed under fast keepalive stream: %v", err)
++	}
++	if calls < 4 {
++		t.Fatalf("expected poll to advance during keepalive flood, got calls=%d", calls)
++	}
++}
++
++func TestDataBeamWaitWithKeepaliveHandlesPeerErrorAndBadFrames(t *testing.T) {
++	t.Run("peer error", func(t *testing.T) {
++		serverConn, clientConn := net.Pipe()
++		defer serverConn.Close()
++		defer clientConn.Close()
++		key := make([]byte, 32)
++		c := &Client{Key: key, conn: []*comm.Comm{comm.New(clientConn)}}
++		encoded, err := message.Encode(key, message.Message{Type: message.TypeError, Message: "aborted by peer"})
++		if err != nil {
++			t.Fatal(err)
++		}
++		go func() {
++			var hdr [8]byte
++			copy(hdr[:4], comm.MAGIC_BYTES)
++			binary.LittleEndian.PutUint32(hdr[4:], uint32(len(encoded)))
++			_, _ = serverConn.Write(hdr[:])
++			_, _ = serverConn.Write(encoded)
++		}()
++		err = c.waitWithKeepalive("disconnect", "unexpected", "timeout", func() (bool, error) { return false, nil })
++		if err == nil || !strings.Contains(err.Error(), "peer error: aborted by peer") {
++			t.Fatalf("unexpected error: %v", err)
++		}
++	})
++
++	t.Run("invalid magic", func(t *testing.T) {
++		serverConn, clientConn := net.Pipe()
++		defer serverConn.Close()
++		defer clientConn.Close()
++		c := &Client{Key: make([]byte, 32), conn: []*comm.Comm{comm.New(clientConn)}}
++		go func() {
++			_, _ = serverConn.Write([]byte{'B', 'A', 'D', '!', 1, 0, 0, 0})
++		}()
++		err := c.waitWithKeepalive("disconnect", "unexpected frame", "timeout", func() (bool, error) { return false, nil })
++		if err == nil || err.Error() != "unexpected frame" {
++			t.Fatalf("expected unexpected frame, got %v", err)
++		}
++	})
++
++	t.Run("zero frame length", func(t *testing.T) {
++		serverConn, clientConn := net.Pipe()
++		defer serverConn.Close()
++		defer clientConn.Close()
++		c := &Client{Key: make([]byte, 32), conn: []*comm.Comm{comm.New(clientConn)}}
++		go func() {
++			hdr := append(append([]byte(nil), comm.MAGIC_BYTES...), 0, 0, 0, 0)
++			_, _ = serverConn.Write(hdr)
++		}()
++		err := c.waitWithKeepalive("disconnect", "unexpected length", "timeout", func() (bool, error) { return false, nil })
++		if err == nil || err.Error() != "unexpected length" {
++			t.Fatalf("expected unexpected length, got %v", err)
++		}
++	})
++}
+diff --git a/src/receivefs/root.go b/src/receivefs/root.go
+index 804f19d..754cfc5 100644
+--- a/src/receivefs/root.go
++++ b/src/receivefs/root.go
+@@ -39,6 +39,10 @@ func OpenRoot(name string) (*Root, error) {
+ func (r *Root) Close() error { return r.root.Close() }
+ func (r *Root) Name() string { return r.name }
+ 
++func (r *Root) Walk(visit fs.WalkDirFunc) error {
++	return fs.WalkDir(r.root.FS(), ".", visit)
++}
++
+ // SetManagedFiles installs the Android app's pending Downloads files after
+ // the offer has been validated. All unmapped paths retain normal root checks.
+ func (r *Root) SetManagedFiles(paths map[string]string) {

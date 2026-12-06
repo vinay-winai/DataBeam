@@ -2,6 +2,8 @@
 from pathlib import Path
 import hashlib,json,os,re,subprocess,uuid,xml.etree.ElementTree as ET
 
+from _e2e_state import assert_idle
+
 ROOT=Path(__file__).resolve().parents[2]
 ADB='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 
@@ -12,15 +14,13 @@ def main():
         p=subprocess.run([ADB,*map(str,args)],input=data,capture_output=True,timeout=timeout)
         if check and p.returncode:raise RuntimeError((p.stdout+p.stderr).decode(errors='replace'))
         return p
+    assert_idle(ADB,RUNNER,app_id=APP)
     for name in ('settings.xml','transfer.xml','permissions.xml','troubleshoot-news.xml'):
         p=adb('exec-out','run-as',APP,'cat','shared_prefs/'+name,check=False)
         if p.returncode or not p.stdout.lstrip().startswith(b'<?xml'):
             if b'No such file or directory' not in p.stdout+p.stderr:raise RuntimeError((p.stdout+p.stderr).decode(errors='replace'))
             saved[name]=None
         else:ET.fromstring(p.stdout);saved[name]=p.stdout;(work/name).write_bytes(p.stdout)
-    if saved['transfer.xml']:
-        node=ET.fromstring(saved['transfer.xml']).find("string[@name='state']")
-        assert node is None or json.loads(node.text).get('status') not in ('running','stopping'),'A user transfer is active'
     try:
         for package,path,test in ((APP,ROOT/'android/app/build/outputs/apk/debug/app-debug.apk',False),(APP+'.test',ROOT/'android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk',True)):
             location=adb('shell','pm','path',package,check=False).stdout.decode().strip().removeprefix('package:')

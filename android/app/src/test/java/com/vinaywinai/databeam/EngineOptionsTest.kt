@@ -4,38 +4,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineOptionsTest {
-    @Test fun hidingStandaloneModesKeepsEasySendMe(){
-        assertEquals(listOf("Croc","Sendme","EasySendMe"),EngineOptions.modes(emptySet()))
-        assertEquals(listOf("Croc","EasySendMe"),EngineOptions.modes(setOf("Sendme")))
-        assertEquals(listOf("Sendme","EasySendMe"),EngineOptions.modes(setOf("Croc")))
-        assertEquals(listOf("EasySendMe"),EngineOptions.modes(setOf("Croc","Sendme")))
+    @Test fun summariesAndDetailsCoverAllEngines() {
+        assertEquals(EngineOptions.all, EngineOptions.details.map { it.name })
+        assertEquals("Fast relay · Low disk · Text & web", EngineOptions.summary("Croc"))
+        assertEquals("Best direct & roaming · Broadcast", EngineOptions.summary("Sendme"))
+        assertEquals("Short code + Sendme transfer", EngineOptions.summary("EasySendMe"))
+        assertEquals("Short code + Sendme transfer", EngineOptions.summary("Unknown"))
     }
-    @Test fun easysendmeCanBeDisabledWithoutRemovingCrocOrSendme(){
-        val available=EngineOptions.modes(setOf("EasySendMe"))
-        assertEquals(listOf("Croc","Sendme"),available)
-        assertEquals("Croc",EngineOptions.defaultEngine("EasySendMe",available))
-        assertEquals("Sendme",EngineOptions.defaultEngine("Sendme",available))
-    }
-    @Test fun defaultsUseAnEnabledEngineAndPreserveExplicitChoices(){
-        assertEquals(listOf("EasySendMe"),EngineOptions.modes(EngineOptions.hiddenByDefault))
-        assertEquals("EasySendMe",EngineOptions.defaultEngine(null,EngineOptions.modes(emptySet())))
-        assertEquals("EasySendMe",EngineOptions.defaultEngine("EasySendMe",EngineOptions.modes(emptySet())))
-        assertEquals("EasySendMe",EngineOptions.defaultEngine("Croc",EngineOptions.modes(setOf("Croc"))))
-        assertEquals("EasySendMe",EngineOptions.defaultEngine("Sendme",EngineOptions.modes(setOf("Sendme"))))
-        assertEquals("Croc",EngineOptions.defaultEngine(null,EngineOptions.modes(setOf("EasySendMe"))))
-    }
-    @Test fun theLastEnabledEngineCannotBeDisabled(){
-        val all=EngineOptions.modes(emptySet()).toSet()
-        for(engine in all){
-            val disabled=all-engine
-            try{EngineOptions.change(disabled,engine,false);fail("Disabled all modes")}catch(_:IllegalArgumentException){}
-            assertEquals(emptySet<String>(),EngineOptions.change(setOf(engine),engine,true))
-        }
-    }
-    @Test fun settingsProfileDefaultsToCasual(){
-        assertEquals(SettingsProfile.CASUAL,SettingsProfile.fromStored(null))
-        assertEquals(SettingsProfile.CASUAL,SettingsProfile.fromStored("CASUAL"))
-        assertEquals(SettingsProfile.PRO,SettingsProfile.fromStored("PRO"))
-        assertEquals(SettingsProfile.CASUAL,SettingsProfile.fromStored("unknown"))
+
+    @Test fun prosAndConsReflectFinalizedTradeoffs() {
+        val byName = EngineOptions.details.associateBy { it.name }
+        val croc = byName.getValue("Croc")
+        assertTrue(croc.pros.contains("Faster free public relays"))
+        assertTrue(croc.pros.contains("Text transfers"))
+        assertTrue(croc.cons.any { it.contains("Default relay/direct path is fixed at start") })
+
+        val sendme = byName.getValue("Sendme")
+        assertTrue(sendme.pros.contains("Strongest default security (no 2FA needed)"))
+        assertTrue(sendme.cons.any { it.contains("2x temp space") })
+
+        val esm = byName.getValue("EasySendMe")
+        assertTrue(esm.pros.any { it.contains("short code (+ optional 2FA)") })
+        assertTrue(esm.cons.none { it.contains("Broadcast") })
     }
 }

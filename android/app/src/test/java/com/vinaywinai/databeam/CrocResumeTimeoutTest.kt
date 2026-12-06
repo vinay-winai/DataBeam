@@ -156,5 +156,15 @@ class CrocResumeTimeoutTest {
                 previousObservedPhase = "Waiting for sender",
             ),
         )
+        assertEquals(
+            CrocResumeTimeout.WatchdogAction.STOP,
+            CrocResumeTimeout.evaluateHandshakeWatchdog(
+                managedReceive = true,
+                isEasyCrocLookup = false,
+                line = "DATABEAM_SAS_V1 {\"words\":[\"alpha\",\"bravo\"]}",
+                parsedPhase = null,
+                previousObservedPhase = "Authenticating code",
+            ),
+        )
     }
 }

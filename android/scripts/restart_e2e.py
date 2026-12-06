@@ -6,6 +6,7 @@ and restores them even if Android's instrumentation process dies.
 from pathlib import Path
 import argparse,base64,hashlib,json,os,re,shutil,subprocess,time,uuid
 import xml.etree.ElementTree as ET
+from _e2e_state import assert_idle, read_state, stream_state
 
 ROOT=Path(__file__).resolve().parents[2]
 ADB='X:/asproj/platform-tools/adb.exe'
@@ -36,11 +37,8 @@ def main():
         return p.stdout
     def shell(command,**kwargs):return adb('shell',command,**kwargs)
     def state():
-        xml=adb('exec-out','run-as',APP,'cat','shared_prefs/transfer.xml',check=False)
-        if not xml.lstrip().startswith(b'<?xml'):return {}
-        node=ET.fromstring(xml).find("string[@name='state']")
-        return json.loads(node.text) if node is not None else {}
-    assert state().get('status') not in ('running','stopping'),'A user transfer is active'
+        return read_state(ADB,RUNNER,serial=args.serial)
+    assert_idle(ADB,RUNNER,app_id=APP,serial=args.serial)
     snapshots={}
     for name in ('settings.xml','transfer.xml'):
         backup=work/name
@@ -223,10 +221,12 @@ def main():
                 pc.wait(timeout=190);assert pc.returncode==0,'Restarted receiver failed; inspect its log'
                 total=verify(case,mode,next_record,destination,'restarted')
                 if args.broadcast:
-                    assert state().get('status')=='running' and state().get('broadcast'),'Broadcast closed after its first receiver'
+                    phone_out=work/(case+'-phone-'+('continue' if scenario=='closed' else 'start')+'.out')
+                    bcast=stream_state(phone_out)
+                    assert bcast.get('status')=='running' and bcast.get('broadcast'),'Broadcast closed after its first receiver'
                     until=time.monotonic()+25
                     while time.monotonic()<until:
-                        s=state()
+                        s=stream_state(phone_out)
                         if s.get('timing',{}).get('complete') and not s.get('senderRoutes'):break
                         time.sleep(.1)
                     else:raise AssertionError('First broadcast receiver never reached acknowledged idle completion')
@@ -234,7 +234,7 @@ def main():
                     second=receiver(case,mode,restarted,'second',second_destination,work/(case+'-second-cache'))
                     second.wait(timeout=190);assert second.returncode==0,'Second broadcast receiver failed'
                     assert verify(case,mode,next_record,second_destination,'second')==total
-                    assert state().get('status')=='running','Broadcast closed after its second receiver'
+                    assert stream_state(phone_out).get('status')=='running','Broadcast closed after its second receiver'
                 samples=progress(case,'restarted',mode)
                 if scenario=='mid':
                     assert samples and samples[0]>=64*1024,f'Receiver restarted at zero rather than cached bytes: {samples[:3]}'

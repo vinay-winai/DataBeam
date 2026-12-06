@@ -1,0 +1,413 @@
+diff --git a/src/croc/bundle.go b/src/croc/bundle.go
+index 4e98f64..989e991 100644
+--- a/src/croc/bundle.go
++++ b/src/croc/bundle.go
+@@ -798,6 +798,10 @@ func prepareBundleStage(root *receivefs.Root, name string, info FileInfo) error
+ 
+ func recheckBundleDestination(root *receivefs.Root, file FileInfo) error {
+ 	destination := path.Join(file.FolderRemote, file.Name)
++	if root.IsManagedFile(destination) {
++		_, err := root.Lstat(destination)
++		return err
++	}
+ 	if err := root.RejectSymlinkPath(destination); err != nil {
+ 		return err
+ 	}
+diff --git a/src/croc/databeam_managed_receive.go b/src/croc/databeam_managed_receive.go
+index 2396f67..99e3f94 100644
+--- a/src/croc/databeam_managed_receive.go
++++ b/src/croc/databeam_managed_receive.go
+@@ -1,17 +1,20 @@
+ package croc
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"crypto/sha256"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"math"
+ 	"os"
+ 	"path"
+ 	"path/filepath"
+ 	"reflect"
+ 	"sort"
++	"strings"
+ )
+ 
+ type managedItem struct {
+@@ -80,6 +83,9 @@ func (c *Client) recordManagedOffer() error {
+ 		if f.Size == 0 {
+ 			digest = nil
+ 		}
++		if f.Size < 0 || f.Size > math.MaxInt64-r.Total {
++			return errors.New("Croc transfer size is too large")
++		}
+ 		add(managedItem{Path: path.Join(f.FolderRemote, f.Name), Size: f.Size, Kind: "file", Digest: digest})
+ 	}
+ 	for _, f := range c.EmptyFoldersToTransfer {
+@@ -133,6 +139,38 @@ func (c *Client) recordManagedOffer() error {
+ 	}
+ 	c.managedReceive = &r
+ 	fmt.Fprintf(os.Stderr, "\nDATABEAM_OFFER_V1 %s\n", file)
++	mapping := os.Getenv("DATABEAM_CROC_DOWNLOAD_MAP")
++	if mapping == "" {
++		return nil
++	}
++	reply, err := bufio.NewReader(os.Stdin).ReadString('\n')
++	if err != nil || reply != "ready\n" {
++		return errors.New("Android did not prepare the download destination")
++	}
++	encoded, err := os.ReadFile(mapping)
++	if err != nil {
++		return err
++	}
++	var files map[string]string
++	if err := json.Unmarshal(encoded, &files); err != nil {
++		return err
++	}
++	if len(files) != 0 {
++		for _, item := range r.Entries {
++			if item.Kind != "file" {
++				continue
++			}
++			physical := files[item.Path]
++			if !filepath.IsAbs(physical) || !strings.HasPrefix(filepath.Base(physical), ".pending-") {
++				return fmt.Errorf("Invalid pending download for %q", item.Path)
++			}
++		}
++	}
++	root, err := c.receiveFilesystem()
++	if err != nil {
++		return err
++	}
++	root.SetManagedFiles(files)
+ 	return nil
+ }
+ 
+diff --git a/src/croc/receive_preflight.go b/src/croc/receive_preflight.go
+index 74602e4..5bc4eaf 100644
+--- a/src/croc/receive_preflight.go
++++ b/src/croc/receive_preflight.go
+@@ -115,7 +115,8 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
+ 		}
+ 		c.receiveChoices[index] = true
+ 	}
+-	return receiveDecision{requested: true, fresh: !exists}, nil
++	fresh := !exists || (root.IsManagedFile(destination) && stat.Size() == 0)
++	return receiveDecision{requested: true, fresh: fresh}, nil
+ }
+ 
+ func (c *Client) unusedReceiveName(root *receivefs.Root, index int) (string, error) {
+diff --git a/src/receivefs/root.go b/src/receivefs/root.go
+index 2feb14c..804f19d 100644
+--- a/src/receivefs/root.go
++++ b/src/receivefs/root.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"io/fs"
+ 	"os"
+ 	"path"
+@@ -17,8 +18,9 @@ import (
+ // os.Root keeps operations contained even when path components are replaced
+ // concurrently.
+ type Root struct {
+-	root *os.Root
+-	name string
++	root         *os.Root
++	name         string
++	managedFiles map[string]string
+ }
+ 
+ // OpenRoot opens an existing destination directory.
+@@ -37,6 +39,61 @@ func OpenRoot(name string) (*Root, error) {
+ func (r *Root) Close() error { return r.root.Close() }
+ func (r *Root) Name() string { return r.name }
+ 
++// SetManagedFiles installs the Android app's pending Downloads files after
++// the offer has been validated. All unmapped paths retain normal root checks.
++func (r *Root) SetManagedFiles(paths map[string]string) {
++	r.managedFiles = paths
++}
++
++func (r *Root) IsManagedFile(name string) bool {
++	return r.managedFiles[name] != ""
++}
++
++func (r *Root) DataPath(name string) string {
++	if physical, ok := r.managedFiles[name]; ok {
++		return physical
++	}
++	return filepath.Join(r.name, filepath.FromSlash(name))
++}
++
++func (r *Root) managedPath(name string) (string, fs.FileInfo, error) {
++	physical := r.managedFiles[name]
++	if physical == "" {
++		return "", nil, nil
++	}
++	info, err := os.Lstat(physical)
++	if err != nil {
++		return "", nil, err
++	}
++	if !info.Mode().IsRegular() {
++		return "", nil, fmt.Errorf("pending receive file is not regular: %q", name)
++	}
++	return physical, info, nil
++}
++
++func openPhysicalRegularNoFollow(physical string, lstatInfo fs.FileInfo, flag int, perm fs.FileMode) (*os.File, error) {
++	truncate := flag&os.O_TRUNC != 0
++	f, err := openNoFollow(physical, flag&^os.O_TRUNC, perm)
++	if err != nil {
++		return nil, err
++	}
++	fstatInfo, err := f.Stat()
++	if err != nil || !fstatInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fstatInfo) {
++		_ = f.Close()
++		if err != nil {
++			return nil, err
++		}
++		return nil, fmt.Errorf("managed file changed during open: %q", physical)
++	}
++	if truncate {
++		if err := f.Truncate(0); err != nil {
++			_ = f.Close()
++			return nil, err
++		}
++	}
++	return f, nil
++}
++
+ func native(name string, allowRoot bool) (string, error) {
+ 	clean, err := Normalize(name, allowRoot)
+ 	if err != nil {
+@@ -46,6 +103,12 @@ func native(name string, allowRoot bool) (string, error) {
+ }
+ 
+ func (r *Root) Open(name string) (*os.File, error) {
++	if physical, info, err := r.managedPath(name); physical != "" || err != nil {
++		if err != nil {
++			return nil, err
++		}
++		return openPhysicalRegularNoFollow(physical, info, os.O_RDONLY, 0)
++	}
+ 	clean, err := native(name, false)
+ 	if err != nil {
+ 		return nil, err
+@@ -58,6 +121,12 @@ func (r *Root) Open(name string) (*os.File, error) {
+ 
+ // OpenFile opens a validated path while preserving os.OpenFile flag behavior.
+ func (r *Root) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, error) {
++	if physical, info, err := r.managedPath(name); physical != "" || err != nil {
++		if err != nil {
++			return nil, err
++		}
++		return openPhysicalRegularNoFollow(physical, info, flag&^(os.O_CREATE|os.O_EXCL), 0)
++	}
+ 	clean, err := native(name, false)
+ 	if err != nil {
+ 		return nil, err
+@@ -69,6 +138,12 @@ func (r *Root) OpenFile(name string, flag int, perm fs.FileMode) (*os.File, erro
+ }
+ 
+ func (r *Root) Lstat(name string) (fs.FileInfo, error) {
++	if _, info, err := r.managedPath(name); info != nil || err != nil {
++		if err != nil {
++			return nil, err
++		}
++		return info, nil
++	}
+ 	clean, err := native(name, true)
+ 	if err != nil {
+ 		return nil, err
+@@ -112,6 +187,16 @@ func (r *Root) MkdirAll(name string, perm fs.FileMode) error {
+ }
+ 
+ func (r *Root) Remove(name string) error {
++	if physical, info, err := r.managedPath(name); physical != "" || err != nil {
++		if err != nil {
++			return err
++		}
++		f, err := openPhysicalRegularNoFollow(physical, info, os.O_WRONLY, 0)
++		if err != nil {
++			return err
++		}
++		return errors.Join(f.Truncate(0), f.Close())
++	}
+ 	clean, err := native(name, false)
+ 	if err != nil {
+ 		return err
+@@ -146,6 +231,32 @@ func (r *Root) Rename(oldName, newName string) error {
+ // that appeared after preflight. Link supplies an atomic no-replace operation;
+ // both names remain scoped to the receive root.
+ func (r *Root) PublishNew(staged, destination string) error {
++	if physical, info, err := r.managedPath(destination); physical != "" || err != nil {
++		if err != nil {
++			return err
++		}
++		if err = r.RejectSymlinkPath(staged); err != nil {
++			return err
++		}
++		src, err := r.Open(staged)
++		if err != nil {
++			return err
++		}
++		dst, err := openPhysicalRegularNoFollow(physical, info, os.O_WRONLY|os.O_TRUNC, 0)
++		if err != nil {
++			src.Close()
++			return err
++		}
++		_, copyErr := io.Copy(dst, src)
++		syncErr := dst.Sync()
++		dstCloseErr := dst.Close()
++		srcCloseErr := src.Close()
++		var removeErr error
++		if copyErr == nil && syncErr == nil && dstCloseErr == nil {
++			removeErr = r.Remove(staged)
++		}
++		return errors.Join(copyErr, syncErr, dstCloseErr, srcCloseErr, removeErr)
++	}
+ 	oldClean, err := native(staged, false)
+ 	if err != nil {
+ 		return err
+@@ -193,6 +304,12 @@ func (r *Root) Symlink(target, name string) error {
+ }
+ 
+ func (r *Root) Chtimes(name string, atime, mtime time.Time) error {
++	if physical, _, err := r.managedPath(name); physical != "" || err != nil {
++		if err != nil {
++			return err
++		}
++		return nil
++	}
+ 	clean, err := native(name, false)
+ 	if err != nil {
+ 		return err
+diff --git a/src/receivefs/open_nofollow_other.go b/src/receivefs/open_nofollow_other.go
+new file mode 100644
+index 0000000..c5df8a2
+--- /dev/null
++++ b/src/receivefs/open_nofollow_other.go
+@@ -0,0 +1,12 @@
++//go:build !unix
++
++package receivefs
++
++import (
++	"io/fs"
++	"os"
++)
++
++func openNoFollow(path string, flag int, perm fs.FileMode) (*os.File, error) {
++	return os.OpenFile(path, flag, perm)
++}
+diff --git a/src/receivefs/open_nofollow_unix.go b/src/receivefs/open_nofollow_unix.go
+new file mode 100644
+index 0000000..9411b2a
+--- /dev/null
++++ b/src/receivefs/open_nofollow_unix.go
+@@ -0,0 +1,13 @@
++//go:build unix
++
++package receivefs
++
++import (
++	"io/fs"
++	"os"
++	"syscall"
++)
++
++func openNoFollow(path string, flag int, perm fs.FileMode) (*os.File, error) {
++	return os.OpenFile(path, flag|syscall.O_NOFOLLOW, perm)
++}
+diff --git a/src/receivefs/root_test.go b/src/receivefs/root_test.go
+index 6be2697..d53cc21 100644
+--- a/src/receivefs/root_test.go
++++ b/src/receivefs/root_test.go
+@@ -48,6 +48,80 @@ func TestPublishNewRefusesLateConflict(t *testing.T) {
+ 	}
+ }
+ 
++func TestPublishNewWritesManagedFile(t *testing.T) {
++	workDir := t.TempDir()
++	downloadsDir := t.TempDir()
++	pending := filepath.Join(downloadsDir, ".pending-test-small.txt")
++	if err := os.WriteFile(pending, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	root, err := OpenRoot(workDir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer root.Close()
++	root.SetManagedFiles(map[string]string{"folder/small.txt": pending})
++	if !root.IsManagedFile("folder/small.txt") {
++		t.Fatal("managed file should be recognized")
++	}
++	staged, name, err := root.CreateTemp(".", ".stage-", 0o600)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = staged.Write([]byte("bundled-payload")); err != nil {
++		t.Fatal(err)
++	}
++	if err = staged.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err = root.PublishNew(name, "folder/small.txt"); err != nil {
++		t.Fatalf("PublishNew managed failed: %v", err)
++	}
++	if _, err = root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("staging file kept: %v", err)
++	}
++	got, err := os.ReadFile(pending)
++	if err != nil || string(got) != "bundled-payload" {
++		t.Fatalf("managed file content = %q, err = %v", got, err)
++	}
++}
++
++func TestDataBeamManagedRejectsSymlinkAndPreservesStaged(t *testing.T) {
++	workDir := t.TempDir()
++	downloadsDir := t.TempDir()
++	secret := filepath.Join(downloadsDir, "secret.txt")
++	if err := os.WriteFile(secret, []byte("keep-me"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	link := filepath.Join(downloadsDir, ".pending-link.txt")
++	if err := os.Symlink(secret, link); err != nil {
++		t.Skipf("symlink creation unavailable: %v", err)
++	}
++	root, err := OpenRoot(workDir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer root.Close()
++	root.SetManagedFiles(map[string]string{"folder/link.txt": link})
++	staged, name, err := root.CreateTemp(".", ".stage-", 0o600)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = staged.Write([]byte("new-data")); err != nil {
++		t.Fatal(err)
++	}
++	_ = staged.Close()
++	if err = root.PublishNew(name, "folder/link.txt"); err == nil {
++		t.Fatal("expected managed symlink publish to fail")
++	}
++	if _, err = root.Lstat(name); err != nil {
++		t.Fatalf("staged file was deleted after failed managed publish: %v", err)
++	}
++	if got, _ := os.ReadFile(secret); string(got) != "keep-me" {
++		t.Fatalf("symlink target was modified: %q", got)
++	}
++}
++
+ func TestRootAtomicWriteAndRename(t *testing.T) {
+ 	directory := t.TempDir()
+ 	root, err := OpenRoot(directory)

@@ -57,4 +57,42 @@ class QrSharingTest {
         val esmError = runCatching{QrSharing.reconnectValue("amber-river-cloud-esm","Croc",isTicket)}.exceptionOrNull()?.message.orEmpty()
         assertTrue(esmError, esmError.contains("EasySendMe", ignoreCase = true) && esmError.contains("Croc"))
     }
+
+    @Test fun normalizedBrowserLinkAndEasySendMeEnableConfirmSasRegardlessOfPriorMode() {
+        val normalizedCroc = QrSharing.parse("https://getcroc.com/?code=custom-sas-1234")
+        assertTrue(normalizedCroc.crocLink)
+        val effectiveCrocMode = if (normalizedCroc.crocLink) "Croc" else "Sendme"
+        assertTrue(
+            MainActivity.shouldConfirmSas(
+                action = "receive",
+                effectiveMode = effectiveCrocMode,
+                browserSend = false,
+                sendChecked = false,
+                receiveChecked = true,
+            )
+        )
+
+        val normalizedEasy = QrSharing.parse("custom-sas-esm")
+        assertTrue(normalizedEasy.easySendMe)
+        val effectiveEasyMode = if (normalizedEasy.easySendMe) "EasySendMe" else "Sendme"
+        assertTrue(
+            MainActivity.shouldConfirmSas(
+                action = "receive",
+                effectiveMode = effectiveEasyMode,
+                browserSend = false,
+                sendChecked = false,
+                receiveChecked = true,
+            )
+        )
+
+        assertFalse(
+            MainActivity.shouldConfirmSas(
+                action = "send",
+                effectiveMode = "Croc",
+                browserSend = true,
+                sendChecked = true,
+                receiveChecked = true,
+            )
+        )
+    }
 }

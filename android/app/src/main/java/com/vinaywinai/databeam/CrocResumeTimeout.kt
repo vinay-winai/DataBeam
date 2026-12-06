@@ -21,6 +21,9 @@ internal object CrocResumeTimeout {
             "Reading file list",
             "Sender is preparing files",
         )
+        if ((managedReceive || isEasyCrocLookup) && line.startsWith("DATABEAM_SAS_V1 ")) {
+            return WatchdogAction.STOP
+        }
         if (managedReceive && (line.startsWith("DATABEAM_OFFER_V1 ") || line.startsWith("DATABEAM_REVIEW_V1 ") ||
                 line.startsWith("Receiving (") || advanced || transferStarted)
         ) {

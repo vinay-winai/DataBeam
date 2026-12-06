@@ -77,6 +77,20 @@ pub fn scan(roots: Vec<PathBuf>, show_prompt: bool) -> Scan {
     result
 }
 
+pub fn clear_all_for_compat_break(roots: Vec<PathBuf>) {
+    for root in roots {
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue; };
+            if (name_str.starts_with(".sendme-recv-") || name_str.starts_with(".sendme-send-"))
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
 pub fn clear_expired(roots: Vec<PathBuf>, kept: &HashSet<String>, cutoff: std::time::SystemTime) {
     fn is_old(path: &Path, cutoff: std::time::SystemTime) -> bool {
         let Ok(metadata) = fs::symlink_metadata(path) else { return false; };

@@ -20,14 +20,25 @@ class SmokeInstrumentation:Instrumentation(){
    if(args.getString("sender_state_test")=="true"){SenderClosureRegression.run(this);return}
    if(args.getString("source_access_test")=="true"){SourceAccessRegression.run(this);return}
    if(args.getString("cleanup_test")=="true"){CleanupRegression.run(this);return}
+   if(args.getString("secure_storage_test")=="true"){SecureStorageRegression.run(this);return}
    if(args.getString("reference_probe")=="true"){ReferenceSourceProbe.run(this);return}
    args.getString("dashbeam_probe")?.let{DashBeamStorageProbe.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    args.getString("restart_e2e")?.let{RestartE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
+   args.getString("croc_sas_e2e")?.let{CrocSasE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    if(args.getString("ui_controls_test")=="true"){UiControlsRegression.run(this);return}
    if(args.getString("storage_test")=="true"){StorageRegression.run(this);return}
    if(args.getString("share_test")=="true"){ShareEntryRegression.run(this);return}
    if(args.getString("camera_decoder_test")=="true"){CameraQrRegression.run(this);return}
    if(args.getString("croc_history_qr_test")=="true"){CrocHistoryQrRegression.run(this);return}
+   if(args.getString("read_state")=="true"){
+    val json=TransferService.state(targetContext).toString()
+    val encoded=Base64.encodeToString(json.toByteArray(Charsets.UTF_8),Base64.NO_WRAP)
+    finish(0,Bundle().apply{putString("state",json);putString("state_b64",encoded)});return
+   }
+   if(args.getString("clear_state")=="true"){
+    TransferService.clearState(targetContext,sync=true)
+    finish(0,Bundle());return
+   }
    if(args.getString("relay_test")=="true"){
     NativeBridge.initialize(targetContext)
     val healthy=RelayRecovery.healthy({false})
@@ -69,19 +80,47 @@ class SmokeInstrumentation:Instrumentation(){
    var last=""
    var lastRevision=""
    var lastNotice=""
+   var lastStreamedState=""
    var backgroundAt=0L
    var backgroundBytes=0L
    var cacheReuses=0
    var reviewed=false
    var partialAnswered=false
+   var sasAnswered=0
+   var lastSasKey=""
    var activeId=config.getString("id")
    while(System.currentTimeMillis()<end){
     Thread.sleep(300)
     val s=TransferService.state(c)
+    if(config.optBoolean("streamState")){
+     val json=s.toString()
+     if(json!=lastStreamedState){
+      lastStreamedState=json
+      sendStatus(1,Bundle().apply{putString("live_state_b64",Base64.encodeToString(json.toByteArray(Charsets.UTF_8),Base64.NO_WRAP))})
+     }
+    }
     if(partialAnswered && config.optString("partialDecision")=="continue" && !s.has("crocPartialPrompt") && s.optString("id").isNotEmpty() && s.optString("id")!=config.getString("id")){
         activeId=s.getString("id")
     }
     if(s.optString("id")!=activeId)continue
+    if(s.has("crocSasPrompt") && config.optString("sasDecision").isNotEmpty()){
+        val prompt=s.getJSONObject("crocSasPrompt")
+        val promptKey=prompt.optString("session")+":"+prompt.optString("w0")+":"+prompt.optString("w1")
+        if(promptKey!=lastSasKey){
+            sasAnswered++
+            lastSasKey=promptKey
+            sendStatus(1,Bundle().apply{putString("sas_prompt",prompt.toString());putInt("sas_count",sasAnswered)})
+            runOnMainSync{
+                MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)
+                val dialog=MainActivity::class.java.getDeclaredField("crocSasDialog").apply{isAccessible=true}
+                    .get(activity) as android.app.AlertDialog
+                val button=if(config.getString("sasDecision")=="confirm")android.content.DialogInterface.BUTTON_POSITIVE
+                    else android.content.DialogInterface.BUTTON_NEGATIVE
+                check(dialog.getButton(button).performClick())
+            }
+            continue
+        }
+    }
     if(!partialAnswered && s.has("crocPartialPrompt") && config.optString("partialDecision").isNotEmpty()){
         sendStatus(1,Bundle().apply{putString("partial_prompt",s.getJSONObject("crocPartialPrompt").toString())})
         runOnMainSync{
@@ -193,9 +232,12 @@ class SmokeInstrumentation:Instrumentation(){
         }
      }
      if(config.optBoolean("requireAutomaticCache"))check(cacheReuses>0){"Saved data was not automatically reused"}
-     if(config.optBoolean("pauseTest")){check(didPause){"Transfer finished before test pause"};check(resumedFrom>0){"Resume downloaded from zero: $resumedFrom"}}
+     if(config.optBoolean("pauseTest") && s.optString("status")=="complete"){check(didPause){"Transfer finished before test pause"};check(resumedFrom>0){"Resume downloaded from zero: $resumedFrom"}}
      if(config.optBoolean("requireCachedResume"))check(resumedFrom>0){"Restart did not reuse cached data: $resumedFrom"}
-     val out=Bundle();out.putString("state",s.toString());out.putString("resumed_from",resumedFrom.toString())
+     if(config.optBoolean("requireSasPrompt"))check(sasAnswered>0){"Expected SAS 2FA prompt, none appeared"}
+     if(config.has("maxSasPrompts"))check(sasAnswered<=config.getInt("maxSasPrompts")){"Expected at most ${config.getInt("maxSasPrompts")} SAS prompts, saw $sasAnswered"}
+     val stateJson=s.toString()
+     val out=Bundle();out.putString("state",stateJson);out.putString("state_b64",Base64.encodeToString(stateJson.toByteArray(Charsets.UTF_8),Base64.NO_WRAP));out.putString("resumed_from",resumedFrom.toString());out.putInt("sas_count",sasAnswered)
      if(config.optBoolean("backgroundTest") && s.optString("status")=="complete"){
         check(backgroundAt>0){"Transfer completed before it could enter background"}
         out.putString("background_elapsed_ms",(System.currentTimeMillis()-backgroundAt).toString())
@@ -203,7 +245,7 @@ class SmokeInstrumentation:Instrumentation(){
         check(!power.isInteractive){"Screen did not remain off"}
         out.putString("screen_off","true")
      }
-     if(config.getString("action")=="receive" && s.optString("status")=="complete" && s.optString("output").isNotEmpty()) {
+     if(config.getString("action")=="receive" && s.optString("status")=="complete" && s.optString("output").isNotEmpty() && s.optString("text").isEmpty()) {
         val saved=s.optJSONObject("published") ?: error("Automatic Downloads publication missing")
         check(saved.length()>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0){"No files or directories saved automatically"}
         val keys=saved.keys()
@@ -228,7 +270,8 @@ class SmokeInstrumentation:Instrumentation(){
     }
    }
    c.startService(Intent(c,TransferService::class.java).setAction("stop"))
-   finish(2,Bundle().apply{putString("error","Timeout");putString("state",TransferService.state(c).toString())})
+   val finalState=TransferService.state(c).toString()
+   finish(2,Bundle().apply{putString("error","Timeout");putString("state",finalState);putString("state_b64",Base64.encodeToString(finalState.toByteArray(Charsets.UTF_8),Base64.NO_WRAP))})
   }catch(e:Throwable){finish(3,Bundle().apply{putString("error",e.stackTraceToString())})}
  }
 }

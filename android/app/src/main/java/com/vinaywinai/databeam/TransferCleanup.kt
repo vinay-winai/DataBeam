@@ -6,6 +6,7 @@ import android.provider.MediaStore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.FileVisitResult
@@ -15,6 +16,7 @@ import java.util.concurrent.locks.ReentrantLock
 
 /** Private working storage only. Public documents are verification inputs, never delete targets. */
 object TransferCleanup {
+    const val CURRENT_STORAGE_COMPAT_EPOCH=2
     val lock=ReentrantLock()
     const val DAY_MS=24L*60*60*1000
     const val HISTORY_CAP_PER_DIRECTION=20
@@ -23,6 +25,10 @@ object TransferCleanup {
     data class Report(val reclaimed:Long,val candidates:List<Candidate>,val protectedBytes:Long,val receives:List<ReceiveDraft>)
     private val validId=Regex("[A-Za-z0-9_-]{1,100}")
     private val namespaces=setOf("received","outgoing","blobs")
+    private val recordCache=java.util.concurrent.ConcurrentHashMap<String,Pair<String,String>>()
+    private val asyncCleanupExecutor=java.util.concurrent.Executors.newSingleThreadExecutor()
+    fun enqueue(task:()->Unit){asyncCleanupExecutor.execute{runCatching{task()}}}
+    internal fun awaitBackgroundTasksForTest(){asyncCleanupExecutor.submit{}.get()}
     fun target(root:File,relative:String):File {
         val parts=relative.split('/')
         require(parts.size==2 && parts[0] in namespaces && validId.matches(parts[1])){"Invalid private transfer directory"}
@@ -50,11 +56,14 @@ object TransferCleanup {
         return bytes
     }
     private fun catalog(c:Context)=File(c.filesDir,"transfer-records").apply{mkdirs()}
-    fun record(c:Context,state:JSONObject,status:String=state.optString("status")) {
-        val id=state.optString("id");if(!validId.matches(id))return
-        val value=JSONObject().put("id",id).put("status",status).put("updatedAt",System.currentTimeMillis())
-        if(status=="complete")value.put("completedAt",state.optLong("completedAt",System.currentTimeMillis()))
-        for(key in listOf("action","mode","code","receiveCode","ticket","ticketCode","paths","uris","sourceNames","text","browserSend","broadcast","output","cacheBase","saveFolder","saveFolderLabel","relay","route","published","publishedDirectories","workingCleaned","referencedSources","done","total","message","payloadNames","timing","crocWrapper","crocReadyToSave","crocDirect","crocStaged","crocPending","crocMoveTargets","crocMoved","unwrapCroc","crocUnwrapPending","nativeWrapper","nativePublishedWrapper","nativeReadyToSave","nativeMoved","nativeMoveTargets","unwrapSendme"))if(state.has(key))value.put(key,state.get(key))
+    internal fun buildRecordPayload(state:JSONObject,status:String=state.optString("status"),nowMs:Long=System.currentTimeMillis()):JSONObject? {
+        val id=state.optString("id");if(!validId.matches(id))return null
+        val value=JSONObject().put("id",id).put("status",status).put("updatedAt",nowMs)
+        if(status=="complete")value.put("completedAt",state.optLong("completedAt",nowMs))
+        for(key in listOf("action","mode","code","receiveCode","ticket","ticketCode","paths","uris","sourceNames","text","browserSend","broadcast","output","cacheBase","saveFolder","saveFolderLabel","relay","route","published","publishedDirectories","workingCleaned","referencedSources","done","total","message","payloadNames","timing","crocWrapper","crocReadyToSave","crocDirect","crocStaged","crocPending","crocMoveTargets","crocMoved","unwrapCroc","crocUnwrapPending","nativeWrapper","nativePublishedWrapper","nativeReadyToSave","nativeMoved","nativeMoveTargets","unwrapSendme","crocSasResumeToken"))if(state.has(key))value.put(key,state.get(key))
+        if(status=="complete"){
+            value.remove("crocSasResumeToken")
+        }
         if(status=="complete" && state.optBoolean("workingCleaned")){
             value.remove("code")
             value.remove("receiveCode")
@@ -64,9 +73,30 @@ object TransferCleanup {
             value.remove("crocReadyToSave")
             value.remove("nativeReadyToSave")
         }
-        val file=File(catalog(c),"$id.json");val temp=File(file.parentFile,"$id.tmp")
-        synchronized(this){temp.writeText(value.toString());check(temp.renameTo(file)){"Cannot record transfer cleanup state"}}
-        if(status !in listOf("running","stopping") && AppSettings.historyCapEnabled(c) && (catalog(c).list()?.size ?: 0)>HISTORY_CAP_PER_DIRECTION){
+        return value
+    }
+    private fun writeEncryptedRecordAtomic(c:Context,file:File,id:String,jsonText:String):String {
+        val encoded=SecureStorage.encryptString(c,"databeam:transfer-record:$id:v1",jsonText)
+        val temp=File(file.parentFile,"$id.tmp")
+        synchronized(this){
+            FileOutputStream(temp).use { fos ->
+                fos.write(encoded.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            check(temp.renameTo(file)){"Cannot record transfer cleanup state"}
+            recordCache[file.absolutePath]=encoded to jsonText
+        }
+        return encoded
+    }
+
+    fun record(c:Context,state:JSONObject,status:String=state.optString("status"),allowCap:Boolean=true) {
+        val value=buildRecordPayload(state,status) ?: return
+        val id=value.getString("id")
+        val jsonText=value.toString()
+        val file=File(catalog(c),"$id.json")
+        writeEncryptedRecordAtomic(c,file,id,jsonText)
+        if(allowCap && status !in listOf("running","stopping") && AppSettings.historyCapEnabled(c) && (catalog(c).list()?.size ?: 0)>HISTORY_CAP_PER_DIRECTION){
             capHistory(c)
         }
     }
@@ -102,15 +132,19 @@ object TransferCleanup {
         val blobRoot=File(c.filesDir.canonicalFile,"blobs")
         for(blob in blobsOf(entry,blobRoot)-keptBlobs)removed+=remove(c.filesDir,"blobs/$blob")
         val receipt=File(catalog(c),"$id.json")
-        check(!receipt.exists() || receipt.delete()){"Could not clear transfer history"}
-        if(id==currentId)c.getSharedPreferences("transfer",0).edit().remove("state").commit()
+        synchronized(this){
+            recordCache.remove(receipt.absolutePath)
+            check(!receipt.exists() || receipt.delete()){"Could not clear transfer history"}
+        }
+        if(id==currentId)TransferService.clearState(c,sync=true)
         return removed
     }
 
     fun capHistory(c:Context,limit:Int=HISTORY_CAP_PER_DIRECTION):Long {
         if(!AppSettings.historyCapEnabled(c) || !lock.tryLock())return 0L
         try {
-            val saved=records(c)
+            val loaded=readRecordsWithUnreadable(c)
+            val saved=loaded.first
             val current=TransferService.state(c)
             val currentId=current.optString("id")
             val activeId=if(TransferService.isBusy() || current.optBoolean("connectionRetained") || current.optString("status") in listOf("running","stopping")) currentId.takeIf(String::isNotBlank) else null
@@ -125,6 +159,7 @@ object TransferCleanup {
             if(pruneIds.isEmpty())return 0L
             val blobRoot=File(c.filesDir.canonicalFile,"blobs")
             val keptBlobs=saved.filterKeys{it !in pruneIds}.values.flatMapTo(mutableSetOf()){blobsOf(it,blobRoot)}
+                .apply{addAll(loaded.second)}
             if(currentId !in pruneIds)keptBlobs.addAll(blobsOf(current,blobRoot))
             var reclaimed=0L
             for(id in pruneIds){
@@ -142,7 +177,8 @@ object TransferCleanup {
             try {
                 if(!TransferService.isBusy()){
                     val cutoff=System.currentTimeMillis()-days*DAY_MS
-                    val saved=records(c)
+                    val loaded=readRecordsWithUnreadable(c)
+                    val saved=loaded.first
                     val current=TransferService.state(c)
                     val currentId=current.optString("id")
                     val expired=saved.filter { (id,entry)->
@@ -152,6 +188,7 @@ object TransferCleanup {
                     if(expired.isNotEmpty()){
                         val blobRoot=File(c.filesDir.canonicalFile,"blobs")
                         val keptBlobs=saved.filterKeys{it !in expired}.values.flatMapTo(mutableSetOf()){blobsOf(it,blobRoot)}
+                            .apply{addAll(loaded.second)}
                         if(currentId !in expired)keptBlobs.addAll(blobsOf(current,blobRoot))
                         for((id,entry) in expired){
                             if(TransferService.isBusy())break
@@ -164,7 +201,154 @@ object TransferCleanup {
         reclaimed+=capHistory(c)
         return reclaimed
     }
-    private fun records(c:Context):Map<String,JSONObject> = catalog(c).listFiles()?.filter{it.extension=="json"}?.mapNotNull{file->runCatching{JSONObject(file.readText())}.getOrNull()?.let{it.optString("id") to it}}?.toMap() ?: emptyMap()
+    private fun readRecordsWithUnreadable(c:Context):Pair<Map<String,JSONObject>,Set<String>> {
+        val files=catalog(c).listFiles()?.filter{it.extension=="json"} ?: return emptyMap<String,JSONObject>() to emptySet()
+        synchronized(this){if(recordCache.size>128)recordCache.clear()}
+        val valid=LinkedHashMap<String,JSONObject>()
+        val unreadable=LinkedHashSet<String>()
+        for(file in files){
+            val id=file.nameWithoutExtension
+            val raw=runCatching{file.readText()}.getOrNull()
+            if(raw==null){
+                if(validId.matches(id))unreadable.add(id)
+                continue
+            }
+            val cacheKey=file.absolutePath
+            val cached=synchronized(this){recordCache[cacheKey]}
+            var migrated=false
+            val json=if(cached!=null && cached.first==raw){
+                cached.second
+            } else {
+                val decrypted=runCatching{SecureStorage.decryptIfEnvelope(c,"databeam:transfer-record:$id:v1",raw)}.getOrNull()
+                if(decrypted==null){
+                    if(validId.matches(id))unreadable.add(id)
+                    continue
+                }
+                val (text,wasEncrypted)=decrypted
+                if(!wasEncrypted){
+                    migrated=true
+                } else {
+                    synchronized(this){recordCache[cacheKey]=raw to text}
+                }
+                text
+            }
+            val parsed=runCatching{JSONObject(json)}.getOrNull()?.takeIf{it.optString("id")==id}
+            if(parsed==null){
+                if(validId.matches(id))unreadable.add(id)
+                continue
+            }
+            if(migrated && lock.tryLock()){
+                try{runCatching{writeEncryptedRecordAtomic(c,file,id,parsed.toString())}}finally{lock.unlock()}
+            }
+            valid[id]=parsed
+        }
+        return valid to unreadable
+    }
+
+    private fun records(c:Context):Map<String,JSONObject> = readRecordsWithUnreadable(c).first
+
+    private fun clearSasTokensLocked(c:Context,action:String) {
+        for(entry in records(c).values){
+            val id=entry.optString("id")
+            if(entry.optString("action")==action && entry.has("crocSasResumeToken") && validId.matches(id)){
+                val preservedTs=entry.optLong("updatedAt",System.currentTimeMillis())
+                entry.remove("crocSasResumeToken")
+                val payload=buildRecordPayload(entry,entry.optString("status"),nowMs=preservedTs) ?: continue
+                writeEncryptedRecordAtomic(c,File(catalog(c),"$id.json"),id,payload.toString())
+            }
+        }
+    }
+
+    fun clearSasTokens(c:Context,action:String) {
+        lock.lock()
+        try {
+            if(TransferService.isBusy())return
+            clearSasTokensLocked(c,action)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun updateSasAndClearTokens(c:Context,snapshot:JSONObject,action:String) {
+        lock.lock()
+        try {
+            if(TransferService.isBusy())return
+            val id=snapshot.optString("id")
+            if(validId.matches(id)){
+                val receipt=File(catalog(c),"$id.json")
+                if(receipt.exists()){
+                    val preservedTs=snapshot.optLong("updatedAt",System.currentTimeMillis())
+                    buildRecordPayload(snapshot,snapshot.optString("status"),nowMs=preservedTs)?.let{payload->
+                        writeEncryptedRecordAtomic(c,receipt,id,payload.toString())
+                    }
+                }
+            }
+            clearSasTokensLocked(c,action)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    fun ensureCompatEpoch(c:Context):Boolean {
+        val epochFile=File(c.filesDir,"compat-epoch")
+        fun readEpoch():Int? = runCatching{if(epochFile.isFile)epochFile.readText().trim().toInt() else null}.getOrNull()
+        val existing=readEpoch()
+        if(existing!=null && existing>=CURRENT_STORAGE_COMPAT_EPOCH)return false
+        if(TransferService.isBusy())return false
+        fun writeEpoch() {
+            val tmp=File(c.filesDir,"compat-epoch.tmp")
+            FileOutputStream(tmp).use { fos ->
+                fos.write(CURRENT_STORAGE_COMPAT_EPOCH.toString().toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            check(tmp.renameTo(epochFile)){"Cannot write compat-epoch marker"}
+        }
+        lock.lock()
+        try {
+            val lockedExisting=readEpoch()
+            if(lockedExisting!=null && lockedExisting>=CURRENT_STORAGE_COMPAT_EPOCH)return false
+            if(TransferService.isBusy())return false
+            val hasPriorState=epochFile.exists() ||
+                catalog(c).listFiles()?.isNotEmpty()==true ||
+                (namespaces+listOf("croc-resume")).any{File(c.filesDir,it).listFiles()?.isNotEmpty()==true} ||
+                c.getSharedPreferences("transfer",0).contains("state") ||
+                c.getSharedPreferences("settings",0).all.isNotEmpty()
+            if(!hasPriorState){
+                writeEpoch()
+                return false
+            }
+            for(entry in runCatching{records(c).values}.getOrDefault(emptyList())){
+                if(entry.optString("action")=="receive" && entry.optString("status")!="complete" &&
+                    entry.optBoolean("crocDirect") && entry.optString("crocWrapper").isNotEmpty()
+                ){
+                    runCatching{
+                        CrocDownloads.discard(c,entry.getString("crocWrapper"),entry.optJSONObject("crocPending") ?: JSONObject())
+                    }
+                }
+            }
+            for(kind in namespaces){
+                for(child in File(c.filesDir,kind).listFiles().orEmpty()){
+                    if(validId.matches(child.name))runCatching{remove(c.filesDir,"$kind/${child.name}")}
+                    else runCatching{child.deleteRecursively()}
+                }
+            }
+            runCatching{File(c.filesDir,"croc-resume").deleteRecursively()}
+            synchronized(this){
+                recordCache.clear()
+                catalog(c).listFiles()?.forEach{runCatching{it.delete()}}
+            }
+            runCatching{
+                c.cacheDir.listFiles { _, name -> name.startsWith("croc-") }?.forEach { it.delete() }
+            }
+            TransferService.clearState(c,sync=true)
+            AppSettings.clearForCompatBreak(c)
+            writeEpoch()
+            return true
+        } finally {
+            lock.unlock()
+        }
+    }
     fun recoverEasyReceive(c:Context,state:JSONObject):JSONObject {
         if(state.optString("action")!="receive" || state.optString("mode")!="EasySendMe" ||
             EasyReceive.hasSavedTicket(state,NativeBridge::hash))return state
@@ -272,7 +456,11 @@ object TransferCleanup {
         if(!validId.matches(id))return
         remove(c.filesDir,"received/$id")
         CrocBatchReview.clear(c,id)
-        File(catalog(c),"$id.json").delete()
+        val receipt=File(catalog(c),"$id.json")
+        synchronized(this){
+            recordCache.remove(receipt.absolutePath)
+            receipt.delete()
+        }
     }
 
     fun discardSend(c:Context,id:String) {
@@ -283,8 +471,12 @@ object TransferCleanup {
             require(validId.matches(id)){"Invalid transfer"}
             remove(c.filesDir,"outgoing/$id")
             remove(c.filesDir,"blobs/$id")
-            File(catalog(c),"$id.json").delete()
-            if(current.optString("id")==id)c.getSharedPreferences("transfer",0).edit().remove("state").commit()
+            val receipt=File(catalog(c),"$id.json")
+            synchronized(this){
+                recordCache.remove(receipt.absolutePath)
+                receipt.delete()
+            }
+            if(current.optString("id")==id)TransferService.clearState(c,sync=true)
         }finally{lock.unlock()}
     }
 
@@ -313,8 +505,12 @@ object TransferCleanup {
                 if(entry.optString("mode")=="Croc")CrocBatchReview.clear(c,id)
                 else if(EasyReceive.hasSavedTicket(entry,NativeBridge::hash))ReceiveCache.delete(File(c.filesDir,"blobs"),entry.getString("ticket"))
             }
-            File(catalog(c),"$id.json").delete()
-            if(TransferService.state(c).optString("id")==id)c.getSharedPreferences("transfer",0).edit().remove("state").commit()
+            val receipt=File(catalog(c),"$id.json")
+            synchronized(this){
+                recordCache.remove(receipt.absolutePath)
+                receipt.delete()
+            }
+            if(TransferService.state(c).optString("id")==id)TransferService.clearState(c,sync=true)
         }finally{lock.unlock()}
     }
 
@@ -329,9 +525,14 @@ object TransferCleanup {
             for(entry in records(c).values){
                 if(entry.optString("action")==action && entry.optString("status")=="complete"){
                     val id=entry.optString("id")
-                    if(validId.matches(id) && File(catalog(c),"$id.json").delete()){
+                    val receipt=File(catalog(c),"$id.json")
+                    val deleted=validId.matches(id) && synchronized(this){
+                        recordCache.remove(receipt.absolutePath)
+                        receipt.delete()
+                    }
+                    if(deleted){
                         removed++
-                        if(id==currentId)c.getSharedPreferences("transfer",0).edit().remove("state").commit()
+                        if(id==currentId)TransferService.clearState(c,sync=true)
                     }
                 }
             }
@@ -384,8 +585,9 @@ object TransferCleanup {
             return bytes
         }finally{lock.unlock()}
     }
-    private fun protected(c:Context,extra:List<String>):Set<String> {
+    private fun protected(c:Context,extra:List<String>,preloaded:Pair<Map<String,JSONObject>,Set<String>>?=null):Set<String> {
         val current=TransferService.state(c);val result=mutableSetOf<String>();val id=current.optString("id")
+        val (known,unreadableIds)=preloaded ?: readRecordsWithUnreadable(c)
         fun keep(path:String){
             val root=c.filesDir.canonicalFile.toPath();val file=File(path).absoluteFile;val parent=file.parentFile ?: return
             val candidate=File(parent.canonicalFile,file.name).toPath().normalize()
@@ -399,7 +601,12 @@ object TransferCleanup {
             result.add("blobs/$id")
             if(current.optString("action")=="send")result.add("outgoing/$id")
         }
-        for(entry in records(c).values){
+        for(unreadableId in unreadableIds){
+            result.add("received/$unreadableId")
+            result.add("blobs/$unreadableId")
+            result.add("outgoing/$unreadableId")
+        }
+        for(entry in known.values){
             val savedId=entry.optString("id")
             if(validId.matches(savedId) && (entry.optString("mode")=="Croc" || entry.optBoolean("nativeReadyToSave")) && entry.optString("action")=="receive" && !entry.optBoolean("workingCleaned")){
                 result.add("received/$savedId")
@@ -472,14 +679,14 @@ object TransferCleanup {
         idle()
         lock.lock()
         try {
-            idle();var reclaimed=clearAgedTransfers(c);var kept=0L;val found=mutableListOf<Candidate>();val known=records(c)
+            idle();var reclaimed=clearAgedTransfers(c);var kept=0L;val found=mutableListOf<Candidate>();val loaded=readRecordsWithUnreadable(c);val known=loaded.first
             // File senders now require fresh selection, so no inactive private
             // sender snapshot is reusable. Never prompt to keep these copies.
             reclaimed+=clearInactiveSenders(c)
             for(entry in known.values.filter{it.optString("action")=="receive" && it.optString("status")=="complete" && it.optBoolean("workingCleaned")}){
                 val id=entry.optString("id");if(validId.matches(id)){idle();reclaimed+=remove(c.filesDir,"blobs/$id")}
             }
-            val protectedSet=protected(c,extra).toMutableSet()
+            val protectedSet=protected(c,extra,loaded).toMutableSet()
             for(kind in namespaces)for(directory in File(c.filesDir,kind).listFiles().orEmpty()){
                 idle();if(!validId.matches(directory.name))continue
                 val relative="$kind/${directory.name}";val checked=runCatching{target(c.filesDir,relative)}.getOrNull() ?: continue

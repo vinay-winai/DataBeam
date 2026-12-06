@@ -2,10 +2,10 @@
 import base64,hashlib,json,os,subprocess,time,uuid
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2];WORK=ROOT/'android/.tools/smoke';WORK.mkdir(exist_ok=True)
-ADB='X:/asproj/platform-tools/adb.exe';CROC=str(ROOT/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
+ADB='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation';CROC=str(ROOT/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 code=next('recovery-'+str(i) for i in range(1000) if hashlib.sha256(('recovery-'+str(i)).encode()).digest()[-1]%4==2)
 cfg=dict(id='recovery-'+uuid.uuid4().hex[:8],action='send',mode='Croc',code=code,fixture=True)
-args=[ADB,'shell','am','instrument','-w','-e','config',base64.b64encode(json.dumps(cfg).encode()).decode(),'com.vinaywinai.databeam.test/com.vinaywinai.databeam.SmokeInstrumentation']
+args=[ADB,'shell','am','instrument','-w','-e','config',base64.b64encode(json.dumps(cfg).encode()).decode(),RUNNER]
 phone=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
 lines=[]
 try:
@@ -26,6 +26,6 @@ try:
  assert hashlib.sha256(target.read_bytes()).hexdigest()==expected
  print('PASS actual sender relay recovery and file hash',flush=True)
 finally:
- subprocess.run([ADB,'shell','am','force-stop','com.vinaywinai.databeam'],capture_output=True)
+ subprocess.run([ADB,'shell','am','force-stop',APP],capture_output=True)
  phone.terminate()
  (WORK/(cfg['id']+'-android.log')).write_text(''.join(lines),encoding='utf-8')

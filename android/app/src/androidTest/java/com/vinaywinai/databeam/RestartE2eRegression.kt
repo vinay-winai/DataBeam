@@ -181,9 +181,17 @@ object RestartE2eRegression {
                 emit("restarted",next)
             }
             var lastCommand=-1
+            var lastBroadcastState=""
             val deadline=System.currentTimeMillis()+360000
             val commandFile=File(directory,"command.json")
             while(System.currentTimeMillis()<deadline){
+                if(args.optBoolean("broadcast")){
+                    val live=TransferService.state(c).toString()
+                    if(live!=lastBroadcastState){
+                        lastBroadcastState=live
+                        runner.sendStatus(1,Bundle().apply{putString("live_state_b64",android.util.Base64.encodeToString(live.toByteArray(Charsets.UTF_8),android.util.Base64.NO_WRAP))})
+                    }
+                }
                 val command=runCatching{JSONObject(commandFile.readText())}.getOrNull()
                 if(command!=null && command.optInt("sequence")!=lastCommand){
                     lastCommand=command.getInt("sequence")

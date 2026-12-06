@@ -1,5 +1,5 @@
 //! Exercise the real desktop one-shot sender against an Android receiver.
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/backend.rs"]
 mod backend;
 use backend::{sendme_send, SendmeSendOptions, TransferMsg};

@@ -1,8 +1,8 @@
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index e472599..5268a39 100644
+index 338241a..ea2a245 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -2189,39 +2189,22 @@ func (c *Client) Receive() (err error) {
+@@ -2349,39 +2349,22 @@ func (c *Client) Receive() (err error) {
  		if len(ips) > 1 {
  			port := ips[0]
  			ips = ips[1:]
@@ -57,7 +57,7 @@ index e472599..5268a39 100644
  				log.Debugf("local connection established to %s", serverTry)
  				log.Debugf("banner: %s", banner2)
  				// reset to the local port
-@@ -2231,7 +2214,6 @@ func (c *Client) Receive() (err error) {
+@@ -2391,7 +2374,6 @@ func (c *Client) Receive() (err error) {
  				c.ExternalIP = externalIP
  				c.connection(0).Close()
  				c.setConnection(0, conn)

@@ -21,7 +21,7 @@ object MobilePolishRegression {
         val published=mutableListOf<String>()
         fun main(block:()->Unit){var error:Throwable?=null;r.runOnMainSync{try{block()}catch(e:Throwable){error=e}};error?.let{throw it}}
         fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
-        fun render(s:JSONObject){prefs.edit().putString("state",s.toString()).commit();main{MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)}}
+        fun render(s:JSONObject){TransferService.saveState(c,s,sync=true);main{MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)}}
         fun find(root:View,text:String):Button?{
             if(root is Button && root.text.toString()==text)return root
             if(root is ViewGroup)for(i in 0 until root.childCount)find(root.getChildAt(i),text)?.let{return it}
@@ -166,7 +166,7 @@ object MobilePolishRegression {
             }
             main{activity?.finish()};r.waitForIdleSync()
             published.forEach{c.contentResolver.delete(android.net.Uri.parse(it),null,null)}
-            if(original==null)prefs.edit().remove("state").commit() else prefs.edit().putString("state",original).commit()
+            if(original==null)TransferService.clearState(c,sync=true) else {TransferService.clearState(c,sync=true);prefs.edit().putString("state",original).commit()}
             if(session.isNotEmpty()){
                 UUID.fromString(session)
                 File(c.filesDir,"transfer-records/$session.json").delete()

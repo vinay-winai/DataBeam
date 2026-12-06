@@ -2,6 +2,8 @@
 from pathlib import Path
 import base64,hashlib,json,os,subprocess,sys,time,uuid,xml.etree.ElementTree as ET
 sys.stdout.reconfigure(encoding='utf-8')
+from _e2e_state import assert_idle, stream_state
+
 R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke'
 A='X:/asproj/platform-tools/adb.exe';C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')
@@ -14,9 +16,7 @@ with fixture.open('wb') as f:
  for _ in range(MIB):f.write(block);digest.update(block)
 expected=digest.hexdigest()
 def adb(*args):return subprocess.run([A,*args],capture_output=True,text=True,encoding='utf-8',errors='replace',check=True).stdout
-def state():
- xml=adb('shell','run-as',APP,'cat','shared_prefs/transfer.xml')
- return json.loads(next((n.text for n in ET.fromstring(xml) if n.attrib.get('name')=='state'),'{}'))
+assert_idle(A,RUNNER,app_id=APP)
 checks=[tuple(arg.split(':')) for arg in sys.argv[1:]] or [(m,d) for m in ['Sendme','EasySendMe','Croc'] for d in ['receive','send']]
 for mode,direction in checks:
  token=uuid.uuid4().hex[:8];procs=[];files=[];ports=[];phone=None
@@ -29,7 +29,7 @@ for mode,direction in checks:
   print('START',mode,direction,flush=True)
   adb('shell','input','keyevent','224');adb('shell','wm','dismiss-keyguard')
   code='background-'+token+('-esm' if mode=='EasySendMe' else '')
-  cfg=dict(id='background-'+token,mode=mode,action=direction,code=code,relay='127.0.0.1:39009',backgroundTest=True)
+  cfg=dict(id='background-'+token,mode=mode,action=direction,code=code,relay='127.0.0.1:39009',backgroundTest=True,streamState=True)
   if mode!='Sendme':
    spawn([C,'relay','--host','127.0.0.1','--ports','39009,39010,39011,39012,39013'],'relay')
    for port in range(39009,39014):adb('reverse',f'tcp:{port}',f'tcp:{port}');ports.append(port)
@@ -50,11 +50,11 @@ for mode,direction in checks:
    assert 'INSTRUMENTATION_CODE: 0' in result,result[-2500:]
    assert 'screen_off=true' in result,result[-2500:]
    assert 'download_hash_background-512MiB.bin='+expected in result,'Public saved-file hash mismatch'
-   final=state();assert final['status']=='complete'
+   final=stream_state(phone_log);assert final['status']=='complete'
   else:
    end=time.monotonic()+65
    while time.monotonic()<end:
-    current=state()
+    current=stream_state(phone_log)
     if current.get('id')==cfg['id'] and (mode=='Croc' or current.get('ticket')):break
     time.sleep(.25)
    if mode=='EasySendMe':
@@ -70,7 +70,10 @@ for mode,direction in checks:
    assert actual==test_hash,'Desktop saved-file hash mismatch'
    result=phone_log.read_text(encoding='utf-8');assert 'background_started_' in result,'Did not enter background before completion'
    power=adb('shell','dumpsys','power');assert any('mWakefulness='+value in power for value in ['Asleep','Dozing']),'Screen not off'
-   final=state()
+   if phone.poll() is None:
+    try:phone.wait(timeout=15)
+    except subprocess.TimeoutExpired:pass
+   final=stream_state(phone_log)
   path=final.get('route',final.get('senderRoutes',{}))
   if not path:
    path=[json.loads(line.partition('send-route ')[2])['route'] for line in final.get('log','').splitlines() if line.startswith('send-route ')]

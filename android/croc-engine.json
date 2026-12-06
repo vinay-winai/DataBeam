@@ -1,14 +1,14 @@
 {
-  "upstream_tag": "v11.5.5",
-  "engine_version": "11.5.5-databeam",
-  "source_sha256": "c8f6b6cea7d57aed8cdddda4d13d468b15c4d6b195c75ff389d1d64effabdc1b",
-  "patch": "croc-v11.5.5-android-databeam.patch",
-  "source_patch": "croc-v11.5.5-android-sources.patch",
-  "receive_patch": "croc-v11.5.5-databeam-receive.patch",
-  "go_version": "1.27.2",
-  "route_patch": "croc-v11.5.5-android-local-route.patch",
-  "downloads_patch": "croc-v11.5.5-databeam-downloads.patch",
-  "revision_patch": "croc-v11.5.5-databeam-revisions.patch",
-  "source_fd_patch": "croc-v11.5.5-android-source-fds.patch",
-  "tailcat_patch": "croc-v11.5.5-android-tailcat.patch"
+  "upstream_tag": "v11.6.8",
+  "engine_version": "11.6.8-databeam",
+  "source_sha256": "19d0d9c054210d5d9782006a1c564b066f300298f9f138bc93cf868ad4999311",
+  "patch": "croc-v11.6.8-databeam.patch",
+  "source_patch": "croc-v11.6.8-android-sources.patch",
+  "receive_patch": "croc-v11.6.8-databeam-receive.patch",
+  "go_version": "1.27.4",
+  "route_patch": "croc-v11.6.8-android-local-route.patch",
+  "downloads_patch": "croc-v11.6.8-databeam-downloads.patch",
+  "revision_patch": "croc-v11.6.8-databeam-revisions.patch",
+  "source_fd_patch": "croc-v11.6.8-android-source-fds.patch",
+  "tailcat_patch": "croc-v11.6.8-android-tailcat.patch"
 }

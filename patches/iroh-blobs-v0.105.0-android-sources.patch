@@ -1,0 +1,157 @@
+diff --git a/src/store/fs.rs b/src/store/fs.rs
+index 3c31155..8fac3ae 100644
+--- a/src/store/fs.rs
++++ b/src/store/fs.rs
+@@ -1115,8 +1115,8 @@ async fn finish_import_impl(ctx: &HashContext, import_data: ImportEntry) -> io::
+         ImportSource::Memory(data) => {
+             debug_assert!(options.is_inlined_data(data.len() as u64));
+         }
+-        ImportSource::External(_, _, size) => {
+-            debug_assert!(!options.is_inlined_data(*size));
++        ImportSource::External(path, _, size) => {
++            debug_assert!(!options.is_inlined_data(*size) || options.source_files.contains_key(path));
+         }
+         ImportSource::TempFile(_, _, size) => {
+             debug_assert!(!options.is_inlined_data(*size));
+@@ -1192,7 +1192,7 @@ async fn finish_import_impl(ctx: &HashContext, import_data: ImportEntry) -> io::
+             let Some(path) = paths.iter().next() else {
+                 return Err(io::Error::other("no external data path"));
+             };
+-            let file = fs::File::open(path)?;
++            let file = options.open_source_file(path)?;
+             MemOrFile::File(FixedSize::new(file, *size))
+         }
+     };
+diff --git a/src/store/fs/bao_file.rs b/src/store/fs/bao_file.rs
+index 2ed4974..2a3bd80 100644
+--- a/src/store/fs/bao_file.rs
++++ b/src/store/fs/bao_file.rs
+@@ -97,10 +97,10 @@ fn create_read_write(path: impl AsRef<Path>) -> io::Result<File> {
+ /// Fails with `NotFound` only if all files are missing. Otherwise the first
+ /// error that is not `NotFound` is returned, so real IO faults stay visible.
+ /// An empty list never happens in normal use and is reported as corrupt metadata.
+-fn open_external(paths: &[PathBuf]) -> io::Result<File> {
++fn open_external(options: &Options, paths: &[PathBuf]) -> io::Result<File> {
+     let mut error: Option<io::Error> = None;
+     for path in paths {
+-        match File::open(path) {
++        match options.open_source_file(path) {
+             Ok(file) => return Ok(file),
+             Err(cause) => {
+                 debug!(
+@@ -623,7 +623,7 @@ impl BaoFileStorage {
+                         MemOrFile::File(FixedSize::new(file, size))
+                     }
+                     DataLocation::External(paths, size) => {
+-                        let file = open_external(&paths)?;
++                        let file = open_external(options, &paths)?;
+                         MemOrFile::File(FixedSize::new(file, size))
+                     }
+                 };
+diff --git a/src/store/fs/import.rs b/src/store/fs/import.rs
+index cceb45c..3e58979 100644
+--- a/src/store/fs/import.rs
++++ b/src/store/fs/import.rs
+@@ -396,6 +396,23 @@ impl Sink<ChunkNum> for OutboardProgress {
+     }
+ }
+ 
++/// A duplicated descriptor shares its seek cursor with its original. Hashing
++/// uses a private offset so other imports and range reads stay independent.
++struct SourceFileReader<'a> {
++    file: &'a File,
++    offset: u64,
++    size: u64,
++}
++
++impl io::Read for SourceFileReader<'_> {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let length = self.size.saturating_sub(self.offset).min(buf.len() as u64) as usize;
++        let count = bao_tree::io::sync::ReadAt::read_at(self.file, self.offset, &mut buf[..length])?;
++        self.offset += count as u64;
++        Ok(count)
++    }
++}
++
+ async fn compute_outboard(
+     source: ImportSource,
+     format: BlobFormat,
+@@ -408,8 +425,16 @@ async fn compute_outboard(
+     let root = bao_tree::blake3::Hash::from_bytes([0; 32]);
+     let outboard_size = raw_outboard_size(size);
+     let send_progress = OutboardProgress::ref_cast_mut(tx);
+-    let mut data = source.read();
+-    data.rewind()?;
++    let data: Box<dyn io::Read + Send + '_> = match &source {
++        ImportSource::External(path, file, _) if options.source_files.contains_key(path) => {
++            Box::new(SourceFileReader { file, offset: 0, size })
++        }
++        _ => {
++            let mut reader = source.read();
++            reader.rewind()?;
++            Box::new(reader)
++        }
++    };
+     let (hash, outboard) = if outboard_size > options.inline.max_outboard_inlined {
+         // outboard will eventually be stored as a file, so compute it directly to a file
+         // we don't know the hash yet, so we need to create a temp file
+@@ -476,6 +501,13 @@ async fn import_path_impl(
+             "path must be absolute",
+         ));
+     }
++    if mode == ImportMode::TryReference && options.source_files.contains_key(&path) {
++        let file = options.open_source_file(&path)?;
++        let size = file.metadata()?.len();
++        tx.send(AddProgressItem::Size(size)).await?;
++        let source = ImportSource::External(path, file, size);
++        return compute_outboard(source, format, batch, options, tx).await;
++    }
+     if !path.is_file() && !path.is_symlink() {
+         return Err(io::Error::new(
+             io::ErrorKind::InvalidInput,
+diff --git a/src/store/fs/options.rs b/src/store/fs/options.rs
+index df09671..fc81475 100644
+--- a/src/store/fs/options.rs
++++ b/src/store/fs/options.rs
+@@ -1,5 +1,11 @@
+ //! Options for configuring the file store.
+-use std::path::{Path, PathBuf};
++use std::{
++    collections::HashMap,
++    fs::File,
++    io,
++    path::{Path, PathBuf},
++    sync::Arc,
++};
+ 
+ use n0_future::time::Duration;
+ 
+@@ -153,6 +159,7 @@ pub struct Options {
+     pub gc: Option<GcConfig>,
+     /// What kind of crash the store stays consistent through.
+     pub crash_consistency: CrashConsistency,
++    pub(super) source_files: Arc<HashMap<PathBuf, Arc<File>>>,
+ }
+ 
+ impl Options {
+@@ -164,6 +171,20 @@ impl Options {
+             batch: BatchOptions::default(),
+             gc: None,
+             crash_consistency: CrashConsistency::default(),
++            source_files: Arc::default(),
++        }
++    }
++
++    /// Associate session-local files with the absolute source names used by the store.
++    pub fn with_source_files(mut self, files: Arc<HashMap<PathBuf, Arc<File>>>) -> Self {
++        self.source_files = files;
++        self
++    }
++
++    pub(super) fn open_source_file(&self, path: &Path) -> io::Result<File> {
++        match self.source_files.get(path) {
++            Some(file) => file.try_clone(),
++            None => File::open(path),
+         }
+     }
+ 

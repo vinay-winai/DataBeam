@@ -9,9 +9,9 @@ The license notices below are provided to satisfy attribution requirements.
 - Copyright: (c) 2017-2025 Zack and contributors to `croc`
 - License: MIT
 - License text: [LICENSES/CROC-MIT.txt](LICENSES/CROC-MIT.txt), unchanged upstream notice
-- Bundled engine: upstream v11.6.5 plus [DataBeam's local GUI telemetry and compatibility regressions](patches/croc-v11.6.5-databeam.patch), labeled `11.6.5-databeam`. Upstream provides Windows text handling and safe local-discovery fallback; DataBeam adds preparation, live-rate and selection-wide progress telemetry.
+- Bundled desktop engine: upstream v11.6.8 plus DataBeam's patch stack configured in [patches/croc-engine.json](patches/croc-engine.json) (`croc-v11.6.8-databeam.patch`, `croc-v11.6.8-databeam-receive.patch`, `croc-v11.6.8-databeam-downloads.patch`, `croc-v11.6.8-databeam-revisions.patch`, and `croc-v11.6.8-android-tailcat.patch`), labeled `11.6.8-databeam`.
 
-- Android engine: independently pinned v11.5.5 plus [Android GUI telemetry and compatibility regressions](patches/croc-v11.5.5-android-databeam.patch), using the supported `croc_no_tailcat` build tag. The desktop v11.6.5 bundle feature was not adopted on Android after its hard-link publication probe failed in the app sandbox.
+- Bundled Android engine: upstream v11.6.8 plus DataBeam's patch stack configured in [android/croc-engine.json](android/croc-engine.json) (the desktop patches above plus `croc-v11.6.8-android-sources.patch`, `croc-v11.6.8-android-local-route.patch`, and `croc-v11.6.8-android-source-fds.patch`), labeled `11.6.8-databeam`, built with `-tags croc_no_tailcat` or with the in-process Tailcat transport.
 
 ## 2) sendme (official upstream reference)
 
@@ -31,13 +31,11 @@ The license notices below are provided to satisfy attribution requirements.
   - [LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt)
   - [LICENSE](LICENSE)
 
-## 4) EFF Short Wordlist #1
+## 4) Google English No-Swears Wordlist
 
-- Creator: Electronic Frontier Foundation; wordlists by Joseph Bonneau
-- Source: [EFF Dice-Generated Passphrases](https://www.eff.org/dice)
-- Word-only copy: [croc v11.2.5](https://github.com/schollz/croc/blob/v11.2.5/src/codephrase/wordlists/eff-short-wordlist-1.txt), unchanged
-- Path in this repo: `assets/wordlists/eff-short-wordlist-1.txt`
-- License: [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/), under [EFF's copyright policy](https://www.eff.org/copyright)
+- Source: Derived from the Google Web Trillion Word Corpus (Thorsten Brants and Alex Franz), distributed by the Linguistic Data Consortium (`LDC2006T13`), with subsets distributed by Peter Norvig and cleaned by Josh Kaufman; bundled to stay compatible with [croc v11.6.8 wordlists](https://github.com/schollz/croc/tree/v11.6.8/src/codephrase/wordlists).
+- Paths in this repo: `assets/wordlists/google-english-no-swears.txt` and `assets/wordlists/google-LICENSE.md`
+- License and notice: See [assets/wordlists/google-LICENSE.md](assets/wordlists/google-LICENSE.md). Educational and personal/research use is permitted under the LDC license, Norvig's MIT license for his contributions, and US fair use doctrine.
 
 ## Notes
 

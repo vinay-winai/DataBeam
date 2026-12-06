@@ -1,8 +1,203 @@
+diff --git a/src/cli/cli.go b/src/cli/cli.go
+index 8646e5c..bfdd25f 100644
+--- a/src/cli/cli.go
++++ b/src/cli/cli.go
+@@ -2,6 +2,7 @@ package cli
+ 
+ import (
+ 	"context"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -687,11 +688,13 @@ func send(c *cli.Context) (err error) {
+ 		RelayPorts:        ports,
+ 		Ask:               c.Bool("ask"),
+ 		Confirm:           c.Bool("confirm"),
+-		VerifySAS:         newSASTerminalVerifier(os.Stderr),
++		VerifySAS:         dataBeamOrTerminalSASVerifier(os.Stderr),
++		SASResumeToken:    dataBeamSASResumeToken(),
++		EnableSASResume:   os.Getenv("DATABEAM_CROC_SAS_GATE") == "1",
+ 		NoMultiplexing:    c.Bool("no-multi"),
+ 		RelayPassword:     determinePass(c),
+ 		WebOrigin:         c.String("web-url"),
+-		SendingText:       c.String("text") != "",
++		SendingText:       c.String("text") != "" || os.Getenv("DATABEAM_CROC_TEXT_FILE") != "",
+ 		NoCompress:        c.Bool("no-compress"),
+ 		Overwrite:         c.Bool("overwrite"),
+ 		Rename:            c.Bool("rename"),
+@@ -756,6 +759,22 @@ func send(c *cli.Context) (err error) {
+ 				log.Error(e)
+ 			}
+ 		}()
++	} else if txtFile := os.Getenv("DATABEAM_CROC_TEXT_FILE"); txtFile != "" {
++		raw, readErr := os.ReadFile(txtFile)
++		if readErr != nil {
++			return readErr
++		}
++		fnames, err = makeTempFileWithString(string(raw))
++		if err != nil {
++			return
++		}
++		utils.MarkFileForRemoval(fnames[0])
++		defer func() {
++			e := os.Remove(fnames[0])
++			if e != nil {
++				log.Error(e)
++			}
++		}()
+ 	} else if c.String("text") != "" {
+ 		fnames, err = makeTempFileWithString(c.String("text"))
+ 		if err != nil {
+@@ -1000,6 +1019,25 @@ func saveConfig(c *cli.Context, crocOptions croc.Options) {
+ 	}
+ }
+ 
++func dataBeamOrTerminalSASVerifier(output io.Writer) func(context.Context, croc.SASChallenge) (bool, error) {
++	if os.Getenv("DATABEAM_CROC_SAS_GATE") == "1" {
++		return newDataBeamSASVerifier(output)
++	}
++	return newSASTerminalVerifier(output)
++}
++
++func dataBeamSASResumeToken() []byte {
++	raw := strings.TrimSpace(os.Getenv("DATABEAM_CROC_SAS_RESUME_TOKEN"))
++	if raw == "" {
++		return nil
++	}
++	decoded, err := hex.DecodeString(raw)
++	if err != nil || len(decoded) != 32 {
++		return nil
++	}
++	return decoded
++}
++
+ func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, remembered croc.Options) {
+ 	// update anything that isn't explicitly Globally set
+ 	if !c.IsSet("yes") {
+@@ -1037,7 +1075,7 @@ func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, rememb
+ 	if !c.IsSet("ask") {
+ 		options.Ask = remembered.Ask
+ 	}
+-	if !c.IsSet("confirm") {
++	if !c.IsSet("confirm") && os.Getenv("DATABEAM_CROC_SAS_GATE") != "1" {
+ 		options.Confirm = remembered.Confirm
+ 	}
+ 	if !c.IsSet("quiet") {
+@@ -1066,7 +1104,9 @@ func receive(c *cli.Context) (err error) {
+ 		Stdout:            c.Bool("stdout"),
+ 		Ask:               c.Bool("ask"),
+ 		Confirm:           c.Bool("confirm"),
+-		VerifySAS:         newSASTerminalVerifier(os.Stderr),
++		VerifySAS:         dataBeamOrTerminalSASVerifier(os.Stderr),
++		SASResumeToken:    dataBeamSASResumeToken(),
++		EnableSASResume:   os.Getenv("DATABEAM_CROC_SAS_GATE") == "1",
+ 		RelayPassword:     determinePass(c),
+ 		OnlyLocal:         c.Bool("local"),
+ 		IP:                c.String("ip"),
+diff --git a/src/cli/sas.go b/src/cli/sas.go
+index d2141df..1d0082e 100644
+--- a/src/cli/sas.go
++++ b/src/cli/sas.go
+@@ -2,6 +2,7 @@ package cli
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -26,6 +27,25 @@ func newSASTerminalVerifier(output io.Writer) func(context.Context, croc.SASChal
+ 	}
+ }
+ 
++func newDataBeamSASVerifier(output io.Writer) func(context.Context, croc.SASChallenge) (bool, error) {
++	return func(ctx context.Context, challenge croc.SASChallenge) (bool, error) {
++		payload, err := json.Marshal(struct {
++			Format    string    `json:"format"`
++			SessionID string    `json:"session"`
++			Words     [2]string `json:"words"`
++		}{challenge.Format, challenge.SessionID, challenge.Words})
++		if err != nil {
++			return false, err
++		}
++		fmt.Fprintf(output, "\nDATABEAM_SAS_V1 %s\n", payload)
++		answer, err := utils.GetInputContext(ctx, "")
++		if err != nil {
++			return false, err
++		}
++		return approvesSAS(answer), nil
++	}
++}
++
+ func approvesSAS(answer string) bool {
+ 	answer = strings.ToLower(strings.TrimSpace(answer))
+ 	return answer == "y" || answer == "yes"
+diff --git a/src/croc/bundle.go b/src/croc/bundle.go
+index 662bf02..4e98f64 100644
+--- a/src/croc/bundle.go
++++ b/src/croc/bundle.go
+@@ -648,6 +648,7 @@ func (c *Client) finishReceivedBundle(unit *bundleReceiveUnit) error {
+ // All verification precedes any publication. Staged files are private, and
+ // every cleanup path leaves already-published members in place.
+ func (c *Client) verifyAndCommitBundle(spool *os.File) (result error) {
++	c.dataBeamVerifying()
+ 	started := time.Now()
+ 	s := c.bundleState()
+ 	payloadHash := xxhash.New()
+@@ -810,6 +811,10 @@ func recheckBundleDestination(root *receivefs.Root, file FileInfo) error {
+ }
+ 
+ func (c *Client) newBundleProgress(indices []int, offsets []int64) func(int64, int) {
++	c.startDataBeamTransfer()
++	if c.dataBeamTransfer != nil {
++		c.dataBeamTransfer.begin(indices[0], 0)
++	}
+ 	// Render only original names and sizes. The payload ID and temporary filename
+ 	// never become visible in normal output, including sender progress.
+ 	var mu sync.Mutex
+@@ -827,7 +832,14 @@ func (c *Client) newBundleProgress(indices []int, offsets []int64) func(int64, i
+ 		mu.Lock()
+ 		defer mu.Unlock()
+ 		for i := range indices {
+-			done[i] += max(int64(0), min(offsets[i]+sizes[i], position+int64(length))-max(offsets[i], position))
++			delta := max(int64(0), min(offsets[i]+sizes[i], position+int64(length))-max(offsets[i], position))
++			done[i] += delta
++			if c.dataBeamTransfer != nil {
++				c.dataBeamTransfer.advance(indices[i], delta)
++			}
++			if c.dataBeamRate != nil {
++				c.dataBeamRate.add(delta)
++			}
+ 		}
+ 		for current < last && done[current] == sizes[current] {
+ 			current++
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 2fd4861..0254977 100644
+index 46904a0..6a85458 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -287,6 +287,11 @@ type Client struct {
+@@ -152,6 +152,11 @@ type Options struct {
+ 	// stdin. It runs on a croc goroutine and must return when ctx ends. An
+ 	// error other than ctx's counts as no.
+ 	Prompt func(ctx context.Context, q Question) (bool, error) `json:"-"`
++
++	// SASResumeToken carries a 32-byte token from an earlier SAS-verified
++	// transfer so DataBeam can prove prior SAS approval without re-prompting.
++	SASResumeToken  []byte `json:"-"`
++	EnableSASResume bool   `json:"-"`
+ }
+ 
+ // TransportMode controls how a sender selects the file-data connection after
+@@ -263,6 +268,8 @@ type Client struct {
+ 	peerSAS                    bool
+ 	sasVerified                bool
+ 	sasPending                 bool
++	sasVerifiedTokens          map[[32]byte]struct{}
++	sasResumeToken             []byte
+ 	nextReconnectRoom          string
+ 	relayControlAddress        string
+ 	relayCapability            string
+@@ -319,6 +326,11 @@ type Client struct {
  	sourceSnapshots          []os.FileInfo
  	remainingPreparationOnce sync.Once
  	preparationErr           atomic.Value
@@ -14,16 +209,28 @@ index 2fd4861..0254977 100644
  	exactHashMu              sync.Mutex
  	exactHashPending         int
  	exactHashLocal           []byte
-@@ -371,7 +376,7 @@ const (
+@@ -406,8 +418,8 @@ const (
  	implicitTailcatReadyFeature = "implicit-tailcat-ready-v1"
  	selectedTransportUnset      = 0
  	selectedTransportRelay      = 2
 -	localProbeResponseTimeout   = 500 * time.Millisecond
+-	localProbeReadTimeout       = 5 * time.Second
 +	localProbeResponseTimeout   = 7 * time.Second
++	localProbeReadTimeout       = 10 * time.Second
  	// Keep in sync with web/src/protocol/types.ts maxTextTransferBytes.
  	maxTextTransferBytes = 1 << 20
  )
-@@ -1285,6 +1290,9 @@ func exactPathExcluded(exclusions []string, candidate string) bool {
+@@ -515,6 +527,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
+ 	c.senderRouteReady = make(chan struct{})
+ 	c.externalIPReady = make(chan struct{})
+ 	c.stop = newStop(context.Background())
++	if len(c.Options.SASResumeToken) == 32 {
++		c.recordVerifiedSASResumeToken(c.Options.SASResumeToken)
++	}
+ 	return
+ }
+ 
+@@ -1374,6 +1389,9 @@ func exactPathExcluded(exclusions []string, candidate string) bool {
  }
  
  func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
@@ -33,7 +240,7 @@ index 2fd4861..0254977 100644
  	c.FilesToTransfer = filesInfo
  	c.sourceSnapshots = make([]os.FileInfo, len(filesInfo))
  	totalFilesSize := int64(0)
-@@ -1359,6 +1367,9 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
+@@ -1452,6 +1470,9 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
  	} else {
  		fmt.Fprintf(output, "\rSending %s (%s)\n", fname, utils.ByteCountDecimal(totalFilesSize))
  	}
@@ -43,7 +250,7 @@ index 2fd4861..0254977 100644
  	return
  }
  
-@@ -1490,12 +1501,12 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
+@@ -1605,12 +1626,12 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
  		c.Options.RelayPorts = []string{c.Options.RelayPorts[0]}
  	}
  	c.markSenderRouteReady()
@@ -58,7 +265,7 @@ index 2fd4861..0254977 100644
  }
  
  func (c *Client) senderWaitForHandshake(conn *comm.Comm) error {
-@@ -1648,7 +1659,38 @@ func isFatalSenderRouteError(err error) bool {
+@@ -1772,7 +1793,38 @@ func isFatalSenderRouteError(err error) bool {
  		strings.Contains(errString, "message authentication failed")
  }
  
@@ -97,7 +304,7 @@ index 2fd4861..0254977 100644
  	wait := c.senderRouteWaitOverride
  	if wait <= 0 {
  		wait = defaultAlternateSenderRouteTimeout
-@@ -1660,15 +1702,15 @@ func (c *Client) waitForAlternateSenderRoute(errchan <-chan error, originalErr e
+@@ -1784,15 +1836,15 @@ func (c *Client) waitForAlternateSenderRoute(errchan <-chan error, originalErr e
  	case <-c.senderRouteReady:
  		select {
  		case err := <-errchan:
@@ -116,7 +323,7 @@ index 2fd4861..0254977 100644
  	case <-c.stop.ctx.Done():
  		return c.stop.ctx.Err()
  	}
-@@ -1690,10 +1732,19 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
+@@ -1814,10 +1866,19 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
  	if len(candidates) == 0 {
  		return fmt.Errorf("missing relay control address")
  	}
@@ -137,7 +344,7 @@ index 2fd4861..0254977 100644
  			reconnectErrors = append(reconnectErrors, fmt.Sprintf("%s: %v", address, err))
  			continue
  		}
-@@ -1737,6 +1788,7 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
+@@ -1861,6 +1922,7 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
  	}); err != nil {
  		return err
  	}
@@ -145,7 +352,7 @@ index 2fd4861..0254977 100644
  	log.Debug("exchanged reconnect header message")
  	c.setReceiveStatus(receiveStatusWaitingForSender)
  	return nil
-@@ -1842,12 +1894,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -1978,12 +2040,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  			}
  			log.Debug("exchanged header message")
  			c.markSenderRouteReady()
@@ -160,7 +367,7 @@ index 2fd4861..0254977 100644
  		}()
  	} else {
  		c.markExternalIPReady()
-@@ -1866,17 +1918,17 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -2002,17 +2064,17 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  	} else {
  		log.Debugf("error from errchan: %v", c.redactError(err))
  		if strings.Contains(err.Error(), "could not secure channel") {
@@ -181,76 +388,61 @@ index 2fd4861..0254977 100644
  }
  
  func showReceiveCommandQrCode(command string) {
-@@ -2124,6 +2176,11 @@ func (c *Client) Receive() (err error) {
- 			}
- 			return
- 		}()
-+		// Once the PAKE exchange has started, a failed/partial probe cannot
-+		// safely fall through into the compressed transfer protocol.
-+		if err != nil {
-+			return fmt.Errorf("local endpoint probe failed: %w", err)
-+		}
- 
- 		if len(ips) > 1 {
- 			port := ips[0]
-@@ -2233,6 +2290,15 @@ func (c *Client) transfer() (err error) {
+@@ -2416,6 +2478,19 @@ func (c *Client) transfer() (err error) {
+ 		}
  	}
  
- 	// listen for incoming messages and process them
-+	var reconnectDeadline time.Time
++	var reconnectTimer *time.Timer
++	var reconnectTimeoutC <-chan time.Time
 +	var reconnectTimeout time.Duration
 +	if !c.Options.IsSender && c.awaitingReconnectMessage {
 +		reconnectTimeout = c.reconnectRelayTimeoutOverride
 +		if reconnectTimeout <= 0 {
 +			reconnectTimeout = 7 * time.Second
 +		}
-+		reconnectDeadline = time.Now().Add(reconnectTimeout)
++		reconnectTimer = time.NewTimer(reconnectTimeout)
++		reconnectTimeoutC = reconnectTimer.C
++		defer reconnectTimer.Stop()
 +	}
- 	for {
- 		if e := c.ctxErr(); e != nil {
- 			log.Tracef("transfer: %v", e)
-@@ -2241,9 +2307,19 @@ func (c *Client) transfer() (err error) {
- 		}
- 		var data []byte
- 		var done bool
--		data, err = c.connection(0).Receive()
-+		if !reconnectDeadline.IsZero() {
-+			data, err = c.connection(0).ReceiveWithDeadline(reconnectDeadline)
-+		} else {
-+			data, err = c.connection(0).Receive()
-+		}
- 		if err != nil {
- 			log.Debugf("got error receiving: %v", c.redactError(err))
-+			var netErr net.Error
-+			if !reconnectDeadline.IsZero() && c.ctxErr() == nil && (errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())) {
-+				c.awaitingReconnectMessage = false
-+				err = fmt.Errorf("timed out after %s waiting for peer to rejoin", reconnectTimeout)
-+				break
-+			}
- 			if ctxErr := c.ctxErr(); ctxErr != nil {
- 				err = ctxErr
- 				break
-@@ -2264,6 +2340,11 @@ func (c *Client) transfer() (err error) {
++
+ 	type controlResult struct {
+ 		data []byte
+ 		err  error
+@@ -2471,6 +2546,12 @@ controlLoop:
+ 				break controlLoop
+ 			}
+ 			continue
++		case <-reconnectTimeoutC:
++			c.awaitingReconnectMessage = false
++			reconnectTimer = nil
++			reconnectTimeoutC = nil
++			err = fmt.Errorf("timed out after %s waiting for peer to rejoin", reconnectTimeout)
++			break controlLoop
+ 		case <-attempt.ctx.Done():
+ 			err = context.Cause(attempt.ctx)
+ 			break controlLoop
+@@ -2511,6 +2592,12 @@ controlLoop:
  			log.Trace("got ping")
  			continue
  		}
-+		if !reconnectDeadline.IsZero() {
++		if reconnectTimer != nil {
 +			c.awaitingReconnectMessage = false
-+			reconnectDeadline = time.Time{}
-+			_ = c.connection(0).Connection().SetReadDeadline(time.Time{})
++			reconnectTimer.Stop()
++			reconnectTimer = nil
++			reconnectTimeoutC = nil
 +		}
  		done, err = c.processMessage(data, attempt)
  		if err != nil {
  			log.Debugf("failed to process transfer frame (%d bytes)", len(data))
-@@ -2917,6 +2998,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
- 
- 	switch m.Type {
+@@ -3229,6 +3316,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
+ 	case message.TypeBundleRequest, message.TypeBundleOffer, message.TypeBundleReady, message.TypeBundleDone, message.TypeBundleClosed:
+ 		err = bundleVisibleError(c.processBundleMessage(m, attempt))
  	case message.TypeFinished:
 +		c.finishDataBeamTransfer()
  		err = message.Send(c.connection(0), c.Key, message.Message{
  			Type: message.TypeFinished,
  		})
-@@ -3163,6 +3245,7 @@ func (c *Client) recipientInitializeFile() (err error) {
+@@ -3481,6 +3569,7 @@ func (c *Client) recipientInitializeFile() (err error) {
  
  func (c *Client) recipientGetFileReady(finished bool) (err error) {
  	if finished {
@@ -258,24 +450,7 @@ index 2fd4861..0254977 100644
  		// TODO: do the last finishing stuff
  		log.Debug("finished")
  		err = message.Send(c.connection(0), c.Key, message.Message{
-@@ -3384,6 +3467,7 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
- 		var fileHash []byte
- 		if destinationExists && fileInfo.Size > 0 && fileInfo.Symlink == "" && recipientFileInfo.Mode().IsRegular() && recipientFileInfo.Size() == fileInfo.Size {
- 			// the file exists, but is same size, so hash it
-+			c.dataBeamVerifying()
- 			fileHash, err = receiveFileHash(c.clientContext(), destination, c.Options.HashAlgorithm, !c.Options.SendingText)
- 			if err != nil {
- 				return fmt.Errorf("hash existing destination %q: %w", destination, err)
-@@ -3415,7 +3499,7 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
- 			log.Debugf("hashes are not equal %x != %x", fileHash, fileInfo.Hash)
- 			// The croc-stdin- exemption is reserved for validated text transfers,
- 			// whose destination names are generated by the receiver.
--			isTextArtifact := c.Options.SendingText && strings.HasPrefix(path.Base(fileInfo.Name), "croc-stdin-")
-+			isTextArtifact := c.Options.SendingText && strings.HasPrefix(filepath.Base(fileInfo.Name), "croc-stdin-")
- 			if destinationExists && !isTextArtifact && c.Options.Rename {
- 				newName := utils.UnusedFilename(fileInfo.FolderRemote, fileInfo.Name)
- 				output, colorEnabled := termui.Output(os.Stderr)
-@@ -3541,6 +3625,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+@@ -3800,6 +3889,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
  }
  
  func (c *Client) setBar() {
@@ -283,7 +458,7 @@ index 2fd4861..0254977 100644
  	description := fmt.Sprintf("%-*s", c.longestFilename, c.FilesToTransfer[c.FilesToTransferCurrentNum].Name)
  	folder, _ := filepath.Split(c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderRemote)
  	if folder == "./" {
-@@ -3558,6 +3643,13 @@ func (c *Client) setBar() {
+@@ -3817,6 +3907,13 @@ func (c *Client) setBar() {
  		c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
  		models.TCP_BUFFER_SIZE/2,
  	)
@@ -297,7 +472,7 @@ index 2fd4861..0254977 100644
  	if byteToDo > 0 {
  		bytesDone := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size - byteToDo
  		log.Debug(byteToDo)
-@@ -3672,6 +3764,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+@@ -3946,6 +4043,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
  			return
  		}
  		c.TotalSent += int64(len(data[8:]))
@@ -305,7 +480,7 @@ index 2fd4861..0254977 100644
  		c.TotalChunksTransferred++
  		finished := c.TotalChunksTransferred == c.CurrentFileChunkCount ||
  			c.TotalSent == c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
-@@ -3681,6 +3774,12 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+@@ -3955,6 +4053,12 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
  		c.receiveMutex.Unlock()
  
  		c.addProgress(int64(len(data[8:])))
@@ -318,7 +493,7 @@ index 2fd4861..0254977 100644
  		if finished {
  			log.Debug("finished receiving!")
  			if err = receiveFile.Close(); err != nil {
-@@ -3747,6 +3846,7 @@ func chunkFits(size int64, position uint64, payloadLength int) error {
+@@ -4021,6 +4125,7 @@ func chunkFits(size int64, position uint64, payloadLength int) error {
  }
  
  func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *requestedChunkQueue, attempt *transferAttemptState) {
@@ -326,19 +501,19 @@ index 2fd4861..0254977 100644
  	defer func() {
  		if r := recover(); r != nil {
  			attempt.report(fmt.Errorf("send data panic: %v", r))
-@@ -3811,6 +3911,12 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
- 				return
+@@ -4098,6 +4203,12 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
+ 				queue.progress(readingPos, n)
+ 			} else {
+ 				c.addProgress(int64(n))
++				if c.dataBeamTransfer != nil {
++					c.dataBeamTransfer.advance(fileIndex, int64(n))
++				}
++				if c.dataBeamRate != nil {
++					c.dataBeamRate.add(int64(n))
++				}
  			}
- 			c.addProgress(int64(n))
-+			if c.dataBeamTransfer != nil {
-+				c.dataBeamTransfer.advance(fileIndex, int64(n))
-+			}
-+			if c.dataBeamRate != nil {
-+				c.dataBeamRate.add(int64(n))
-+			}
  			c.mutex.Lock()
  			c.TotalSent += int64(n)
- 			c.mutex.Unlock()
 diff --git a/src/croc/ctx.go b/src/croc/ctx.go
 index 67089a2..8495454 100644
 --- a/src/croc/ctx.go
@@ -870,6 +1045,149 @@ index 0000000..bb03391
 +		t.Fatalf("relay fallback must clear the direct display: %s", got)
 +	}
 +}
+diff --git a/src/croc/databeam_sas_test.go b/src/croc/databeam_sas_test.go
+new file mode 100644
+index 0000000..695cd69
+--- /dev/null
++++ b/src/croc/databeam_sas_test.go
+@@ -0,0 +1,137 @@
++package croc
++
++import (
++	"context"
++	"encoding/hex"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++)
++
++func TestDataBeamSASResumeSkipsRePromptForVerifiedPeersOnly(t *testing.T) {
++	var senderCalls atomic.Int32
++	var receiverCalls atomic.Int32
++
++	senderOpts := Options{
++		NoPrompt:        true,
++		Confirm:         true,
++		EnableSASResume: true,
++		VerifySAS: func(ctx context.Context, q SASChallenge) (bool, error) {
++			senderCalls.Add(1)
++			return true, ctx.Err()
++		},
++	}
++	receiverOpts := Options{
++		NoPrompt:        true,
++		Confirm:         false,
++		EnableSASResume: true,
++		VerifySAS: func(ctx context.Context, q SASChallenge) (bool, error) {
++			receiverCalls.Add(1)
++			return true, ctx.Err()
++		},
++	}
++
++	dir, sendErr, recvErr := promptTransfer(t, map[string]string{"doc.txt": "sas-payload"}, nil, senderOpts, receiverOpts)
++	if sendErr != nil || recvErr != nil {
++		t.Fatalf("initial SAS transfer failed: %v / %v", sendErr, recvErr)
++	}
++	if senderCalls.Load() != 1 || receiverCalls.Load() != 1 {
++		t.Fatalf("expected initial SAS prompt once on each peer, got sender=%d receiver=%d", senderCalls.Load(), receiverCalls.Load())
++	}
++	data, err := os.ReadFile(filepath.Join(dir, "doc.txt"))
++	if err != nil || string(data) != "sas-payload" {
++		t.Fatalf("unexpected file contents: %q (%v)", data, err)
++	}
++
++	root := []byte("0123456789abcdef0123456789abcdef")
++	sess1 := []byte("session-id-one-0123456789abcdef!")
++	sess2 := []byte("session-id-two-fedcba9876543210!")
++	token := deriveSASResumeToken(root, sess1)
++	if len(token) != 32 {
++		t.Fatalf("expected 32-byte resume token, got %d", len(token))
++	}
++
++	var resumeSenderCalls atomic.Int32
++	var resumeReceiverCalls atomic.Int32
++	resumedSender := Options{
++		NoPrompt:       true,
++		Confirm:        true,
++		SASResumeToken: token,
++		VerifySAS: func(ctx context.Context, q SASChallenge) (bool, error) {
++			resumeSenderCalls.Add(1)
++			return true, ctx.Err()
++		},
++	}
++	resumedReceiver := Options{
++		NoPrompt:       true,
++		Confirm:        false,
++		SASResumeToken: token,
++		VerifySAS: func(ctx context.Context, q SASChallenge) (bool, error) {
++			resumeReceiverCalls.Add(1)
++			return true, ctx.Err()
++		},
++	}
++	_, sendErr, recvErr = promptTransfer(t, map[string]string{"resume.txt": "resumed-data"}, nil, resumedSender, resumedReceiver)
++	if sendErr != nil || recvErr != nil {
++		t.Fatalf("resumed SAS transfer failed: %v / %v", sendErr, recvErr)
++	}
++	if resumeSenderCalls.Load() != 0 || resumeReceiverCalls.Load() != 0 {
++		t.Fatalf("verified resume token should skip SAS prompt: sender=%d receiver=%d", resumeSenderCalls.Load(), resumeReceiverCalls.Load())
++	}
++
++	wrongToken := deriveSASResumeToken(root, sess2)
++	if hex.EncodeToString(wrongToken) == hex.EncodeToString(token) {
++		t.Fatal("distinct sessions must yield distinct resume tokens")
++	}
++	var strangerSenderCalls atomic.Int32
++	var strangerReceiverCalls atomic.Int32
++	_, sendErr, recvErr = promptTransfer(t, map[string]string{"stranger.txt": "hi"}, nil,
++		Options{
++			NoPrompt:       true,
++			Confirm:        true,
++			SASResumeToken: token,
++			VerifySAS: func(ctx context.Context, q SASChallenge) (bool, error) {
++				strangerSenderCalls.Add(1)
++				return false, nil
++			},
++		},
++		Options{
++			NoPrompt:       true,
++			Confirm:        false,
++			SASResumeToken: wrongToken,
++			VerifySAS: func(ctx context.Context, q SASChallenge) (bool, error) {
++				strangerReceiverCalls.Add(1)
++				return true, nil
++			},
++		},
++	)
++	if sendErr == nil || !strings.Contains(sendErr.Error(), "SAS verification refused") {
++		t.Fatalf("expected sender to refuse unverified peer, got: %v / %v", sendErr, recvErr)
++	}
++	if strangerSenderCalls.Load() != 1 || strangerReceiverCalls.Load() != 1 {
++		t.Fatalf("expected full SAS prompt for unverified peer: sender=%d receiver=%d", strangerSenderCalls.Load(), strangerReceiverCalls.Load())
++	}
++
++	var reconnectCalls atomic.Int32
++	err = runReconnectDropTest(t, 0, false, func(sender, receiver *Client) {
++		sender.Options.Confirm = true
++		sender.Options.EnableSASResume = true
++		receiver.Options.EnableSASResume = true
++		sender.Options.VerifySAS = func(context.Context, SASChallenge) (bool, error) {
++			reconnectCalls.Add(1)
++			return true, nil
++		}
++		receiver.Options.VerifySAS = func(context.Context, SASChallenge) (bool, error) {
++			reconnectCalls.Add(1)
++			return true, nil
++		}
++	})
++	if err != nil {
++		t.Fatalf("in-process SAS reconnect failed: %v", err)
++	}
++	if reconnectCalls.Load() != 2 {
++		t.Fatalf("expected only initial attempt to prompt SAS (2 total peer prompts), got %d", reconnectCalls.Load())
++	}
++}
 diff --git a/src/croc/databeam_transfer.go b/src/croc/databeam_transfer.go
 new file mode 100644
 index 0000000..88dcd1a
@@ -1024,10 +1342,10 @@ index 0000000..88dcd1a
 +}
 diff --git a/src/croc/databeam_transfer_test.go b/src/croc/databeam_transfer_test.go
 new file mode 100644
-index 0000000..e2881bc
+index 0000000..f9fccf2
 --- /dev/null
 +++ b/src/croc/databeam_transfer_test.go
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,117 @@
 +package croc
 +
 +import (
@@ -1130,9 +1448,11 @@ index 0000000..e2881bc
 +
 +	receiver.reconnectRelayAddresses = []string{relayAddress}
 +	receiver.setRelayControlRoute(relayAddress, "", false)
++	receiver.reconnectRelayTimeoutOverride = 2 * time.Second
 +	if err := receiver.receiverReconnectRelayAttempt(1); err != nil {
 +		t.Fatalf("join live relay for transfer wait test: %v", err)
 +	}
++	receiver.reconnectRelayTimeoutOverride = 120 * time.Millisecond
 +	receiver.updateLifecycle(func(state *transferLifecycle) { state.ChannelSecured = true })
 +	started = time.Now()
 +	err = receiver.transfer()
@@ -1144,7 +1464,7 @@ index 0000000..e2881bc
 +	}
 +}
 diff --git a/src/croc/file_preparation.go b/src/croc/file_preparation.go
-index 9a01f0b..efe4f3d 100644
+index 8de8a0d..e64d52e 100644
 --- a/src/croc/file_preparation.go
 +++ b/src/croc/file_preparation.go
 @@ -3,6 +3,7 @@ package croc
@@ -1170,7 +1490,7 @@ index 9a01f0b..efe4f3d 100644
  	if err != nil {
  		return err
  	}
-@@ -77,6 +84,9 @@ func (c *Client) prepareFile(index int, algorithm string, scratch *filePreparati
+@@ -86,6 +93,9 @@ func (c *Client) prepareFile(index int, algorithm string, scratch *filePreparati
  	c.FilesToTransfer[index].Hash = hash
  	c.FilesToTransfer[index].Prepared = true
  	c.sourceSnapshots[index] = after
@@ -1180,8 +1500,245 @@ index 9a01f0b..efe4f3d 100644
  	log.Debugf("hashed %s to %x using %s", fullPath, hash, algorithm)
  	return nil
  }
+diff --git a/src/croc/receive_preflight.go b/src/croc/receive_preflight.go
+index 9d5b51f..74602e4 100644
+--- a/src/croc/receive_preflight.go
++++ b/src/croc/receive_preflight.go
+@@ -43,6 +43,7 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
+ 	}
+ 	matches := false
+ 	if exists && file.Size > 0 && file.Symlink == "" && stat.Mode().IsRegular() && stat.Size() == file.Size {
++		c.dataBeamVerifying()
+ 		hash, err := c.hashReceiveFile(c.clientContext(), destination, c.Options.HashAlgorithm, receiveFileHash)
+ 		if err != nil {
+ 			return receiveDecision{}, fmt.Errorf("hash existing destination %q: %w", destination, err)
+diff --git a/src/croc/sas.go b/src/croc/sas.go
+index aab3573..3074ac7 100644
+--- a/src/croc/sas.go
++++ b/src/croc/sas.go
+@@ -4,9 +4,11 @@ import (
+ 	"context"
+ 	"crypto/hmac"
+ 	"crypto/rand"
++	"crypto/sha256"
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
++	"os"
+ 	"time"
+ 
+ 	"github.com/schollz/croc/v11/src/message"
+@@ -29,7 +31,7 @@ type sasDecision struct {
+ // Only the control owner mutates this state. The verifier goroutine posts a
+ // decision to the attempt; it never writes to the control connection.
+ type sasAttemptState struct {
+-	root, sessionID, nonce, peerCommit                                []byte
++	root, sessionID, nonce, peerCommit, pendingResumeToken            []byte
+ 	started, complete, initialized, revealed, peerResult, localResult bool
+ 	peerConfirm, peerApproved, localApproved                          bool
+ 	timer                                                             *time.Timer
+@@ -45,6 +47,57 @@ func (s *sasAttemptState) close() {
+ 	}
+ 	clear(s.root)
+ 	clear(s.nonce)
++	clear(s.pendingResumeToken)
++}
++
++func deriveSASResumeToken(root, sessionID []byte) []byte {
++	mac := hmac.New(sha256.New, root)
++	mac.Write([]byte("databeam-sas-resume-v1\x00"))
++	mac.Write(sessionID)
++	return mac.Sum(nil)
++}
++
++func sasResumeProof(token, sessionID []byte, role string) []byte {
++	mac := hmac.New(sha256.New, token)
++	mac.Write([]byte("databeam-sas-resume-proof-v1\x00"))
++	mac.Write([]byte(role))
++	mac.Write([]byte{0})
++	mac.Write(sessionID)
++	return mac.Sum(nil)
++}
++
++func (c *Client) recordVerifiedSASResumeToken(token []byte) {
++	if len(token) != 32 {
++		return
++	}
++	if c.sasVerifiedTokens == nil {
++		c.sasVerifiedTokens = make(map[[32]byte]struct{})
++	}
++	var key [32]byte
++	copy(key[:], token)
++	c.sasVerifiedTokens[key] = struct{}{}
++	c.sasResumeToken = append([]byte(nil), token...)
++}
++
++func (c *Client) currentSASResumeProof(sessionID []byte) []byte {
++	if len(c.sasResumeToken) != 32 {
++		return nil
++	}
++	role, _ := c.sasRoles()
++	return sasResumeProof(c.sasResumeToken, sessionID, role)
++}
++
++func (c *Client) verifyPeerSASResumeProof(sessionID, proof []byte) bool {
++	if len(proof) != sha256.Size {
++		return false
++	}
++	_, peer := c.sasRoles()
++	for key := range c.sasVerifiedTokens {
++		if hmac.Equal(sasResumeProof(key[:], sessionID, peer), proof) {
++			return true
++		}
++	}
++	return false
+ }
+ 
+ func (c *Client) sasRoles() (local, peer string) {
+@@ -68,6 +121,9 @@ func (c *Client) beginSAS(a *transferAttemptState) error {
+ 	if s.started || len(s.root) != 32 || len(s.sessionID) != 32 {
+ 		return errors.New("invalid SAS initialization")
+ 	}
++	if len(c.Options.SASResumeToken) == 32 && len(c.sasResumeToken) != 32 {
++		c.recordVerifiedSASResumeToken(c.Options.SASResumeToken)
++	}
+ 	s.started = true
+ 	c.sasPending = true
+ 	s.nonce = make([]byte, 32)
+@@ -82,7 +138,8 @@ func (c *Client) beginSAS(a *transferAttemptState) error {
+ 	s.timer = time.AfterFunc(30*time.Second, func() { a.report(errors.New("SAS initialization/reveal timed out")) })
+ 	return message.Send(a.control, c.Key, message.Message{
+ 		Type: message.TypeSASInit, Version: sas.Version, Message: sas.Format,
+-		Bytes: commit, Bytes2: s.sessionID, Num: int(sas.Flag(c.Options.Confirm)[0]),
++		Bytes: commit, Bytes2: s.sessionID, Bytes3: c.currentSASResumeProof(s.sessionID),
++		Num: int(sas.Flag(c.Options.Confirm)[0]),
+ 	})
+ }
+ 
+@@ -97,8 +154,12 @@ func (c *Client) processSASMessage(m message.Message, a *transferAttemptState) e
+ 			return errors.New("invalid or duplicate SAS initialization")
+ 		}
+ 		s.initialized, s.peerConfirm, s.peerCommit = true, m.Num == 1, append([]byte(nil), m.Bytes...)
+-		if !c.Options.Confirm && !s.peerConfirm {
++		peerResumeMatched := len(m.Bytes3) > 0 && c.verifyPeerSASResumeProof(s.sessionID, m.Bytes3)
++		if peerResumeMatched || (!c.Options.Confirm && !s.peerConfirm) {
+ 			s.complete = true
++			if peerResumeMatched {
++				c.sasVerified = true
++			}
+ 			c.sasPending = false
+ 			s.close()
+ 			return c.activateSecureChannel(a)
+@@ -125,6 +186,9 @@ func (c *Client) processSASMessage(m message.Message, a *transferAttemptState) e
+ 		}
+ 		words, err := sas.Words(hash)
+ 		clear(hash)
++		if err == nil {
++			s.pendingResumeToken = deriveSASResumeToken(s.root, s.sessionID)
++		}
+ 		clear(s.root)
+ 		clear(s.nonce)
+ 		if err != nil {
+@@ -186,6 +250,12 @@ func (c *Client) finishSAS(a *transferAttemptState) error {
+ 	if !s.localApproved || !s.peerApproved {
+ 		return nil
+ 	}
++	if len(s.pendingResumeToken) == 32 && (c.Options.EnableSASResume || len(c.Options.SASResumeToken) == 32 || os.Getenv("DATABEAM_CROC_SAS_GATE") == "1") {
++		c.recordVerifiedSASResumeToken(s.pendingResumeToken)
++		if os.Getenv("DATABEAM_CROC_SAS_GATE") == "1" {
++			fmt.Fprintf(os.Stderr, "\nDATABEAM_SAS_RESUME_TOKEN_V1 %s\n", hex.EncodeToString(s.pendingResumeToken))
++		}
++	}
+ 	s.complete, c.sasVerified, c.sasPending = true, true, false
+ 	s.close()
+ 	return c.activateSecureChannel(a)
+diff --git a/src/croc/terminal_display.go b/src/croc/terminal_display.go
+index c8e11a0..fa3a526 100644
+--- a/src/croc/terminal_display.go
++++ b/src/croc/terminal_display.go
+@@ -42,11 +42,17 @@ func clearReceiveStatus(output io.Writer, width int) {
+ 
+ func (c *Client) setReceiveStatus(status string) {
+ 	output, _ := termui.Output(os.Stderr)
++	if os.Getenv("DATABEAM_CROC_PROGRESS") == "1" {
++		_, _ = io.WriteString(output, "\n"+status+"\n")
++		c.receiveStatusWidth = 0
++		return
++	}
+ 	c.receiveStatusWidth = writeReceiveStatus(output, c.receiveStatusWidth, status)
+ }
+ 
+ func (c *Client) clearReceiveStatus() {
+-	if c.receiveStatusWidth == 0 {
++	if os.Getenv("DATABEAM_CROC_PROGRESS") == "1" || c.receiveStatusWidth == 0 {
++		c.receiveStatusWidth = 0
+ 		return
+ 	}
+ 	output, _ := termui.Output(os.Stderr)
+diff --git a/src/croc/terminal_display_test.go b/src/croc/terminal_display_test.go
+index aece073..ec4bf05 100644
+--- a/src/croc/terminal_display_test.go
++++ b/src/croc/terminal_display_test.go
+@@ -1,6 +1,7 @@
+ package croc
+ 
+ import (
++	"os"
+ 	"strings"
+ 	"testing"
+ )
+@@ -115,3 +116,37 @@ func TestReceiveStatusReplacesAndClearsTerminalLine(t *testing.T) {
+ 		t.Fatalf("receive status output = %q; want %q", got, want)
+ 	}
+ }
++
++func TestDataBeamReceiveStatusPrintsNewlineDelimitedLines(t *testing.T) {
++	t.Setenv("DATABEAM_CROC_PROGRESS", "1")
++	oldStderr := os.Stderr
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.Stderr = w
++	defer func() { os.Stderr = oldStderr }()
++
++	client := &Client{}
++	client.setReceiveStatus(receiveStatusConnecting)
++	client.setReceiveStatus(receiveStatusLookingForSender)
++	client.clearReceiveStatus()
++	_ = w.Close()
++
++	var buf strings.Builder
++	tmp := make([]byte, 256)
++	for {
++		n, readErr := r.Read(tmp)
++		if n > 0 {
++			buf.Write(tmp[:n])
++		}
++		if readErr != nil {
++			break
++		}
++	}
++	_ = r.Close()
++	want := "\nconnecting...\n\nlooking for sender...\n"
++	if got := buf.String(); got != want {
++		t.Fatalf("managed receive status output = %q; want %q", got, want)
++	}
++}
+diff --git a/src/message/message.go b/src/message/message.go
+index 5360a78..d32c4dd 100644
+--- a/src/message/message.go
++++ b/src/message/message.go
+@@ -74,6 +74,7 @@ type Message struct {
+ 	Message  string   `json:"m,omitempty"`
+ 	Bytes    []byte   `json:"b,omitempty"`
+ 	Bytes2   []byte   `json:"b2,omitempty"`
++	Bytes3   []byte   `json:"b3,omitempty"`
+ 	Num      int      `json:"n,omitempty"`
+ 	Features []string `json:"f,omitempty"`
+ }
 diff --git a/src/utils/ctx.go b/src/utils/ctx.go
-index 92eba96..cd10909 100644
+index 447167d..d1a9045 100644
 --- a/src/utils/ctx.go
 +++ b/src/utils/ctx.go
 @@ -27,13 +27,23 @@ var imoHashV2Domain = []byte("croc-imohash-v2\x00")

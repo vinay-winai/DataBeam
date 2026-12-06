@@ -1,8 +1,10 @@
 package com.vinaywinai.databeam
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import org.json.JSONArray
+import org.json.JSONObject
 
 enum class SettingsProfile(val label:String) {
     CASUAL("Casual"),
@@ -29,111 +31,227 @@ enum class CrocRoutePreference(val label:String,val fileArguments:List<String>) 
 
 /** Defaults for new transfers. A running/paused transfer retains its own destination. */
 object AppSettings {
+    private const val ENCRYPTED_KEY="__enc_settings_v1"
+    private const val SETTINGS_AAD="databeam:settings:v1"
+    @Volatile private var cachedStore:JSONObject?=null
+    @Volatile private var cachedCiphertext:String?=null
+    @Volatile private var cachedPrefs:SharedPreferences?=null
+
+    internal fun resetCacheForTests() {
+        cachedStore=null
+        cachedCiphertext=null
+        cachedPrefs=null
+    }
+
     private fun prefs(c:Context)=c.getSharedPreferences("settings",Context.MODE_PRIVATE)
+
+    @Synchronized private fun readStoreState(c:Context):Pair<JSONObject,Boolean> {
+        val p=prefs(c)
+        val raw=p.getString(ENCRYPTED_KEY,null)
+        val legacyKeys=p.all.entries.filter{(k,_)->k!=ENCRYPTED_KEY}
+        if(legacyKeys.isEmpty() && raw!=null && p===cachedPrefs && raw==cachedCiphertext){
+            cachedStore?.let { return it to false }
+        }
+        var blocked=false
+        val obj=if(!raw.isNullOrBlank()){
+            val parsed=runCatching{JSONObject(SecureStorage.decryptString(c,SETTINGS_AAD,raw))}.getOrNull()
+            if(parsed==null){
+                blocked=true
+                JSONObject()
+            } else parsed
+        } else {
+            JSONObject()
+        }
+        if(blocked){
+            return obj to true
+        }
+        if(legacyKeys.isNotEmpty()){
+            for((k,v) in legacyKeys){
+                if(obj.has(k))continue
+                when(v){
+                    is Set<*>->obj.put(k,JSONArray(v.filterIsInstance<String>()))
+                    is Boolean,is Int,is Long,is String->obj.put(k,v)
+                }
+            }
+            return writeStore(c,obj,sync=true) to false
+        }
+        cachedPrefs=p
+        cachedCiphertext=raw
+        cachedStore=obj
+        return obj to false
+    }
+
+    @Synchronized private fun readStore(c:Context):JSONObject = readStoreState(c).first
+
+    @Synchronized private fun writeStore(c:Context,obj:JSONObject,sync:Boolean,failureMessage:String="Could not save settings"):JSONObject {
+        val snapshot=JSONObject(obj.toString())
+        val encrypted=SecureStorage.encryptString(c,SETTINGS_AAD,snapshot.toString())
+        val p=prefs(c)
+        val editor=p.edit().clear().putString(ENCRYPTED_KEY,encrypted)
+        if(sync) check(editor.commit()){failureMessage} else editor.apply()
+        cachedPrefs=p
+        cachedCiphertext=encrypted
+        cachedStore=snapshot
+        return snapshot
+    }
+
+    @Synchronized private fun updateStore(c:Context,sync:Boolean,failureMessage:String="Could not save settings",mutate:(JSONObject)->Unit) {
+        val (store,blocked)=readStoreState(c)
+        if(blocked)return
+        val copy=JSONObject(store.toString())
+        mutate(copy)
+        writeStore(c,copy,sync,failureMessage)
+    }
+
+    @Synchronized fun clearForCompatBreak(c:Context) {
+        val (store,blocked)=readStoreState(c)
+        if(blocked){
+            check(prefs(c).edit().clear().commit()){"Could not clear incompatible settings"}
+            resetCacheForTests()
+            return
+        }
+        val copy=JSONObject(store.toString())
+        val dropKeys=copy.keys().asSequence().filter { key ->
+            key in listOf("verifySasSend","verifySasReceive") ||
+                key.startsWith("code-") ||
+                key.startsWith("recent-")
+        }.toList()
+        if(dropKeys.isNotEmpty()){
+            for(key in dropKeys) copy.remove(key)
+            writeStore(c,copy,sync=true)
+        }
+    }
+
+    private fun optStringOrNull(obj:JSONObject,key:String):String? =
+        if(obj.has(key) && !obj.isNull(key)) obj.get(key).toString() else null
+
+    private fun optString(obj:JSONObject,key:String,fallback:String):String =
+        optStringOrNull(obj,key) ?: fallback
+
+    private fun optBoolean(obj:JSONObject,key:String,fallback:Boolean):Boolean =
+        if(obj.has(key) && !obj.isNull(key)) obj.optBoolean(key,fallback) else fallback
+
+    private fun optInt(obj:JSONObject,key:String,fallback:Int):Int =
+        if(obj.has(key) && !obj.isNull(key)) obj.optInt(key,fallback) else fallback
+
+    private fun optStringSetOrNull(obj:JSONObject,key:String):Set<String>? {
+        val arr=obj.optJSONArray(key) ?: return null
+        return buildSet { for(i in 0 until arr.length()) add(arr.getString(i)) }
+    }
+
     private val transferDefaultKeys=listOf(
         "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","crocRoutePreference",
         "sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme","transferCleanupDays",
         "transferHistoryCap"
     )
     @Synchronized fun resetDefaults(c:Context) {
-        val settings=prefs(c)
-        val edit=settings.edit()
-        for(key in listOf("settingsProfile") + transferDefaultKeys +
-            listOf("saveFolder","saveFolderLabel") + settings.all.keys.filter{it.startsWith("settingsExpanded-")}){
-            edit.remove(key)
+        updateStore(c,sync=true,"Could not reset settings"){settings->
+            for(key in listOf("settingsProfile","verifySasSend","verifySasReceive") + transferDefaultKeys +
+                listOf("saveFolder","saveFolderLabel") + settings.keys().asSequence().filter{it.startsWith("settingsExpanded-")}.toList()){
+                settings.remove(key)
+            }
         }
-        check(edit.commit()){"Could not reset settings"}
     }
-    fun settingsProfile(c:Context)=SettingsProfile.fromStored(prefs(c).getString("settingsProfile",null))
+    fun settingsProfile(c:Context)=SettingsProfile.fromStored(optStringOrNull(readStore(c),"settingsProfile"))
     fun isProProfile(c:Context)=settingsProfile(c)==SettingsProfile.PRO
     @Synchronized fun applySettingsProfile(c:Context,profile:SettingsProfile) {
-        val edit=prefs(c).edit()
-        when(profile){
-            SettingsProfile.CASUAL->{
-                edit.putString("settingsProfile",SettingsProfile.CASUAL.name)
-                for(key in transferDefaultKeys)edit.remove(key)
-            }
-            SettingsProfile.PRO->{
-                edit.putString("settingsProfile",SettingsProfile.PRO.name)
-                edit.putStringSet("disabledEngines",emptySet())
-                edit.remove("disabledEngine").remove("easySendMeEnabled")
-                edit.putString("crocRoutePreference",CrocRoutePreference.PREFER_DIRECT.name)
+        updateStore(c,sync=true,"Could not save settings profile"){settings->
+            when(profile){
+                SettingsProfile.CASUAL->{
+                    settings.put("settingsProfile",SettingsProfile.CASUAL.name)
+                    for(key in transferDefaultKeys)settings.remove(key)
+                }
+                SettingsProfile.PRO->{
+                    settings.put("settingsProfile",SettingsProfile.PRO.name)
+                    settings.put("disabledEngines",JSONArray())
+                    settings.remove("disabledEngine")
+                    settings.remove("easySendMeEnabled")
+                    settings.put("crocRoutePreference",CrocRoutePreference.PREFER_DIRECT.name)
+                }
             }
         }
-        check(edit.commit()){"Could not save settings profile"}
     }
-    fun settingsSectionExpanded(c:Context,section:String)=prefs(c).getBoolean("settingsExpanded-$section",false)
+    fun settingsSectionExpanded(c:Context,section:String)=optBoolean(readStore(c),"settingsExpanded-$section",false)
     fun setSettingsSectionExpanded(c:Context,section:String,expanded:Boolean){
-        val edit=prefs(c).edit()
-        if(expanded){
-            for(key in prefs(c).all.keys){if(key.startsWith("settingsExpanded-"))edit.putBoolean(key,false)}
+        updateStore(c,sync=false){settings->
+            if(expanded){
+                for(key in settings.keys().asSequence().filter{it.startsWith("settingsExpanded-")}.toList())settings.put(key,false)
+            }
+            settings.put("settingsExpanded-$section",expanded)
         }
-        edit.putBoolean("settingsExpanded-$section",expanded).apply()
     }
     fun collapseSettingsSections(c:Context){
-        val edit=prefs(c).edit()
-        for(key in prefs(c).all.keys){if(key.startsWith("settingsExpanded-"))edit.remove(key)}
-        edit.apply()
+        updateStore(c,sync=false){settings->
+            for(key in settings.keys().asSequence().filter{it.startsWith("settingsExpanded-")}.toList())settings.remove(key)
+        }
     }
     private fun disabledEngines(c:Context):Set<String> {
-        val settings=prefs(c)
-        settings.getStringSet("disabledEngines",null)?.let{return it}
-        if(!settings.contains("disabledEngine") && !settings.contains("easySendMeEnabled") && !settings.contains("defaultEngine")){
+        val settings=readStore(c)
+        optStringSetOrNull(settings,"disabledEngines")?.let{return it}
+        if(!settings.has("disabledEngine") && !settings.has("easySendMeEnabled") && !settings.has("defaultEngine")){
             return EngineOptions.hiddenByDefault
         }
         return buildSet {
-            settings.getString("disabledEngine",null)?.takeIf{it in listOf("Sendme","Croc")}?.let{add(it)}
-            if(!settings.getBoolean("easySendMeEnabled",true))add("EasySendMe")
+            optStringOrNull(settings,"disabledEngine")?.takeIf{it in listOf("Sendme","Croc")}?.let{add(it)}
+            if(!optBoolean(settings,"easySendMeEnabled",true))add("EasySendMe")
         }
     }
     fun modes(c:Context)=EngineOptions.modes(disabledEngines(c))
     fun engineEnabled(c:Context,engine:String)=engine in modes(c)
     @Synchronized fun setEngineEnabled(c:Context,engine:String,enabled:Boolean){
-        val settings=prefs(c)
-        val disabled=EngineOptions.change(disabledEngines(c),engine,enabled)
-        val edit=settings.edit().putStringSet("disabledEngines",disabled)
-            .remove("disabledEngine").remove("easySendMeEnabled")
-        check(edit.commit()){"Could not save engine settings"}
+        updateStore(c,sync=true,"Could not save engine settings"){settings->
+            val disabled=EngineOptions.change(disabledEngines(c),engine,enabled)
+            settings.put("disabledEngines",JSONArray(disabled.toList()))
+                .remove("disabledEngine")
+            settings.remove("easySendMeEnabled")
+        }
     }
-    fun defaultEngine(c:Context)=EngineOptions.defaultEngine(prefs(c).getString("defaultEngine",null),modes(c))
+    fun defaultEngine(c:Context)=EngineOptions.defaultEngine(optStringOrNull(readStore(c),"defaultEngine"),modes(c))
     @Synchronized fun setDefaultEngine(c:Context,engine:String){
         require(engine in modes(c)){"Choose an enabled engine"}
-        check(prefs(c).edit().putString("defaultEngine",engine).commit()){"Could not save the default engine"}
+        updateStore(c,sync=true,"Could not save the default engine"){settings->
+            settings.put("defaultEngine",engine)
+        }
     }
-    fun relay(c:Context)=prefs(c).getString("relay","")!!
-    fun setRelay(c:Context,value:String){prefs(c).edit().putString("relay",value.trim()).apply()}
-    fun crocRoutePreference(c:Context)=CrocRoutePreference.fromStored(prefs(c).getString("crocRoutePreference",null))
-    fun setCrocRoutePreference(c:Context,value:CrocRoutePreference){prefs(c).edit().putString("crocRoutePreference",value.name).apply()}
-    fun broadcast(c:Context)=prefs(c).getBoolean("sendmeBroadcast",false)
-    fun setBroadcast(c:Context,value:Boolean){prefs(c).edit().putBoolean("sendmeBroadcast",value).apply()}
-    fun skipDuplicateFiles(c:Context)=prefs(c).getBoolean("skipDuplicateFiles",false)
-    fun unwrapPayload(c:Context)=prefs(c).let{
-        if(it.contains("unwrapPayload"))it.getBoolean("unwrapPayload",true)
-        else if(it.contains("unwrapCroc") || it.contains("unwrapSendme"))
-            it.getBoolean("unwrapCroc",false) || it.getBoolean("unwrapSendme",false)
+    fun relay(c:Context)=optString(readStore(c),"relay","")
+    fun setRelay(c:Context,value:String){updateStore(c,sync=false){it.put("relay",value.trim())}}
+    fun crocRoutePreference(c:Context)=CrocRoutePreference.fromStored(optStringOrNull(readStore(c),"crocRoutePreference"))
+    fun setCrocRoutePreference(c:Context,value:CrocRoutePreference){updateStore(c,sync=false){it.put("crocRoutePreference",value.name)}}
+    fun broadcast(c:Context)=optBoolean(readStore(c),"sendmeBroadcast",false)
+    fun setBroadcast(c:Context,value:Boolean){updateStore(c,sync=false){it.put("sendmeBroadcast",value)}}
+    fun verifySas(c:Context,action:String)=optBoolean(readStore(c),if(action=="send")"verifySasSend" else "verifySasReceive",false)
+    fun setVerifySas(c:Context,action:String,value:Boolean){
+        if(action !in listOf("send","receive"))return
+        updateStore(c,sync=false){it.put(if(action=="send")"verifySasSend" else "verifySasReceive",value)}
+    }
+    fun skipDuplicateFiles(c:Context)=optBoolean(readStore(c),"skipDuplicateFiles",false)
+    fun unwrapPayload(c:Context)=readStore(c).let{
+        if(it.has("unwrapPayload"))optBoolean(it,"unwrapPayload",true)
+        else if(it.has("unwrapCroc") || it.has("unwrapSendme"))
+            optBoolean(it,"unwrapCroc",false) || optBoolean(it,"unwrapSendme",false)
         else true
     }
     fun setUnwrapPayload(c:Context,value:Boolean){
-        prefs(c).edit().putBoolean("unwrapPayload",value).putBoolean("unwrapCroc",value).putBoolean("unwrapSendme",value).apply()
+        updateStore(c,sync=false){it.put("unwrapPayload",value).put("unwrapCroc",value).put("unwrapSendme",value)}
     }
     fun unwrapCroc(c:Context)=unwrapPayload(c)
     fun setUnwrapCroc(c:Context,value:Boolean)=setUnwrapPayload(c,value)
     fun unwrapSendme(c:Context)=unwrapPayload(c)
     fun setUnwrapSendme(c:Context,value:Boolean)=setUnwrapPayload(c,value)
-    fun setSkipDuplicateFiles(c:Context,value:Boolean){prefs(c).edit().putBoolean("skipDuplicateFiles",value).apply()}
-    fun cleanupDays(c:Context)=prefs(c).getInt("transferCleanupDays",7).takeIf{it==7 || it==30} ?: 0
-    fun setCleanupDays(c:Context,days:Int){prefs(c).edit().putInt("transferCleanupDays",days).apply()}
-    fun historyCapEnabled(c:Context)=prefs(c).getBoolean("transferHistoryCap",true)
-    fun setHistoryCapEnabled(c:Context,enabled:Boolean){prefs(c).edit().putBoolean("transferHistoryCap",enabled).apply()}
-    fun folder(c:Context)=prefs(c).getString("saveFolder","")!!
-    fun folderLabel(c:Context)=prefs(c).getString("saveFolderLabel","Downloads / DataBeam")!!
+    fun setSkipDuplicateFiles(c:Context,value:Boolean){updateStore(c,sync=false){it.put("skipDuplicateFiles",value)}}
+    fun cleanupDays(c:Context)=optInt(readStore(c),"transferCleanupDays",7).takeIf{it==7 || it==30} ?: 0
+    fun setCleanupDays(c:Context,days:Int){updateStore(c,sync=false){it.put("transferCleanupDays",days)}}
+    fun historyCapEnabled(c:Context)=optBoolean(readStore(c),"transferHistoryCap",true)
+    fun setHistoryCapEnabled(c:Context,enabled:Boolean){updateStore(c,sync=false){it.put("transferHistoryCap",enabled)}}
+    fun folder(c:Context)=optString(readStore(c),"saveFolder","")
+    fun folderLabel(c:Context)=optString(readStore(c),"saveFolderLabel","Downloads / DataBeam")
     fun setFolder(c:Context,uri:Uri?,label:String="Downloads / DataBeam"){
-        prefs(c).edit().putString("saveFolder",uri?.toString() ?: "").putString("saveFolderLabel",label).apply()
+        updateStore(c,sync=false){it.put("saveFolder",uri?.toString() ?: "").put("saveFolderLabel",label)}
     }
-    fun code(c:Context,mode:String)=prefs(c).getString("code-$mode","")!!
-    fun setCode(c:Context,mode:String,code:String){prefs(c).edit().putString("code-$mode",code).apply()}
+    fun code(c:Context,mode:String)=optString(readStore(c),"code-$mode","")
+    fun setCode(c:Context,mode:String,code:String){updateStore(c,sync=false){it.put("code-$mode",code)}}
     fun recent(c:Context,mode:String,action:String):List<String>{
-        val values=runCatching{JSONArray(prefs(c).getString("recent-$mode-$action","[]"))}.getOrDefault(JSONArray())
+        val values=runCatching{JSONArray(optString(readStore(c),"recent-$mode-$action","[]"))}.getOrDefault(JSONArray())
         return (0 until values.length()).map{values.getString(it).trim()}
             .filter{it.isNotEmpty() && !RelayRecovery.isRandomCode(it)}
             .distinct().take(5)
@@ -142,8 +260,10 @@ object AppSettings {
         val clean=code.trim()
         if(clean.isBlank() || mode=="Sendme" || RelayRecovery.isRandomCode(clean))return
         val values=(listOf(clean)+recent(c,mode,action)).distinct().take(5)
-        prefs(c).edit().putString("recent-$mode-$action",JSONArray(values).toString()).apply()
-        if(action=="send")setCode(c,mode,clean)
+        updateStore(c,sync=false){
+            it.put("recent-$mode-$action",JSONArray(values).toString())
+            if(action=="send")it.put("code-$mode",clean)
+        }
     }
-    fun clearRecent(c:Context,mode:String,action:String){prefs(c).edit().remove("recent-$mode-$action").apply()}
+    fun clearRecent(c:Context,mode:String,action:String){updateStore(c,sync=false){it.remove("recent-$mode-$action")}}
 }

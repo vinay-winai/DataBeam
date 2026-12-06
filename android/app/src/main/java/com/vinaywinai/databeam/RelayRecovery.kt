@@ -1,26 +1,69 @@
 package com.vinaywinai.databeam
 
+import android.content.Context
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** A TCP probe reports local reachability, not a global relay outage. */
 object RelayRecovery {
     private val random=SecureRandom()
+    private val wordLock=Any()
     @Volatile private var words=emptyList<String>()
     @Volatile private var wordSet=emptySet<String>()
+    @Volatile private var pendingLoad:CountDownLatch?=null
+    fun ensureInitializedAsync(context:Context) {
+        if(words.isNotEmpty())return
+        val appContext=context.applicationContext ?: context
+        synchronized(wordLock) {
+            if(words.isNotEmpty() || pendingLoad!=null)return
+            val latch=CountDownLatch(1)
+            pendingLoad=latch
+            Thread {
+                try {
+                    val text=appContext.assets.open("google-english-no-swears.txt").bufferedReader().use{it.readText()}
+                    initializeWordList(text)
+                } finally {
+                    pendingLoad=null
+                    latch.countDown()
+                }
+            }.apply { isDaemon=true; name="DataBeam-wordlist"; start() }
+        }
+    }
+    fun ensureInitialized(context:Context) {
+        if(words.isNotEmpty())return
+        ensureInitializedAsync(context)
+        pendingLoad?.await()
+    }
+    private fun awaitWordsLoaded() {
+        if(words.isEmpty())pendingLoad?.await()
+    }
     fun initializeWordList(text:String) {
         if(words.isNotEmpty())return
-        val parsed=text.lineSequence().map{it.trim()}.filter{it.isNotEmpty()}.toList()
-        require(parsed.size==1296 && parsed.distinct().size==1296){"Invalid Croc word list"}
-        words=parsed
-        wordSet=parsed.toHashSet()
+        val parsed=ArrayList<String>(7223)
+        val set=HashSet<String>(10000)
+        for(raw in text.lineSequence()) {
+            val trimmed=raw.trim()
+            if(trimmed.isNotEmpty()) {
+                parsed.add(trimmed)
+                set.add(trimmed)
+            }
+        }
+        require(parsed.size==7223 && set.size==7223){"Invalid Croc word list"}
+        synchronized(wordLock) {
+            if(words.isEmpty()) {
+                wordSet=set
+                words=parsed
+            }
+        }
     }
     private fun isWordPhrase(value:String,count:Int=3):Boolean {
+        awaitWordsLoaded()
         val dict=wordSet
         if(dict.isEmpty())return false
         if(count==1)return value in dict
@@ -29,12 +72,14 @@ object RelayRecovery {
         }
     }
     fun isRandomCode(code:String):Boolean {
+        awaitWordsLoaded()
         val clean=code.trim().lowercase()
         if(clean.isEmpty() || wordSet.isEmpty())return false
         val base=if(clean.endsWith("-esm"))clean.dropLast(4) else clean
         return isWordPhrase(base,3)
     }
     fun newCode():String {
+        awaitWordsLoaded()
         val dictionary=words
         check(dictionary.isNotEmpty()){"Croc word list is not loaded"}
         return List(3){dictionary[random.nextInt(dictionary.size)]}.joinToString("-")
@@ -44,10 +89,21 @@ object RelayRecovery {
         val hash=MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
         return relays[(hash.last().toInt() and 255)%4]
     }
+    fun isSasFailure(error:String):Boolean {
+        val text=error.lowercase()
+        return listOf(
+            "sas verification refused",
+            "peer refused sas verification",
+            "sas initialization/reveal timed out",
+            "sas commitment mismatch",
+            "sas verification requires",
+            "--confirm requires sas support",
+        ).any{text.contains(it)}
+    }
     fun transportError(error:String):Boolean {
         val text=error.lowercase()
-        if(localChannelFailure(text))return false
-        if(listOf("password","passphrase","pake","room ","lookup ","permission denied","decompress","corrupt input").any{text.contains(it)})return false
+        if(localChannelFailure(text) || isSasFailure(text))return false
+        if(listOf("password","passphrase","pake","room ","lookup ","permission denied","decompress","corrupt input","sas ").any{text.contains(it)})return false
         return text.contains("relay connection failed") ||
             (text.contains("could not connect to ") &&
             listOf("i/o timeout","timed out","connection refused","connection reset","network is unreachable","no route to host","relay closed","lookup ").any{text.contains(it)})
@@ -80,6 +136,15 @@ object RelayRecovery {
         }
         if(lower.contains("room is full")){
             return "Another receiver is already using this Croc code."
+        }
+        if(lower.contains("sas verification refused") || lower.contains("peer refused sas verification") || lower.contains("sas commitment mismatch")){
+            return "2FA code-word verification did not match or was declined."
+        }
+        if(lower.contains("sas initialization/reveal timed out")){
+            return "2FA code-word verification timed out before both devices confirmed."
+        }
+        if(lower.contains("--confirm requires sas support")){
+            return "The other device’s Croc client is older and does not support 2FA word verification."
         }
         if(lower.contains("wrong password") || lower.contains("incorrect password") || lower.contains("pake")){
             return "Transfer code mismatch or encryption check failed ($clean). Check that both devices have the exact same code."
@@ -124,7 +189,7 @@ object RelayRecovery {
                     "broken pipe", "network is unreachable", "no route to host", "relay closed", "lookup ",
                     "decompress", "corrupt input", "no such file", "no public relay", "sharing different files", "text was sent",
                     "cannot verify this sender", "no saved file list", "verification failed for", "the saved partial transfer was kept",
-                    "waiting for peer to rejoin"
+                    "waiting for peer to rejoin", "sas verification refused", "peer refused sas verification", "sas initialization/reveal timed out", "sas commitment mismatch", "sas verification requires", "--confirm requires sas support"
                 ).any{lower.contains(it)}
             )
         }

@@ -1,14 +1,15 @@
 """Real battery-powered receive: start through the app UI, then survive USB removal."""
 from pathlib import Path
 import subprocess,sys,os,time,json,hashlib,uuid,re,shlex,xml.etree.ElementTree as ET,psutil
+from _e2e_state import _service_active, assert_idle, read_state
 sys.stdout.reconfigure(encoding='utf-8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';P='com.vinaywinai.databeam'
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';P=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=P+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe');fixture=W/'background-512MiB.bin'
 token=uuid.uuid4().hex[:8];code='battery-'+token
 while hashlib.sha256(code.encode()).digest()[-1]%4!=0:code+='x'
 def adb(*args,check=True):return subprocess.run([A,*args],capture_output=True,text=True,encoding='utf-8',errors='replace',check=check,timeout=15).stdout
 def state():
- raw=adb('shell','run-as',P,'cat','shared_prefs/transfer.xml');return json.loads(next((n.text for n in ET.fromstring(raw) if n.get('name')=='state'),'{}'))
+ return read_state(A,RUNNER)
 def ui():
  adb('shell','uiautomator','dump','/sdcard/databeam-battery-ui.xml');return ET.fromstring(adb('exec-out','cat','/sdcard/databeam-battery-ui.xml'))
 def click(predicate,last=False):
@@ -23,31 +24,31 @@ def journal():
 log=(W/('battery-'+token+'-sender.log')).open('w',encoding='utf-8')
 sender=None;paused=False
 try:
- assert state().get('status') not in ['running','stopping'],'A user transfer is active'
+ assert_idle(A,RUNNER,app_id=P)
  sender=subprocess.Popen([C,'--yes','--ignore-stdin','--relay','1.getcroc.com:9009','--throttleUpload','10m','send','--',str(fixture)],env=dict(os.environ,CROC_SECRET=code),stdout=log,stderr=log)
  adb('shell','am','start','-n',P+'/.MainActivity')
  click(lambda n:n.get('text')=='Receive' and n.get('class')=='android.widget.Button')
  click(lambda n:n.get('class')=='android.widget.Spinner')
  click(lambda n:n.get('text')=='Croc')
- click(lambda n:n.get('hint')=='Paste a code or Sendme ticket')
+ click(lambda n:n.get('hint','') in ('Paste a Croc code','Paste a code or Sendme ticket'))
  adb('shell','input','keycombination','113','29');adb('shell','input','keyevent','67')
- adb('shell','input','text',code);adb('shell','input','keyevent','4')
- entered=next(n.get('text') for n in ui().iter('node') if n.get('hint')=='Paste a code or Sendme ticket')
+ adb('shell','input','text',shlex.quote(code));adb('shell','input','keyevent','4')
+ entered=next(n.get('text') for n in ui().iter('node') if n.get('hint','') in ('Paste a Croc code','Paste a code or Sendme ticket'))
  assert entered==code,'UI input did not replace the previous sharing code'
- click(lambda n:n.get('text')=='Receive' and n.get('class')=='android.widget.Button',last=True)
+ click(lambda n:n.get('text')=='Start download' and n.get('class')=='android.widget.Button')
  deadline=time.monotonic()+45
  while time.monotonic()<deadline:
-  saved=state()
-  if saved.get('status')=='interrupted':raise AssertionError(saved.get('message'))
-  if saved.get('percent',0)>=3:break
+  notifications=adb('shell','dumpsys','notification','--noredact')
+  records=re.split(r'(?=NotificationRecord\()',notifications)
+  ours=next((part for part in records if 'pkg='+P+' ' in part[:400]),'')
+  if ours and ('android.progress' in ours or 'progress=' in ours):
+   pct=re.search(r'progress=(\d+)',ours)
+   if pct and int(pct.group(1))>=3:break
+  ui_text=' '.join(n.get('text','') for n in ui().iter('node'))
+  if 'stopped' in ui_text.lower() or 'interrupted' in ui_text.lower():raise AssertionError('Transfer stopped before unplugging')
   time.sleep(.5)
  else:raise AssertionError('No live payload progress before unplugging')
- record.update(id=saved['id'],route=saved.get('route'),percent_at_ready=saved.get('percent'))
  # Save only our notification record, never other apps' notification contents.
- notifications=adb('shell','dumpsys','notification','--noredact')
- records=re.split(r'(?=NotificationRecord\()',notifications)
- ours=next((part for part in records if 'pkg='+P+' ' in part[:400]),'')
- assert ours and ('android.progress' in ours or 'progress=' in ours),'Live progress notification missing'
  (W/('battery-'+token+'-notification.txt')).write_text(ours.split('\n\n',1)[0][:10000],encoding='utf-8')
  adb('shell','input','keyevent','3');adb('shell','input','keyevent','223')
  psutil.Process(sender.pid).suspend();paused=True
@@ -68,10 +69,12 @@ try:
     completed=True;record['sender_finished_on_battery']=not connected
     journal()
     print('TRANSFER_FINISHED: reconnect USB for saved-file verification.',flush=True)
-   if connected:
+   if connected and not _service_active(A,P,assume_active_on_error=True):
     saved=state()
-    if saved.get('id')!=record['id']:raise AssertionError('Unexpected active session')
-    if saved.get('status')=='complete':break
+    if saved.get('code') not in (None,'',code):
+     raise AssertionError('Unexpected active session')
+    if saved.get('status')=='complete':
+     record.update(id=saved.get('id'),route=saved.get('route'));break
     if saved.get('status')=='interrupted':raise AssertionError(saved.get('message'))
   time.sleep(1)
  else:raise AssertionError('Battery test/reconnection deadline exceeded')

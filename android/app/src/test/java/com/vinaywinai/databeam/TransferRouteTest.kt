@@ -40,13 +40,16 @@ class TransferRouteTest {
         assertEquals("direct",TransferRoute.croc("Sending (10.0.0.2->169.254.83.107)"))
         assertEquals("direct",TransferRoute.croc("\u001b[32mReceiving (10.0.0.2<-169.254.83.107)\u001b[0m"))
         assertEquals("relay",TransferRoute.crocEvent("DATABEAM_ROUTE_V1 relay"))
+        assertEquals("derp",TransferRoute.crocEvent("DATABEAM_ROUTE_V1 derp"))
         assertEquals("direct",TransferRoute.crocEvent("\u001b[32mDATABEAM_ROUTE_V1 direct\u001b[0m"))
         assertNull(TransferRoute.crocEvent("DATABEAM_ROUTE_V1 unknown"))
+        assertNull(ProgressEvents.crocPhase("DATABEAM_ROUTE_V1 derp"))
         assertNull(ProgressEvents.crocPhase("DATABEAM_ROUTE_V1 relay"))
         for(line in listOf("Sending 'file.bin' (1 MB)","relay connection failed","Receiving (<-)","Sending (file)"))assertNull(TransferRoute.croc(line))
     }
     @Test fun simultaneousReceiversDoNotProduceFalseSinglePath(){
         assertEquals("Direct + Relay",TransferRoute.label(listOf("direct","relay")))
+        assertEquals("DERP relay",TransferRoute.label(listOf("derp")))
         assertEquals("Direct",TransferRoute.label(listOf("direct","direct")))
         assertEquals("Connecting…",TransferRoute.label(listOf("unknown")))
         assertEquals("Relay · other connection pending",TransferRoute.label(listOf("relay","unknown")))
@@ -84,5 +87,12 @@ class TransferRouteTest {
             .put("status","complete")
             .put("route","relay")
         assertEquals("Connection used · Relay",TransferRoute.connectionSummary(completedCroc))
+
+        val derpCroc=org.json.JSONObject()
+            .put("mode","Croc")
+            .put("action","receive")
+            .put("status","running")
+            .put("route","derp")
+        assertEquals("Connection · DERP relay",TransferRoute.connectionSummary(derpCroc))
     }
 }

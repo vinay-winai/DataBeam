@@ -26,7 +26,13 @@ object CleanupRegression {
         fun record(id:String,kind:String="receive",status:String="interrupted",paths:JSONArray=JSONArray(),daysOld:Int=8):JSONObject {
             val s=JSONObject().put("id",id).put("action",kind).put("status",status).put("paths",paths)
             TransferCleanup.record(fake,s)
-            val file=File(root,"transfer-records/$id.json");val saved=JSONObject(file.readText()).put("updatedAt",System.currentTimeMillis()-daysOld*TransferCleanup.DAY_MS);file.writeText(saved.toString());return s
+            val file=File(root,"transfer-records/$id.json")
+            val raw=file.readText()
+            check(SecureStorage.isEncryptedEnvelope(raw)){"Transfer record was written in plaintext"}
+            val saved=JSONObject(SecureStorage.decryptString(fake,"databeam:transfer-record:$id:v1",raw))
+                .put("updatedAt",System.currentTimeMillis()-daysOld*TransferCleanup.DAY_MS)
+            file.writeText(SecureStorage.encryptString(fake,"databeam:transfer-record:$id:v1",saved.toString()))
+            return s
         }
         try {
             check(!TransferService.isBusy()){"A transfer is active"}

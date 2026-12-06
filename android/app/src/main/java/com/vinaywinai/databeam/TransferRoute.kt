@@ -1,6 +1,11 @@
 package com.vinaywinai.databeam
 
 object TransferRoute {
+    private val knownRoutes=setOf("direct","derp","relay")
+    private val orderedLabels=listOf("direct" to "Direct","derp" to "DERP relay","relay" to "Relay")
+
+    fun isKnown(value:String):Boolean=value in knownRoutes
+
     fun senderEvent(state:org.json.JSONObject,connection:String,value:String){
         val routes=state.optJSONObject("senderRoutes") ?: org.json.JSONObject()
         if(value=="closed")routes.remove(connection) else {
@@ -9,7 +14,7 @@ object TransferRoute {
             val last=state.optJSONObject("lastSenderRoutes") ?: org.json.JSONObject()
             // A path can become unselected during teardown. Keep the latest
             // known transport instead of replacing it with "unknown".
-            if(value in listOf("direct","relay"))last.put(connection,value)
+            if(isKnown(value))last.put(connection,value)
             state.put("lastSenderRoutes",last)
         }
         if(routes.length()>1)state.put("timingConcurrent",true)
@@ -17,17 +22,17 @@ object TransferRoute {
     }
     fun selected(paths:org.json.JSONArray):String?=(0 until paths.length()).asSequence()
         .map{paths.getJSONObject(it)}.firstOrNull{it.optBoolean("selected")}
-        ?.optString("route")?.takeIf{it in listOf("direct","relay")}
+        ?.optString("route")?.takeIf(::isKnown)
 
     fun receiveEvent(state:org.json.JSONObject,value:String){
-        if(value in listOf("direct","relay"))state.put("route",value)
+        if(isKnown(value))state.put("route",value)
     }
     private val crocAnsi=Regex("\u001B\\[[0-?]*[ -/]*[@-~]")
     private fun cleanCrocLine(line:String)=line.replace(crocAnsi,"").trim().lowercase()
 
     fun crocEvent(line:String):String? {
         val clean=cleanCrocLine(line)
-        return if(clean.startsWith("databeam_route_v1 "))clean.removePrefix("databeam_route_v1 ").trim().takeIf{it in listOf("direct","relay")} else null
+        return if(clean.startsWith("databeam_route_v1 "))clean.removePrefix("databeam_route_v1 ").trim().takeIf(::isKnown) else null
     }
 
     /** Croc's direction line describes the payload path; relay configuration does not. */
@@ -44,13 +49,9 @@ object TransferRoute {
         return if(arrow.range.first==0)"relay" else "direct"
     }
     fun label(routes:Collection<String>):String {
-        val known=routes.filter{it in listOf("direct","relay")}.toSet()
-        val result=when {
-            known.size==2->"Direct + Relay"
-            "direct" in known->"Direct"
-            "relay" in known->"Relay"
-            else->"Connecting…"
-        }
+        val known=routes.filter(::isKnown).toSet()
+        val ordered=orderedLabels.mapNotNull{(key,text)->text.takeIf{key in known}}
+        val result=if(ordered.isNotEmpty())ordered.joinToString(" + ") else "Connecting…"
         return if(known.isNotEmpty() && routes.any{it !in known})"$result · other connection pending" else result
     }
 
@@ -66,14 +67,14 @@ object TransferRoute {
             else s.optJSONObject("senderRoutes")
             val lastPaths=s.optJSONObject("lastSenderRoutes")
             val pathValues=paths?.keys()?.asSequence()?.map{
-                paths.optString(it).takeIf{v->v in listOf("direct","relay")}
+                paths.optString(it).takeIf(::isKnown)
                     ?: lastPaths?.optString(it,"unknown") ?: "unknown"
             }?.toList() ?: emptyList()
-            if(pathValues.none{it in listOf("direct","relay")})return null
+            if(pathValues.none(::isKnown))return null
             return "$prefix · ${label(pathValues)}"
         }
         val crocRoute=s.optString("route","unknown")
-        if(crocRoute !in listOf("direct","relay"))return null
+        if(!isKnown(crocRoute))return null
         return "$prefix · ${label(listOf(crocRoute))}"
     }
 }

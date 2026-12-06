@@ -146,7 +146,7 @@ object EasyResumeRegression {
                 saved.optJSONObject("published")?.let{p->p.keys().forEach{key->c.contentResolver.delete(android.net.Uri.parse(p.getString(key)),null,null)}}
             }
             main{activity?.finish()};r.waitForIdleSync()
-            if(original==null)prefs.edit().remove("state").commit() else prefs.edit().putString("state",original).commit()
+            if(original==null)TransferService.clearState(c,sync=true) else {TransferService.clearState(c,sync=true);prefs.edit().putString("state",original).commit()}
         }
         r.finish(exit,out)
     }
