@@ -383,6 +383,8 @@ struct DataBeamApp {
     history_discard: Option<croc_history::ReceiveEntry>,
     history_send_discard: Option<croc_history::SendEntry>,
     history_clear_completed: Option<croc_history::HistoryDirection>,
+    history_view_text: Option<(String, String)>,
+    history_text_copied_until: Option<f64>,
     engine_info_open: bool,
     engine_info_tab: EngineInfoTab,
     history_code: String,
@@ -661,6 +663,8 @@ impl Default for DataBeamApp {
             history_discard: None,
             history_send_discard: None,
             history_clear_completed: None,
+            history_view_text: None,
+            history_text_copied_until: None,
             engine_info_open: false,
             engine_info_tab: EngineInfoTab::Pros,
             history_code: String::new(),
@@ -1148,12 +1152,8 @@ impl DataBeamApp {
     }
 
     fn send_payload_title(paths: &[PathBuf], text: Option<&str>) -> String {
-        if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
-            let mut snippet: String = text.chars().take(40).collect();
-            if text.chars().count() > 40 {
-                snippet.push('…');
-            }
-            return format!("Text: {snippet}");
+        if let Some(title) = text.and_then(croc_history::text_history_title) {
+            return title;
         }
         if let Some(first) = paths.first() {
             let name = first
@@ -4479,6 +4479,9 @@ impl DataBeamApp {
                                             self.transfer_done_bytes = Some(total);
                                         }
                                         self.update_send_history(true, None);
+                                        if !self.active_transfer_is_send() {
+                                            self.apply_transfer_history_cap();
+                                        }
                                         self.invalidate_history_cache();
                                          // Standalone Sendme / EasySendMe receives do not keep local blob cache
                                          // after a successful export.
@@ -4588,6 +4591,9 @@ impl DataBeamApp {
                                         && !self.sendme_one_shot
                                     {
                                         self.update_send_history(true, None);
+                                        if !self.active_transfer_is_send() {
+                                            self.apply_transfer_history_cap();
+                                        }
                                         self.invalidate_history_cache();
                                         self.mark_sendme_sender_waiting();
                                     } else {
@@ -5469,6 +5475,9 @@ impl DataBeamApp {
         if self.croc_text_popup_open {
             self.render_croc_text_popup(ctx);
         }
+        if self.history_view_text.is_some() {
+            self.render_history_text_popup(ctx);
+        }
         if self.cleanup_prompt_open {
             self.render_cleanup_popup(ctx);
         }
@@ -5943,32 +5952,79 @@ impl DataBeamApp {
         self.croc_qr_popup_open = open;
     }
 
-    fn render_croc_text_popup(&mut self, ctx: &egui::Context) {
-        let mut open = self.croc_text_popup_open;
+    fn show_text_popup_window(
+        ctx: &egui::Context,
+        window_title: &str,
+        text: Option<&str>,
+        empty_label: &str,
+        open: &mut bool,
+        copied: bool,
+        id_salt: &'static str,
+    ) -> bool {
         let screen = ctx.screen_rect().size() - Vec2::new(32.0, 48.0);
-        let copied = self.croc_text_copied_until.is_some_and(|until| self.animation_time < until);
         let mut did_copy = false;
-        egui::Window::new("Received text")
-            .open(&mut open)
+        egui::Window::new(window_title)
+            .open(open)
             .collapsible(false)
             .resizable(true)
             .default_size(Vec2::new(720.0_f32.min(screen.x), 520.0_f32.min(screen.y)))
             .min_size(Vec2::new(300.0_f32.min(screen.x), 200.0_f32.min(screen.y)))
             .max_size(screen)
             .show(ctx, |ui| {
-                let Some(text) = self.croc_received_text.as_deref() else {
-                    ui.label("No text received yet");
+                let Some(text) = text else {
+                    ui.label(empty_label);
                     return;
                 };
                 let height = (ui.available_height() - 88.0).max(80.0);
-                did_copy = received_text_card(ui, text, copied, false,
-                    height, "croc_text_expanded").copied;
+                did_copy = received_text_card(ui, text, copied, false, height, id_salt).copied;
             });
-        if did_copy {
+        did_copy
+    }
+
+    fn render_croc_text_popup(&mut self, ctx: &egui::Context) {
+        let mut open = self.croc_text_popup_open;
+        let copied = self.croc_text_copied_until.is_some_and(|until| self.animation_time < until);
+        if Self::show_text_popup_window(
+            ctx,
+            "Received text",
+            self.croc_received_text.as_deref(),
+            "No text received yet",
+            &mut open,
+            copied,
+            "croc_text_expanded",
+        ) {
             self.croc_text_copied_until = Some(self.animation_time + 2.0);
             self.show_toast("Text copied".to_string(), SUCCESS);
         }
         self.croc_text_popup_open = open;
+    }
+
+    fn render_history_text_popup(&mut self, ctx: &egui::Context) {
+        let mut open = self.history_view_text.is_some();
+        let copied = self
+            .history_text_copied_until
+            .is_some_and(|until| self.animation_time < until);
+        let did_copy = if let Some((title, text)) = self.history_view_text.as_ref() {
+            Self::show_text_popup_window(
+                ctx,
+                title,
+                Some(text.as_str()),
+                "Text is no longer available",
+                &mut open,
+                copied,
+                "history_text_expanded",
+            )
+        } else {
+            false
+        };
+        if did_copy {
+            self.history_text_copied_until = Some(self.animation_time + 2.0);
+            self.show_toast("Text copied".to_string(), SUCCESS);
+        }
+        if !open {
+            self.history_view_text = None;
+            self.history_text_copied_until = None;
+        }
     }
 }
 
@@ -6802,6 +6858,8 @@ impl DataBeamApp {
         enum HistoryAction {
             OpenFolder(PathBuf),
             Unwrap(usize),
+            ViewText(usize),
+            CopyText(usize),
             ResumeCroc(usize),
             ResumeNative(usize),
             DiscardReceive(usize),
@@ -6833,12 +6891,21 @@ impl DataBeamApp {
                             let status = if entry.complete { "Received" }
                                 else if entry.ready_to_save { "Ready to save" }
                                 else { "Interrupted" };
-                            ui.label(format!(
-                                "{} · {status} · {} of {}",
-                                entry.mode.label(),
-                                backend::format_size_unit(entry.done),
-                                backend::format_size_unit(entry.total)
-                            ));
+                            if entry.is_text {
+                                let size_part = if entry.total > 0 {
+                                    format!(" · {}", backend::format_size_unit(entry.total))
+                                } else {
+                                    String::new()
+                                };
+                                ui.label(format!("{} · {status}{size_part}", entry.mode.label()));
+                            } else {
+                                ui.label(format!(
+                                    "{} · {status} · {} of {}",
+                                    entry.mode.label(),
+                                    backend::format_size_unit(entry.done),
+                                    backend::format_size_unit(entry.total)
+                                ));
+                            }
                             if entry.complete {
                                 let meta = Self::format_history_metadata(
                                     entry.completed_at,
@@ -6854,7 +6921,14 @@ impl DataBeamApp {
                             }
                             ui.add_space(4.0);
                             ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
-                                if entry.complete {
+                                if entry.complete && entry.is_text {
+                                    if ui.button("View").clicked() {
+                                        action = Some(HistoryAction::ViewText(index));
+                                    }
+                                    if ui.button("Copy text").clicked() {
+                                        action = Some(HistoryAction::CopyText(index));
+                                    }
+                                } else if entry.complete {
                                     if ui.button("Open folder").clicked() {
                                         action = Some(HistoryAction::OpenFolder(entry.location().to_path_buf()));
                                     }
@@ -6878,7 +6952,7 @@ impl DataBeamApp {
                 }
                 if self.cached_receive_history.is_empty() {
                     card_frame(ui, |ui| {
-                        ui.label("Received files and unfinished downloads will appear here.");
+                        ui.label("Received files, text, and unfinished downloads will appear here.");
                     });
                 } else if !any_matching {
                     card_frame(ui, |ui| {
@@ -6960,6 +7034,28 @@ impl DataBeamApp {
                     match outcome {
                         Err(error) => self.show_toast(error.to_string(), ERROR),
                         Ok(()) => self.invalidate_history_cache(),
+                    }
+                }
+            }
+            Some(HistoryAction::ViewText(index)) => {
+                if let Some((entry, title)) = self.cached_receive_history.get(index) {
+                    match croc_history::read_received_text(&directory, &entry.id) {
+                        Ok(text) => {
+                            self.history_view_text = Some((title.clone(), text));
+                            self.history_text_copied_until = None;
+                        }
+                        Err(_) => self.show_toast("Saved received text is no longer available.".to_string(), ERROR),
+                    }
+                }
+            }
+            Some(HistoryAction::CopyText(index)) => {
+                if let Some((entry, _)) = self.cached_receive_history.get(index) {
+                    match croc_history::read_received_text(&directory, &entry.id) {
+                        Ok(text) => {
+                            ui.ctx().copy_text(text);
+                            self.show_toast("Text copied".to_string(), SUCCESS);
+                        }
+                        Err(_) => self.show_toast("Saved received text is no longer available.".to_string(), ERROR),
                     }
                 }
             }
@@ -7143,8 +7239,13 @@ impl DataBeamApp {
         }
         if let Some(entry) = self.history_discard.clone() {
             egui::Window::new("Remove transfer").collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(if entry.complete { "Remove this history entry? Saved files will stay." }
-                    else { "Delete the partial data for this transfer? Files already saved will stay." });
+                ui.label(if entry.complete && entry.is_text {
+                    "Remove this received text from history?"
+                } else if entry.complete {
+                    "Remove this history entry? Saved files will stay."
+                } else {
+                    "Delete the partial data for this transfer? Files already saved will stay."
+                });
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() { self.history_discard = None; }
                     if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
@@ -7152,6 +7253,10 @@ impl DataBeamApp {
                             self.show_toast(error.to_string(), ERROR);
                         } else {
                             self.history_discard = None;
+                            if entry.is_text {
+                                self.history_view_text = None;
+                                self.history_text_copied_until = None;
+                            }
                             self.invalidate_history_cache();
                         }
                     }
@@ -7175,6 +7280,10 @@ impl DataBeamApp {
                             self.show_toast(error.to_string(), ERROR);
                         } else {
                             self.history_clear_completed = None;
+                            if direction == croc_history::HistoryDirection::Receive {
+                                self.history_view_text = None;
+                                self.history_text_copied_until = None;
+                            }
                             self.invalidate_history_cache();
                         }
                     }
@@ -13787,5 +13896,61 @@ mod parse_tests {
         assert!(app.ticket_verification_deadline.is_some());
         assert!(!matches!(app.transfer_state, TransferState::Failed(_)));
         app.cancel_transfer();
+    }
+
+    #[test]
+    fn receive_history_renders_text_entry_with_view_and_copy_actions_instead_of_open_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let settings_path = cfg_dir.join("settings.json");
+        let _guard = SettingsFileGuard::set(&settings_path);
+        super::secure_storage::clear_cached_keys_for_tests();
+
+        let history_dir = DataBeamApp::croc_history_path().unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let id = format!("{:032x}", 42);
+        let payload = "Hello from macOS";
+        let mut entry: super::croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "mode": "Croc",
+            "destination": dest,
+            "done": 0,
+            "total": 0,
+            "complete": false,
+            "ready_to_save": false,
+            "unwrap_on_save": false,
+            "is_text": false,
+            "updated": 0,
+            "name": ""
+        }))
+        .unwrap();
+        super::croc_history::finish_text_receive(&history_dir, &mut entry, payload).unwrap();
+
+        let mut app = DataBeamApp::default();
+        app.view = AppView::History;
+        app.history_tab = super::croc_history::HistoryDirection::Receive;
+        let context = egui::Context::default();
+        crate::theme::apply_theme(&context);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 720.0));
+        let output = context.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.show_history_page(ui));
+            },
+        );
+
+        let mut labels = Vec::new();
+        for clipped in &output.shapes {
+            collect_test_labels(&clipped.shape, &mut labels);
+        }
+        assert!(labels.iter().any(|(s, _)| s == "Text: Hello from macOS"));
+        assert!(labels.iter().any(|(s, _)| s == "View"));
+        assert!(labels.iter().any(|(s, _)| s == "Copy text"));
+        assert!(!labels.iter().any(|(s, _)| s == "Open folder"));
+        assert!(!labels.iter().any(|(s, _)| s.contains("16 B of 16 B")));
+        assert_eq!(app.cached_receive_history.len(), 1);
+        assert_eq!(super::croc_history::read_received_text(&history_dir, &id).unwrap(), payload);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "databeam"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "A beautiful GUI wrapper for croc and sendme file transfer tools"
 authors = ["DataBeam <databeam@users.noreply.github.com>"]
@@ -70,8 +70,8 @@ opt-level = 1
 [package.metadata.bundle]
 name = "DataBeam"
 identifier = "com.vinaywinai.databeam"
-short_description = "GUI wrapper for croc and sendme"
-category = "Productivity"
+short_description = "GUI wrapper for croc and sendme: File transfer app, resume interrupted transfers"
+category = "Utility"
 resources = ["THIRD_PARTY_NOTICES.md", "LICENSES/CROC-MIT.txt", "assets/wordlists/google-LICENSE.md"]
 icon = [
   "assets/icons/icon-512.png",

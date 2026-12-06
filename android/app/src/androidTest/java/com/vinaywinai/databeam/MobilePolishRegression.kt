@@ -96,6 +96,30 @@ object MobilePolishRegression {
                         if(receiving){
                             check(s.optString("text")==text){"Received text changed or was truncated"}
                             s.optJSONObject("published")?.let{p->p.keys().forEach{published.add(p.getString(it))}}
+                            if(s.optString("mode")=="Croc"){
+                                val historyDeadline=System.currentTimeMillis()+5000
+                                var histEntry:JSONObject?=null
+                                while(System.currentTimeMillis()<historyDeadline){
+                                    histEntry=TransferCleanup.receiveHistory(c).firstOrNull{it.optString("id")==session}
+                                    if(histEntry!=null)break
+                                    Thread.sleep(50)
+                                }
+                                check(histEntry!=null){"Completed Croc text receive missing from receiveHistory"}
+                                check(histEntry!!.optBoolean("isText")){"Receive history entry missing isText"}
+                                check(!histEntry.has("text")){"Receive history JSON entry must not keep inline text"}
+                                check(histEntry.optLong("total")==text.toByteArray(Charsets.UTF_8).size.toLong()){"Unexpected text history byte count"}
+                                check(TransferCleanup.crocReceiveHistory(c).none{it.optString("id")==session}){"Text receive leaked into partial crocReceiveHistory"}
+                                val sidecarRaw=File(c.filesDir,"transfer-records/$session.text").readText(Charsets.UTF_8)
+                                val recordRaw=File(c.filesDir,"transfer-records/$session.json").readText(Charsets.UTF_8)
+                                check(SecureStorage.isEncryptedEnvelope(sidecarRaw)){"Text history sidecar was not encrypted"}
+                                check(SecureStorage.isEncryptedEnvelope(recordRaw)){"Text history index was not encrypted"}
+                                val snippet=text.trim().lineSequence().firstOrNull{it.isNotBlank()}?.take(12).orEmpty()
+                                if(snippet.length>=6){
+                                    check(!sidecarRaw.contains(snippet)){"Plaintext leaked in encrypted text sidecar"}
+                                    check(!recordRaw.contains(snippet)){"Plaintext leaked in encrypted record JSON"}
+                                }
+                                check(TransferCleanup.readReceivedText(c,session)==text){"Decrypted text sidecar did not match received text"}
+                            }
                         }else check(s.optString("text").isEmpty() && s.getJSONArray("uris").length()==0){"Successful payload retained"}
                         render(s)
                         main{
@@ -103,6 +127,29 @@ object MobilePolishRegression {
                             check((field("resend") as View).visibility==View.GONE)
                             check((field("receivedText") as View).visibility==if(receiving)View.VISIBLE else View.GONE)
                             if(!receiving)check((field("detail") as TextView).text.contains("Sent successfully"))
+                            if(receiving && s.optString("mode")=="Croc"){
+                                navigationButton(activity,"history").performClick()
+                                val historyList=field("historyList") as ViewGroup
+                                check(historyList.childCount>0){"History list was empty after text receive"}
+                                val copyBtn=find(historyList,"Copy") ?: error("Text receive history card missing Copy button")
+                                check(find(historyList,"Unwrap")==null){"Text receive history card unexpectedly offered Unwrap"}
+                                if(text.length<200_000){
+                                    copyBtn.performClick()
+                                }
+                            }
+                        }
+                        if(receiving && s.optString("mode")=="Croc" && text.length<200_000){
+                            val clipDeadline=System.currentTimeMillis()+5000
+                            var copied=""
+                            while(System.currentTimeMillis()<clipDeadline){
+                                main{
+                                    val cm=c.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    copied=cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                }
+                                if(copied==text)break
+                                Thread.sleep(50)
+                            }
+                            check(copied==text){"History Copy button did not copy full decrypted text"}
                         }
                         out.putInt("bytes",text.toByteArray().size);result=0;break
                     }
@@ -171,6 +218,9 @@ object MobilePolishRegression {
                 UUID.fromString(session)
                 File(c.filesDir,"transfer-records/$session.json").delete()
                 File(c.filesDir,"transfer-records/$session.tmp").delete()
+                File(c.filesDir,"transfer-records/$session.json.tmp").delete()
+                File(c.filesDir,"transfer-records/$session.text").delete()
+                File(c.filesDir,"transfer-records/$session.text.tmp").delete()
                 for(root in listOf("outgoing","received","blobs")){
                     val parent=File(c.filesDir,root).canonicalFile;val child=File(parent,session).canonicalFile
                     check(child.parentFile==parent);child.deleteRecursively()

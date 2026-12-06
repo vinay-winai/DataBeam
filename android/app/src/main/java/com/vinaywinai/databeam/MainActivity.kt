@@ -587,8 +587,7 @@ class MainActivity:ComponentActivity() {
         receivedTextTitle=label(transfer,"Received text",12f)
         receivedText=label(transfer,"").apply{setTextIsSelectable(true)}
         copyReceivedText=button(transfer,"Copy text"){
-            (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Received text",receivedText.text))
-            Toast.makeText(this,"Text copied",Toast.LENGTH_SHORT).show()
+            copyTextToClipboard("Received text",receivedText.text.toString())
         }
         receiveTextTicket=button(transfer,"Receive with Sendme",true){
             require(detectedTextTicket.isNotEmpty()){"No valid Sendme ticket in this text"}
@@ -1704,9 +1703,14 @@ class MainActivity:ComponentActivity() {
         selectTab("history")
     }
     private fun showCrocHistory()=openTransferHistory("receive")
+    private fun copyTextToClipboard(label:String,text:String){
+        runCatching{
+            (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label,text))
+            Toast.makeText(this,"Text copied",Toast.LENGTH_SHORT).show()
+        }.onFailure{alert(it.message ?: "Could not copy text")}
+    }
     private fun sendHistoryTitle(entry:JSONObject):String {
-        val text=entry.optString("text").trim()
-        if(text.isNotEmpty())return "Text: "+if(text.length>40)text.take(40)+"…" else text
+        TransferCleanup.textTitle(entry.optString("text"))?.let{return it}
         val names=entry.optJSONArray("payloadNames") ?: entry.optJSONArray("sourceNames")
         val first=names?.optString(0).orEmpty()
         val count=names?.length() ?: 0
@@ -1738,7 +1742,8 @@ class MainActivity:ComponentActivity() {
                     .append(item.optString("status")).append(':')
                     .append(item.optLong("done")).append(':')
                     .append(item.optLong("updatedAt")).append(':')
-                    .append(item.optBoolean("crocMoved") || item.optBoolean("nativeMoved"))
+                    .append(item.optBoolean("crocMoved") || item.optBoolean("nativeMoved")).append(':')
+                    .append(item.optBoolean("isText"))
             }
         }
         if(!force && signature==renderedHistorySignature)return
@@ -1748,7 +1753,7 @@ class MainActivity:ComponentActivity() {
         historyList.visibility=if(items.isEmpty())View.GONE else View.VISIBLE
         historyEmpty.text=when {
             all.isEmpty() && historyDirection=="send"->"Sent files and unfinished shares will appear here."
-            all.isEmpty()->"Received files and unfinished downloads will appear here."
+            all.isEmpty()->"Received files, text, and unfinished downloads will appear here."
             else->"No matching transfers."
         }
         for(entry in items){
@@ -1762,19 +1767,32 @@ class MainActivity:ComponentActivity() {
             val details=crocHistoryDetails(entry)
             val wrapper=if(historyDirection=="receive")TransferCleanup.receiveWrapper(entry) else ""
             val availableFolder=wrapper.takeUnless{entry.optBoolean("crocMoved") || entry.optBoolean("nativeMoved")}.orEmpty()
-            val canUnwrap=historyDirection=="receive" && complete && !active && availableFolder.isNotEmpty() &&
+            val isText=historyDirection=="receive" && entry.optBoolean("isText")
+            val canUnwrap=historyDirection=="receive" && complete && !active && !isText && availableFolder.isNotEmpty() &&
                 entry.optString("saveFolder").isEmpty() && Build.VERSION.SDK_INT>=29
-            val titleText=if(historyDirection=="send")sendHistoryTitle(entry) else {
-                val names=entry.optJSONArray("payloadNames")
-                wrapper.ifBlank{names?.optString(0).orEmpty().ifBlank{"$mode receive"}}
+            val titleText=when {
+                historyDirection=="send"->sendHistoryTitle(entry)
+                isText->entry.optString("textPreview").ifBlank{"Text receive"}
+                else->{
+                    val names=entry.optJSONArray("payloadNames")
+                    wrapper.ifBlank{names?.optString(0).orEmpty().ifBlank{"$mode receive"}}
+                }
             }
-            val subText=if(historyDirection=="send"){
-                val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
-                val broadcast=if(TransferLabels.broadcast(entry))" · Broadcast" else ""
-                "$mode$broadcast · $state$size"
-            } else {
-                val progress=if(total>0)" · ${ProgressEvents.size(done)} of ${ProgressEvents.size(total)}" else ""
-                "$mode · $state$progress"
+            val subText=when {
+                historyDirection=="send"->{
+                    val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
+                    val broadcast=if(TransferLabels.broadcast(entry))" · Broadcast" else ""
+                    "$mode$broadcast · $state$size"
+                }
+                isText->{
+                    val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
+                    val truncated=if(entry.optBoolean("textTruncated"))" · preview saved" else ""
+                    "$mode · $state$size$truncated"
+                }
+                else->{
+                    val progress=if(total>0)" · ${ProgressEvents.size(done)} of ${ProgressEvents.size(total)}" else ""
+                    "$mode · $state$progress"
+                }
             }
             val metaList=if(historyDirection=="send"){
                 details.ifEmpty{
@@ -1822,6 +1840,18 @@ class MainActivity:ComponentActivity() {
                         minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
                         actionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(38)).apply{marginEnd=dp(8)})
                         setOnClickListener{runCatching(action).onFailure{alert(it.message ?: "Operation failed")}}
+                    }
+                    if(isText && complete)itemButton("Copy"){
+                        val id=entry.optString("id")
+                        Thread{
+                            val text=TransferCleanup.readReceivedText(this@MainActivity,id)
+                            runOnUiThread{
+                                if(!isDestroyed){
+                                    if(text!=null)copyTextToClipboard("Received text",text)
+                                    else alert("Saved text is no longer available")
+                                }
+                            }
+                        }.start()
                     }
                     if(canUnwrap)itemButton("Unwrap"){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}
                     if(historyDirection=="send"){
@@ -1918,6 +1948,33 @@ class MainActivity:ComponentActivity() {
         val wrapper=TransferCleanup.receiveWrapper(entry)
         val availableFolder=wrapper.takeUnless{entry.optBoolean("crocMoved") || entry.optBoolean("nativeMoved")}.orEmpty()
         val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+crocHistoryDetails(entry)
+        if(entry.optBoolean("isText")){
+            val id=entry.optString("id")
+            Thread{
+                val savedText=TransferCleanup.readReceivedText(this,id)
+                runOnUiThread{
+                    if(isDestroyed)return@runOnUiThread
+                    val previewTitle=entry.optString("textPreview").ifBlank{"Text receive"}
+                    val body=when {
+                        savedText==null->"Saved text is no longer available."
+                        savedText.length>4000->savedText.take(4000)+"\n… (copy for full text)"
+                        else->savedText
+                    }
+                    val messageText=(summary.filter(String::isNotBlank).distinct()+body).joinToString("\n\n")
+                    val dialog=AlertDialog.Builder(this).setTitle(previewTitle)
+                        .setMessage(messageText)
+                        .setNegativeButton("Close",null)
+                    if(savedText!=null)dialog.setPositiveButton("Copy text"){_,_->
+                        copyTextToClipboard("Received text",savedText)
+                    }
+                    if(!active && !TransferService.isBusy())dialog.setNeutralButton("Clear"){_,_->
+                        confirmRemoveCrocHistory(entry,complete,onChanged)
+                    }
+                    dialog.show()
+                }
+            }.start()
+            return
+        }
         val dialog=AlertDialog.Builder(this).setTitle(wrapper.ifBlank{"$mode receive"})
             .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
             .setNegativeButton("Close",null)
@@ -1945,7 +2002,12 @@ class MainActivity:ComponentActivity() {
     }
 
     private fun confirmRemoveCrocHistory(entry:JSONObject,complete:Boolean,onChanged:(()->Unit)?=null){
-            AlertDialog.Builder(this).setMessage(if(complete)"Remove this history entry? Saved files will stay." else "Delete the partial data for this transfer? Files already saved will stay.")
+        val prompt=when {
+            entry.optBoolean("isText") && complete->"Remove this received text from history?"
+            complete->"Remove this history entry? Saved files will stay."
+            else->"Delete the partial data for this transfer? Files already saved will stay."
+        }
+        AlertDialog.Builder(this).setMessage(prompt)
                 .setNegativeButton("Cancel",null).setPositiveButton("Remove"){_,_->
                     Thread{
                         val outcome=runCatching{TransferCleanup.discardReceive(this,entry.getString("id"))}

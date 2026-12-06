@@ -24,8 +24,8 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = "com.vinaywinai.databeam.SmokeInstrumentation"
-        versionCode = 817
-        versionName = "1.0.0"
+        versionCode = 818
+        versionName = "1.0.1"
         ndk { abiFilters += "arm64-v8a" }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
@@ -75,6 +75,14 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.6.2")
     implementation("androidx.camera:camera-view:1.6.2")
     implementation("androidx.activity:activity:1.10.1")
+    constraints {
+        implementation("androidx.appcompat:appcompat:1.8.0") {
+            because("camera-view transitively requests outdated appcompat/fragment 1.1.0")
+        }
+        implementation("androidx.fragment:fragment:1.9.1") {
+            because("avoid Play Console outdated SDK warnings on transitive androidx.fragment:1.1.0")
+        }
+    }
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
 }

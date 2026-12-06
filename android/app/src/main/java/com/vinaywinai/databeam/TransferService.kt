@@ -547,7 +547,29 @@ class TransferService : Service() {
                             if(mode=="Croc"){state.remove("crocReadyToSave");state.remove("code");state.remove("receiveCode")}
                         };persist()
                         terminalMessage="Saved to ${config.optString("saveFolderLabel","Downloads / DataBeam")}${if(wrapper.isEmpty())"" else " / $wrapper"}"
-                    } else terminalMessage="Text received"
+                    } else {
+                        if(mode=="Croc"){
+                            val id=config.getString("id")
+                            val rawText=synchronized(this){state.optString("text")}
+                            if(rawText.isNotEmpty()){
+                                val savedText=runCatching{TransferCleanup.saveReceivedText(this,id,rawText)}.getOrNull()
+                                if(savedText!=null){
+                                    synchronized(this){
+                                        state.put("isText",true)
+                                            .put("textPreview",savedText.preview)
+                                            .put("textBytes",savedText.bytes)
+                                            .put("textTruncated",savedText.truncated)
+                                            .put("done",savedText.bytes)
+                                            .put("total",savedText.bytes)
+                                            .put("payloadNames",JSONArray().put(savedText.preview.ifBlank{"Text receive"}))
+                                            .put("workingCleaned",true)
+                                    }
+                                }
+                            }
+                            runCatching{TransferCleanup.remove(filesDir,"received/$id")}
+                        }
+                        terminalMessage="Text received"
+                    }
                 }
                 }
             } catch(e:Throwable) {
@@ -573,7 +595,7 @@ class TransferService : Service() {
                                 state.put("done",priorDone).put("total",priorTotal)
                             }
                         }
-                        TransferCleanup.record(this,synchronized(this){JSONObject(state.toString())},terminal,allowCap=false)
+                        TransferCleanup.record(this,synchronized(this){JSONObject(state.toString())},terminal,allowCap=(terminal=="complete" && synchronized(this){state.optBoolean("isText")}))
                     }
                     if(finalAction=="send" && finalId.isNotEmpty())TransferCleanup.remove(filesDir,"blobs/$finalId")
                     if(finalAction=="send" && finalId.isNotEmpty() && (terminal=="complete" || sentSuccessfully.get())){

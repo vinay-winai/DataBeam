@@ -140,6 +140,53 @@ pub fn filter_history<'a, T: HistoryItem>(
         .collect()
 }
 
+pub const MAX_HISTORY_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn text_history_title(text: &str) -> Option<String> {
+    let mut snippet = String::with_capacity(44);
+    let mut count = 0usize;
+    let mut truncated = false;
+    for word in text.split_whitespace() {
+        if count > 0 {
+            if count >= 40 {
+                truncated = true;
+                break;
+            }
+            snippet.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= 40 {
+                truncated = true;
+                break;
+            }
+            snippet.push(ch);
+            count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if truncated {
+        snippet.push('…');
+    }
+    Some(format!("Text: {snippet}"))
+}
+
+fn truncate_utf8_prefix(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ReceiveEntry {
     pub id: String,
@@ -159,6 +206,8 @@ pub struct ReceiveEntry {
     pub ready_to_save: bool,
     #[serde(default)]
     unwrap_on_save: bool,
+    #[serde(default)]
+    pub is_text: bool,
     pub updated: u64,
     #[serde(default)]
     pub completed_at: Option<u64>,
@@ -452,6 +501,9 @@ impl ReceiveEntry {
     fn receipt(&self, history: &Path) -> PathBuf {
         history.join(format!("{}.json", self.id))
     }
+    fn text_file(&self, history: &Path) -> PathBuf {
+        history.join(format!("{}.text", self.id))
+    }
     pub fn save(&mut self, history: &Path) -> io::Result<()> {
         if !valid_id(&self.id) {
             return Err(io::Error::other("Invalid receive record"));
@@ -537,6 +589,7 @@ pub fn remember_native(
         complete: false,
         ready_to_save: false,
         unwrap_on_save: false,
+        is_text: false,
         updated: 0,
         completed_at: None,
         elapsed_ms: None,
@@ -628,10 +681,83 @@ pub fn discard(history: &Path, entry: &ReceiveEntry) -> io::Result<()> {
         fs::remove_dir_all(work)?;
     }
     remove_if_present(&entry.offer(history))?;
+    remove_if_present(&entry.text_file(history))?;
     for suffix in ["review", "review.tmp", "decision", "revision", "revision.tmp", "tmp"] {
         remove_if_present(&history.join(format!("{}.offer.{suffix}", entry.id)))?;
     }
     remove_if_present(&entry.receipt(history))
+}
+
+fn text_file_for(history: &Path, id: &str) -> io::Result<PathBuf> {
+    if !valid_id(id) {
+        return Err(io::Error::other("Invalid receive record"));
+    }
+    Ok(history.join(format!("{id}.text")))
+}
+
+pub fn read_received_text(history: &Path, id: &str) -> io::Result<String> {
+    let path = text_file_for(history, id)?;
+    let aad = format!("databeam:history-recv-text:{id}");
+    let (text, was_legacy) = crate::secure_storage::read_encrypted_or_legacy_json::<String>(
+        key_dir_for_history(history),
+        &path,
+        aad.as_bytes(),
+    )?;
+    if was_legacy {
+        let _ = crate::secure_storage::write_encrypted_json_atomic(
+            key_dir_for_history(history),
+            history,
+            &path,
+            &text,
+            aad.as_bytes(),
+            false,
+            false,
+        );
+    }
+    Ok(text)
+}
+
+pub fn finish_text_receive(
+    history: &Path,
+    entry: &mut ReceiveEntry,
+    text: &str,
+) -> io::Result<()> {
+    if !valid_id(&entry.id) {
+        return Err(io::Error::other("Invalid receive record"));
+    }
+    fs::create_dir_all(history)?;
+    let stored = truncate_utf8_prefix(text, MAX_HISTORY_TEXT_BYTES);
+    let text_path = text_file_for(history, &entry.id)?;
+    let aad = format!("databeam:history-recv-text:{}", entry.id);
+    crate::secure_storage::write_encrypted_json_atomic(
+        key_dir_for_history(history),
+        history,
+        &text_path,
+        &stored,
+        aad.as_bytes(),
+        true,
+        false,
+    )?;
+    entry.mode = ReceiveMode::Croc;
+    entry.is_text = true;
+    entry.complete = true;
+    entry.completed_at = Some(now_seconds());
+    entry.ready_to_save = false;
+    entry.wrapper = None;
+    entry.done = text.len() as u64;
+    entry.total = entry.done;
+    entry.name = text_history_title(stored).unwrap_or_else(|| "Text message".into());
+    entry.code = None;
+    entry.original_code = None;
+    entry.sas_resume_token = None;
+    entry.elapsed_ms.get_or_insert(0);
+    entry.error.clear();
+    if let Err(err) = entry.save(history) {
+        let _ = remove_if_present(&text_path);
+        return Err(err);
+    }
+    let _ = fs::remove_dir(entry.work());
+    Ok(())
 }
 
 pub fn clear_completed_receive(history: &Path) -> io::Result<usize> {
@@ -1139,6 +1265,7 @@ pub fn start_with_sas(
                 complete: false,
                 ready_to_save: false,
                 unwrap_on_save,
+                is_text: false,
                 updated: 0,
                 completed_at: None,
                 elapsed_ms: None,
@@ -1262,6 +1389,7 @@ pub fn start_with_sas(
                 let mut last_progress = None;
                 let mut payload_started = None::<Instant>;
                 let mut elapsed_before = entry.elapsed_ms.unwrap_or(0);
+                let mut received_text = None::<String>;
                 let mut connect_deadline = (!is_fresh).then(|| Instant::now() + Duration::from_secs(30));
                 loop {
                     let event = if let Some(deadline) = connect_deadline {
@@ -1314,13 +1442,24 @@ pub fn start_with_sas(
                         entry.elapsed_ms = Some(elapsed_before.saturating_add(started.elapsed().as_millis() as u64));
                     }
                     match event {
+                        TransferMsg::ReceivedText(text) => {
+                            received_text = Some(text.clone());
+                            let _ = tx.send(TransferMsg::ReceivedText(text));
+                        }
                         TransferMsg::Completed => {
                             let offer = entry.offer(&history);
                             if !offer.is_file() {
                                 if matches!(switched.get(), Some(SwitchedReceive::Resume(_))) {
                                     return Err(io::Error::other("The previous Croc offer is missing"));
                                 }
-                                // Text uses the regular Croc stdout path.
+                                if let Some(text) = received_text.take() {
+                                    if finish_text_receive(&history, &mut entry, &text).is_err() {
+                                        let _ = discard(&history, &entry);
+                                    }
+                                    let _ = tx.send(TransferMsg::Completed);
+                                    return Ok(());
+                                }
+                                // No offer or text arrived; clean up the empty tentative record.
                                 discard(&history, &entry)?;
                                 let _ = tx.send(TransferMsg::Completed);
                                 return Ok(());
@@ -1436,6 +1575,7 @@ mod tests {
             complete: false,
             ready_to_save: true,
             unwrap_on_save: true,
+            is_text: false,
             updated: 0,
             completed_at: None,
             elapsed_ms: None,
@@ -1592,6 +1732,80 @@ mod tests {
             fs::read(destination.join("Photos_databeam")).unwrap(),
             b"existing wrapper name"
         );
+    }
+
+    #[test]
+    #[ignore = "requires DATABEAM_CROC_TEST_BINARY and a reachable Croc relay"]
+    fn managed_croc_text_round_trip() {
+        use crate::backend::{croc_send, CrocSendOptions};
+        use sha2::{Digest, Sha256};
+
+        let binary = std::env::var("DATABEAM_CROC_TEST_BINARY").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let history = root.path().join("history");
+        let destination = root.path().join("destination");
+        fs::create_dir_all(&destination).unwrap();
+        let text = "--leading-dash\nLine two ☕ 日本語\nsecret-payload-pc-e2e";
+        let code =
+            std::iter::repeat_with(|| format!("managed-text-{:016x}", rand::random::<u64>()))
+                .find(|code| Sha256::digest(code.as_bytes())[31] % 4 == 0)
+                .unwrap();
+        let (_send_events, sender) = croc_send(
+            CrocSendOptions {
+                paths: vec![],
+                custom_code: Some(code.clone()),
+                text_mode: true,
+                text_value: Some(text.to_string()),
+                route_preference: Default::default(),
+                ..Default::default()
+            },
+            &binary,
+        );
+        struct CancelOnDrop(ProcessHandle);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.request_cancel();
+            }
+        }
+        let _sender = CancelOnDrop(sender);
+        let (events, receiver) = start(
+            history.clone(),
+            destination,
+            code,
+            &binary,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let _receiver = CancelOnDrop(receiver);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut received = None;
+        loop {
+            match events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                TransferMsg::ReceivedText(body) => received = Some(body),
+                TransferMsg::Completed => break,
+                TransferMsg::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(received.as_deref(), Some(text));
+        let saved = entries(&history);
+        assert_eq!(saved.len(), 1);
+        let entry = &saved[0];
+        assert!(entry.complete && entry.is_text);
+        assert!(!entry.work().exists() && !entry.offer(&history).exists());
+        assert_eq!(read_received_text(&history, &entry.id).unwrap(), text);
+        let json_raw = fs::read_to_string(entry.receipt(&history)).unwrap();
+        let text_raw = fs::read_to_string(entry.text_file(&history)).unwrap();
+        assert!(json_raw.contains("databeam_enc") && !json_raw.contains("secret-payload-pc-e2e"));
+        assert!(text_raw.contains("databeam_enc") && !text_raw.contains("secret-payload-pc-e2e"));
+        assert_eq!(clear_completed_receive(&history).unwrap(), 1);
+        assert!(!entry.text_file(&history).exists());
+        assert!(entries(&history).is_empty());
     }
 
     #[test]
@@ -1803,6 +2017,7 @@ mod tests {
             complete: false,
             ready_to_save,
             unwrap_on_save: false,
+            is_text: false,
             updated: 0,
             completed_at: None,
             elapsed_ms: None,
@@ -2020,6 +2235,7 @@ mod tests {
                 complete: true,
                 ready_to_save: index == 2,
                 unwrap_on_save: false,
+                is_text: false,
                 updated: 2_000 + u64::from(index),
                 completed_at: Some(2_000 + u64::from(index)),
                 elapsed_ms: Some(10),
@@ -2094,6 +2310,7 @@ mod tests {
             complete: false,
             ready_to_save: true,
             unwrap_on_save: false,
+            is_text: false,
             updated: 0,
             completed_at: None,
             elapsed_ms: None,
@@ -2151,6 +2368,7 @@ mod tests {
             complete: false,
             ready_to_save: false,
             unwrap_on_save: false,
+            is_text: false,
             updated: 0,
             completed_at: None,
             elapsed_ms: None,
@@ -2187,6 +2405,7 @@ mod tests {
             complete,
             ready_to_save: false,
             unwrap_on_save: true,
+            is_text: false,
             updated: 1,
             completed_at: complete.then_some(2),
             elapsed_ms: None,
@@ -2269,6 +2488,7 @@ mod tests {
             complete: false,
             ready_to_save: false,
             unwrap_on_save: true,
+            is_text: false,
             updated: 1,
             completed_at: None,
             elapsed_ms: None,
@@ -2353,6 +2573,7 @@ mod tests {
             complete: false,
             ready_to_save: false,
             unwrap_on_save: true,
+            is_text: false,
             updated: 1,
             completed_at: None,
             elapsed_ms: None,
@@ -2409,6 +2630,7 @@ mod tests {
             complete: false,
             ready_to_save: false,
             unwrap_on_save: true,
+            is_text: false,
             updated: 111_222,
             completed_at: None,
             elapsed_ms: None,
@@ -2475,5 +2697,154 @@ mod tests {
         assert_eq!(reloaded_send[0].updated, 333_444);
         assert_eq!(reloaded_send[0].updated_subsec_nanos, 555_666);
         assert!(reloaded_send[0].sas_resume_token.is_none());
+    }
+
+    #[test]
+    fn text_history_title_bounds_and_collapses_whitespace() {
+        assert_eq!(text_history_title("   \n\t "), None);
+        assert_eq!(text_history_title("hello\n  world\t!"), Some("Text: hello world !".into()));
+        let long_word = "a".repeat(60);
+        let title = text_history_title(&long_word).unwrap();
+        assert_eq!(title, format!("Text: {}…", "a".repeat(40)));
+    }
+
+    #[test]
+    fn start_with_sas_persists_encrypted_text_receive_sidecar_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("croc-receives");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let payload = "Line one\nLine two with unicode ☕ and secret-token-123";
+        let payload_file = dir.path().join("payload.txt");
+        fs::write(&payload_file, payload).unwrap();
+
+        #[cfg(windows)]
+        let script = {
+            let path = dir.path().join("mock-croc-text.cmd");
+            let body = format!(
+                "@echo off\r\necho Receiving text message (53 B) 1>&2\r\npowershell -NoProfile -Command \"$b=[IO.File]::ReadAllBytes('{}'); [Console]::OpenStandardOutput().Write($b,0,$b.Length)\"\r\n",
+                payload_file.to_string_lossy().replace('\'', "''")
+            );
+            fs::write(&path, body).unwrap();
+            path
+        };
+        #[cfg(not(windows))]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("mock-croc-text.sh");
+            let escaped = payload_file.to_string_lossy().replace('\'', "'\\''");
+            let body = format!(
+                "#!/bin/sh\nprintf 'Receiving text message (53 B)\\n' >&2\ncat '{escaped}'\n"
+            );
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let (rx, _handle) = start_with_sas(
+            history.clone(),
+            dest.clone(),
+            "test-word-code".into(),
+            script.to_str().unwrap(),
+            None,
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let mut received = None;
+        let mut completed = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(TransferMsg::ReceivedText(text)) => received = Some(text),
+                Ok(TransferMsg::Completed) => {
+                    completed = true;
+                    break;
+                }
+                Ok(TransferMsg::Error(err)) => panic!("unexpected error: {err}"),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(completed, "text receive did not complete");
+        assert_eq!(received.as_deref(), Some(payload));
+
+        let saved = entries(&history);
+        assert_eq!(saved.len(), 1);
+        let entry = &saved[0];
+        assert!(entry.is_text);
+        assert!(entry.complete);
+        assert_eq!(entry.mode, ReceiveMode::Croc);
+        assert_eq!(entry.total, payload.len() as u64);
+        assert_eq!(entry.done, payload.len() as u64);
+        assert!(entry.code.is_none());
+        assert!(entry.original_code.is_none());
+        assert!(entry.sas_resume_token.is_none());
+        assert!(!entry.work().exists());
+        assert_eq!(entry.title(&history), "Text: Line one Line two with unicode ☕ and sec…");
+
+        let receipt_raw = fs::read_to_string(entry.receipt(&history)).unwrap();
+        assert!(receipt_raw.contains("databeam_enc"));
+        assert!(!receipt_raw.contains("secret-token-123"));
+
+        let text_raw = fs::read_to_string(entry.text_file(&history)).unwrap();
+        assert!(text_raw.contains("databeam_enc"));
+        assert!(!text_raw.contains("secret-token-123"));
+        assert_eq!(read_received_text(&history, &entry.id).unwrap(), payload);
+
+        // Verify clear_completed removes both .json and .text sidecar.
+        assert_eq!(clear_completed_receive(&history).unwrap(), 1);
+        assert!(entries(&history).is_empty());
+        assert!(!entry.text_file(&history).exists());
+        assert!(read_received_text(&history, &entry.id).is_err());
+    }
+
+    #[test]
+    fn text_receive_truncates_oversized_history_and_caps_or_clears_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("croc-receives");
+        let send_dir = history.join("send");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&send_dir).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let id = format!("{:032x}", 901);
+        let mut entry = ReceiveEntry {
+            id: id.clone(),
+            mode: ReceiveMode::Croc,
+            ticket: None,
+            blob_root: None,
+            destination: dest.clone(),
+            original_code: Some("1234-secret".into()),
+            code: Some("1234-secret".into()),
+            wrapper: None,
+            done: 0,
+            total: 0,
+            complete: false,
+            ready_to_save: false,
+            unwrap_on_save: false,
+            is_text: false,
+            updated: 1,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            name: String::new(),
+            sas_resume_token: Some("tok".into()),
+            error: String::new(),
+        };
+        let huge = format!("{}☕{}", "x".repeat(MAX_HISTORY_TEXT_BYTES - 1), "tail");
+        finish_text_receive(&history, &mut entry, &huge).unwrap();
+        assert_eq!(entry.total, huge.len() as u64);
+        let stored = read_received_text(&history, &id).unwrap();
+        assert!(stored.len() <= MAX_HISTORY_TEXT_BYTES);
+        assert!(stored.ends_with('x'));
+
+        clear_all_for_compat_break(&history, &send_dir, &[dest]);
+        assert!(entries(&history).is_empty());
+        assert!(!entry.text_file(&history).exists());
     }
 }
