@@ -1,8 +1,10 @@
 # News
 
-## DataBeam 0.9.11 preview
+## DataBeam 1.0.1 released
 
-`v0.9.11` (pre-release for Desktop and Android `versionCode` 816) reduces peak storage usage and duplicate disk writes in Sendme and EasySendMe with same-filesystem reference export, updates Android storage preflight and custom-folder Settings warnings, adds Desktop `Direct` / `Relay` / `Direct + Relay` send route tracking, and updates Android `iroh-blobs` to `0.104.1` while keeping the Android `GSO`-disabled reliability fix.
+`v1.0.1` (Desktop and Android `versionCode` 818) adds encrypted **Croc text receive history** on Desktop and Android (`View`, `Copy`, and `Clear` in Receive History alongside file transfers, stored in AES-256-GCM sidecars up to 8 MiB UTF-8 outside history JSON indexes), updates Linux AppImage `.desktop` metadata, and upgrades Android `androidx.fragment` / `appcompat` dependencies.
+
+This builds on **`v1.0.0`**, which upgraded Croc to `v11.6.8` (`11.6.8-databeam`, 7,223-word list) and Sendme / EasySendMe to `iroh` `1.6.0` / `iroh-blobs` `0.105.0`, added mutual two-factor SAS verification (`Verify SAS`), tab-safe transfer tracking, and encrypted local settings & history storage (clearing incompatible legacy pre-1.0.0 state once on upgrade).
 
 ## DataBeam for Android
 
@@ -12,9 +14,9 @@ The native Android app supports **Android 8.0+ on ARM64** phones and tablets.
 
 Android shares the desktop transfer engines and adds Share Sheet support, camera QR scanning, and background transfer notifications.
 
-- Send and receive with Croc, Sendme and EasySendMe; generate and scan transfer QR codes.
+- Send and receive files or text with Croc, Sendme, and EasySendMe; generate and scan transfer QR codes; optionally confirm two-factor SAS code words before transfer.
 - Share files or text to DataBeam from other Android apps, with background transfer notifications.
-- Follow the latest Direct/Relay path, payload progress and elapsed time; open the saved folder after receiving.
+- Follow the latest Direct/Relay path, payload progress, and elapsed time; view or copy received Croc text and open saved folders from Receive History.
 - Public relay checks, Croc relay recovery and a Resend action to restart an interrupted send when its original files are still accessible.
 
 The AArch64 AppImage also runs through DroidDeck on Android; it is separate from the native APK.
