@@ -1,4 +1,7 @@
 # News
+## Google Play closed testing Invite
+**Please join this group to participate in google play closed testing**
+https://groups.google.com/g/databeam-closed-test
 
 ## DataBeam 1.0.1 released
 
