@@ -155,6 +155,11 @@
                             <td class="dim">Same-session only (partial files wiped on relaunch &amp; Android kill)</td>
                         </tr>
                         <tr>
+                            <td>Performance</td>
+                            <td class="highlight">Native UI (no Tauri, even with Croc &amp; full resumability): lower avg CPU &amp; RAM, fewer disk writes &amp; minimal free space needed when possible</td>
+                            <td class="dim">Tauri + WebView UI (higher CPU &amp; RAM; ~2&times; staging space on Android)</td>
+                        </tr>
+                        <tr>
                             <td>Account Required</td>
                             <td>No</td>
                             <td>No</td>
@@ -171,7 +176,7 @@
                         </tr>
                         <tr>
                             <td>Default Relay Performance</td>
-                            <td class="highlight">Fast (Croc public relays + Iroh relays)</td>
+                            <td class="highlight">Fast Croc public relays choice</td>
                             <td class="dim">Iroh free relays only (capped at significantly lower speeds)</td>
                         </tr>
                         <tr>
@@ -213,11 +218,6 @@
                             <td>Web app</td>
                             <td>getcroc.com and app.dashbeam.net compatible</td>
                             <td>app.dashbeam.net (Limited throughput)</td>
-                        </tr>
-                        <tr>
-                            <td>App Size</td>
-                            <td class="highlight">Smaller</td>
-                            <td>Small</td>
                         </tr>
                         <tr>
                             <td>Overwrite Conflict Resolution</td>
