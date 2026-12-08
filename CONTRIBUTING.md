@@ -1,97 +1,69 @@
 # Contributing
 
-## Branching
+## Rules & Branching
 
-- `main`: stable branch for releases.
-- `develop`: integration branch for ongoing work.
-- Feature/fix branches: create from `develop` using:
-  - `feat/<short-name>`
-  - `fix/<short-name>`
-  - `chore/<short-name>`
+- `main` is the active development and release branch.
+- **Maintainer-only rules:** Direct pushes to `main`, release tags (`v*`), `Release` workflow dispatches, and GitHub Release / Play Console publishing are restricted to the repository owner.
+- External contributors: fork the repository, branch from `main` (`feat/<name>`, `fix/<name>`, or `chore/<name>`), run required checks, and open a PR into `main`.
+- Include `[skip ci]` on pure doc/markdown commits (such as `troubleshoot.md`).
 
-## Pull Requests
+## Desktop Setup & Checks
 
-- Open PRs into `develop`.
-- Keep PRs focused and small.
-- Ensure CI is green before requesting review.
-- Include a short test note in the PR description.
+Requirements: Rust (stable), Python 3.9+, Git, and Go (pinned in `patches/croc-engine.json` / `.github/workflows/ci.yml`).
 
-## Versioning and Releases
-
-1. Merge release-ready changes into `main`.
-2. Bump version in `Cargo.toml`.
-3. Create and push a tag:
-   - `git tag v0.1.6`
-   - `git push origin v0.1.6`
-4. GitHub Actions `Release` workflow builds platform artifacts and publishes them to GitHub Releases.
-
-## Local Checks
-
-### Patched Croc engine
-
-Install Python 3.9+, Git, and Go 1.27.2. Prepare the engine before building:
+Always run when touching Desktop code:
 
 ```bash
-# Windows x64; use the Rust target for your platform.
-python scripts/prepare_croc.py --target x86_64-pc-windows-msvc
-cargo build --release --features release-single-instance
+python scripts/prepare_croc.py --target host
+cargo check --locked
+cargo test --locked
+cargo test --manifest-path third_party/sendme/Cargo.toml --lib --no-default-features --locked --target-dir target
 ```
 
-Other release targets are `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
-and `x86_64-apple-darwin`. For macOS universal builds, pass `--target` twice
-to prepare both payloads before building both Rust targets. The script verifies
-the pinned 11.5.5 source archive SHA-256, applies the compatibility patch, runs its Go tests,
-and builds the embedded engine. It uses Go's normal platform resolver; it does
-not force the `netgo` build tag used by the official CLI release.
-
-Payloads are generated under `target/croc-bundle/<rust-target>`. An alternative
-directory can be passed to the script with `--output` and to Cargo through
-`DATABEAM_CROC_BUNDLE_DIR`. For offline builds, use `--source-archive` with the
-verified source ZIP and prepopulate the Go toolchain/module cache.
-
-Release builds fail if the payload is missing or stale. Development checks
-without a payload still compile, but Croc transfers then need a system engine
-whose version exactly matches the patched version. CI and release workflows
-prepare the payload on Windows, Linux, and macOS.
-
-Desktop and Android retain official 11.5.5 with the validated `croc-v11.5.5-android-databeam.patch` compatibility and GUI telemetry patch. Despite its historical filename, that patch also builds on desktop without Android's separate build tag. Preparation, rate, selection-wide progress and verification reporting remain available. The telemetry does not alter file layout or the transfer protocol. The evaluated 11.6.5 upgrade is deferred. On future upgrades, update the recipe and builder, retest receiver-first text/files and Croc web, and use a new engine identity. Do not reuse the custom cache identity for official binaries or enable unverified self-updates.
-
-### Rust checks
-
-Run before opening PRs:
+Release build (`target/croc-bundle/<rust-target>` must be prepared and fresh):
 
 ```bash
-cargo check
-cargo test
+cargo build --locked --release --features release-single-instance
 ```
 
-### Release packaging
+## Android Setup & Checks
 
-The release workflow pins `cargo-bundle` to 0.12.0:
+- **Native engines** (`libdatabeam_android.so` + `libcroc.so`, required when changing `android/native/`, `patches/`, `android/croc-engine.json`, or `third_party/sendme/`):
+  ```bash
+  python android/scripts/build.py --sdk <path-to-android-sdk>
+  ```
+- **Unit tests, lint, and release outputs** (run inside `android/` when touching Android code):
+  ```bash
+  ./gradlew testDebugUnitTest lintRelease
+  ./gradlew assembleRelease bundleRelease
+  ```
 
-```bash
-cargo install cargo-bundle --version 0.12.0 --locked
-```
+## Compulsory Live & Real-Device Tests (When Applicable)
 
-Keep bundle metadata compatible with that version. Linux terminal settings
-belong under `[package.metadata.bundle.linux]` as `use_terminal`, as described
-in the [0.12.0 manifest documentation](https://github.com/burtonageo/cargo-bundle/blob/v0.12.0/Readme.md#linux-specific-settings).
-Packaging uses `--binary-path` to reuse the release binary already built by CI.
-When rebuilding an already-published release, dispatch all targets with
-`replace_existing=true`. After successful uploads, the workflow moves that
-existing tag to the build commit. Notes in `release-notes/<tag>.md`, when
-present, replace generated notes on the published release.
-For a preview release, dispatch `Release` with `target=all`, the intended tag,
-and `prerelease=true`. New releases remain draft until assets and notes are
-uploaded, then publish as a pre-release without changing Latest.
-The macOS and Linux release jobs run `non_windows_` regression tests to verify
-automatic Croc checks and tray initialization stay disabled, including when
-saved settings request a tray icon.
+Unit tests alone are not enough when modifying **transfer protocols/engines, Croc/Sendme routing, SAS/encryption, history/resume, storage cleanup, or UI transfer flows**. In those cases, you must also run live tests on real PC and Android hardware and report what ran in your PR/commit:
 
-The ignored `croc_real_text_and_file_round_trip` test normally forces public
-relay transfers. Set `DATABEAM_CROC_TEST_BINARY` to the prepared engine and
-`DATABEAM_CROC_TEST_REQUIRE_DIRECT=1` to exercise the production sender with
-LAN discovery enabled instead. This mode requires both peers to report a
-direct route and verifies text/file bytes in both startup orders. Running
-both peers on one PC checks local transfer behavior; it does not replace a
-test between two separate devices on Wi-Fi.
+- **PC / Desktop live Croc tests** (using the prepared bundled `croc` binary):
+  ```bash
+  DATABEAM_CROC_TEST_BINARY=target/croc-bundle/<rust-target>/croc cargo test --locked -- --ignored
+  ```
+  Add `DATABEAM_CROC_TEST_REQUIRE_DIRECT=1` when verifying LAN direct behavior, and run two-peer/UI verification when touching GUI or file/text handoff flows.
+- **Android real-device instrumentation & PC <-> Android E2E** (always test against `.preview` via `-Ppreview=true` so user release data stays intact):
+  ```bash
+  # Build preview + instrumentation APKs (inside android/)
+  ./gradlew -Ppreview=true assembleDebug assembleDebugAndroidTest
+  ```
+  Run relevant `SmokeInstrumentation` flags (e.g. `cleanup_test`, `secure_storage_test`, `croc_history_qr_test`, `ui_controls_test`, `storage_test`) and relevant PC <-> Android scripts in `android/scripts/` (`device_smoke.py`, `croc_sas_e2e.py`, `easysendme_resume_e2e.py`, `mobile_polish_e2e.py`, `restart_e2e.py`, `settings_flow_e2e.py`, etc.) with `DATABEAM_TEST_PACKAGE=com.vinaywinai.databeam.preview`. Confirm test downloads are cleaned up and device preferences restored afterward.
+
+## Release Workflow (Maintainer Only)
+
+1. Update versions & notes:
+   - Sync `Cargo.toml` / `Cargo.lock`: `python scripts/set_release_version.py <version>`
+   - Bump `versionCode` and `versionName` in `android/app/build.gradle.kts`
+   - Add `release-notes/v<version>.md`
+2. Run full Desktop + Android checks and device tests; build & verify signed `DataBeam_android-arm64.apk` (`apksigner verify`) and `app-release.aab` (`jarsigner -verify`).
+3. Commit and push to `main`.
+4. Run `.github/workflows/release.yml` (uses `cargo-bundle` pinned in the workflow):
+   - **When shipping Android APK too:** Dispatch `Release` (`target=all`, `tag=v<version>`, `prerelease=true`), wait for desktop jobs (`windows-x64`, `macos-universal`, `linux-x64`, `linux-arm64`), upload `DataBeam_android-arm64.apk` + updated `SHA256SUMS.txt`, uncheck pre-release, and set as **Latest**.
+   - **Desktop-only tag release:** Push `v<version>` to trigger `Release` directly as **Latest**.
+   - **Rebuild existing release:** Dispatch `Release` with `target=all` and `replace_existing=true`.
+5. Update `# News` in `troubleshoot.md` and push to `main` (`[skip ci]`).
