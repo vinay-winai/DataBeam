@@ -1,50 +1,78 @@
 # DataBeam
 
-The ultimate desktop GUI app combining the convenience of Croc with the high speeds and resilience (across the network changes) features of Sendme. Send files/data anywhere instantly across wifi/network changes, resume downloads after network drops and power failure shutdowns.
+The ultimate native desktop GUI and Android app supporting both **Croc** and **Iroh Sendme**. Send and receive files, folders, or text anywhere instantly across Wi-Fi and network changes, and resume downloads after network drops or power-failure shutdowns.
 
-It gives you:
-- the EasySendMe mode that combines,
-- the convenience of Croc PAKE's small secret code
-- the modern transfer model (iroh blobs, blake3, hole-punching) of Sendme
+- **Website & Downloads:** [wisesloth.pages.dev/DataBeam](https://wisesloth.pages.dev/DataBeam/)
+- **How to Use Guide:** [Online Guide](https://wisesloth.pages.dev/DataBeam/how-to-use.html) · [docs/how-to-use.html](docs/how-to-use.html)
+- **Troubleshooting & Release News:** [troubleshoot.md](troubleshoot.md)
+- **Privacy Policy:** [Online Policy](https://wisesloth.pages.dev/DataBeam/privacy.html) · [docs/privacy.html](docs/privacy.html)
+- **Releases & Release Notes:** [GitHub Releases](https://github.com/vinay-winai/DataBeam/releases/latest) · [release-notes/](release-notes/)
+- **License:** [AGPL-3.0](LICENSE)
 
+## Transfer Modes
 
-You can:
-- use EasySendMe, where Sendme handles the transfer but user shares a short croc code (can even create 7 length custom code) instead of the super long sendme ticket
-- use Croc directly
-- there is also a sendme broadcast mode which acts as a file server.
+All three modes provide end-to-end encrypted transfers and support sending multiple files and folders at once.
+
+| Mode | How It Works | Best For | Compatibility |
+| --- | --- | --- | --- |
+| **EasySendMe** *(Desktop & Android default)* | Exchanges a Sendme ticket inside a short Croc code (3 random words or a custom `7+` char code with `-esm` appended), then transfers payload over Iroh QUIC/BLAKE3 | Everyday and large transfers combining short codes (+ optional 2FA) with Sendme's direct P2P speed and resume resilience across IP/Wi-Fi changes | DataBeam Desktop & Android (`-esm` codes automatically select EasySendMe when entered/scanned on receive) |
+| **Croc** *(Selectable via `Pro`, Settings, or Quick actions on Android)* | Transfers files, folders, or UTF-8 text via DataBeam's bundled Croc engine over LAN/Direct (including Tailcat) or Croc public/custom relays (route stays fixed per session) | UTF-8 text transfers, browser receivers ([getcroc.com](https://getcroc.com)), edited-batch resumes with file-diff review, low storage (`~1x` space on Android), faster free public relays (`5 MiB/s+` remote transfers if Iroh hits a slow relay), or Croc CLI peers | DataBeam, standard `croc` CLI, and [getcroc.com](https://getcroc.com) (web receiver) |
+| **Sendme** *(Selectable via `Pro`, Settings, or Quick actions on Android)* | Transfers with a native long Sendme/Iroh ticket over QUIC/BLAKE3 — no Croc relay handoff required | Peak direct P2P speed, roaming across Wi-Fi/cellular switches, serving multiple receivers (**Broadcast mode**), transfers without Croc relays, and strongest default security without 2FA (`Ed25519` + `BLAKE3`) | DataBeam, `sendme`, and DashBeam (AltSendme / [app.dashbeam.net](https://app.dashbeam.net)) |
+
+On the [DataBeam website](https://wisesloth.pages.dev/DataBeam/), you can also compare **DataBeam vs DashBeam**, pick your platform installer, and open the full guide.
+
+## Downloads
+
+| Platform | Package / Requirements | Direct Latest Link | Platform Notes |
+| --- | --- | --- | --- |
+| **Windows** | Portable EXE (`x64`) | [databeam_windows-x64.exe](https://github.com/vinay-winai/DataBeam/releases/latest/download/databeam_windows-x64.exe) | Portable executable; updates in place |
+| **macOS** | Apple Silicon / Universal DMG | [databeam_macos-aarch64.dmg](https://github.com/vinay-winai/DataBeam/releases/latest/download/databeam_macos-aarch64.dmg) · [databeam_macos-universal.dmg](https://github.com/vinay-winai/DataBeam/releases/latest/download/databeam_macos-universal.dmg) | Updates in place when installed as a `.app` in a writable folder; enter your device login password and click **Always Allow** on the Keychain prompt after updates ([troubleshoot.md](troubleshoot.md)) |
+| **Linux (`x86_64`)** | AppImage (`x86_64`) | [DataBeam-x86_64.AppImage](https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam-x86_64.AppImage) | AppImage only; updates in place |
+| **Linux (`aarch64`)** | AppImage (`ARM64`) | [DataBeam-aarch64.AppImage](https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam-aarch64.AppImage) | AppImage only; updates in place |
+| **Android** | Signed APK (`Android 8.0+ · ARM64`) | [DataBeam_android-arm64.apk](https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam_android-arm64.apk) | Also available via the [Google Play closed testing group](https://groups.google.com/g/databeam-closed-test) |
+| **iOS** | Not yet available | [crocapp.dev](https://crocapp.dev/) | Recommended Croc client for iOS transfers |
+
+Every GitHub Release attaches `SHA256SUMS.txt` checksums for its binaries. See [troubleshoot.md](troubleshoot.md) for platform tips and release news.
 
 ## Features
 
-- EasySendMe mode: Croc-style convenience with the modern improvements of Sendme
-- auto-retry system when network disconnections.
-- public Croc relay troubleshooting with replacement sender codes and Sendme fallback guidance when all relays are unreachable
-- Send to browser quick action with receiver instructions for getcroc.com
-- automatic safe file overwrite confilct resolution system.
-- portable executables with the patched Croc engine included
-- standalone `croc` mode and `sendme` modes are still available if you want to use them for specific situations
-- sending text in Croc mode
-- support for custom code as short as 7 characters in croc and easysendme modes
+### Across Desktop & Android
+- **Native Performance, No WebView or Tauri:** Built with native Rust (`eframe` / `egui`) on Desktop and native Kotlin UI on Android.
+- **Multi-File, Folders, & Text:** Send multiple files and entire folders at once, or send/receive UTF-8 text in Croc mode (saved text history stores up to `8 MiB` UTF-8 per entry; Android caps received text display at `8 Mi`-characters — send larger content as a file).
+- **Short & Custom Codes + QR Handoff:** Generate memorable 3-word phrases or enter custom codes (`7+` characters in Croc and EasySendMe; Croc custom codes cannot end in `esm`), and share transfer codes or Sendme tickets via scannable QR codes.
+- **Broadcast Mode (Sendme):** Keep serving the same files or folder to multiple receivers until stopped.
+- **Two-Factor SAS Verification (`Croc` & `EasySendMe`):** Optional **Verify 2 code words before transfer (2FA)** confirms matching 2-word Short Authentication Strings on both peers and persists across retries and trusted resumes (plain Sendme authenticates keys via its cryptographic ticket; avoid predictable custom codes when 2FA is off).
+- **Smart Resume, File-Diff Review, & Overwrite Safety:** Resume interrupted Croc receives with file-level `Replace`, `Add`, and `Remove` diffs while preserving matching partial bytes, or resume Sendme / EasySendMe transfers automatically from local verified blob data. Incoming transfers preserve existing files/folders with conflict-safe names (with optional **Always unwrap payload after download**), and can skip byte-identical individually selected files when sending.
+- **Empty Directory Preservation & Wrapper Safety:** Received bundles preserve files and folder structure inside `*_databeam` wrapper folders unless unwrapping is enabled; CLI Sendme collections without an enclosing folder are placed in a `*_databeam` folder while existing sender folders are kept intact. Empty directories in Sendme/EasySendMe are preserved between DataBeam peers via a bounded `.databeam-directories-v1.json` metadata blob.
+- **Croc Routing, Relay Pool, & Diagnostics:** Supports four Croc file routing modes (`Auto` using Tailcat direct remotely at 128 MiB+, `Prefer Direct`, `Prefer Relay (keep LAN)`, and `Always Relay`) plus custom `CROC_RELAY` / Settings relay configuration. Uses DataBeam's public Croc relay pool synced from [croc-relays.json](https://wisesloth.pages.dev/DataBeam/croc-relays.json) (checked at most once every 6 hours, with offline fallback and cross-pool compatibility), shows live `Direct` / `DERP relay` / `Relay` routes, offers manual Croc/Sendme relay reachability tests in Settings, and provides replacement sender codes + Sendme fallback guidance when public relays are unreachable.
+- **Send to Browser:** Quick action prepares a public-relay Croc transfer (without 2FA, as browser peers do not support it) with receiver instructions for [getcroc.com](https://getcroc.com).
+- **Encrypted Local State & Storage Cleanup:** Saved settings, transfer history secrets, and Croc text history sidecars are encrypted with `AES-256-GCM` (backed by DPAPI on Windows, macOS Keychain / Linux Secret Service with a guarded owner-only fallback keyfile when unavailable, and Android Keystore) and fail closed on tampering. Both Desktop and Android default to auto-clearing old history and inactive partial caches after 1 week (`Off` / `1 week` / `1 month` in Settings), without deleting saved files.
+- **Troubleshoot Unread Badge:** Checks [troubleshoot.md](troubleshoot.md) on GitHub every 30 minutes and badges the Troubleshoot button whenever guide updates or release news change; opening the guide clears the unread marker.
 
-- support for transferring multiple files/folders at once
-- CLI Sendme collections without an enclosing folder are received inside a `_databeam` folder; existing sender folders are preserved
-- QR code generation for transfer codes/tickets
-- modern native desktop UI with no browser runtime
-- visible transfer logs inside the app
-- live Direct/Relay transfer mode on Sendme and EasySendMe receivers
-- scrollable, selectable Croc received-text panel with Copy text and an expanded view; long messages preserve their original line breaks and whitespace
-- Troubleshoot button shows an unread badge when the online guide changes; opening the guide clears it, and read status is remembered across restarts
-- Update button checks for stable DataBeam releases at launch and every three hours, shows a badge for newer versions, and downloads, verifies, installs, and restarts the app when clicked. Portable Windows EXEs, installed macOS app bundles in writable folders, and Linux AppImages update in place. Linux downloads use AppImage only.
+### Desktop (`Windows`, `macOS`, `Linux AppImage`)
+- **EasySendMe Auto-Retry on Failure:** Automatically schedules up to 3 retries on connection failures in EasySendMe mode (immediate on sender; `30s`–`120s` backoff on receiver; enabled by default and toggleable per transfer).
+- **Save-Folder Staging:** Sendme and EasySendMe stage in the chosen save folder by default on Desktop (`~1x` peak space on supported drives; `~2x` when falling back across drives).
+- **In-App Logs & Text Panel:** Visible transfer logs inside the app plus a scrollable, selectable Croc received-text panel with **Copy text** and an expanded whitespace-preserving view.
+- **In-Place App Updates:** Checks stable GitHub Releases at launch and every 3 hours, verifies packages against `SHA256SUMS.txt`, updates portable Windows EXEs, macOS `.app` bundles in writable folders (verified via `Info.plist` and `lipo`), and Linux AppImages in place, and cleans up orphaned `.databeam-update-*` sibling workspaces left by earlier failed updates on a subsequent successful update.
+- **System Tray Support:** Supported across Windows, macOS (menu bar icon), and Linux (KSNI indicator on X11/XWayland when a tray host is available); close-to-tray is enabled by default on Windows and configurable under **Window and tray** in Settings.
 
-The embedded Sendme engine includes the official 0.37.1 security fixes and
-receiver route reporting. See the [upstream synchronization notes](investigations/sendme-upstream-sync.md).
+### Android (`Android 8.0+ · ARM64`)
+- **Casual & Pro Profiles:** `Casual` (default) exposes **EasySendMe** alone on the home screen and sets Croc routing to **Prefer Relay (keep LAN)**; `Pro` enables choosing between **EasySendMe**, **Croc**, and **Sendme** on the home screen and sets Croc routing to **Prefer Direct**. Individual engines can also be toggled in Settings (keeping at least one enabled), while Quick actions, QR codes, and saved transfers continue to work with hidden engines.
+- **Built-in Camera QR Scanner:** Uses CameraX + offline ZXing (with tap focus, pinch zoom, and torch control) to fill transfer codes or replacement resume codes.
+- **Share Sheet, Picker, & Foreground Transfers:** Supports "Send with DataBeam" from system Share and selected-text menus, seekable descriptor-based source reads, and foreground `dataSync` notifications with live progress, rate, Stop, and a 6-hour wake-lock bound (uses manual Pause/Resume & Retry; includes DoH `1.1.1.1`/`8.8.8.8` relay DNS fallback if local DNS times out).
+- **Storage Management (`~1x` vs `~2x`):** Default Croc receives on Android 10+ write directly into pending `Downloads/DataBeam` files using `~1x` free space, while Sendme and EasySendMe verify a private blob cache before exporting (`~2x` peak space on Android).
+
+## Privacy & Security
+
+DataBeam connects peers directly or over public Croc / Iroh relays with end-to-end encryption and runs **no developer servers, analytics, or telemetry**. Apart from user-initiated transfers, the app only checks [troubleshoot.md](troubleshoot.md) on GitHub (every 30 minutes), checks [croc-relays.json](https://wisesloth.pages.dev/DataBeam/croc-relays.json) at most once every 6 hours, and (on Desktop) checks GitHub Releases for app updates (and Android falls back to DoH `1.1.1.1`/`8.8.8.8` only if local Croc relay DNS lookup times out). On Android, permissions are limited to network/Wi-Fi state, optional Camera access for QR scanning, and notifications/`dataSync` foreground service during active transfers. See [docs/privacy.html](docs/privacy.html) for the full Privacy Policy (contact: `goodslothplay@gmail.com`).
 
 ## VirusTotal Report (Windows EXE)
 
-- **Windows EXE scan:** [View VirusTotal Report](https://www.virustotal.com/gui/file/a51afef87b657046ed4d5f9f767ec36b3144b864f8f7631b13c01c05f232e873) (`v0.9.10`, 2026-12-03, `SHA-256: a51afef87b657046ed4d5f9f767ec36b3144b864f8f7631b13c01c05f232e873`)
+- **Windows EXE scan (`v0.9.10`, historical capture):** [View VirusTotal Report](https://www.virustotal.com/gui/file/a51afef87b657046ed4d5f9f767ec36b3144b864f8f7631b13c01c05f232e873) (`2026-12-03`, `SHA-256: a51afef87b657046ed4d5f9f767ec36b3144b864f8f7631b13c01c05f232e873`). Newer releases attach per-file `SHA256SUMS.txt` checksums directly on [GitHub Releases](https://github.com/vinay-winai/DataBeam/releases/latest).
 
-## Screenshot gallery
+## Screenshot Gallery
 
-Captures of **DataBeam** across **Desktop (Windows `v0.9.9`)** and **Mobile (Android)** showing home & quick actions, engine selection, active transfers, transfer history, Croc resume & file-diff review, and settings. Click any screenshot to open the full-resolution image.
+Captures of **DataBeam** across **Desktop (Windows `v0.9.9`)** and **Mobile (Android `v0.9.5`)** showing home & quick actions, engine selection, active transfers, transfer history, Croc resume & file-diff review, and settings. Click any screenshot to open the full-resolution image, or browse the earlier [feature gallery](https://wisesloth.pages.dev/DataBeam/gallery.html) ([docs/gallery.html](docs/gallery.html)).
 
 ### Desktop (Windows `v0.9.9`)
 
@@ -74,7 +102,10 @@ Captures of **DataBeam** across **Desktop (Windows `v0.9.9`)** and **Mobile (And
 | --- | --- | --- | --- |
 | <a href="docs/screenshots/v0.9.5/mobile/05-transfer-history.png"><img src="docs/screenshots/v0.9.5/mobile/05-transfer-history.png" alt="Android Transfer History" width="210"></a><br>Completed and paused transfers with `Clear completed` and `Tap for more`. | <a href="docs/screenshots/v0.9.5/mobile/06-resume-prompt.png"><img src="docs/screenshots/v0.9.5/mobile/06-resume-prompt.png" alt="Android Resume Croc Receive Prompt" width="210"></a><br>Code-phrase input with `Scan QR` support to resume an interrupted receive. | <a href="docs/screenshots/v0.9.5/mobile/07-review-prompt.png"><img src="docs/screenshots/v0.9.5/mobile/07-review-prompt.png" alt="Android Review Updated Croc Files" width="210"></a><br>`Replace`, `Add`, and `Remove` summary before resuming. | <a href="docs/screenshots/v0.9.5/mobile/08-settings.png"><img src="docs/screenshots/v0.9.5/mobile/08-settings.png" alt="Android Settings" width="210"></a><br>`Casual`/`Pro` profile toggle, storage unwrapping, auto-clear, and relays. |
 
-DataBeam bundles **Croc 11.5.5-databeam**, built from verified official 11.5.5 source with the same validated GUI telemetry patch used by Android. Selection-wide progress, preparation and verification phases remain available. Desktop retains the normal transport build; Android uses its separate build tags. The engine uses a versioned cache and restores the bundled copy if damaged. Automatic engine replacement remains pinned, and the update button is hidden while pinned. Public relay names use operating-system DNS; LAN discovery, direct transfers and custom `CROC_RELAY` settings remain supported. EasySendMe receives its ticket in a private temporary folder that is removed when Croc exits; payload files use the selected save location. The [11.6.5 evaluation](investigations/croc-11.6.5-upgrade.md) is deferred. See the [build instructions](CONTRIBUTING.md#patched-croc-engine).
+## Architecture, Building, & Contributing
 
-System tray support is Windows-only. On macOS and Linux, closing the window exits the app, and automatic Croc update checks are disabled. Saved tray settings cannot enable tray behavior on those platforms.
-
+- **Bundled Croc Engine:** Both Desktop and Android bundle DataBeam's patched Croc engine (configured via [patches/croc-engine.json](patches/croc-engine.json) and [android/croc-engine.json](android/croc-engine.json)) with GUI telemetry, isolated diagnostic logging, and `croc-relays.json` pool syncing. Desktop isolates Croc config/ticket temp state in app directories and restores its cached binary if damaged; Android packages `libcroc.so` in `jniLibs` and executes it from Android's read-only native library directory using app-private working storage.
+- **Embedded Sendme Engine:** Vendored under [`third_party/sendme`](third_party/sendme) (built around Iroh QUIC/BLAKE3 blobs with rolling transfer telemetry, route reporting, and empty-directory preservation). See [investigations/sendme-upstream-sync.md](investigations/sendme-upstream-sync.md) and [android/README.md](android/README.md) for sync and Android networking notes.
+- **Building from Source & Contributing:**
+  - Desktop setup, checks, and build steps: [CONTRIBUTING.md#desktop-setup--checks](CONTRIBUTING.md#desktop-setup--checks)
+  - Android setup, checks, and build steps: [CONTRIBUTING.md#android-setup--checks](CONTRIBUTING.md#android-setup--checks) · [android/README.md](android/README.md)

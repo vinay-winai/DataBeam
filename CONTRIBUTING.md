@@ -9,7 +9,7 @@
 
 ## Desktop Setup & Checks
 
-Requirements: Rust (stable), Python 3.9+, Git, and Go (pinned in `patches/croc-engine.json` / `.github/workflows/ci.yml`).
+Requirements: Rust (stable), Python 3.9+, Git, Go (pinned in `patches/croc-engine.json` / `.github/workflows/ci.yml`), and on Linux the desktop development packages listed in `.github/workflows/ci.yml`.
 
 Always run when touching Desktop code:
 
@@ -28,11 +28,13 @@ cargo build --locked --release --features release-single-instance
 
 ## Android Setup & Checks
 
+Requirements: Java 17 (or Android Studio JBR), Android SDK (`compileSdk` 36), NDK `28.2.13676358`, Rust with `aarch64-linux-android`, Python 3.9+, and Go (toolchain selected via `android/croc-engine.json`).
+
 - **Native engines** (`libdatabeam_android.so` + `libcroc.so`, required when changing `android/native/`, `patches/`, `android/croc-engine.json`, or `third_party/sendme/`):
   ```bash
   python android/scripts/build.py --sdk <path-to-android-sdk>
   ```
-- **Unit tests, lint, and release outputs** (run inside `android/` when touching Android code):
+- **Unit tests, lint, and release outputs** (run inside `android/` with `./gradlew` or `.\gradlew.bat` on Windows when touching Android code):
   ```bash
   ./gradlew testDebugUnitTest lintRelease
   ./gradlew assembleRelease bundleRelease
