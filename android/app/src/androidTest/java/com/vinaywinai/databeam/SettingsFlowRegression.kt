@@ -91,7 +91,11 @@ object SettingsFlowRegression {
                 check((field("mode") as Spinner).selectedItem=="Croc")
                 check(field("quickCrocRelayKeepLan")==true)
                 check((field("quickBack") as View).visibility==View.VISIBLE)
-                (field("quickBack") as Button).performClick()
+                val backBtn=field("quickBack") as Button
+                check(backBtn.minimumWidth==0 && backBtn.minimumHeight==0)
+                check(backBtn.paddingLeft==0 && backBtn.paddingTop==0 && backBtn.paddingRight==0 && backBtn.paddingBottom==0)
+                check(!backBtn.includeFontPadding && backBtn.gravity==android.view.Gravity.CENTER)
+                backBtn.performClick()
                 check((field("mode") as Spinner).selectedItem=="EasySendMe")
                 check((field("quickBack") as View).visibility==View.GONE)
             }

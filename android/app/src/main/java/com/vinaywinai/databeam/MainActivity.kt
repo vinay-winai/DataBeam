@@ -233,6 +233,33 @@ class MainActivity:ComponentActivity() {
     private lateinit var troubleshootBadge:View
     private fun dp(value:Int)=(resources.displayMetrics.density*value).toInt()
     private fun rounded(color:Int)=android.graphics.drawable.GradientDrawable().apply{setColor(color);cornerRadius=dp(14).toFloat()}
+    private fun quickBackArrowIcon():android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
+        private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{
+            color=brandAccent
+            style=android.graphics.Paint.Style.STROKE
+            strokeCap=android.graphics.Paint.Cap.ROUND
+            strokeJoin=android.graphics.Paint.Join.ROUND
+        }
+        override fun getIntrinsicWidth()=dp(22)
+        override fun getIntrinsicHeight()=dp(22)
+        override fun setAlpha(alpha:Int) { paint.alpha=alpha; invalidateSelf() }
+        override fun setColorFilter(cf:android.graphics.ColorFilter?) { paint.colorFilter=cf; invalidateSelf() }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity()=android.graphics.PixelFormat.TRANSLUCENT
+        override fun draw(canvas:android.graphics.Canvas) {
+            val size=minOf(dp(22),bounds.width(),bounds.height()).toFloat()
+            if(size<=0f) return
+            val s=size/24f
+            val ox=bounds.left+(bounds.width()-size)/2f
+            val oy=bounds.top+(bounds.height()-size)/2f
+            fun px(x:Float)=ox+x*s
+            fun py(y:Float)=oy+y*s
+            paint.strokeWidth=2.1f*s
+            canvas.drawLine(px(18.5f),py(12f),px(5.5f),py(12f),paint)
+            canvas.drawLine(px(11f),py(6.5f),px(5.5f),py(12f),paint)
+            canvas.drawLine(px(11f),py(17.5f),px(5.5f),py(12f),paint)
+        }
+    }
     private fun navTabIcon(page:String):android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
         private var tintColor=ink
         private var alphaValue=255
@@ -398,8 +425,10 @@ class MainActivity:ComponentActivity() {
             quickActionsRow.addView(this,LinearLayout.LayoutParams(0,-2,0.4f))
         }
         quickBack=Button(this).apply{
-            text="←";textSize=20f;setPadding(0,0,0,0);minHeight=0;minimumHeight=0
-            setTextColor(brandAccent);background=rounded(Color.rgb(28,28,28))
+            text="";isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER
+            minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0;setPadding(0,0,0,0)
+            stateListAnimator=null;elevation=0f;translationZ=0f
+            background=android.graphics.drawable.LayerDrawable(arrayOf(rounded(Color.rgb(28,28,28)),quickBackArrowIcon()))
             contentDescription="Return from quick action";visibility=View.GONE
             setOnClickListener{runCatching{returnFromQuickAction()}.onFailure{alert(it.message ?: "Cannot change the active transfer")}}
             quickBackSpacer.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)))

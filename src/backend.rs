@@ -48,6 +48,37 @@ fn bundled_bin_dir() -> PathBuf {
     base.join("databeam").join("bin")
 }
 
+fn active_croc_cache_dir_name() -> String {
+    format!("croc-{SUPPORTED_CROC_VERSION}-{}", std::env::consts::ARCH)
+}
+
+fn croc_config_dir() -> PathBuf {
+    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    base.join("databeam").join("croc-config")
+}
+
+fn prune_stale_croc_cache(bin_dir: &Path, keep_dir_name: &str) {
+    let Ok(entries) = fs::read_dir(bin_dir) else {
+        return;
+    };
+    let legacy_name = managed_binary_name(&Tool::Croc);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == keep_dir_name {
+            continue;
+        }
+        let path = entry.path();
+        if name_str.starts_with("croc-") && path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else if name_str == legacy_name && path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 pub(crate) fn new_hidden_command(program: impl AsRef<OsStr>) -> Command {
     #[cfg(target_os = "windows")]
     {
@@ -115,7 +146,9 @@ fn restore_bundled_croc_to(output: &Path, gzip: &[u8], expected_sha256: &str) ->
 }
 
 fn restore_bundled_croc() -> Result<PathBuf, String> {
-    restore_bundled_croc_to(&managed_binary_path(&Tool::Croc), CROC_GZ, CROC_BINARY_SHA256)
+    let path = restore_bundled_croc_to(&managed_binary_path(&Tool::Croc), CROC_GZ, CROC_BINARY_SHA256)?;
+    prune_stale_croc_cache(&bundled_bin_dir(), &active_croc_cache_dir_name());
+    Ok(path)
 }
 
 // ── Tool Detection ─────────────────────────────────────────────────
@@ -212,7 +245,7 @@ fn managed_binary_name(tool: &Tool) -> String {
 
 fn managed_binary_path(tool: &Tool) -> PathBuf {
     let base = if matches!(tool, Tool::Croc) {
-        bundled_bin_dir().join(format!("croc-{SUPPORTED_CROC_VERSION}-{}", std::env::consts::ARCH))
+        bundled_bin_dir().join(active_croc_cache_dir_name())
     } else {
         bundled_bin_dir()
     };
@@ -712,6 +745,9 @@ fn run_croc_command(binary: &str, args: &[&str], stdin_input: Option<&[u8]>) -> 
     let mut cmd = new_hidden_command(binary);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(if stdin_input.is_some() { Stdio::piped() } else { Stdio::null() });
+    let config_dir = croc_config_dir();
+    let _ = fs::create_dir_all(&config_dir);
+    cmd.env("CROC_CONFIG_DIR", config_dir);
     cmd.current_dir(std::env::temp_dir());
     let mut child = cmd.spawn().map_err(|e| format!("Failed to start croc: {e}"))?;
     if let Some(input) = stdin_input {
@@ -1991,6 +2027,9 @@ fn croc_transfer_command_with_sas(
     cmd.env("DATABEAM_CROC_PROGRESS", "1");
     cmd.env("DATABEAM_CROC_SAS_GATE", "1");
     cmd.env("CROC_NO_UPDATE_CHECK", "1");
+    let config_dir = croc_config_dir();
+    let _ = fs::create_dir_all(&config_dir);
+    cmd.env("CROC_CONFIG_DIR", config_dir);
     if let Some(token) = sas_resume_token.and_then(normalize_sas_resume_token) {
         cmd.env("DATABEAM_CROC_SAS_RESUME_TOKEN", token);
     } else {
@@ -5341,6 +5380,158 @@ mod tests {
         assert_eq!(std::fs::read(&binary).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
         assert!(super::restore_bundled_croc_to(&binary, &[], &hash).is_err());
+    }
+
+    #[test]
+    fn croc_prune_stale_cache_removes_old_versions_and_legacy_binary_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path();
+        let active_dir_name = super::active_croc_cache_dir_name();
+        let active_dir = bin_dir.join(&active_dir_name);
+        let old_dir_a = bin_dir.join("croc-11.2.5-x86_64");
+        let old_dir_b = bin_dir.join("croc-11.5.5-x86_64");
+        let sendme_dir = bin_dir.join("sendme-keep");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&old_dir_a).unwrap();
+        fs::create_dir_all(&old_dir_b).unwrap();
+        fs::create_dir_all(&sendme_dir).unwrap();
+        let active_bin = active_dir.join(super::managed_binary_name(&super::Tool::Croc));
+        let old_bin = old_dir_a.join(super::managed_binary_name(&super::Tool::Croc));
+        let legacy_bin = bin_dir.join(super::managed_binary_name(&super::Tool::Croc));
+        let unrelated_file = bin_dir.join("sendme.note");
+        fs::write(&active_bin, b"current").unwrap();
+        fs::write(&old_bin, b"stale").unwrap();
+        fs::write(&legacy_bin, b"legacy").unwrap();
+        fs::write(&unrelated_file, b"keep").unwrap();
+
+        super::prune_stale_croc_cache(bin_dir, &active_dir_name);
+
+        assert!(active_bin.is_file());
+        assert!(!old_dir_a.exists());
+        assert!(!old_dir_b.exists());
+        assert!(!legacy_bin.exists());
+        assert!(sendme_dir.is_dir());
+        assert!(unrelated_file.is_file());
+    }
+
+    #[test]
+    fn croc_transfer_command_isolates_config_dir_from_user_home() {
+        let cmd = super::croc_transfer_command_with_sas("croc", Some("code-123"), None, false, None);
+        let expected = super::croc_config_dir();
+        let configured = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == std::ffi::OsStr::new("CROC_CONFIG_DIR")).then_some(v))
+            .flatten()
+            .expect("CROC_CONFIG_DIR must be explicitly set");
+        assert_eq!(std::path::Path::new(configured), expected.as_path());
+        assert!(expected.ends_with(std::path::Path::new("databeam").join("croc-config")));
+        assert!(expected.is_dir());
+    }
+
+    #[test]
+    #[ignore = "requires DATABEAM_CROC_TEST_BINARY; uses the configured croc relay"]
+    fn croc_real_transfer_ignores_seeded_user_croc_config() {
+        use super::{CrocReceiveOptions, CrocSendOptions, TransferMsg};
+        use std::time::{Duration, Instant};
+        struct CancelOnDrop(super::ProcessHandle);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.request_cancel();
+            }
+        }
+        let binary = std::env::var("DATABEAM_CROC_TEST_BINARY").expect("explicit test binary");
+        let temp = tempfile::tempdir().unwrap();
+        let fake_home = temp.path().join("home");
+        let fake_xdg = temp.path().join("xdg");
+        for root in [fake_home.join(".config").join("croc"), fake_xdg.join("croc")] {
+            fs::create_dir_all(&root).unwrap();
+            fs::write(
+                root.join("send.json"),
+                r#"{"Quiet":true,"Ask":true,"OnlyLocal":true,"Transport":"tcp"}"#,
+            )
+            .unwrap();
+            fs::write(
+                root.join("receive.json"),
+                r#"{"Stdout":true,"Quiet":true,"Ask":true,"Confirm":true,"OnlyLocal":true}"#,
+            )
+            .unwrap();
+        }
+        let source = temp.path().join("seeded-config-check.txt");
+        let payload = b"DataBeam CROC_CONFIG_DIR isolation check";
+        fs::write(&source, payload).unwrap();
+        let output = temp.path().join("received");
+        fs::create_dir_all(&output).unwrap();
+        let code = super::random_croc_code();
+
+        let sender_bin = binary.clone();
+        let send_home = fake_home.clone();
+        let send_xdg = fake_xdg.clone();
+        let send_opts = CrocSendOptions {
+            paths: vec![source.clone()],
+            custom_code: Some(code.clone()),
+            ..Default::default()
+        };
+        let (sender, send_handle) = super::spawn_croc_transfer(
+            Some(code.clone()),
+            true,
+            move |code, relay| {
+                let mut cmd = super::croc_transfer_command(&sender_bin, code, relay);
+                cmd.env("HOME", &send_home)
+                    .env("USERPROFILE", &send_home)
+                    .env("XDG_CONFIG_HOME", &send_xdg);
+                cmd.args(["send", "--transport", "relay", "--no-local", "--"])
+                    .args(&send_opts.paths);
+                cmd
+            },
+            super::resolve_croc_relay,
+        );
+
+        let recv_bin = binary.clone();
+        let recv_home = fake_home;
+        let recv_xdg = fake_xdg;
+        let recv_out = output.clone();
+        let recv_opts = CrocReceiveOptions {
+            code: code.clone(),
+            output_dir: Some(recv_out.clone()),
+            ..Default::default()
+        };
+        let (receiver, receive_handle) = super::spawn_croc_transfer(
+            Some(recv_opts.code.clone()),
+            false,
+            move |code, relay| {
+                let mut cmd = super::croc_transfer_command_with_sas(&recv_bin, code, relay, false, None);
+                cmd.env("HOME", &recv_home)
+                    .env("USERPROFILE", &recv_home)
+                    .env("XDG_CONFIG_HOME", &recv_xdg);
+                cmd.arg("--out").arg(&recv_out);
+                cmd
+            },
+            super::resolve_croc_relay,
+        );
+        let send_handle = CancelOnDrop(send_handle);
+        let receive_handle = CancelOnDrop(receive_handle);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut sent = false;
+        let mut received = false;
+        let mut error = None;
+        while Instant::now() < deadline && error.is_none() && !(sent && received) {
+            for (is_receiver, rx) in [(false, &sender), (true, &receiver)] {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        TransferMsg::Completed if is_receiver => received = true,
+                        TransferMsg::Completed => sent = true,
+                        TransferMsg::Error(message) => error = Some(message),
+                        _ => {}
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        send_handle.0.request_cancel();
+        receive_handle.0.request_cancel();
+        assert!(error.is_none(), "{error:?}");
+        assert!(sent && received, "seeded config interfered with transfer");
+        assert_eq!(fs::read(output.join("seeded-config-check.txt")).unwrap(), payload);
     }
     use std::fs;
 
