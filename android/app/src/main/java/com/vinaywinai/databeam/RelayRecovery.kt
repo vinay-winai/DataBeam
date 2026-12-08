@@ -1,25 +1,88 @@
 package com.vinaywinai.databeam
 
 import android.content.Context
+import android.os.SystemClock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HttpsURLConnection
 
 /** A TCP probe reports local reachability, not a global relay outage. */
 object RelayRecovery {
+    const val RELAYS_MANIFEST_URL = "https://wisesloth.pages.dev/DataBeam/croc-relays.json"
+    private const val PREFS_NAME = "croc-relays"
+    private const val KEY_MANIFEST = "manifest"
+    private const val KEY_CHECKED_AT_WALL_MS = "checked_at_wall_ms"
+    private const val KEY_RETRY_AFTER_MS = "retry_after_ms"
+    private const val DEFAULT_REVISION = 1L
+    internal const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+    private const val RETRY_INTERVAL_MS = 5L * 60L * 1000L
+    private const val MAX_RELAYS = 16
+    private const val MAX_MANIFEST_BYTES = 16 * 1024
+
+    val DEFAULT_RELAYS = listOf(
+        "1.getcroc.com:9009",
+        "2.getcroc.com:9009",
+        "3.getcroc.com:9009",
+        "4.getcroc.com:9009",
+        "croc.fyrastack.com:9009",
+    )
+
+    data class RelayPool(
+        val version: Int = 1,
+        val revision: Long = DEFAULT_REVISION,
+        val relays: List<String> = DEFAULT_RELAYS,
+        val compatPoolSizes: List<Int> = listOf(4, 5),
+    ) {
+        fun primaryRelay(code: String): String = relays[sha256Mod(code, relays.size)]
+
+        fun receiveCandidates(code: String): List<String> {
+            val out = ArrayList<String>(compatPoolSizes.size + 1)
+            out.add(primaryRelay(code))
+            for (n in compatPoolSizes.asReversed()) {
+                if (n in 1..relays.size) {
+                    val candidate = relays[sha256Mod(code, n)]
+                    if (candidate !in out) out.add(candidate)
+                }
+            }
+            return out
+        }
+
+        fun isCompatIntersectionCode(code: String): Boolean {
+            val primary = primaryRelay(code)
+            return compatPoolSizes
+                .filter { it in 1..relays.size }
+                .all { n -> relays[sha256Mod(code, n)] == primary }
+        }
+
+        fun canSatisfyAllCompat(endpoint: String): Boolean {
+            val minCompat = compatPoolSizes.filter { it in 1..relays.size }.minOrNull() ?: relays.size
+            return relays.take(minCompat).any { it == endpoint }
+        }
+    }
+
     private val random=SecureRandom()
     private val wordLock=Any()
     @Volatile private var words=emptyList<String>()
     @Volatile private var wordSet=emptySet<String>()
     @Volatile private var pendingLoad:CountDownLatch?=null
+    @Volatile private var currentPool = RelayPool()
+    private val refreshing = AtomicBoolean(false)
     fun ensureInitializedAsync(context:Context) {
-        if(words.isNotEmpty())return
         val appContext=context.applicationContext ?: context
+        loadCachedPool(appContext)
+        refreshRelaysAsync(appContext)
+        if(words.isNotEmpty())return
         synchronized(wordLock) {
             if(words.isNotEmpty() || pendingLoad!=null)return
             val latch=CountDownLatch(1)
@@ -78,16 +141,184 @@ object RelayRecovery {
         val base=if(clean.endsWith("-esm"))clean.dropLast(4) else clean
         return isWordPhrase(base,3)
     }
-    fun newCode():String {
+    private fun rawNewCode():String {
         awaitWordsLoaded()
         val dictionary=words
         check(dictionary.isNotEmpty()){"Croc word list is not loaded"}
         return List(3){dictionary[random.nextInt(dictionary.size)]}.joinToString("-")
     }
-    val relays=(1..4).map{"$it.getcroc.com:9009"}
-    fun relay(code:String):String {
-        val hash=MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
-        return relays[(hash.last().toInt() and 255)%4]
+    fun newCode():String {
+        val pool = currentPool
+        var fallback: String? = null
+        repeat(512) {
+            val code = rawNewCode()
+            if (pool.isCompatIntersectionCode(code)) return code
+            fallback = code
+        }
+        return fallback ?: rawNewCode()
+    }
+    val relays: List<String> get() = currentPool.relays
+    fun relay(code:String):String = currentPool.primaryRelay(code)
+    fun receiveCandidates(code: String): List<String> = currentPool.receiveCandidates(code)
+
+    internal fun sha256Mod(code: String, modulo: Int): Int {
+        val hash = MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
+        return hash.fold(0) { acc, b -> (acc * 256 + (b.toInt() and 0xFF)) % modulo }
+    }
+
+    internal fun validateEndpoint(raw: String): String {
+        val trimmed = raw.trim().lowercase()
+        val split = trimmed.lastIndexOf(':')
+        require(split > 0 && split < trimmed.length - 1) { "Relay endpoint missing port: $raw" }
+        val host = trimmed.substring(0, split)
+        val portStr = trimmed.substring(split + 1)
+        val port = portStr.toIntOrNull() ?: error("Invalid relay port: $portStr")
+        require(port in 1..65535 && port.toString() == portStr) { "Invalid relay port: $portStr" }
+        require(
+            host.isNotEmpty() &&
+                host.length <= 253 &&
+                '.' in host &&
+                !host.startsWith('.') &&
+                !host.endsWith('.') &&
+                !host.startsWith('-') &&
+                !host.endsWith('-') &&
+                ".." !in host &&
+                host.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' },
+        ) { "Invalid relay host: $host" }
+        require(
+            host != "localhost" &&
+                !host.endsWith(".localhost") &&
+                !host.endsWith(".local") &&
+                !NetworkStatus.isPrivateOrLocalRelayHost(host) &&
+                !isDisallowedIpv4Literal(host),
+        ) { "Local/private relay host disallowed: $host" }
+        return "$host:$port"
+    }
+
+    private fun isDisallowedIpv4Literal(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4 || parts.any { it.isEmpty() || it.any { c -> c !in '0'..'9' } }) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        val a = octets[0]
+        val b = octets[1]
+        if (a == 0 || a == 10 || a == 127) return true
+        if (a == 169 && b == 254) return true
+        if (a == 172 && b in 16..31) return true
+        if (a == 192 && b == 168) return true
+        if (a == 100 && b in 64..127) return true
+        if (a >= 224) return true
+        return runCatching {
+            val addr = InetAddress.getByName(host)
+            addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isMulticastAddress
+        }.getOrDefault(true)
+    }
+
+    internal fun parseManifest(raw: String): RelayPool {
+        require(raw.toByteArray(Charsets.UTF_8).size <= MAX_MANIFEST_BYTES) { "Relay manifest exceeds size limit" }
+        val json = JSONObject(raw)
+        val version = json.getInt("version")
+        require(version == 1) { "Unsupported relay manifest version: $version" }
+        val revision = if (json.has("revision")) json.getLong("revision") else DEFAULT_REVISION
+        val rawRelays = json.getJSONArray("relays")
+        require(rawRelays.length() in 1..MAX_RELAYS) { "Relay pool size out of range" }
+        val relays = ArrayList<String>(rawRelays.length())
+        val seen = HashSet<String>(rawRelays.length())
+        for (i in 0 until rawRelays.length()) {
+            val valid = validateEndpoint(rawRelays.getString(i))
+            require(seen.add(valid)) { "Duplicate relay endpoint: $valid" }
+            relays.add(valid)
+        }
+        val compatRaw = json.optJSONArray("compat_pool_sizes")
+        val compat = if (compatRaw != null) {
+            (0 until compatRaw.length())
+                .map { compatRaw.getInt(it) }
+                .filter { it in 1..relays.size }
+                .distinct()
+                .sorted()
+        } else {
+            emptyList()
+        }.ifEmpty {
+            val legacy = minOf(4, relays.size)
+            if (relays.size == legacy) listOf(legacy) else listOf(legacy, relays.size)
+        }
+        return RelayPool(version = version, revision = revision, relays = relays, compatPoolSizes = compat)
+    }
+
+    internal fun shouldFetchManifest(checkedAtWallMs: Long, retryAfterElapsedMs: Long, nowWallMs: Long, nowElapsedMs: Long): Boolean {
+        if (retryAfterElapsedMs > nowElapsedMs) return false
+        if (checkedAtWallMs <= 0L || nowWallMs < checkedAtWallMs) return true
+        return nowWallMs - checkedAtWallMs >= CHECK_INTERVAL_MS
+    }
+
+    private fun loadCachedPool(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, 0)
+        val raw = prefs.getString(KEY_MANIFEST, null) ?: return
+        val pool = runCatching { parseManifest(raw) }.getOrNull() ?: return
+        if (pool.revision >= DEFAULT_REVISION && pool.revision >= currentPool.revision) {
+            currentPool = pool
+        }
+    }
+
+    fun refreshRelaysAsync(context: Context) {
+        val appContext = context.applicationContext ?: context
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, 0)
+        val checkedAt = prefs.getLong(KEY_CHECKED_AT_WALL_MS, 0L)
+        val retryAfter = prefs.getLong(KEY_RETRY_AFTER_MS, 0L)
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!shouldFetchManifest(checkedAt, retryAfter, nowWall, nowElapsed)) return
+        if (!refreshing.compareAndSet(false, true)) return
+        Thread {
+            try {
+                val raw = fetchManifestRaw()
+                val pool = parseManifest(raw)
+                if (pool.revision >= DEFAULT_REVISION && pool.revision >= currentPool.revision) {
+                    currentPool = pool
+                    prefs.edit()
+                        .putString(KEY_MANIFEST, raw)
+                        .putLong(KEY_CHECKED_AT_WALL_MS, System.currentTimeMillis())
+                        .putLong(KEY_RETRY_AFTER_MS, 0L)
+                        .apply()
+                }
+            } catch (_: Exception) {
+                prefs.edit()
+                    .putLong(KEY_RETRY_AFTER_MS, SystemClock.elapsedRealtime() + RETRY_INTERVAL_MS)
+                    .apply()
+            } finally {
+                refreshing.set(false)
+            }
+        }.apply { isDaemon = true; name = "DataBeam-croc-relays"; start() }
+    }
+
+    private fun fetchManifestRaw(): String {
+        val start = SystemClock.elapsedRealtime()
+        val connection = URL(RELAYS_MANIFEST_URL).openConnection() as HttpsURLConnection
+        try {
+            connection.useCaches = false
+            connection.setRequestProperty("Cache-Control", "no-cache")
+            connection.connectTimeout = 5000
+            connection.readTimeout = 10000
+            connection.instanceFollowRedirects = false
+            connection.setRequestProperty("User-Agent", "DataBeam-Android")
+            check(connection.responseCode == 200) { "Relay manifest unavailable" }
+            val bytes = java.io.ByteArrayOutputStream()
+            connection.inputStream.use { input ->
+                val buffer = ByteArray(4096)
+                while (true) {
+                    val remaining = 15000 - (SystemClock.elapsedRealtime() - start)
+                    check(remaining > 0) { "Relay manifest check timed out" }
+                    connection.readTimeout = minOf(10000, remaining.toInt())
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    check(bytes.size() + n <= MAX_MANIFEST_BYTES) { "Relay manifest exceeds size limit" }
+                    bytes.write(buffer, 0, n)
+                }
+            }
+            return Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString()
+        } finally {
+            connection.disconnect()
+        }
     }
     fun isSasFailure(error:String):Boolean {
         val text=error.lowercase()
@@ -202,7 +433,8 @@ object RelayRecovery {
         Socket().use{socket->socket.connect(InetSocketAddress(host,port.toIntOrNull() ?: 9009),3000)}
         true
     }):List<String> {
-        val pool=Executors.newFixedThreadPool(4)
+        val poolSize = relays.size.coerceIn(1, MAX_RELAYS)
+        val pool=Executors.newFixedThreadPool(poolSize)
         try {
             val tasks=relays.map{endpoint->pool.submit(Callable {
                 runCatching {
@@ -215,10 +447,20 @@ object RelayRecovery {
         } finally {pool.shutdownNow()}
     }
     fun replacement(old:String,endpoint:String,easySendMe:Boolean=false):String {
+        val pool = currentPool
+        if (pool.canSatisfyAllCompat(endpoint)) {
+            repeat(512) {
+                val base = rawNewCode()
+                val code = if (easySendMe) QrSharing.newEasySendMeCode(base) else base
+                if (code != old && pool.primaryRelay(code) == endpoint && pool.isCompatIntersectionCode(code)) {
+                    return code
+                }
+            }
+        }
         repeat(256){
-            val base=newCode()
+            val base=rawNewCode()
             val code=if(easySendMe)QrSharing.newEasySendMeCode(base) else base
-            if(code!=old && relay(code)==endpoint)return code
+            if(code!=old && pool.primaryRelay(code)==endpoint)return code
         }
         error("Could not generate a replacement code. Retry or use Sendme.")
     }

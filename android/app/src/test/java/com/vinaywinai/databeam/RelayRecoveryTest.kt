@@ -103,4 +103,41 @@ class RelayRecoveryTest {
         assertTrue(RelayRecovery.failureMessage("SAS commitment mismatch",1).contains("2FA code-word verification"))
         assertTrue(RelayRecovery.failureMessage("SAS initialization/reveal timed out",1).contains("timed out"))
     }
+    @Test fun cloudflareManifestValidationAndCrossPoolRoutingWorkCleanly() {
+        val pool = RelayRecovery.parseManifest(
+            """{"version":1,"revision":1,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009"],"compat_pool_sizes":[4,5]}""",
+        )
+        assertEquals(RelayRecovery.DEFAULT_RELAYS, pool.relays)
+        // New auto-generated codes satisfy both 4-relay and 5-relay pools.
+        repeat(25) {
+            val code = RelayRecovery.newCode()
+            assertTrue(code, pool.isCompatIntersectionCode(code))
+            assertEquals(1, pool.receiveCandidates(code).size)
+        }
+        // Index-4 (croc.fyrastack.com) codes preserve legacy 4-relay fallback candidate.
+        val fyrCode = (0..200).map { "android-compat-$it-code" }
+            .first { pool.primaryRelay(it) == "croc.fyrastack.com:9009" && pool.receiveCandidates(it).size == 2 }
+        assertEquals(2, pool.receiveCandidates(fyrCode).size)
+
+        // Malformed or private endpoints are rejected.
+        for (bad in listOf(
+            """{"version":2,"relays":["1.getcroc.com:9009"]}""",
+            """{"version":1,"relays":[]}""",
+            """{"version":1,"relays":["localhost:9009"]}""",
+            """{"version":1,"relays":["127.0.0.1:9009"]}""",
+            """{"version":1,"relays":["192.168.1.5:9009"]}""",
+            """{"version":1,"relays":["1.getcroc.com:9009","1.getcroc.com:9009"]}""",
+        )) {
+            assertThrows(Exception::class.java) { RelayRecovery.parseManifest(bad) }
+        }
+    }
+    @Test fun relayManifestRespectsSixHourCadenceAndPeerJoinedGuard() {
+        val nowWall = 10_000_000_000L
+        assertFalse(RelayRecovery.shouldFetchManifest(nowWall - 3_600_000L, 0L, nowWall, 1_000L))
+        assertTrue(RelayRecovery.shouldFetchManifest(nowWall - RelayRecovery.CHECK_INTERVAL_MS, 0L, nowWall, 1_000L))
+        assertFalse(RelayRecovery.shouldFetchManifest(0L, 5_000L, nowWall, 1_000L))
+        assertFalse(CrocResumeTimeout.isPeerJoinedSignal("waiting for sender...", "Waiting for sender"))
+        assertTrue(CrocResumeTimeout.isPeerJoinedSignal("authenticating code...", "Authenticating code"))
+        assertTrue(CrocResumeTimeout.isPeerJoinedSignal("DATABEAM_SAS_V1 {}", null))
+    }
 }

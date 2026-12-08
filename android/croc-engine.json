@@ -1,7 +1,7 @@
 {
-  "upstream_tag": "v11.6.8",
-  "engine_version": "11.6.8-databeam",
-  "source_sha256": "19d0d9c054210d5d9782006a1c564b066f300298f9f138bc93cf868ad4999311",
+  "upstream_tag": "v11.6.9",
+  "engine_version": "11.6.9-databeam",
+  "source_sha256": "4f3da9f69095a7289ea3438d482cad8bed4457b97d7e9722afa65485ac12816f",
   "patch": "croc-v11.6.8-databeam.patch",
   "source_patch": "croc-v11.6.8-android-sources.patch",
   "receive_patch": "croc-v11.6.8-databeam-receive.patch",

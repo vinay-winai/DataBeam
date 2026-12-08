@@ -1812,6 +1812,33 @@ fn read_lines_cr_aware(
 
 // ── Croc transfers ─────────────────────────────────────────────────
 
+fn croc_line_means_waiting_for_sender(line: &str) -> bool {
+    let lower = strip_ansi(line).trim().to_ascii_lowercase();
+    lower.starts_with("waiting for sender") || lower.starts_with("looking for sender")
+}
+
+fn croc_line_means_peer_joined(line: &str) -> bool {
+    let cleaned = strip_ansi(line);
+    let trimmed = cleaned.trim();
+    if trimmed.starts_with("DATABEAM_SAS_")
+        || trimmed.starts_with("DATABEAM_OFFER_")
+        || trimmed.starts_with("DATABEAM_REVIEW_")
+        || trimmed.starts_with("DATABEAM_TRANSFER_")
+        || trimmed == "DATABEAM_VERIFY_V1"
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("authenticating code")
+        || lower.starts_with("opening transfer channels")
+        || lower.starts_with("waiting for file list")
+        || lower.starts_with("receiving ")
+        || lower.starts_with("sending ")
+        || lower.starts_with("receiving (")
+        || lower.starts_with("sending (")
+        || lower.contains("retrying securely")
+}
+
 #[derive(Default)]
 struct CrocAttemptOutput {
     code: Option<String>,
@@ -1976,7 +2003,7 @@ pub(crate) fn is_generated_random_code(code: &str) -> bool {
     is_croc_word_phrase(base, 3)
 }
 
-pub(crate) fn random_croc_code() -> String {
+fn raw_random_croc_code() -> String {
     // Match croc's current default: three independent, uniformly selected words
     // from Google English (7,223 words). Generate locally so relay selection
     // can use system DNS without croc's one-second probe race. rand::rng() is
@@ -1991,18 +2018,25 @@ pub(crate) fn random_croc_code() -> String {
     words.join("-")
 }
 
-/// Current croc web/CLI routing: SHA-256 of the exact UTF-8 code, interpreted
-/// big-endian, modulo the ordered four-relay pool. Pick the same relay as web
-/// peers without depending on croc's short probe race or its Go DNS resolver.
-fn croc_relay_for_code(code: &str) -> &'static str {
-    const RELAYS: [&str; 4] = [
-        "1.getcroc.com:9009",
-        "2.getcroc.com:9009",
-        "3.getcroc.com:9009",
-        "4.getcroc.com:9009",
-    ];
-    let digest = Sha256::digest(code.as_bytes());
-    RELAYS[(digest[digest.len() - 1] % 4) as usize]
+pub(crate) fn random_croc_code() -> String {
+    let pool = crate::croc_relays::current_pool();
+    let mut fallback = None;
+    for _ in 0..512 {
+        let code = raw_random_croc_code();
+        if pool.is_compat_intersection_code(&code) {
+            return code;
+        }
+        fallback = Some(code);
+    }
+    fallback.unwrap_or_else(raw_random_croc_code)
+}
+
+/// Maps `code` to the active public relay pool using full big-endian SHA-256
+/// modulo `pool.relays.len()` so DataBeam matches upstream `croc`.
+fn croc_relay_for_code(code: &str) -> String {
+    crate::croc_relays::current_pool()
+        .primary_relay(code)
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -2041,7 +2075,7 @@ fn croc_transfer_command_with_sas(
     let default_relay = if relay.is_none() && !custom_relay {
         code.map(|code| {
             let endpoint = croc_relay_for_code(code);
-            resolve_croc_relay(endpoint).unwrap_or_else(|| endpoint.to_string())
+            resolve_croc_relay(&endpoint).unwrap_or(endpoint)
         })
     } else {
         None
@@ -2108,7 +2142,9 @@ fn public_relay_connection_error(error: &str) -> bool {
 }
 
 // Bounded connectivity checks on worker threads; cancellation never waits for DNS.
-pub const CROC_PUBLIC_RELAYS: [&str; 4] = ["1.getcroc.com:9009", "2.getcroc.com:9009", "3.getcroc.com:9009", "4.getcroc.com:9009"];
+pub fn public_croc_relays() -> Vec<String> {
+    crate::croc_relays::current_pool().relays
+}
 
 #[derive(Debug, Clone)]
 pub struct PublicRelayStatus {
@@ -2119,10 +2155,15 @@ pub struct PublicRelayStatus {
 pub fn check_public_croc_relays() -> mpsc::Receiver<Vec<PublicRelayStatus>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
+        let relays = public_croc_relays();
         let healthy = probe_public_croc_relays(&Arc::new(AtomicBool::new(false)));
-        let results = CROC_PUBLIC_RELAYS.iter().map(|endpoint| PublicRelayStatus {
-            endpoint: (*endpoint).to_owned(), reachable: healthy.contains(endpoint),
-        }).collect();
+        let results = relays
+            .into_iter()
+            .map(|endpoint| PublicRelayStatus {
+                reachable: healthy.contains(&endpoint),
+                endpoint,
+            })
+            .collect();
         let _ = tx.send(results);
     });
     rx
@@ -2138,9 +2179,11 @@ pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>
     rx
 }
 
-fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<&'static str> {
+fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<String> {
+    let relays = public_croc_relays();
+    let total = relays.len();
     let (tx, rx) = mpsc::channel();
-    for endpoint in CROC_PUBLIC_RELAYS {
+    for endpoint in relays {
         let tx = tx.clone(); let cancel = cancel.clone();
         thread::spawn(move || {
             let reachable = endpoint.to_socket_addrs().ok().is_some_and(|addrs| addrs.filter(|addr| addr.is_ipv4()).any(|addr| {
@@ -2152,7 +2195,7 @@ fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<&'static str> {
     drop(tx);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut healthy = Vec::new(); let mut replies = 0;
-    while replies < 4 && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+    while replies < total && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok((relay, reachable)) => { replies += 1; if reachable { healthy.push(relay); } }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2164,9 +2207,22 @@ fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<&'static str> {
 
 fn replacement_croc_code(old: &str, relay: &str) -> Option<String> {
     let suffix = if has_easy_sendme_wire_suffix(old) { "-esm" } else { "" };
+    let pool = crate::croc_relays::current_pool();
+    if pool.can_satisfy_all_compat(relay) {
+        if let Some(code) = (0..512)
+            .map(|_| format!("{}{suffix}", raw_random_croc_code()))
+            .find(|code| {
+                code != old
+                    && pool.primary_relay(code) == relay
+                    && pool.is_compat_intersection_code(code)
+            })
+        {
+            return Some(code);
+        }
+    }
     (0..256)
-        .map(|_| format!("{}{suffix}", random_croc_code()))
-        .find(|code| code != old && croc_relay_for_code(code) == relay)
+        .map(|_| format!("{}{suffix}", raw_random_croc_code()))
+        .find(|code| code != old && pool.primary_relay(code) == relay)
 }
 
 pub(crate) fn has_easy_sendme_wire_suffix(code: &str) -> bool {
@@ -2189,7 +2245,7 @@ fn spawn_croc_transfer_with_probe(
     initial_code: Option<String>, announce_code: bool,
     make_command: impl Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
     resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
-    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<&'static str> + Send + 'static,
+    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     spawn_prepared_croc_transfer(
         initial_code, announce_code, None, None, move |_, _| Ok(make_command), resolve_relay, probe_relays,
@@ -2219,7 +2275,31 @@ fn spawn_prepared_croc_transfer<Build>(
     offer_gate: CrocOfferGate,
     prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
     resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
-    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<&'static str> + Send + 'static,
+    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
+where
+    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
+{
+    spawn_prepared_croc_transfer_with_wait(
+        initial_code,
+        announce_code,
+        configured_relay,
+        offer_gate,
+        prepare,
+        resolve_relay,
+        probe_relays,
+        Duration::from_secs(6),
+    )
+}
+
+fn spawn_prepared_croc_transfer_with_wait<Build>(
+    initial_code: Option<String>, announce_code: bool,
+    configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
+    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
+    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+    alternate_relay_wait: Duration,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
 where
     Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
@@ -2233,10 +2313,22 @@ where
     thread::spawn(move || {
         let mut code = initial_code;
         let mut relay_override = configured_relay;
+        let mut rotation_relay: Option<String> = None;
         let mut dns_retried = false;
         let mut health_checked = false;
         let custom_relay = relay_override.is_some() || ["CROC_RELAY", "CROC_RELAY6"]
             .iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+        let receive_candidates = if !announce_code && !custom_relay {
+            code.as_deref()
+                .map(|c| crate::croc_relays::current_pool().receive_candidates(c))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut candidate_index = 0usize;
+        let mut rotation_hops = 0u32;
+        const MAX_ROTATION_HOPS: u32 = 30;
+        let mut announced_rotation = false;
         let _ = tx.send(TransferMsg::Started);
         let make_command = match prepare(&tx, &cancel2) {
             Ok(make_command) => make_command,
@@ -2246,12 +2338,14 @@ where
             }
         };
         // One code replacement plus the existing probe/DNS fallbacks, before
-        // payload transfer only. Never replay a partially completed transfer.
-        for _ in 0..4 {
+        // payload transfer only. Alternate-relay rotations do not consume error retries.
+        let mut retry_attempts = 0u8;
+        while retry_attempts < 4 {
             if cancel2.load(Ordering::Relaxed) {
                 break;
             }
-            let mut cmd = make_command(code.as_deref(), relay_override.as_deref());
+            let effective_relay = relay_override.as_deref().or(rotation_relay.as_deref());
+            let mut cmd = make_command(code.as_deref(), effective_relay);
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(error) => {
@@ -2273,6 +2367,8 @@ where
             let code_announced = Arc::new(AtomicBool::new(false));
             let child_exited = Arc::new(AtomicBool::new(false));
             let sas_rejected = Arc::new(AtomicBool::new(false));
+            let waiting_for_sender = Arc::new(AtomicBool::new(false));
+            let peer_joined = Arc::new(AtomicBool::new(false));
             let gate_abort = Arc::new(std::sync::Mutex::new(None));
             let child_stdin = Arc::new(std::sync::Mutex::new(child.stdin.take()));
             let output = Arc::new(std::sync::Mutex::new(CrocAttemptOutput::default()));
@@ -2294,6 +2390,8 @@ where
                 let cancel = cancel2.clone();
                 let child_exited = child_exited.clone();
                 let sas_rejected = sas_rejected.clone();
+                let waiting_for_sender = waiting_for_sender.clone();
+                let peer_joined = peer_joined.clone();
                 let gate_abort = gate_abort.clone();
                 let child_stdin = child_stdin.clone();
                 let offer_gate = offer_gate.clone();
@@ -2320,6 +2418,14 @@ where
                         tx,
                         move |line, newline, tx, cancel| {
                             if !is_stdout {
+                                if !peer_joined.load(Ordering::Relaxed) {
+                                    if croc_line_means_peer_joined(line) {
+                                        peer_joined.store(true, Ordering::Release);
+                                        waiting_for_sender.store(false, Ordering::Release);
+                                    } else if croc_line_means_waiting_for_sender(line) {
+                                        waiting_for_sender.store(true, Ordering::Release);
+                                    }
+                                }
                                 if let Some(route) = parse_croc_route_event(line) {
                                     let _ = tx.send(TransferMsg::CrocRoute(Some(route)));
                                     return;
@@ -2417,7 +2523,40 @@ where
                 })
             })
             .collect();
-            let status = child.wait();
+            let mut rotated_this_attempt = false;
+            let status = if receive_candidates.len() > 1
+                && rotation_hops < MAX_ROTATION_HOPS
+                && relay_override.is_none()
+            {
+                let mut waiting_since: Option<Instant> = None;
+                loop {
+                    if cancel2.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        break child.wait();
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => {
+                            if peer_joined.load(Ordering::Acquire) {
+                                waiting_since = None;
+                            } else if waiting_for_sender.load(Ordering::Acquire) {
+                                let start = waiting_since.get_or_insert_with(Instant::now);
+                                if start.elapsed() >= alternate_relay_wait
+                                    && !peer_joined.load(Ordering::Acquire)
+                                {
+                                    rotated_this_attempt = true;
+                                    let _ = child.kill();
+                                    break child.wait();
+                                }
+                            }
+                            thread::sleep(Duration::from_millis(40));
+                        }
+                        Err(error) => break Err(error),
+                    }
+                }
+            } else {
+                child.wait()
+            };
             child_exited.store(true, Ordering::Relaxed);
             untrack_child_pid(child.id());
             if let Ok(mut pid) = pid_handle.lock() {
@@ -2442,6 +2581,21 @@ where
                     return;
                 }
             };
+            if rotated_this_attempt && !status.success() && !peer_joined.load(Ordering::Acquire) {
+                let prev = &receive_candidates[candidate_index];
+                candidate_index = (candidate_index + 1) % receive_candidates.len();
+                let next = &receive_candidates[candidate_index];
+                rotation_hops += 1;
+                rotation_relay = Some(resolve_relay(next).unwrap_or_else(|| next.clone()));
+                if !announced_rotation {
+                    announced_rotation = true;
+                    let _ = tx.send(TransferMsg::Output(format!(
+                        "No sender waiting on {prev} yet; checking compatible relay {next}…"
+                    )));
+                }
+                let _ = tx.send(TransferMsg::CrocRoute(None));
+                continue;
+            }
             if !announce_code {
                 if let Some(error) = output.lock().unwrap_or_else(|e| e.into_inner()).stdout_read_error.clone() {
                     let _ = tx.send(TransferMsg::Error(error));
@@ -2504,6 +2658,7 @@ where
                 // Newer croc releases give their public-relay probe race only
                 // one second. A custom secret bypasses that race and lets croc
                 // use its normal connection timeout and code-to-relay routing.
+                retry_attempts += 1;
                 code = Some(random_croc_code());
                 let _ = tx.send(TransferMsg::Output(
                     "Public relay probes failed; retrying with a fresh random code and croc's normal connection timeout.".to_string()
@@ -2528,12 +2683,18 @@ where
                     let _ = tx.send(TransferMsg::Error(message)); return;
                 }
                 if let Some(old) = code.as_deref() {
-                    let relay = healthy.iter().copied().find(|relay| *relay != croc_relay_for_code(old)).unwrap_or(healthy[0]);
+                    let primary = croc_relay_for_code(old);
+                    let relay = healthy
+                        .iter()
+                        .map(|item| item.as_ref())
+                        .find(|relay| *relay != primary)
+                        .unwrap_or_else(|| healthy[0].as_ref());
                     if let Some(new_code) = replacement_croc_code(old, relay) {
                         let message = format!("Earlier code {old} is temporarily failing due to a Croc public relay connection problem. Generated a replacement for {relay}. Share the new code with the receiver.");
                         let _ = tx.send(TransferMsg::CrocRelayStatus { message, replacement: Some(new_code.clone()), suggest_sendme: false });
                         let _ = tx.send(TransferMsg::CrocRoute(None));
-                        code = Some(new_code); relay_override = None; continue;
+                        retry_attempts += 1;
+                        code = Some(new_code); relay_override = None; rotation_relay = None; continue;
                     }
                 }
             }
@@ -2552,6 +2713,7 @@ where
                         "Relay DNS lookup failed; {detail}."
                     )));
                     let _ = tx.send(TransferMsg::CrocRoute(None));
+                    retry_attempts += 1;
                     continue;
                 }
             }
@@ -4073,13 +4235,159 @@ mod tests {
 
     #[test]
     fn croc_codes_match_current_web_relay_routing() {
-        for (code, endpoint) in [
+        let pool = crate::croc_relays::CrocRelayPool::default();
+        for (code, legacy_endpoint) in [
             ("stew-skate-blog", "4.getcroc.com:9009"),
             ("maker-decal-from", "4.getcroc.com:9009"),
             ("databeam-test-60787ae3cac17f94", "1.getcroc.com:9009"),
         ] {
-            assert_eq!(super::croc_relay_for_code(code), endpoint);
+            let candidates = pool.receive_candidates(code);
+            assert!(
+                candidates.contains(&legacy_endpoint.to_string()),
+                "{code} receive candidates {candidates:?} missed legacy {legacy_endpoint}"
+            );
+            assert_eq!(
+                super::croc_relay_for_code(code),
+                pool.primary_relay(code),
+            );
         }
+        // Auto-generated random codes satisfy both legacy (% 4) and current (% 5) routing.
+        for _ in 0..25 {
+            let code = super::random_croc_code();
+            assert!(pool.is_compat_intersection_code(&code), "expected cross-pool compat for {code}");
+            assert_eq!(pool.receive_candidates(&code).len(), 1);
+        }
+    }
+
+    #[test]
+    fn croc_receive_rotates_to_alternate_compat_relay_when_waiting_for_sender() {
+        // Pick a code whose 5-relay primary differs from its 4-relay legacy endpoint.
+        for wait_line in ["waiting for sender...", "looking for sender..."] {
+            let pool = crate::croc_relays::CrocRelayPool::default();
+            let code = (0..200)
+                .map(|i| format!("compat-rotate-{i}-test"))
+                .find(|c| pool.receive_candidates(c).len() == 2)
+                .unwrap();
+            let candidates = pool.receive_candidates(&code);
+            let calls = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+            let observed = calls.clone();
+            let (rx, _) = super::spawn_prepared_croc_transfer_with_wait(
+                Some(code),
+                false,
+                None,
+                None,
+                move |_, _| {
+                    let observed = observed.clone();
+                    let wait_line = wait_line.to_string();
+                    Ok(move |_: Option<&str>, relay: Option<&str>| {
+                        let mut list = observed.lock().unwrap();
+                        list.push(relay.map(str::to_owned));
+                        if list.len() == 1 {
+                            // First relay parks in "waiting/looking for sender..." with no peer.
+                            #[cfg(windows)]
+                            let mut cmd = {
+                                let mut c = crate::backend::new_hidden_command("powershell");
+                                c.args([
+                                    "-NoProfile",
+                                    "-NonInteractive",
+                                    "-Command",
+                                    &format!(
+                                        "[Console]::Error.WriteLine('{wait_line}'); Start-Sleep -Seconds 10"
+                                    ),
+                                ]);
+                                c
+                            };
+                            #[cfg(not(windows))]
+                            let mut cmd = {
+                                let mut c = crate::backend::new_hidden_command("sh");
+                                c.args(["-c", &format!("echo '{wait_line}' >&2; sleep 10")]);
+                                c
+                            };
+                            cmd.stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::piped())
+                                .stderr(std::process::Stdio::piped());
+                            cmd
+                        } else {
+                            // Second attempt finds the sender on the alternate relay.
+                            fake_croc(&["authenticating code...", "Receiving (<-203.0.113.7)"], 0)
+                        }
+                    })
+                },
+                |endpoint| Some(format!("resolved-{endpoint}")),
+                |_| vec!["1.getcroc.com:9009".to_string()],
+                Duration::from_millis(80),
+            );
+            let mut saw_rotation_notice = false;
+            let terminal = loop {
+                match rx.recv_timeout(Duration::from_secs(15)).expect("croc terminated") {
+                    super::TransferMsg::Output(line) => {
+                        if line.contains("checking compatible relay") {
+                            saw_rotation_notice = true;
+                        }
+                    }
+                    msg @ (super::TransferMsg::Completed | super::TransferMsg::Error(_)) => break msg,
+                    _ => {}
+                }
+            };
+            match terminal {
+                super::TransferMsg::Completed => {}
+                other => panic!(
+                    "expected Completed after relay rotation for {wait_line}, got {other:?}"
+                ),
+            }
+            assert!(saw_rotation_notice, "expected relay rotation log notice");
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0], None);
+            assert_eq!(recorded[1], Some(format!("resolved-{}", candidates[1])));
+        }
+    }
+
+    #[test]
+    fn croc_receive_never_rotates_after_peer_joins() {
+        let pool = crate::croc_relays::CrocRelayPool::default();
+        let code = (0..200)
+            .map(|i| format!("compat-joined-{i}-test"))
+            .find(|c| pool.receive_candidates(c).len() == 2)
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let (rx, _) = super::spawn_prepared_croc_transfer_with_wait(
+            Some(code),
+            false,
+            None,
+            None,
+            move |_, _| {
+                let count = count.clone();
+                Ok(move |_: Option<&str>, _: Option<&str>| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(windows)]
+                    let mut cmd = {
+                        let mut c = crate::backend::new_hidden_command("powershell");
+                        c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::Error.WriteLine('waiting for sender...'); [Console]::Error.WriteLine('authenticating code...'); Start-Sleep -Milliseconds 300; exit 0"]);
+                        c
+                    };
+                    #[cfg(not(windows))]
+                    let mut cmd = {
+                        let mut c = crate::backend::new_hidden_command("sh");
+                        c.args(["-c", "echo 'waiting for sender...' >&2; echo 'authenticating code...' >&2; sleep 0.3; exit 0"]);
+                        c
+                    };
+                    cmd.stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped());
+                    cmd
+                })
+            },
+            |endpoint| Some(endpoint.to_string()),
+            |_| vec!["1.getcroc.com:9009".to_string()],
+            Duration::from_millis(80),
+        );
+        match croc_terminal_message(rx) {
+            super::TransferMsg::Completed => {}
+            other => panic!("expected Completed without rotation, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -4448,7 +4756,7 @@ mod tests {
                 let mut calls = observed.lock().unwrap(); calls.push(code.unwrap().to_string());
                 if calls.len() == 1 { fake_croc(&[RELAY_CONNECT_ERROR], 1) }
                 else { assert_eq!(super::croc_relay_for_code(code.unwrap()), "1.getcroc.com:9009"); fake_croc(&["DATABEAM_PREPARED_V1"], 0) }
-            }, |_| None, |_| vec!["1.getcroc.com:9009"],
+            }, |_| None, |_| vec!["1.getcroc.com:9009".to_string()],
         );
         let mut checking = false; let mut replacement = None; let mut announced = None;
         loop {
@@ -4482,7 +4790,7 @@ mod tests {
     #[test]
     fn croc_receiver_never_invents_a_replacement_secret() {
         let (rx, _) = super::spawn_croc_transfer_with_probe(Some("sender-owned-code".into()), false,
-            |code, _| { assert_eq!(code, Some("sender-owned-code")); fake_croc(&[RELAY_CONNECT_ERROR], 1) }, |_| None, |_| vec!["1.getcroc.com:9009"]);
+            |code, _| { assert_eq!(code, Some("sender-owned-code")); fake_croc(&[RELAY_CONNECT_ERROR], 1) }, |_| None, |_| vec!["1.getcroc.com:9009".to_string()]);
         loop { match rx.recv_timeout(Duration::from_secs(15)).unwrap() {
             super::TransferMsg::CrocRelayStatus { replacement, .. } => assert!(replacement.is_none()),
             super::TransferMsg::Code(_) => panic!("receiver changed the secret"),
@@ -4505,7 +4813,7 @@ mod tests {
         let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let checks = probes.clone();
         let (rx, _) = super::spawn_croc_transfer_with_probe(Some("failed-code".into()), true,
             move |_, _| { count.fetch_add(1, Ordering::Relaxed); fake_croc(&[RELAY_CONNECT_ERROR], 1) }, |_| None,
-            move |_| { checks.fetch_add(1, Ordering::Relaxed); vec!["1.getcroc.com:9009"] });
+            move |_| { checks.fetch_add(1, Ordering::Relaxed); vec!["1.getcroc.com:9009".to_string()] });
         assert!(matches!(croc_terminal_message(rx), super::TransferMsg::Error(_)));
         assert_eq!(attempts.load(Ordering::Relaxed), 2); assert_eq!(probes.load(Ordering::Relaxed), 1);
     }
@@ -4515,7 +4823,7 @@ mod tests {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let count = attempts.clone();
         let (rx, _) = super::spawn_croc_transfer_with_probe(Some("original-code".into()), true,
             move |_, _| { count.fetch_add(1, Ordering::Relaxed); fake_croc(&[RELAY_CONNECT_ERROR], 1) }, |_| None,
-            |cancel| { cancel.store(true, Ordering::Relaxed); vec!["1.getcroc.com:9009"] });
+            |cancel| { cancel.store(true, Ordering::Relaxed); vec!["1.getcroc.com:9009".to_string()] });
         assert!(matches!(croc_terminal_message(rx), super::TransferMsg::Error(error) if error == "Transfer cancelled"));
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
@@ -6113,7 +6421,7 @@ mod tests {
                 fake_croc(&["SAS verification refused"], 1)
             },
             |_| None,
-            |_| vec!["1.getcroc.com:9009"],
+            |_| vec!["1.getcroc.com:9009".to_string()],
         );
         let events: Vec<_> = rx.iter().collect();
         assert_eq!(attempts.load(Ordering::Relaxed), 1, "SAS refusal must never retry");

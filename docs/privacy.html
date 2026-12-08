@@ -104,6 +104,7 @@
             <ul>
                 <li><strong>No Analytics or Telemetry SDKs:</strong> DataBeam does not include advertising, analytics, crash-reporting, or tracking SDKs. QR code scanning uses an offline, open-source on-device library (ZXing) with Android CameraX; no images, codes, or scanning diagnostics leave your device.</li>
                 <li><strong>Troubleshooting Guide Check:</strong> DataBeam periodically fetches the public <code>troubleshoot.md</code> file from GitHub to display an unread indicator when troubleshooting documentation is updated.</li>
+                <li><strong>Public Relay Pool Check:</strong> DataBeam fetches the static <code>croc-relays.json</code> manifest from its Cloudflare Pages site at most once every 6 hours so Croc public relay compatibility tracks upstream updates, falling back to the built-in relay list offline.</li>
             </ul>
 
             <h2>5. Data Retention and Deletion</h2>

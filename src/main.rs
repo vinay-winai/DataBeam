@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod backend;
 mod croc_history;
+mod croc_relays;
 mod secure_storage;
 mod blob_cleanup;
 mod app_update;
@@ -577,6 +578,7 @@ struct DataBeamApp {
     launch_size_fixed: bool,
     troubleshoot_news: troubleshoot::GuideNews,
     troubleshoot_monitor: troubleshoot::GuideMonitor,
+    croc_relay_monitor: croc_relays::CrocRelayMonitor,
     app_updater: app_update::AppUpdater,
     theme_mode: ThemeMode,
     theme_watcher: theme::SystemThemeWatcher,
@@ -820,6 +822,7 @@ impl Default for DataBeamApp {
             launch_size_fixed: false,
             troubleshoot_news: troubleshoot::GuideNews::default(),
             troubleshoot_monitor: troubleshoot::GuideMonitor::default(),
+            croc_relay_monitor: croc_relays::CrocRelayMonitor::default(),
             app_updater: {
                 #[allow(unused_mut)]
                 let mut updater = app_update::AppUpdater::default();
@@ -5650,7 +5653,7 @@ impl DataBeamApp {
                         ctx.request_repaint();
                     }
                     if self.croc_relay_check_rx.is_some() {
-                        ui.horizontal(|ui| { ui.spinner(); ui.label("Checking four Croc relays…"); });
+                        ui.horizontal(|ui| { ui.spinner(); ui.label("Checking Croc public relays…"); });
                     }
                     for result in &self.croc_relay_results {
                         ui.label(RichText::new(format!("{} · {}", result.endpoint, if result.reachable { "Reachable" } else { "Unreachable" }))
@@ -6142,6 +6145,10 @@ impl eframe::App for DataBeamApp {
         }
         if self.troubleshoot_monitor.poll(ctx, &mut self.troubleshoot_news) {
             self.persist_user_settings();
+        }
+        let wake_ctx = ctx.clone();
+        if let Some(delay) = self.croc_relay_monitor.poll_with_wake(move || wake_ctx.request_repaint()) {
+            ctx.request_repaint_after(delay);
         }
         if self.app_updater.poll(ctx) {
             self.persist_user_settings();
@@ -10244,7 +10251,8 @@ mod parse_tests {
     #[ignore="requires public relay network access"]
     fn desktop_live_public_relay_checks() {
         let croc=super::backend::check_public_croc_relays().recv_timeout(std::time::Duration::from_secs(8)).unwrap();
-        assert_eq!(croc.len(),4);
+        assert_eq!(croc.len(), super::backend::public_croc_relays().len());
+        assert!(croc.len() >= 5);
         for result in croc {println!("{} reachable={}",result.endpoint,result.reachable);}
         let sendme=super::backend::check_public_sendme_relay().recv_timeout(std::time::Duration::from_secs(16)).unwrap().unwrap();
         assert!(!sendme.is_empty());println!("Sendme Iroh relay connected: {}",sendme.join(", "));

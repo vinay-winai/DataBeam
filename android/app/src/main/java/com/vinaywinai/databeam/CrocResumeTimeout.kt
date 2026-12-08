@@ -43,6 +43,32 @@ internal object CrocResumeTimeout {
         return WatchdogAction.NONE
     }
 
+    fun isWaitingForSenderPhase(parsedPhase: String?): Boolean =
+        parsedPhase == "Finding sender" || parsedPhase == "Waiting for sender"
+
+    fun isPeerJoinedSignal(line: String, parsedPhase: String?): Boolean {
+        if (line.startsWith("DATABEAM_SAS_") ||
+            line.startsWith("DATABEAM_OFFER_") ||
+            line.startsWith("DATABEAM_REVIEW_") ||
+            line.startsWith("DATABEAM_TRANSFER_") ||
+            line == "DATABEAM_VERIFY_V1" ||
+            line.startsWith("Receiving (") ||
+            line.startsWith("Sending (") ||
+            line.contains("Retrying securely", ignoreCase = true)
+        ) {
+            return true
+        }
+        return parsedPhase in listOf(
+            "Authenticating code",
+            "Opening transfer channels",
+            "Reading file list",
+            "Sender is preparing files",
+            "Transferring",
+            "Verifying files",
+            "Verify 2FA code words",
+        )
+    }
+
     fun evaluateRetainedResume(
         initialDone: Long,
         initialFilesDone: Int,

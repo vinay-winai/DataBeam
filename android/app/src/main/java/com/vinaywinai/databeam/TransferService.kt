@@ -756,11 +756,12 @@ class TransferService : Service() {
 
     private fun timeoutReason(mode:String,phase:String,stageDetail:String,retained:Boolean,relayHost:String="",crocLookup:Boolean=false):String =
         TransferLabels.receiveTimeoutReason(mode,phase,stageDetail,retained,relayHost,crocLookup,TICKET_VERIFICATION_GUIDANCE,CROC_RESUME_GUIDANCE)
-    private fun crocAttempt(c:JSONObject,action:String,text:String?,allowRecovery:Boolean,deadline:Long?):String {
-        val relayHint=RelayDns.parseEndpoint(c.optString("relay").ifEmpty { c.optString("code").takeIf{it.length>=7}?.let{RelayRecovery.relay(it)} ?: "" })?.first.orEmpty()
+    private fun crocAttempt(c:JSONObject,action:String,text:String?,allowRecovery:Boolean,deadline:Long?,candidateIndex:Int=0):String {
         val isEasyCrocLookup=action=="receive" && c.optString("mode")=="EasySendMe"
+        val customRelayInput=c.optString("relay")
+        val initialRelayHint=RelayDns.parseEndpoint(customRelayInput.ifEmpty { c.optString("code").takeIf{it.length>=7}?.let{RelayRecovery.relay(it)} ?: "" })?.first.orEmpty()
         check(deadline==null || SystemClock.elapsedRealtime()<deadline){
-            synchronized(this){timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),false,relayHint,isEasyCrocLookup)}
+            synchronized(this){timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),false,initialRelayHint,isEasyCrocLookup)}
         }
         val oldCode=c.optString("code")
         if(action=="send" && oldCode.isEmpty())c.put("randomCode",true)
@@ -775,7 +776,9 @@ class TransferService : Service() {
         if(action=="send" && !c.optBoolean("randomCode")){
             AppSettings.remember(this,c.getString("mode"),"send",code)
         }
-        val relay=c.optString("relay").ifEmpty { RelayRecovery.relay(code) }
+        val receiveCandidates=if(action=="receive" && customRelayInput.isEmpty()) RelayRecovery.receiveCandidates(code) else emptyList()
+        val relay=customRelayInput.ifEmpty { receiveCandidates.getOrElse(candidateIndex){ RelayRecovery.relay(code) } }
+        val relayHint=RelayDns.parseEndpoint(relay)?.first ?: initialRelayHint
         val attemptId=c.getString("id")
         val attemptReceipt by lazy { CrocBatchReview.receipt(this,attemptId) }
         var output=File(filesDir,"received/$attemptId").apply{mkdirs()}
@@ -879,6 +882,9 @@ class TransferService : Service() {
         val p=try{builder.start()}catch(error:Throwable){textFile?.delete();downloadMap?.delete();throw error}
         process=p;if(stopping.get())p.destroy()
         val waitingForSender=AtomicBoolean(true)
+        val peerJoined=AtomicBoolean(false)
+        val switchingRelay=AtomicBoolean(false)
+        val switchScheduled=AtomicBoolean(false)
         val resumeTimedOut=AtomicBoolean(false)
         val timeoutMessage=java.util.concurrent.atomic.AtomicReference<String?>(null)
         val watchdog=Runnable{
@@ -887,6 +893,14 @@ class TransferService : Service() {
                 timeoutMessage.set(reason)
                 resumeTimedOut.set(true)
                 p.destroy()
+            }
+        }
+        val switchRelayRunnable=Runnable{
+            if(!peerJoined.get() && !stopping.get() && p.isAlive && candidateIndex+1<receiveCandidates.size && switchingRelay.compareAndSet(false,true)){
+                waitingForSender.set(false)
+                main.removeCallbacks(watchdog)
+                log("No sender waiting on $relay yet; checking compatible relay ${receiveCandidates[candidateIndex+1]}…")
+                p.destroyForcibly()
             }
         }
         effectiveDeadline?.let{main.postDelayed(watchdog,(it-SystemClock.elapsedRealtime()).coerceAtLeast(0L))}
@@ -908,6 +922,15 @@ class TransferService : Service() {
         fun observe(line:String) {
             val managedReceive=action=="receive" && c.optString("mode")=="Croc"
             val parsedPhase=ProgressEvents.crocPhase(line)
+            if(!peerJoined.get()) {
+                if(CrocResumeTimeout.isPeerJoinedSignal(line,parsedPhase)){
+                    peerJoined.set(true)
+                    main.removeCallbacks(switchRelayRunnable)
+                } else if(CrocResumeTimeout.isWaitingForSenderPhase(parsedPhase) && receiveCandidates.size>1 && candidateIndex+1<receiveCandidates.size && switchScheduled.compareAndSet(false,true)){
+                    val switchDelay=if(deadline==null) 3_500L else minOf(3_500L,((effectiveDeadline!!-SystemClock.elapsedRealtime())/2).coerceAtLeast(1_000L))
+                    main.postDelayed(switchRelayRunnable,switchDelay)
+                }
+            }
             if(managedReceive && line.contains("Retrying securely",ignoreCase=true)){
                 reconnectingMidTransfer=true
                 previousObservedPhase=null
@@ -1192,7 +1215,7 @@ class TransferService : Service() {
         catch(error:Exception){if(!stopping.get())readFailure.compareAndSet(null,error);p.destroy()}
         val exit=try{p.waitFor()}finally{
             if(action=="send"){lastCrocRoomCode=code;lastCrocRoomStoppedAtMs=SystemClock.elapsedRealtime()}
-            waitingForSender.set(false);main.removeCallbacks(watchdog)
+            waitingForSender.set(false);main.removeCallbacks(watchdog);main.removeCallbacks(switchRelayRunnable)
             err.join();runCatching{p.outputStream.close()};textFile?.delete();downloadMap?.delete();process=null;crocPid=null
             // The child owns the probe directory and may read its receipt on reconnect.
             if(discardProbeAfterExit)runCatching{TransferCleanup.discardProbe(this,attemptId)}
@@ -1200,6 +1223,9 @@ class TransferService : Service() {
         }
         if(cancelledPartialPrompt || switchedReadyToSave.get())return ""
         check(!stopping.get()){"Stopped"}
+        if(switchingRelay.get() && !peerJoined.get() && !payloadStarted.get() && candidateIndex+1<receiveCandidates.size){
+            return crocAttempt(c,action,text,allowRecovery,deadline,candidateIndex+1)
+        }
         if(resumeTimedOut.get() || retainedCrocResumeTimedOut){
             val reason=timeoutMessage.get() ?: synchronized(this){
                 timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),retainedCrocResumeTimedOut,relayHint,isEasyCrocLookup)

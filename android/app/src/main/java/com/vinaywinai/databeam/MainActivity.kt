@@ -2482,6 +2482,7 @@ class MainActivity:ComponentActivity() {
         }
         updateBackgroundStatus();render();handler.removeCallbacks(ticker);handler.postDelayed(ticker,500);updateTroubleshootBadge()
         TroubleshootNews.check(applicationContext,force=true){runOnUiThread{if(!isDestroyed)updateTroubleshootBadge()}}
+        RelayRecovery.refreshRelaysAsync(applicationContext)
         // The first scan also clears inactive senders and expired transfer data.
         if(notificationsAllowed()){
             if(!cleanupScanned)showStorageCleanup(false)

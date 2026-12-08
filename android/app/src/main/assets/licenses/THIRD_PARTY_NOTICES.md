@@ -9,9 +9,9 @@ The license notices below are provided to satisfy attribution requirements.
 - Copyright: (c) 2017-2025 Zack and contributors to `croc`
 - License: MIT
 - License text: [LICENSES/CROC-MIT.txt](LICENSES/CROC-MIT.txt), unchanged upstream notice
-- Bundled desktop engine: upstream v11.6.8 plus DataBeam's patch stack configured in [patches/croc-engine.json](patches/croc-engine.json) (`croc-v11.6.8-databeam.patch`, `croc-v11.6.8-databeam-receive.patch`, `croc-v11.6.8-databeam-downloads.patch`, `croc-v11.6.8-databeam-revisions.patch`, and `croc-v11.6.8-android-tailcat.patch`), labeled `11.6.8-databeam`.
+- Bundled desktop engine: upstream v11.6.9 plus DataBeam's patch stack configured in [patches/croc-engine.json](patches/croc-engine.json) (`croc-v11.6.8-databeam.patch`, `croc-v11.6.8-databeam-receive.patch`, `croc-v11.6.8-databeam-downloads.patch`, `croc-v11.6.8-databeam-revisions.patch`, and `croc-v11.6.8-android-tailcat.patch`), labeled `11.6.9-databeam`.
 
-- Bundled Android engine: upstream v11.6.8 plus DataBeam's patch stack configured in [android/croc-engine.json](android/croc-engine.json) (the desktop patches above plus `croc-v11.6.8-android-sources.patch`, `croc-v11.6.8-android-local-route.patch`, and `croc-v11.6.8-android-source-fds.patch`), labeled `11.6.8-databeam`, built with `-tags croc_no_tailcat` or with the in-process Tailcat transport.
+- Bundled Android engine: upstream v11.6.9 plus DataBeam's patch stack configured in [android/croc-engine.json](android/croc-engine.json) (the desktop patches above plus `croc-v11.6.8-android-sources.patch`, `croc-v11.6.8-android-local-route.patch`, and `croc-v11.6.8-android-source-fds.patch`), labeled `11.6.9-databeam`, built with `-tags croc_no_tailcat` or with the in-process Tailcat transport.
 
 ## 2) sendme (official upstream reference)
 

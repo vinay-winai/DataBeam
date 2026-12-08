@@ -176,7 +176,20 @@ diff --git a/src/croc/croc.go b/src/croc/croc.go
 index 46904a0..6a85458 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -152,6 +152,11 @@ type Options struct {
+@@ -85,7 +85,11 @@ const (
+ 
+ func init() {
+ 	log.SetLevel("debug")
+-	log.SetOutput(termui.LoggerOutput(os.Stdout))
++	logOutput := os.Stdout
++	if os.Getenv("DATABEAM_CROC_PROGRESS") == "1" {
++		logOutput = os.Stderr
++	}
++	log.SetOutput(termui.LoggerOutput(logOutput))
+ }
+ 
+ // Debug toggles debug mode
+@@ -152,6 +156,11 @@ type Options struct {
  	// stdin. It runs on a croc goroutine and must return when ctx ends. An
  	// error other than ctx's counts as no.
  	Prompt func(ctx context.Context, q Question) (bool, error) `json:"-"`
@@ -518,7 +531,7 @@ diff --git a/src/croc/ctx.go b/src/croc/ctx.go
 index 67089a2..8495454 100644
 --- a/src/croc/ctx.go
 +++ b/src/croc/ctx.go
-@@ -3,7 +3,9 @@ package croc
+@@ -3,13 +3,16 @@ package croc
  
  import (
  	"context"
@@ -528,18 +541,26 @@ index 67089a2..8495454 100644
  	"sync"
  	"time"
  
-@@ -70,6 +72,10 @@ func NewCtx(ctx context.Context, ops Options) (*Client, error) {
+ 	log "github.com/schollz/croc/v11/src/logger"
+ 	"github.com/schollz/croc/v11/src/message"
+ 	"github.com/schollz/croc/v11/src/tcp"
++	"github.com/schollz/croc/v11/src/termui"
+ 	"github.com/schollz/croc/v11/src/utils"
+ )
+ 
+@@ -70,6 +73,11 @@ func NewCtx(ctx context.Context, ops Options) (*Client, error) {
  	}
  	c.stop = newStop(ctx)
  	c.stop.gui = true
 +	if os.Getenv("DATABEAM_CROC_PROGRESS") == "1" {
++		log.SetOutput(termui.LoggerOutput(os.Stderr))
 +		c.dataBeamRate = &dataBeamRate{writer: os.Stderr}
 +		fmt.Fprintln(os.Stderr, `DATABEAM_RATE_V1 {"speed_bps":0}`)
 +	}
  	c.stop.hash = func(fname string, algorithm string, showProgress ...bool) (hash256 []byte, err error) {
  		return utils.HashFileCtx(c.stop.ctx, fname, algorithm, showProgress...)
  	}
-@@ -86,10 +92,11 @@ func NewCtx(ctx context.Context, ops Options) (*Client, error) {
+@@ -86,10 +94,11 @@ func NewCtx(ctx context.Context, ops Options) (*Client, error) {
  				c.SendError()
  				close(notified)
  			}()
@@ -557,17 +578,22 @@ new file mode 100644
 index 0000000..800d502
 --- /dev/null
 +++ b/src/croc/databeam_compatibility_test.go
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,129 @@
 +package croc
 +
 +import (
 +	"context"
 +	"errors"
++	"io"
 +	"net"
++	"os"
++	"strings"
 +	"testing"
 +	"time"
 +
 +	"github.com/schollz/croc/v11/src/comm"
++	log "github.com/schollz/croc/v11/src/logger"
++	"github.com/schollz/croc/v11/src/termui"
 +	"github.com/schollz/croc/v11/src/utils"
 +)
 +
@@ -639,6 +665,47 @@ index 0000000..800d502
 +		}
 +	case <-time.After(300 * time.Millisecond):
 +		t.Fatal("waitForAlternateSenderRoute hung after ready route failed")
++	}
++}
++
++func TestDataBeamProgressRoutesLoggerToStderr(t *testing.T) {
++	oldStdout := os.Stdout
++	oldStderr := os.Stderr
++	outR, outW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	errR, errW, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	os.Stdout = outW
++	os.Stderr = errW
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(func() {
++		cancel()
++		os.Stdout = oldStdout
++		os.Stderr = oldStderr
++		log.SetOutput(termui.LoggerOutput(oldStdout))
++	})
++
++	t.Setenv("DATABEAM_CROC_PROGRESS", "1")
++	if _, err := NewCtx(ctx, Options{SharedSecret: "test-logger-stderr", Curve: "p256"}); err != nil {
++		t.Fatal(err)
++	}
++	log.Error("simulated network unreachable")
++	_ = outW.Close()
++	_ = errW.Close()
++
++	outBytes, _ := io.ReadAll(outR)
++	errBytes, _ := io.ReadAll(errR)
++	_ = outR.Close()
++	_ = errR.Close()
++	if len(outBytes) != 0 {
++		t.Fatalf("unexpected stdout logger output: %q", string(outBytes))
++	}
++	if !strings.Contains(string(errBytes), "simulated network unreachable") {
++		t.Fatalf("stderr missing logger output: %q", string(errBytes))
 +	}
 +}
 diff --git a/src/croc/databeam_local_probe_test.go b/src/croc/databeam_local_probe_test.go

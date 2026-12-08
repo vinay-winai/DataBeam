@@ -3,6 +3,10 @@
 **Please join this group to participate in google play closed testing**
 https://groups.google.com/g/databeam-closed-test
 
+## DataBeam 1.0.2 released
+
+`v1.0.2` (Desktop and Android `versionCode` 819) upgrades the bundled **Croc engine to `v11.6.9` (`11.6.9-databeam`)** with `pake/v3 v3.2.2`, expands the default public Croc pool to **5 relays** (adding `croc.fyrastack.com:9009`), adds **6-hour cached Cloudflare relay-pool updates** (`croc-relays.json`) with **cross-pool compatible random send codes** and **automatic alternate-relay fallback** when receiving from older `4`-relay peers (`v1.0.1`, `croc v11.6.8`, `getcroc.com`), isolates Croc logger output to `stderr` so offline diagnostics never mix into received text, isolates Desktop `CROC_CONFIG_DIR` (`#34`), and aligns the Android navigation arrow.
+
 ## DataBeam 1.0.1 released
 
 `v1.0.1` (Desktop and Android `versionCode` 818) adds encrypted **Croc text receive history** on Desktop and Android (`View`, `Copy`, and `Clear` in Receive History alongside file transfers, stored in AES-256-GCM sidecars up to 8 MiB UTF-8 outside history JSON indexes), updates Linux AppImage `.desktop` metadata, and upgrades Android `androidx.fragment` / `appcompat` dependencies.

@@ -1,6 +1,8 @@
 package com.vinaywinai.databeam
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CrocResumeTimeoutTest {
@@ -166,5 +168,14 @@ class CrocResumeTimeoutTest {
                 previousObservedPhase = "Authenticating code",
             ),
         )
+    }
+
+    @Test fun waitingForSenderPhaseAndPeerJoinedMatchCrocOutput() {
+        assertTrue(CrocResumeTimeout.isWaitingForSenderPhase("Finding sender"))
+        assertTrue(CrocResumeTimeout.isWaitingForSenderPhase("Waiting for sender"))
+        assertFalse(CrocResumeTimeout.isWaitingForSenderPhase("Connecting to relay"))
+        assertFalse(CrocResumeTimeout.isWaitingForSenderPhase("Authenticating code"))
+        assertTrue(CrocResumeTimeout.isPeerJoinedSignal("authenticating code...", "Authenticating code"))
+        assertFalse(CrocResumeTimeout.isPeerJoinedSignal("looking for sender...", "Finding sender"))
     }
 }

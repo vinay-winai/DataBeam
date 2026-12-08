@@ -1,5 +1,8 @@
 //! Exercise the real desktop one-shot sender against an Android receiver.
 #[allow(dead_code, unused_imports)]
+#[path = "../src/croc_relays.rs"]
+mod croc_relays;
+#[allow(dead_code, unused_imports)]
 #[path = "../src/backend.rs"]
 mod backend;
 use backend::{sendme_send, SendmeSendOptions, TransferMsg};
