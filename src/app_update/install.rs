@@ -474,6 +474,74 @@ pub(super) fn apply(config: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_failed_update_workspace(
+    workspace: &Path,
+    target: &Path,
+    kind: PackageKind,
+    current_started: Option<std::time::SystemTime>,
+) -> bool {
+    let config = workspace.join("install.json");
+    let Ok(plan_bytes) = fs::read(&config) else {
+        return false;
+    };
+    let Ok(plan) = serde_json::from_slice::<InstallPlan>(&plan_bytes) else {
+        return false;
+    };
+    if plan.kind != kind || plan.target != target || plan.workspace.as_os_str().is_empty() {
+        return false;
+    }
+    if let Ok(raw) = fs::read(workspace.join("result.json")) {
+        if let Ok(result) = serde_json::from_slice::<RestartResult>(&raw) {
+            return !result.message.starts_with("Updated to ");
+        }
+    }
+    if workspace.join("failed").exists() {
+        return true;
+    }
+    fs::metadata(&config)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .is_some_and(|modified| {
+            current_started.is_some_and(|cur| modified < cur)
+                || modified
+                    .elapsed()
+                    .is_ok_and(|age| age >= Duration::from_secs(300))
+        })
+}
+
+fn prune_failed_update_workspaces(
+    parent: &Path,
+    current_workspace: &Path,
+    target: &Path,
+    kind: PackageKind,
+    current_started: Option<std::time::SystemTime>,
+) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if !name.to_string_lossy().starts_with(".databeam-update-")
+            || path == current_workspace
+            || current_workspace.file_name() == Some(name)
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        if is_failed_update_workspace(&path, target, kind, current_started) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 pub(super) fn acknowledge_restart(config: &Path) -> Result<String, String> {
     let plan: InstallPlan =
         serde_json::from_slice(&fs::read(config).map_err(|error| error.to_string())?)
@@ -495,9 +563,22 @@ pub(super) fn acknowledge_restart(config: &Path) -> Result<String, String> {
     )
     .map_err(|error| error.to_string())?;
     fs::write(plan.workspace.join("restart-ready"), b"ready").map_err(|error| error.to_string())?;
+    let update_succeeded = result.message.starts_with("Updated to ");
+    let current_started = fs::metadata(config).and_then(|meta| meta.modified()).ok();
     std::thread::spawn(move || {
         if wait_for_exit(result.helper_pid, Duration::from_secs(60)).is_ok() {
             let _ = fs::remove_dir_all(&plan.workspace);
+            if update_succeeded {
+                if let Some(parent) = plan.workspace.parent() {
+                    prune_failed_update_workspaces(
+                        parent,
+                        &plan.workspace,
+                        &plan.target,
+                        plan.kind,
+                        current_started,
+                    );
+                }
+            }
         }
     });
     Ok(result.message)
@@ -733,5 +814,113 @@ mod tests {
             );
             assert!(target.exists(), "Cleanup must preserve the installed app");
         }
+    }
+
+    #[test]
+    fn successful_restart_cleans_prior_failed_update_workspaces_only() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
+        let target = canonical_root.join(format!("databeam{}", std::env::consts::EXE_SUFFIX));
+        let other_target = canonical_root.join(format!("other{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&target, b"current").unwrap();
+        fs::write(&other_target, b"other").unwrap();
+
+        let dead_pid = {
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = crate::backend::new_hidden_command("cmd");
+                c.args(["/C", "exit", "0"]);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = crate::backend::new_hidden_command("true");
+            let mut child = cmd.spawn().unwrap();
+            let pid = child.id();
+            assert!(child.wait().unwrap().success());
+            pid
+        };
+
+        let make_workspace = |workspace_target: &Path, message: Option<&str>, add_failed: bool| {
+            let dir = tempfile::Builder::new()
+                .prefix(".databeam-update-")
+                .tempdir_in(&canonical_root)
+                .unwrap();
+            let path = dir.keep().canonicalize().unwrap();
+            let plan = InstallPlan {
+                parent_pid: std::process::id(),
+                kind: PackageKind::WindowsExe,
+                target: workspace_target.to_path_buf(),
+                payload: path.join("payload.exe"),
+                workspace: path.clone(),
+                version: "1.0.2".into(),
+                payload_digest: None,
+            };
+            fs::write(path.join("install.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+            if let Some(msg) = message {
+                fs::write(
+                    path.join("result.json"),
+                    serde_json::to_vec(&RestartResult {
+                        helper_pid: dead_pid,
+                        message: msg.to_string(),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            if add_failed {
+                fs::write(path.join("failed"), b"failed-bin").unwrap();
+            }
+            path
+        };
+
+        let failed_rollback = make_workspace(
+            &target,
+            Some("Update restart failed: The updated app did not finish starting."),
+            true,
+        );
+        let crashed_earlier = make_workspace(&target, None, false);
+        let other_app_failed = make_workspace(
+            &other_target,
+            Some("Update failed: locked"),
+            false,
+        );
+
+        std::thread::sleep(Duration::from_millis(30));
+
+        // 1. A rolled-back (failed) update must preserve prior failed sibling folders.
+        let rolled_back = make_workspace(
+            &target,
+            Some("Update restart failed: rolled back."),
+            true,
+        );
+        assert!(acknowledge_restart(&rolled_back.join("install.json"))
+            .unwrap()
+            .starts_with("Update restart failed"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rolled_back.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!rolled_back.exists());
+        assert!(failed_rollback.exists());
+        assert!(crashed_earlier.exists());
+        assert!(other_app_failed.exists());
+
+        // 2. A subsequent successful update cleans failed folders for this target,
+        // while keeping unrelated workspaces for other targets intact.
+        let succeeded = make_workspace(&target, Some("Updated to DataBeam v1.0.2."), false);
+        assert_eq!(
+            acknowledge_restart(&succeeded.join("install.json")).unwrap(),
+            "Updated to DataBeam v1.0.2."
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (succeeded.exists() || failed_rollback.exists() || crashed_earlier.exists())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!succeeded.exists());
+        assert!(!failed_rollback.exists());
+        assert!(!crashed_earlier.exists());
+        assert!(other_app_failed.exists());
     }
 }

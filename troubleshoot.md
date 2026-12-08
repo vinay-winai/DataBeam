@@ -36,6 +36,10 @@ The AArch64 AppImage also runs through DroidDeck on Android; it is separate from
 
 **v0.6.8 and earlier:** [download the latest DataBeam from the website](https://wisesloth.pages.dev/DataBeam/) and install it manually once. The v0.6.7/v0.6.8 updater cannot find the new version-free download filenames. **v0.7.6 and later** can update through the app's Update button.
 
+## Updating on macOS (Keychain prompt)
+
+- After every update on macOS, Keychain may prompt for your device login password so the updated app binary can access DataBeam's saved storage encryption key. Enter your device login password and click **Always Allow** so DataBeam can unlock your saved settings and transfer history.
+
 ## Transfer issues
 
 - If transfers are failing even when there is no issue with the sender, receiver, or relays, check your network and see if a VPN or DNS is causing this.
