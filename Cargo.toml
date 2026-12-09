@@ -16,7 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 semver = "1"
 open = "5"
 dirs = "7"
-which = "7"
+which = "8"
 flate2 = "1"
 tempfile = "3"
 libc = "0.2.182"
