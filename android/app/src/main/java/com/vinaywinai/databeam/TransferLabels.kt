@@ -128,9 +128,11 @@ object TransferLabels {
         crocLookup:Boolean=false,
         ticketGuidance:String="Could not verify the ticket. Ask the sender to restart sharing the same files and send their current code or ticket.",
         crocGuidance:String="Croc could not reconnect. Ask the sender to restart sharing the same files, then resume with their current code.",
+        waitSeconds:Long=7L,
     ):String {
+        val wait="${waitSeconds.coerceAtLeast(1L)}s"
         if(retained) {
-            return "Paused connection expired after 7s without response (the relay or sender closed the paused socket). $crocGuidance"
+            return "Paused connection expired after $wait without response (the relay or sender closed the paused socket). $crocGuidance"
         }
         if(mode=="Croc" || crocLookup) {
             val host=if(relayHost.isNotEmpty())" ($relayHost)" else ""
@@ -140,19 +142,19 @@ object TransferLabels {
                     "Timed out resolving Croc relay DNS$host — local and fallback DNS did not respond."
                 "Connecting to relay","Connecting",""->
                     if(mode=="Croc")
-                        "Did not reach the sender via Croc relay$host within 7s (sender may have stopped sharing, used a different code, or still be retrying an earlier session — stop sharing on the sender and start Send again)."
+                        "Did not reach the sender via Croc relay$host within $wait (sender may have stopped sharing, used a different code, or still be retrying an earlier session — stop sharing on the sender and start Send again)."
                     else
-                        "Did not reach Croc relay$host within 7s to fetch the Sendme ticket (network blocked relay access or relay timed out)."
+                        "Did not reach Croc relay$host within $wait to fetch the Sendme ticket (network blocked relay access or relay timed out)."
                 "Finding sender","Waiting for sender"->
                     if(mode=="Croc")
-                        "Connected to relay$host, but the sender did not join or respond on this code within 7s (sender may be offline or using a different code)."
+                        "Connected to relay$host, but the sender did not join or respond on this code within $wait (sender may be offline or using a different code)."
                     else
-                        "Connected to Croc relay$host, but the sender did not join this code within 7s (sender may be offline, still preparing files, or using a different code)."
+                        "Connected to Croc relay$host, but the sender did not join this code within $wait (sender may be offline, still preparing files, or using a different code)."
                 else->
                     if(mode=="Croc")
-                        "Croc reconnect timed out after 7s during step: $phase."
+                        "Croc reconnect timed out after $wait during step: $phase."
                     else
-                        "Timed out after 7s fetching the Sendme ticket through Croc during step: $phase."
+                        "Timed out after $wait fetching the Sendme ticket through Croc during step: $phase."
             }
             return "$reason $guidance"
         }
@@ -160,7 +162,7 @@ object TransferLabels {
             "Sender reached. Reading the file list"->
                 "Reached the sender, but timed out reading the file list."
             else->
-                "No response from the sender within 7s for this ticket (sender may have stopped sharing or network blocked access)."
+                "No response from the sender within $wait for this ticket (sender may have stopped sharing or network blocked access)."
         }
         return "$reason $ticketGuidance"
     }

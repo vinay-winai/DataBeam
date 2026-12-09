@@ -105,19 +105,20 @@ class RelayRecoveryTest {
     }
     @Test fun cloudflareManifestValidationAndCrossPoolRoutingWorkCleanly() {
         val pool = RelayRecovery.parseManifest(
-            """{"version":1,"revision":1,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009"],"compat_pool_sizes":[4,5]}""",
+            """{"version":1,"revision":2,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6]}""",
         )
         assertEquals(RelayRecovery.DEFAULT_RELAYS, pool.relays)
-        // New auto-generated codes satisfy both 4-relay and 5-relay pools.
+        assertEquals("3.getcroc.com:9009", pool.primaryRelay("goodboy"))
+        // New auto-generated codes satisfy 4-, 5-, and 6-relay pools.
         repeat(25) {
             val code = RelayRecovery.newCode()
             assertTrue(code, pool.isCompatIntersectionCode(code))
             assertEquals(1, pool.receiveCandidates(code).size)
         }
-        // Index-4 (croc.fyrastack.com) codes preserve legacy 4-relay fallback candidate.
+        // Index-4 (croc.fyrastack.com) codes keep multi-pool fallback candidates.
         val fyrCode = (0..200).map { "android-compat-$it-code" }
-            .first { pool.primaryRelay(it) == "croc.fyrastack.com:9009" && pool.receiveCandidates(it).size == 2 }
-        assertEquals(2, pool.receiveCandidates(fyrCode).size)
+            .first { pool.primaryRelay(it) == "croc.fyrastack.com:9009" && pool.receiveCandidates(it).size >= 2 }
+        assertTrue(pool.receiveCandidates(fyrCode).size >= 2)
 
         // Malformed or private endpoints are rejected.
         for (bad in listOf(
@@ -139,5 +140,103 @@ class RelayRecoveryTest {
         assertFalse(CrocResumeTimeout.isPeerJoinedSignal("waiting for sender...", "Waiting for sender"))
         assertTrue(CrocResumeTimeout.isPeerJoinedSignal("authenticating code...", "Authenticating code"))
         assertTrue(CrocResumeTimeout.isPeerJoinedSignal("DATABEAM_SAS_V1 {}", null))
+    }
+    @Test fun dohTxtDiscoveryParsesQuotedAndUnquotedResponsesAndDerivesCompatSizes() {
+        val cfJson = """{"Status":0,"Answer":[{"name":"relays.getcroc.com","type":16,"TTL":60,"data":"\"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009\""}]}" """.trim()
+        val cfPool = RelayRecovery.parseDohTxtResponse(cfJson, 2L)
+        assertEquals(RelayRecovery.DEFAULT_RELAYS, cfPool.relays)
+        assertEquals(listOf(4, 5, 6), cfPool.compatPoolSizes)
+
+        val googleJson = """{"Status":0,"Answer":[{"name":"relays.getcroc.com.","type":16,"TTL":60,"data":"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009,7.example.org:9009"}]}"""
+        val grown = RelayRecovery.parseDohTxtResponse(googleJson, 2L)
+        assertEquals(7, grown.relays.size)
+        assertEquals(listOf(4, 5, 6, 7), grown.compatPoolSizes)
+
+        for (bad in listOf(
+            """{"Status":0,"Answer":[{"type":1,"data":"1.2.3.4"}]}""",
+            """{"Status":0,"Answer":[{"type":16,"data":"v=croc2;relays=1.getcroc.com:9009"}]}""",
+            """{"Status":0,"Answer":[{"type":16,"data":"v=croc1;relays=localhost:9009"}]}""",
+            """{"Status":0,"Answer":[{"type":16,"data":"v=croc1;relays=1.getcroc.com:9009,1.getcroc.com:9009"}]}""",
+        )) {
+            assertThrows(Exception::class.java) { RelayRecovery.parseDohTxtResponse(bad, 2L) }
+        }
+    }
+    @Test fun browserSendCodeTargetsFastestCompatibleRelay() {
+        val pool = RelayRecovery.RelayPool()
+        val fastCode = RelayRecovery.newFastestCode(fastestPicker = { "2.getcroc.com:9009" })
+        assertEquals("2.getcroc.com:9009", pool.primaryRelay(fastCode))
+        assertTrue(pool.isCompatIntersectionCode(fastCode))
+
+        val picked = RelayRecovery.fastestCompatRelay(stopped = { false }) { endpoint ->
+            if (endpoint == "1.getcroc.com:9009") {
+                Thread.sleep(150)
+                true
+            } else {
+                endpoint == "2.getcroc.com:9009"
+            }
+        }
+        assertEquals("2.getcroc.com:9009", picked)
+    }
+
+    @Test fun wallClockRetryAfterHandlesRebootAndDynamicWaitSeconds() {
+        val nowWall = 10_000_000_000L
+        assertFalse(RelayRecovery.shouldFetchManifestWall(nowWall - 1_000_000L, nowWall + 60_000L, nowWall))
+        assertTrue(RelayRecovery.shouldFetchManifestWall(nowWall - RelayRecovery.CHECK_INTERVAL_MS, nowWall + 999_999_999L, nowWall))
+        assertTrue(RelayRecovery.explainFailure("timed out after 30s waiting for peer to rejoin").contains("within 30s"))
+    }
+
+    @Test fun slowPathCallbackRequiresReachableSlowProbesAndSkipsOffline() {
+        var slowTriggers = 0
+        assertTrue(
+            RelayRecovery.healthy(
+                stopped = { false },
+                slowThresholdNs = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(40),
+                onSlowPath = { slowTriggers++ },
+                connect = { false },
+            ).isEmpty(),
+        )
+        assertEquals(0, slowTriggers)
+
+        val mixed = RelayRecovery.healthy(
+            stopped = { false },
+            slowThresholdNs = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(80),
+            onSlowPath = { slowTriggers++ },
+            connect = { endpoint ->
+                if (endpoint == "1.getcroc.com:9009") false else {
+                    if (endpoint == "2.getcroc.com:9009") Thread.sleep(10) else Thread.sleep(110)
+                    true
+                }
+            },
+        )
+        assertTrue(mixed.contains("2.getcroc.com:9009"))
+        assertEquals(0, slowTriggers)
+
+        val allSlow = RelayRecovery.healthy(
+            stopped = { false },
+            slowThresholdNs = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(40),
+            onSlowPath = { slowTriggers++ },
+            connect = { endpoint ->
+                if (endpoint == "2.getcroc.com:9009") {
+                    Thread.sleep(60)
+                    true
+                } else false
+            },
+        )
+        assertEquals(listOf("2.getcroc.com:9009"), allSlow)
+        assertEquals(1, slowTriggers)
+
+        var fastestSlow = 0
+        val pickedSlow = RelayRecovery.fastestCompatRelay(
+            stopped = { false },
+            slowThresholdNs = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(40),
+            onSlowPath = { fastestSlow++ },
+        ) { endpoint ->
+            if (endpoint == "2.getcroc.com:9009") {
+                Thread.sleep(60)
+                true
+            } else false
+        }
+        assertEquals("2.getcroc.com:9009", pickedSlow)
+        assertEquals(1, fastestSlow)
     }
 }

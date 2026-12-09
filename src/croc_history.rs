@@ -1,5 +1,5 @@
 use crate::backend::{
-    available_disk_space, croc_receive_working, format_size_unit, parse_croc_direction,
+    available_disk_space, croc_receive_working_with_timeouts, format_size_unit, parse_croc_direction,
     CrocOfferAction, CrocPartialDecision, CrocReceiveOptions, CrocRoute, ProcessHandle,
     TransferMsg,
 };
@@ -258,6 +258,8 @@ pub struct SendEntry {
     pub ticket: Option<String>,
     #[serde(default)]
     pub broadcast: bool,
+    #[serde(default)]
+    pub browser: bool,
     pub total: u64,
     pub complete: bool,
     pub updated: u64,
@@ -1238,6 +1240,58 @@ pub fn start_with_sas(
     relay: Option<String>,
     confirm_sas: bool,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
+    start_with_sas_and_wait(
+        history,
+        destination,
+        code,
+        binary,
+        previous,
+        unwrap_on_save,
+        relay,
+        confirm_sas,
+        std::time::Duration::from_secs(6),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_sas_and_wait(
+    history: PathBuf,
+    destination: PathBuf,
+    code: String,
+    binary: &str,
+    previous: Option<ReceiveEntry>,
+    unwrap_on_save: bool,
+    relay: Option<String>,
+    confirm_sas: bool,
+    alternate_relay_wait: std::time::Duration,
+) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
+    start_with_sas_and_timeouts(
+        history,
+        destination,
+        code,
+        binary,
+        previous,
+        unwrap_on_save,
+        relay,
+        confirm_sas,
+        alternate_relay_wait,
+        Duration::from_secs(30),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_sas_and_timeouts(
+    history: PathBuf,
+    destination: PathBuf,
+    code: String,
+    binary: &str,
+    previous: Option<ReceiveEntry>,
+    unwrap_on_save: bool,
+    relay: Option<String>,
+    confirm_sas: bool,
+    alternate_relay_wait: std::time::Duration,
+    connection_wait: std::time::Duration,
+) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
     fs::create_dir_all(&history)?;
     let is_fresh = previous.is_none();
     let review_changes = previous.as_ref().is_some_and(|entry| entry.can_change_code(&history));
@@ -1358,7 +1412,7 @@ pub fn start_with_sas(
             check_croc_offer_storage(&gate_destination, &gate_work, &offer)
                 .map(|()| CrocOfferAction::Ready)
         });
-        croc_receive_working(
+        croc_receive_working_with_timeouts(
             CrocReceiveOptions {
                 code: code.clone(),
                 output_dir: Some(work),
@@ -1374,6 +1428,8 @@ pub fn start_with_sas(
             review_changes,
             relay,
             Some(offer_gate),
+            alternate_relay_wait,
+            Some(connection_wait),
         )
     };
     let connect_handle = ProcessHandle {
@@ -1390,7 +1446,7 @@ pub fn start_with_sas(
                 let mut payload_started = None::<Instant>;
                 let mut elapsed_before = entry.elapsed_ms.unwrap_or(0);
                 let mut received_text = None::<String>;
-                let mut connect_deadline = (!is_fresh).then(|| Instant::now() + Duration::from_secs(30));
+                let mut connect_deadline = (!is_fresh).then(|| Instant::now() + connection_wait);
                 loop {
                     let event = if let Some(deadline) = connect_deadline {
                         let next = deadline.checked_duration_since(Instant::now())
@@ -2112,6 +2168,7 @@ mod tests {
             code: Some("1234-alpha-beta".into()),
             ticket: None,
             broadcast: false,
+            browser: false,
             total: 5000,
             complete: false,
             updated: 0,
@@ -2131,6 +2188,7 @@ mod tests {
             code: None,
             ticket: Some("blob123".into()),
             broadcast: false,
+            browser: false,
             total: 11,
             complete: true,
             updated: 0,
@@ -2199,6 +2257,7 @@ mod tests {
                 code: Some("alpha-beta-gamma".into()),
                 ticket: None,
                 broadcast: false,
+                browser: false,
                 total: 100,
                 complete: true,
                 updated: 0,
@@ -2432,6 +2491,7 @@ mod tests {
             code: None,
             ticket: None,
             broadcast: false,
+            browser: false,
             updated: 1,
             updated_subsec_nanos: 0,
             completed_at: complete.then_some(2),
@@ -2516,6 +2576,7 @@ mod tests {
             code: Some("123-alpha-beta".into()),
             ticket: None,
             broadcast: false,
+            browser: false,
             updated: 1,
             updated_subsec_nanos: 0,
             completed_at: None,
@@ -2662,6 +2723,7 @@ mod tests {
             code: Some("send-code".into()),
             ticket: None,
             broadcast: false,
+            browser: false,
             total: 24,
             complete: false,
             updated: 333_444,

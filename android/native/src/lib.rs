@@ -106,12 +106,12 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_inspectCache(
 fn check_sendme_relay() -> anyhow::Result<Value> {
     shared_runtime()?.block_on(async {
         let endpoint=iroh::Endpoint::builder(iroh::endpoint::presets::N0).bind().await?;
-        let online=tokio::time::timeout(Duration::from_secs(12),endpoint.online()).await;
+        let online=tokio::time::timeout(Duration::from_secs(20),endpoint.online()).await;
         let relays=endpoint.addr().relay_urls().map(ToString::to_string).collect::<Vec<_>>();
         endpoint.close().await;
         match online {
             Ok(()) if !relays.is_empty()=>Ok(json!({"reachable":true,"relays":relays})),
-            _=>Ok(json!({"reachable":false,"message":"No Sendme public relay connection established within 12 seconds from this phone."})),
+            _=>Ok(json!({"reachable":false,"message":"No Sendme public relay connection established within 20 seconds from this phone."})),
         }
     })
 }

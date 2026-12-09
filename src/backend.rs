@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufReader, Cursor, Read, Write};
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -104,6 +104,49 @@ fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         Ok(rt) => Ok(rt),
         Err(err) => Err(err.clone()),
     }
+}
+
+pub(crate) const SENDME_METADATA_STATUS: &str = "Sender reached. Reading the file list";
+pub(crate) const SLOW_LINK_PROBE_THRESHOLD: Duration = Duration::from_millis(1_000);
+pub(crate) const SLOW_SENDME_PROBE_THRESHOLD: Duration = Duration::from_millis(2_000);
+pub(crate) const SLOW_LINK_OBSERVATION_TTL: Duration = Duration::from_secs(180);
+
+static SLOW_LINK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static LAST_SLOW_LINK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn slow_link_now_ms() -> u64 {
+    let start = SLOW_LINK_EPOCH.get_or_init(Instant::now);
+    u64::try_from(start.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
+}
+
+pub(crate) fn record_slow_network_link() {
+    LAST_SLOW_LINK_MS.store(slow_link_now_ms(), Ordering::Relaxed);
+}
+
+pub(crate) fn clear_slow_network_link() {
+    LAST_SLOW_LINK_MS.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn is_slow_network_link_recent_at(
+    last_ms: u64,
+    now_ms: u64,
+    ttl: Duration,
+) -> bool {
+    if last_ms == 0 || now_ms < last_ms {
+        return false;
+    }
+    let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    (now_ms - last_ms) < ttl_ms
+}
+
+pub(crate) fn is_slow_network_link_recent() -> bool {
+    is_slow_network_link_recent_at(
+        LAST_SLOW_LINK_MS.load(Ordering::Relaxed),
+        slow_link_now_ms(),
+        SLOW_LINK_OBSERVATION_TTL,
+    )
 }
 
 fn file_sha256(path: &Path) -> std::io::Result<String> {
@@ -1939,6 +1982,8 @@ fn relay_dns_endpoint(line: &str) -> Option<String> {
             | "2.getcroc.com"
             | "3.getcroc.com"
             | "4.getcroc.com"
+            | "croc.fyrastack.com"
+            | "relay.crocapp.dev"
             | "croc.schollz.com"
             | "croc6.schollz.com"
             | "ipv4.getcroc.com"
@@ -1957,15 +2002,243 @@ fn relay_dns_endpoint(line: &str) -> Option<String> {
     Some(endpoint.to_owned())
 }
 
-fn resolve_croc_relay(endpoint: &str) -> Option<String> {
-    // Rust uses the host resolver. Go's netgo releases can time out even while
-    // the host can resolve the same name. Resolve anew, never hardcode relay IPs.
-    let addresses: Vec<_> = endpoint.to_socket_addrs().ok()?.collect();
+fn parse_endpoint_host_port(endpoint: &str) -> Option<(String, u16)> {
+    let trimmed = endpoint.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let port = rest[end + 1..].strip_prefix(':')?.parse::<u16>().ok()?;
+        return (!host.is_empty() && port > 0).then(|| (host.to_owned(), port));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    (!host.is_empty() && port > 0).then(|| (host.to_owned(), port))
+}
+
+fn format_socket_endpoint(ip: IpAddr, port: u16) -> String {
+    SocketAddr::new(ip, port).to_string()
+}
+
+fn parse_doh_ip_answers(body: &str, record_type: u64) -> Vec<IpAddr> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(answers) = value.get("Answer").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    for entry in answers {
+        if entry.get("type").and_then(|t| t.as_u64()) != Some(record_type) {
+            continue;
+        }
+        let Some(data) = entry.get("data").and_then(|d| d.as_str()) else {
+            continue;
+        };
+        let clean = data.trim().trim_matches(|c| c == '[' || c == ']');
+        let parsed = if record_type == 1 {
+            clean.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+        } else {
+            clean.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+        };
+        if let Some(ip) = parsed {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+fn url_encode_query_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn doh_lookup_host_with<F>(host: &str, budget: Duration, query: F) -> Vec<IpAddr>
+where
+    F: Fn(&str, u64) -> Vec<IpAddr> + Send + Sync + 'static,
+{
+    let encoded = url_encode_query_component(host);
+    let endpoints = [
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/resolve",
+        "https://dns.google/resolve",
+    ];
+    let query = Arc::new(query);
+    let (tx, rx) = mpsc::channel::<(u64, Vec<IpAddr>)>();
+    let mut query_count = 0usize;
+    for base in endpoints {
+        for record_type in [1u64, 28u64] {
+            let record_name = if record_type == 1 { "A" } else { "AAAA" };
+            let url = format!("{base}?name={encoded}&type={record_name}");
+            let tx = tx.clone();
+            let query = Arc::clone(&query);
+            query_count += 1;
+            thread::spawn(move || {
+                let ips = query(&url, record_type);
+                let _ = tx.send((record_type, ips));
+            });
+        }
+    }
+    drop(tx);
+    let deadline = Instant::now() + budget;
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    let mut v6_grace_deadline: Option<Instant> = None;
+    for _ in 0..query_count {
+        let now = Instant::now();
+        let wait_until = v6_grace_deadline.map_or(deadline, |g| g.min(deadline));
+        let Some(remaining) = wait_until.checked_duration_since(now) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok((1, ips)) => {
+                for ip in ips {
+                    if !v4.contains(&ip) {
+                        v4.push(ip);
+                    }
+                }
+                if !v4.is_empty() {
+                    break;
+                }
+            }
+            Ok((_, ips)) => {
+                for ip in ips {
+                    if !v6.contains(&ip) {
+                        v6.push(ip);
+                    }
+                }
+                if !v6.is_empty() && v6_grace_deadline.is_none() {
+                    v6_grace_deadline = Some(deadline.min(Instant::now() + Duration::from_millis(250)));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    v4.extend(v6);
+    v4
+}
+
+fn sort_addrs_prefer_ipv4(mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addresses.sort_by_key(|addr| if addr.is_ipv4() { 0u8 } else { 1u8 });
     addresses
-        .iter()
-        .find(|address| address.is_ipv4())
-        .or_else(|| addresses.first())
-        .map(ToString::to_string)
+}
+
+fn resolve_endpoint_addrs_with<S, D>(
+    endpoint: &str,
+    system_grace: Duration,
+    total_budget: Duration,
+    system_lookup: S,
+    doh_lookup: D,
+) -> Vec<SocketAddr>
+where
+    S: FnOnce(String, u16) -> Vec<SocketAddr> + Send + 'static,
+    D: FnOnce(String) -> Vec<IpAddr> + Send + 'static,
+{
+    let Some((host, port)) = parse_endpoint_host_port(endpoint) else {
+        return Vec::new();
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    enum LookupOutcome {
+        System(Vec<SocketAddr>),
+        Doh(Vec<IpAddr>),
+    }
+    let started = Instant::now();
+    let deadline = started + total_budget;
+    let grace_deadline = started + system_grace.min(total_budget);
+    let (tx, rx) = mpsc::channel();
+    let sys_host = host.clone();
+    let sys_tx = tx.clone();
+    thread::spawn(move || {
+        let _ = sys_tx.send(LookupOutcome::System(system_lookup(sys_host, port)));
+    });
+    let mut system_finished = false;
+    loop {
+        let Some(remaining) = grace_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(LookupOutcome::System(addrs)) => {
+                system_finished = true;
+                if !addrs.is_empty() {
+                    return sort_addrs_prefer_ipv4(addrs);
+                }
+                break;
+            }
+            Ok(LookupOutcome::Doh(_)) => {}
+            Err(_) => break,
+        }
+    }
+    let doh_host = host.clone();
+    let doh_tx = tx.clone();
+    thread::spawn(move || {
+        let _ = doh_tx.send(LookupOutcome::Doh(doh_lookup(doh_host)));
+    });
+    drop(tx);
+    let mut pending = 1 + usize::from(!system_finished);
+    while pending > 0 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(LookupOutcome::System(addrs)) => {
+                pending -= 1;
+                if !addrs.is_empty() {
+                    return sort_addrs_prefer_ipv4(addrs);
+                }
+            }
+            Ok(LookupOutcome::Doh(ips)) => {
+                pending -= 1;
+                if !ips.is_empty() {
+                    let addrs = ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+                    return sort_addrs_prefer_ipv4(addrs);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_endpoint_addrs(endpoint: &str) -> Vec<SocketAddr> {
+    resolve_endpoint_addrs_with(
+        endpoint,
+        Duration::from_millis(2500),
+        Duration::from_secs(8),
+        |host, port| {
+            (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect())
+                .unwrap_or_default()
+        },
+        |host| {
+            let ips = doh_lookup_host_with(&host, Duration::from_millis(4500), |url, record_type| {
+                crate::croc_relays::curl_https_get(url, Some("application/dns-json"))
+                    .map(|body| parse_doh_ip_answers(&body, record_type))
+                    .unwrap_or_default()
+            });
+            if !ips.is_empty() {
+                record_slow_network_link();
+            }
+            ips
+        },
+    )
+}
+
+fn resolve_croc_relay(endpoint: &str) -> Option<String> {
+    // Prefer fast OS resolution with bounded wait and DoH (A + AAAA) fallback when
+    // local/VPN DNS stalls. Never hardcode relay IPs.
+    resolve_endpoint_addrs(endpoint)
+        .into_iter()
+        .next()
+        .map(|addr| format_socket_endpoint(addr.ip(), addr.port()))
 }
 
 static CROC_CODE_WORDS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
@@ -2021,7 +2294,7 @@ fn raw_random_croc_code() -> String {
 pub(crate) fn random_croc_code() -> String {
     let pool = crate::croc_relays::current_pool();
     let mut fallback = None;
-    for _ in 0..512 {
+    for _ in 0..4096 {
         let code = raw_random_croc_code();
         if pool.is_compat_intersection_code(&code) {
             return code;
@@ -2051,6 +2324,17 @@ fn croc_transfer_command_with_sas(
     confirm_sas: bool,
     sas_resume_token: Option<&str>,
 ) -> Command {
+    croc_transfer_command_with_options(binary, code, relay, confirm_sas, sas_resume_token, None)
+}
+
+fn croc_transfer_command_with_options(
+    binary: &str,
+    code: Option<&str>,
+    relay: Option<&str>,
+    confirm_sas: bool,
+    sas_resume_token: Option<&str>,
+    reconnect_timeout: Option<Duration>,
+) -> Command {
     let mut cmd = new_hidden_command(binary);
     // A GUI must not let croc treat an inherited pipe as the payload instead
     // of the selected files or --text. All these flags are global.
@@ -2061,6 +2345,12 @@ fn croc_transfer_command_with_sas(
     cmd.env("DATABEAM_CROC_PROGRESS", "1");
     cmd.env("DATABEAM_CROC_SAS_GATE", "1");
     cmd.env("CROC_NO_UPDATE_CHECK", "1");
+    if let Some(wait) = reconnect_timeout {
+        let ms = wait.as_millis().max(1);
+        cmd.env("DATABEAM_CROC_RECONNECT_TIMEOUT_MS", ms.to_string());
+    } else {
+        cmd.env_remove("DATABEAM_CROC_RECONNECT_TIMEOUT_MS");
+    }
     let config_dir = croc_config_dir();
     let _ = fs::create_dir_all(&config_dir);
     cmd.env("CROC_CONFIG_DIR", config_dir);
@@ -2172,11 +2462,28 @@ pub fn check_public_croc_relays() -> mpsc::Receiver<Vec<PublicRelayStatus>> {
 pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
+        let started = Instant::now();
         let result = shared_tokio_runtime()
             .and_then(|runtime| runtime.block_on(sendme_native::check_public_relay()).map_err(|error| error.to_string()));
+        if result.is_ok() && started.elapsed() >= SLOW_SENDME_PROBE_THRESHOLD {
+            record_slow_network_link();
+        }
         let _ = tx.send(result);
     });
     rx
+}
+
+fn tcp_connect_first_reachable_timed(
+    endpoint: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> (bool, Duration) {
+    let started = Instant::now();
+    let addrs = resolve_endpoint_addrs(endpoint);
+    let connected = addrs.into_iter().any(|addr| {
+        !cancel.load(Ordering::Relaxed) && std::net::TcpStream::connect_timeout(&addr, timeout).is_ok()
+    });
+    (connected, started.elapsed())
 }
 
 fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<String> {
@@ -2186,30 +2493,88 @@ fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<String> {
     for endpoint in relays {
         let tx = tx.clone(); let cancel = cancel.clone();
         thread::spawn(move || {
-            let reachable = endpoint.to_socket_addrs().ok().is_some_and(|addrs| addrs.filter(|addr| addr.is_ipv4()).any(|addr| {
-                !cancel.load(Ordering::Relaxed) && std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok()
-            }));
-            let _ = tx.send((endpoint, reachable));
+            let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, Duration::from_secs(3));
+            let _ = tx.send((endpoint, reachable, elapsed));
         });
     }
     drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut healthy = Vec::new(); let mut replies = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut healthy = Vec::new();
+    let mut min_healthy_elapsed = None::<Duration>;
+    let mut replies = 0;
     while replies < total && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok((relay, reachable)) => { replies += 1; if reachable { healthy.push(relay); } }
+            Ok((relay, reachable, elapsed)) => {
+                replies += 1;
+                if reachable {
+                    healthy.push(relay);
+                    min_healthy_elapsed = Some(min_healthy_elapsed.map_or(elapsed, |best| best.min(elapsed)));
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+    if !healthy.is_empty() && min_healthy_elapsed.is_some_and(|best| best >= SLOW_LINK_PROBE_THRESHOLD) {
+        record_slow_network_link();
+    }
     healthy.sort_unstable(); healthy
+}
+
+fn fastest_public_compat_relay(cancel: &Arc<AtomicBool>) -> Option<String> {
+    let candidates = crate::croc_relays::current_pool().compat_intersection_relays().to_vec();
+    let total = candidates.len();
+    if total == 0 || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    for endpoint in candidates {
+        let tx = tx.clone(); let cancel = cancel.clone();
+        thread::spawn(move || {
+            let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, Duration::from_secs(3));
+            let _ = tx.send((endpoint, reachable, elapsed));
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_secs(9);
+    let mut replies = 0;
+    while replies < total && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok((relay, true, elapsed)) => {
+                if elapsed >= SLOW_LINK_PROBE_THRESHOLD {
+                    record_slow_network_link();
+                }
+                return Some(relay);
+            }
+            Ok((_, false, _)) => replies += 1,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    None
+}
+
+fn fastest_browser_croc_code_with_probe(
+    cancel: &Arc<AtomicBool>,
+    pick_fastest: impl FnOnce(&Arc<AtomicBool>) -> Option<String>,
+) -> String {
+    if let Some(fastest) = pick_fastest(cancel) {
+        if let Some(code) = replacement_croc_code("", &fastest) {
+            return code;
+        }
+    }
+    random_croc_code()
+}
+
+pub(crate) fn fastest_browser_croc_code(cancel: &Arc<AtomicBool>) -> String {
+    fastest_browser_croc_code_with_probe(cancel, fastest_public_compat_relay)
 }
 
 fn replacement_croc_code(old: &str, relay: &str) -> Option<String> {
     let suffix = if has_easy_sendme_wire_suffix(old) { "-esm" } else { "" };
     let pool = crate::croc_relays::current_pool();
     if pool.can_satisfy_all_compat(relay) {
-        if let Some(code) = (0..512)
+        if let Some(code) = (0..4096)
             .map(|_| format!("{}{suffix}", raw_random_croc_code()))
             .find(|code| {
                 code != old
@@ -2304,6 +2669,34 @@ fn spawn_prepared_croc_transfer_with_wait<Build>(
 where
     Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
 {
+    spawn_prepared_croc_transfer_inner(
+        initial_code,
+        announce_code,
+        configured_relay,
+        offer_gate,
+        None,
+        prepare,
+        resolve_relay,
+        probe_relays,
+        alternate_relay_wait,
+    )
+}
+
+type CodePicker = Box<dyn FnOnce(&mpsc::Sender<TransferMsg>, &Arc<AtomicBool>) -> Option<String> + Send>;
+
+fn spawn_prepared_croc_transfer_inner<Build>(
+    initial_code: Option<String>, announce_code: bool,
+    configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    pick_code: Option<CodePicker>,
+    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
+    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
+    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+    alternate_relay_wait: Duration,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
+where
+    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
@@ -2327,9 +2720,22 @@ where
         };
         let mut candidate_index = 0usize;
         let mut rotation_hops = 0u32;
+        let mut candidates_failed = 0usize;
+        let mut tried_resolved_relays = std::collections::HashSet::<String>::new();
+        let mut last_resolved_relay: Option<String> = None;
         const MAX_ROTATION_HOPS: u32 = 30;
         let mut announced_rotation = false;
         let _ = tx.send(TransferMsg::Started);
+        if code.is_none() {
+            if let Some(picker) = pick_code {
+                let picked = picker(&tx, &cancel2);
+                if cancel2.load(Ordering::Relaxed) {
+                    let _ = tx.send(TransferMsg::Error("Transfer cancelled".to_string()));
+                    return;
+                }
+                code = picked;
+            }
+        }
         let make_command = match prepare(&tx, &cancel2) {
             Ok(make_command) => make_command,
             Err(error) => {
@@ -2343,6 +2749,15 @@ where
         while retry_attempts < 4 {
             if cancel2.load(Ordering::Relaxed) {
                 break;
+            }
+            if !announce_code && !custom_relay && relay_override.is_none() {
+                if let Some(active_resolved) = &rotation_relay {
+                    last_resolved_relay = Some(active_resolved.clone());
+                    if !tried_resolved_relays.insert(active_resolved.clone()) {
+                        tried_resolved_relays.clear();
+                        tried_resolved_relays.insert(active_resolved.clone());
+                    }
+                }
             }
             let effective_relay = relay_override.as_deref().or(rotation_relay.as_deref());
             let mut cmd = make_command(code.as_deref(), effective_relay);
@@ -2524,6 +2939,8 @@ where
             })
             .collect();
             let mut rotated_this_attempt = false;
+            let mut pending_next_rotation: Option<(usize, String)> = None;
+            let mut checked_no_distinct_relay = false;
             let status = if receive_candidates.len() > 1
                 && rotation_hops < MAX_ROTATION_HOPS
                 && relay_override.is_none()
@@ -2539,14 +2956,33 @@ where
                         Ok(None) => {
                             if peer_joined.load(Ordering::Acquire) {
                                 waiting_since = None;
-                            } else if waiting_for_sender.load(Ordering::Acquire) {
+                            } else if !checked_no_distinct_relay && waiting_for_sender.load(Ordering::Acquire) {
                                 let start = waiting_since.get_or_insert_with(Instant::now);
                                 if start.elapsed() >= alternate_relay_wait
                                     && !peer_joined.load(Ordering::Acquire)
                                 {
-                                    rotated_this_attempt = true;
-                                    let _ = child.kill();
-                                    break child.wait();
+                                    if last_resolved_relay.is_none() {
+                                        let current = &receive_candidates[candidate_index];
+                                        let current_resolved = resolve_relay(current)
+                                            .filter(|v| !v.trim().is_empty())
+                                            .unwrap_or_else(|| current.clone());
+                                        tried_resolved_relays.insert(current_resolved.clone());
+                                        last_resolved_relay = Some(current_resolved);
+                                    }
+                                    if let Some(target) = next_distinct_relay_candidate(
+                                        &receive_candidates,
+                                        candidate_index,
+                                        &tried_resolved_relays,
+                                        last_resolved_relay.as_deref(),
+                                        &resolve_relay,
+                                    ) {
+                                        pending_next_rotation = Some(target);
+                                        rotated_this_attempt = true;
+                                        let _ = child.kill();
+                                        break child.wait();
+                                    } else {
+                                        checked_no_distinct_relay = true;
+                                    }
                                 }
                             }
                             thread::sleep(Duration::from_millis(40));
@@ -2582,19 +3018,21 @@ where
                 }
             };
             if rotated_this_attempt && !status.success() && !peer_joined.load(Ordering::Acquire) {
-                let prev = &receive_candidates[candidate_index];
-                candidate_index = (candidate_index + 1) % receive_candidates.len();
-                let next = &receive_candidates[candidate_index];
-                rotation_hops += 1;
-                rotation_relay = Some(resolve_relay(next).unwrap_or_else(|| next.clone()));
-                if !announced_rotation {
-                    announced_rotation = true;
-                    let _ = tx.send(TransferMsg::Output(format!(
-                        "No sender waiting on {prev} yet; checking compatible relay {next}…"
-                    )));
+                if let Some((next_index, next_resolved)) = pending_next_rotation {
+                    let prev = &receive_candidates[candidate_index];
+                    candidate_index = next_index;
+                    let next = &receive_candidates[candidate_index];
+                    rotation_hops += 1;
+                    rotation_relay = Some(next_resolved);
+                    if !announced_rotation {
+                        announced_rotation = true;
+                        let _ = tx.send(TransferMsg::Output(format!(
+                            "No sender waiting on {prev} yet; checking compatible relay {next}…"
+                        )));
+                    }
+                    let _ = tx.send(TransferMsg::CrocRoute(None));
+                    continue;
                 }
-                let _ = tx.send(TransferMsg::CrocRoute(None));
-                continue;
             }
             if !announce_code {
                 if let Some(error) = output.lock().unwrap_or_else(|e| e.into_inner()).stdout_read_error.clone() {
@@ -2666,6 +3104,47 @@ where
                 let _ = tx.send(TransferMsg::CrocRoute(None));
                 continue;
             }
+            if !output.payload_started
+                && !announce_code
+                && !custom_relay
+                && relay_override.is_none()
+                && receive_candidates.len() > 1
+                && candidates_failed + 1 < receive_candidates.len()
+                && rotation_hops < MAX_ROTATION_HOPS
+                && !peer_joined.load(Ordering::Acquire)
+                && output
+                    .error
+                    .as_deref()
+                    .is_some_and(|err| public_relay_connection_error(err) || output.dns_relay().is_some())
+            {
+                if last_resolved_relay.is_none() {
+                    let current = &receive_candidates[candidate_index];
+                    let current_resolved = resolve_relay(current)
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| current.clone());
+                    tried_resolved_relays.insert(current_resolved.clone());
+                    last_resolved_relay = Some(current_resolved);
+                }
+                if let Some((next_index, next_resolved)) = next_distinct_relay_candidate(
+                    &receive_candidates,
+                    candidate_index,
+                    &tried_resolved_relays,
+                    last_resolved_relay.as_deref(),
+                    &resolve_relay,
+                ) {
+                    let prev = &receive_candidates[candidate_index];
+                    candidate_index = next_index;
+                    let next = &receive_candidates[candidate_index];
+                    candidates_failed += 1;
+                    rotation_hops += 1;
+                    rotation_relay = Some(next_resolved);
+                    let _ = tx.send(TransferMsg::Output(format!(
+                        "Could not reach {prev}; checking compatible relay {next}…"
+                    )));
+                    let _ = tx.send(TransferMsg::CrocRoute(None));
+                    continue;
+                }
+            }
             if !health_checked && !custom_relay && !output.payload_started
                 && output.error.as_deref().is_some_and(public_relay_connection_error) {
                 health_checked = true;
@@ -2701,11 +3180,16 @@ where
             if !dns_retried && !custom_relay {
                 if let Some(endpoint) = output.dns_relay() {
                     dns_retried = true;
-                    if code.is_some() {
-                        relay_override = resolve_relay(&endpoint);
+                    let resolved = if code.is_some() { resolve_relay(&endpoint) } else { None };
+                    if receive_candidates.len() > 1 || rotation_relay.is_some() {
+                        if let Some(target) = &resolved {
+                            rotation_relay = Some(target.clone());
+                        }
+                    } else {
+                        relay_override = resolved.clone();
                     }
-                    let detail = if relay_override.is_some() {
-                        "retrying the same relay with the system-resolved address"
+                    let detail = if resolved.is_some() {
+                        "retrying the same relay with the resolved address"
                     } else {
                         "retrying croc once"
                     };
@@ -2741,13 +3225,37 @@ pub fn croc_send_with_duplicate_filter(
     opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
     relay: Option<String>,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
+    croc_send_with_mode(opts, binary_path, skip_duplicates, relay, false)
+}
+
+pub fn croc_send_with_mode(
+    opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
+    relay: Option<String>, browser_send: bool,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
+    croc_send_with_mode_and_wait(opts, binary_path, skip_duplicates, relay, browser_send, None)
+}
+
+pub fn croc_send_with_mode_and_wait(
+    opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
+    relay: Option<String>, browser_send: bool, reconnect_timeout: Option<Duration>,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     let binary = binary_path.to_owned();
-    let code = opts.custom_code.clone().unwrap_or_else(random_croc_code);
-    spawn_prepared_croc_transfer(
-        Some(code),
+    let (initial_code, pick_code, configured_relay): (Option<String>, Option<CodePicker>, Option<String>) =
+        if browser_send {
+            let picker: CodePicker = Box::new(|tx, cancel| {
+                let _ = tx.send(TransferMsg::Output("Selecting fastest Croc relay…".to_string()));
+                Some(fastest_browser_croc_code(cancel))
+            });
+            (None, Some(picker), None)
+        } else {
+            (Some(opts.custom_code.clone().unwrap_or_else(random_croc_code)), None, relay)
+        };
+    spawn_prepared_croc_transfer_inner(
+        initial_code,
         true,
-        relay,
+        configured_relay,
         None,
+        pick_code,
         move |tx, cancel| {
             let paths = if skip_duplicates && !opts.text_mode {
                 without_duplicate_send_files(opts.paths, tx, cancel)?
@@ -2767,12 +3275,13 @@ pub fn croc_send_with_duplicate_filter(
                 None
             };
             Ok(move |code: Option<&str>, relay: Option<&str>| {
-                let mut cmd = croc_transfer_command_with_sas(
+                let mut cmd = croc_transfer_command_with_options(
                     &binary,
                     code,
                     relay,
                     opts.confirm_sas,
                     opts.sas_resume_token.as_deref(),
+                    reconnect_timeout,
                 );
                 cmd.arg("send");
                 if opts.text_mode {
@@ -2791,6 +3300,7 @@ pub fn croc_send_with_duplicate_filter(
         },
         resolve_croc_relay,
         probe_public_croc_relays,
+        Duration::from_secs(6),
     )
 }
 
@@ -2862,7 +3372,52 @@ pub fn croc_receive(
     spawn_croc_receive(opts, binary_path, None, None, None, None)
 }
 
-pub(crate) fn croc_receive_working(
+/// Returns the next candidate index and resolved endpoint that does not share
+/// an IP:port with the immediately preceding attempt (`last_resolved`).
+pub(crate) fn next_distinct_relay_candidate(
+    candidates: &[String],
+    current_index: usize,
+    tried_resolved: &std::collections::HashSet<String>,
+    last_resolved: Option<&str>,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Option<(usize, String)> {
+    if candidates.len() <= 1 {
+        return None;
+    }
+    let last = last_resolved.map(str::trim).unwrap_or("");
+    let mut fallback: Option<(usize, String)> = None;
+    for offset in 1..candidates.len() {
+        let idx = (current_index + offset) % candidates.len();
+        let candidate = &candidates[idx];
+        let resolved = resolve(candidate)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| candidate.clone());
+        if !last.is_empty() && resolved == last {
+            continue;
+        }
+        if !tried_resolved.contains(&resolved) {
+            return Some((idx, resolved));
+        }
+        if fallback.is_none() {
+            fallback = Some((idx, resolved));
+        }
+    }
+    fallback
+}
+
+pub fn croc_alternate_relay_wait(easy_sendme: bool, wait_duration: Duration) -> Duration {
+    if wait_duration >= Duration::from_secs(30) {
+        Duration::from_secs(10)
+    } else if easy_sendme {
+        Duration::from_millis(3500)
+    } else {
+        Duration::from_secs(6)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn croc_receive_working_with_timeouts(
     opts: CrocReceiveOptions,
     binary_path: &str,
     offer: PathBuf,
@@ -2870,8 +3425,19 @@ pub(crate) fn croc_receive_working(
     review_changes: bool,
     relay: Option<String>,
     offer_gate: CrocOfferGate,
+    alternate_relay_wait: Duration,
+    reconnect_timeout: Option<Duration>,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    spawn_croc_receive(opts, binary_path, None, Some((offer, replacement_code, review_changes)), relay, offer_gate)
+    spawn_croc_receive_with_timeouts(
+        opts,
+        binary_path,
+        None,
+        Some((offer, replacement_code, review_changes)),
+        relay,
+        offer_gate,
+        alternate_relay_wait,
+        reconnect_timeout,
+    )
 }
 
 /// EasySendMe exchanges its ticket as Croc text. Croc still opens a receive
@@ -2883,6 +3449,27 @@ pub fn croc_receive_ticket(
     relay: Option<String>,
     confirm_sas: bool,
 ) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
+    croc_receive_ticket_with_wait(code, binary_path, relay, confirm_sas, Duration::from_secs(6))
+}
+
+pub fn croc_receive_ticket_with_wait(
+    code: String,
+    binary_path: &str,
+    relay: Option<String>,
+    confirm_sas: bool,
+    alternate_relay_wait: Duration,
+) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
+    croc_receive_ticket_with_timeouts(code, binary_path, relay, confirm_sas, alternate_relay_wait, None)
+}
+
+pub fn croc_receive_ticket_with_timeouts(
+    code: String,
+    binary_path: &str,
+    relay: Option<String>,
+    confirm_sas: bool,
+    alternate_relay_wait: Duration,
+    reconnect_timeout: Option<Duration>,
+) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
     let parent = dirs::cache_dir().unwrap_or_else(std::env::temp_dir)
         .join("databeam").join("ticket-receive");
     fs::create_dir_all(&parent)
@@ -2891,7 +3478,7 @@ pub fn croc_receive_ticket(
         .prefix("databeam-ticket-")
         .tempdir_in(parent)
         .map_err(|error| format!("Create ticket receive folder: {error}"))?;
-    Ok(spawn_croc_receive(
+    Ok(spawn_croc_receive_with_timeouts(
         CrocReceiveOptions {
             code,
             output_dir: None,
@@ -2903,6 +3490,8 @@ pub fn croc_receive_ticket(
         None,
         relay,
         None,
+        alternate_relay_wait,
+        reconnect_timeout,
     ))
 }
 
@@ -2914,21 +3503,65 @@ fn spawn_croc_receive(
     configured_relay: Option<String>,
     offer_gate: CrocOfferGate,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
+    spawn_croc_receive_with_wait(
+        opts,
+        binary_path,
+        ticket_directory,
+        managed,
+        configured_relay,
+        offer_gate,
+        Duration::from_secs(6),
+    )
+}
+
+fn spawn_croc_receive_with_wait(
+    opts: CrocReceiveOptions,
+    binary_path: &str,
+    ticket_directory: Option<tempfile::TempDir>,
+    managed: Option<(PathBuf, bool, bool)>,
+    configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    alternate_relay_wait: Duration,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
+    spawn_croc_receive_with_timeouts(
+        opts,
+        binary_path,
+        ticket_directory,
+        managed,
+        configured_relay,
+        offer_gate,
+        alternate_relay_wait,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_croc_receive_with_timeouts(
+    opts: CrocReceiveOptions,
+    binary_path: &str,
+    ticket_directory: Option<tempfile::TempDir>,
+    managed: Option<(PathBuf, bool, bool)>,
+    configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    alternate_relay_wait: Duration,
+    reconnect_timeout: Option<Duration>,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     let binary = binary_path.to_owned();
     let app_directory = std::env::current_dir().ok();
     let has_gate = offer_gate.is_some();
-    spawn_prepared_croc_transfer(
+    spawn_prepared_croc_transfer_with_wait(
         Some(opts.code),
         false,
         configured_relay,
         offer_gate,
         move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
-            let mut cmd = croc_transfer_command_with_sas(
+            let mut cmd = croc_transfer_command_with_options(
                 &binary,
                 code,
                 relay,
                 opts.confirm_sas,
                 opts.sas_resume_token.as_deref(),
+                reconnect_timeout,
             );
             if let Some(directory) = ticket_directory.as_ref() {
                 cmd.current_dir(directory.path());
@@ -2957,6 +3590,7 @@ fn spawn_croc_receive(
         }),
         resolve_croc_relay,
         probe_public_croc_relays,
+        alternate_relay_wait,
     )
 }
 
@@ -3465,7 +4099,10 @@ fn spawn_sendme_receiver(
         // Keep this alive until the runtime and store have shut down.
         let _shutdown = shutdown;
         let tx = tx;
+        let lock_wait_started = Instant::now();
         let _cache = SENDME_RECEIVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let lock_waited = lock_wait_started.elapsed();
+        let verification_deadline = opts.verification_deadline.map(|deadline| deadline + lock_waited);
         if cancel2.load(Ordering::Relaxed) {
             let _ = tx.send(TransferMsg::Error("Transfer cancelled".to_string()));
             return;
@@ -3492,7 +4129,7 @@ fn spawn_sendme_receiver(
                 magic_ipv6_addr: None,
                 blob_dir: opts.blob_dir.clone(),
                 overwrite: opts.overwrite,
-                verification_deadline: opts.verification_deadline,
+                verification_deadline,
                 cancel: Some(cancel2.clone()),
                 storage_check,
             },
@@ -3513,7 +4150,7 @@ fn spawn_sendme_receiver(
                     let _ = tx.send(TransferMsg::SendmeTicketStatus("Finding the sender"));
                 }
                 Ok(NativeSendmeEvent::ReceiveReadingMetadata) => {
-                    let _ = tx.send(TransferMsg::SendmeTicketStatus("Sender reached. Reading the file list"));
+                    let _ = tx.send(TransferMsg::SendmeTicketStatus(SENDME_METADATA_STATUS));
                 }
                 Ok(NativeSendmeEvent::ReceiveRoute(route)) => {
                     let _ = tx.send(TransferMsg::SendmeRoute(route));
@@ -4251,12 +4888,20 @@ mod tests {
                 pool.primary_relay(code),
             );
         }
-        // Auto-generated random codes satisfy both legacy (% 4) and current (% 5) routing.
+        // Auto-generated random codes satisfy 4-, 5-, and 6-relay routing.
         for _ in 0..25 {
             let code = super::random_croc_code();
             assert!(pool.is_compat_intersection_code(&code), "expected cross-pool compat for {code}");
             assert_eq!(pool.receive_candidates(&code).len(), 1);
         }
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fast_code = super::fastest_browser_croc_code_with_probe(&cancel, |_| Some("2.getcroc.com:9009".to_string()));
+        assert_eq!(pool.primary_relay(&fast_code), "2.getcroc.com:9009");
+        assert!(pool.is_compat_intersection_code(&fast_code));
+
+        let fallback_code = super::fastest_browser_croc_code_with_probe(&cancel, |_| None);
+        assert!(pool.is_compat_intersection_code(&fallback_code));
     }
 
     #[test]
@@ -4341,6 +4986,73 @@ mod tests {
             assert_eq!(recorded[0], None);
             assert_eq!(recorded[1], Some(format!("resolved-{}", candidates[1])));
         }
+    }
+
+    #[test]
+    fn croc_alternate_relay_wait_scales_for_vpn_and_easysendme() {
+        assert_eq!(
+            super::croc_alternate_relay_wait(false, Duration::from_secs(7)),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            super::croc_alternate_relay_wait(true, Duration::from_secs(7)),
+            Duration::from_millis(3500)
+        );
+        assert_eq!(
+            super::croc_alternate_relay_wait(false, Duration::from_secs(30)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            super::croc_alternate_relay_wait(true, Duration::from_secs(30)),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn croc_receive_skips_duplicate_resolved_relay_ips() {
+        let mut tried = std::collections::HashSet::from(["144.225.80.238:9009".to_string()]);
+        let same_ip = vec![
+            "croc.fyrastack.com:9009".to_string(),
+            "4.getcroc.com:9009".to_string(),
+        ];
+        assert_eq!(
+            super::next_distinct_relay_candidate(
+                &same_ip,
+                0,
+                &tried,
+                Some("144.225.80.238:9009"),
+                |_| Some("144.225.80.238:9009".to_string()),
+            ),
+            None
+        );
+
+        let mixed = vec![
+            "croc.fyrastack.com:9009".to_string(),
+            "4.getcroc.com:9009".to_string(),
+            "1.getcroc.com:9009".to_string(),
+        ];
+        assert_eq!(
+            super::next_distinct_relay_candidate(
+                &mixed,
+                0,
+                &tried,
+                Some("144.225.80.238:9009"),
+                |ep| Some(if ep.starts_with("1.") { "142.132.189.179:9009" } else { "144.225.80.238:9009" }.to_string()),
+            ),
+            Some((2, "142.132.189.179:9009".to_string()))
+        );
+
+        tried.insert("142.132.189.179:9009".to_string());
+        assert_eq!(
+            super::next_distinct_relay_candidate(
+                &mixed,
+                2,
+                &tried,
+                Some("142.132.189.179:9009"),
+                |ep| Some(if ep.starts_with("1.") { "142.132.189.179:9009" } else { "144.225.80.238:9009" }.to_string()),
+            ),
+            Some((0, "144.225.80.238:9009".to_string()))
+        );
     }
 
     #[test]
@@ -6434,5 +7146,106 @@ mod tests {
         let label = status.version.expect("native sendme version");
         assert!(label.contains(&format!("iroh {}", super::native_iroh_version())), "label={label}");
         assert!(!label.contains("1.4.1"), "stale iroh version in {label}");
+    }
+
+    #[test]
+    fn parse_doh_ip_answers_handles_v4_v6_and_skips_cname() {
+        let v4_json = r#"{"Status":0,"Answer":[{"name":"1.getcroc.com.","type":5,"data":"relay.example."},{"name":"relay.example.","type":1,"data":"142.132.189.179"}]}"#;
+        assert_eq!(
+            super::parse_doh_ip_answers(v4_json, 1),
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(142, 132, 189, 179))]
+        );
+        let v6_json = r#"{"Status":0,"Answer":[{"name":"1.getcroc.com.","type":28,"data":"2a01:4f8:1c1e:621a::1"}]}"#;
+        assert_eq!(
+            super::parse_doh_ip_answers(v6_json, 28),
+            vec!["2a01:4f8:1c1e:621a::1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(super::parse_endpoint_host_port("[2a01:4f8::1]:9009"), Some(("2a01:4f8::1".into(), 9009)));
+        assert_eq!(super::format_socket_endpoint("2a01:4f8::1".parse().unwrap(), 9009), "[2a01:4f8::1]:9009");
+    }
+
+    #[test]
+    fn doh_lookup_and_resolver_fallback_when_system_dns_stalls_or_ipv6_only() {
+        let ips = super::doh_lookup_host_with("1.getcroc.com", Duration::from_secs(2), |url, record_type| {
+            if url.contains("1.1.1.1") && record_type == 1 {
+                std::thread::sleep(Duration::from_secs(3));
+                Vec::new()
+            } else if url.contains("8.8.8.8") && record_type == 28 {
+                vec!["2a01:4f8::1".parse().unwrap()]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(ips, vec!["2a01:4f8::1".parse::<std::net::IpAddr>().unwrap()]);
+
+        let addrs = super::resolve_endpoint_addrs_with(
+            "1.getcroc.com:9009",
+            Duration::from_millis(80),
+            Duration::from_secs(2),
+            |_host, _port| {
+                std::thread::sleep(Duration::from_millis(400));
+                Vec::new()
+            },
+            |_host| vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(142, 132, 189, 179))],
+        );
+        assert_eq!(
+            addrs,
+            vec![std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(142, 132, 189, 179)), 9009)]
+        );
+    }
+
+    #[test]
+    fn receive_rotates_on_candidate_zero_connect_error_without_sticky_override() {
+        let seen_relays = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_cb = std::sync::Arc::clone(&seen_relays);
+        let code = "croc-fyr-candidate-rotation-test";
+        let candidates = crate::croc_relays::current_pool().receive_candidates("android-compat-1-code");
+        let compat_code = (0..500)
+            .map(|i| format!("rust-compat-{i}-code"))
+            .find(|c| crate::croc_relays::current_pool().receive_candidates(c).len() >= 2)
+            .unwrap();
+        let expected = crate::croc_relays::current_pool().receive_candidates(&compat_code);
+        let _ = code;
+        let _ = candidates;
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_cb = std::sync::Arc::clone(&attempts);
+        let (rx, _handle) = super::spawn_croc_transfer_with_probe(
+            Some(compat_code),
+            false,
+            move |_code, relay| {
+                let idx = attempts_cb.fetch_add(1, Ordering::Relaxed);
+                seen_cb.lock().unwrap().push(relay.unwrap_or("").to_string());
+                if idx == 0 {
+                    fake_croc(&["could not connect to 1.getcroc.com:9009: dial tcp: i/o timeout"], 1)
+                } else {
+                    fake_croc(&[], 0)
+                }
+            },
+            |endpoint| Some(endpoint.to_owned()),
+            |_| Vec::new(),
+        );
+        let events: Vec<_> = rx.iter().collect();
+        assert!(events.iter().any(|e| matches!(e, super::TransferMsg::Completed)), "events={events:?}");
+        let relays = seen_relays.lock().unwrap();
+        assert_eq!(relays.len(), 2);
+        assert_eq!(relays[1], expected[1]);
+    }
+
+    #[test]
+    fn slow_network_link_observation_tracks_ttl_and_clears() {
+        let ttl = Duration::from_secs(180);
+        assert!(!super::is_slow_network_link_recent_at(0, 10_000, ttl));
+        assert!(super::is_slow_network_link_recent_at(1_000, 10_000, ttl));
+        assert!(super::is_slow_network_link_recent_at(1_000, 180_999, ttl));
+        assert!(!super::is_slow_network_link_recent_at(1_000, 181_000, ttl));
+        assert!(!super::is_slow_network_link_recent_at(5_000, 4_000, ttl));
+
+        super::clear_slow_network_link();
+        assert!(!super::is_slow_network_link_recent());
+        super::record_slow_network_link();
+        assert!(super::is_slow_network_link_recent());
+        super::clear_slow_network_link();
+        assert!(!super::is_slow_network_link_recent());
     }
 }

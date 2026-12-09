@@ -29,6 +29,24 @@ enum class CrocRoutePreference(val label:String,val fileArguments:List<String>) 
     }
 }
 
+enum class ConnectionDelayMode(val label:String) {
+    AUTO("Auto (7s, 30s on VPN or slow path)"),
+    SEVEN_SEC("7s"),
+    THIRTY_SEC("30s");
+
+    fun waitSeconds(vpnDetected:Boolean,slowPath:Boolean=false):Int = when(this) {
+        AUTO -> if(vpnDetected || slowPath) 30 else 7
+        SEVEN_SEC -> 7
+        THIRTY_SEC -> 30
+    }
+
+    fun waitMillis(vpnDetected:Boolean,slowPath:Boolean=false):Long = waitSeconds(vpnDetected,slowPath) * 1_000L
+
+    companion object {
+        fun fromStored(value:String?)=entries.firstOrNull { it.name==value } ?: AUTO
+    }
+}
+
 /** Defaults for new transfers. A running/paused transfer retains its own destination. */
 object AppSettings {
     private const val ENCRYPTED_KEY="__enc_settings_v1"
@@ -141,8 +159,8 @@ object AppSettings {
 
     private val transferDefaultKeys=listOf(
         "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","crocRoutePreference",
-        "sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme","transferCleanupDays",
-        "transferHistoryCap"
+        "connectionDelayMode","sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme",
+        "transferCleanupDays","transferHistoryCap"
     )
     @Synchronized fun resetDefaults(c:Context) {
         updateStore(c,sync=true,"Could not reset settings"){settings->
@@ -217,6 +235,8 @@ object AppSettings {
     fun setRelay(c:Context,value:String){updateStore(c,sync=false){it.put("relay",value.trim())}}
     fun crocRoutePreference(c:Context)=CrocRoutePreference.fromStored(optStringOrNull(readStore(c),"crocRoutePreference"))
     fun setCrocRoutePreference(c:Context,value:CrocRoutePreference){updateStore(c,sync=false){it.put("crocRoutePreference",value.name)}}
+    fun connectionDelayMode(c:Context)=ConnectionDelayMode.fromStored(optStringOrNull(readStore(c),"connectionDelayMode"))
+    fun setConnectionDelayMode(c:Context,value:ConnectionDelayMode){updateStore(c,sync=false){it.put("connectionDelayMode",value.name)}}
     fun broadcast(c:Context)=optBoolean(readStore(c),"sendmeBroadcast",false)
     fun setBroadcast(c:Context,value:Boolean){updateStore(c,sync=false){it.put("sendmeBroadcast",value)}}
     fun verifySas(c:Context,action:String)=optBoolean(readStore(c),if(action=="send")"verifySasSend" else "verifySasReceive",false)

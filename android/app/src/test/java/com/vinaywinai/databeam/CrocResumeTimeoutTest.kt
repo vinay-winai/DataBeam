@@ -178,4 +178,82 @@ class CrocResumeTimeoutTest {
         assertTrue(CrocResumeTimeout.isPeerJoinedSignal("authenticating code...", "Authenticating code"))
         assertFalse(CrocResumeTimeout.isPeerJoinedSignal("looking for sender...", "Finding sender"))
     }
+
+    @Test fun thirtySecondVpnAllowanceExtendsRetainedResumeTimeout() {
+        assertEquals(30_000L, CrocResumeTimeout.VPN_TIMEOUT_MS)
+        assertEquals(
+            CrocResumeTimeout.Action.CONTINUE_WAITING,
+            CrocResumeTimeout.evaluateRetainedResume(
+                initialDone = 1024L,
+                initialFilesDone = 1,
+                currentDone = 1024L,
+                currentFilesDone = 1,
+                phase = "Transferring",
+                hasCrocReview = false,
+                hasPartialPrompt = false,
+                waitingDurationMs = 29_999L,
+                timeoutMs = CrocResumeTimeout.VPN_TIMEOUT_MS,
+            ),
+        )
+        assertEquals(
+            CrocResumeTimeout.Action.TIMED_OUT,
+            CrocResumeTimeout.evaluateRetainedResume(
+                initialDone = 1024L,
+                initialFilesDone = 1,
+                currentDone = 1024L,
+                currentFilesDone = 1,
+                phase = "Transferring",
+                hasCrocReview = false,
+                hasPartialPrompt = false,
+                waitingDurationMs = 30_000L,
+                timeoutMs = CrocResumeTimeout.VPN_TIMEOUT_MS,
+            ),
+        )
+    }
+
+    @Test fun relaySwitchDelayMatchesVpnAndLeavesFinalHopTime() {
+        assertEquals(3_500L, CrocResumeTimeout.relaySwitchDelayMs(7_000L, 7_000L))
+        assertEquals(null, CrocResumeTimeout.relaySwitchDelayMs(7_000L, 3_500L))
+        assertEquals(10_000L, CrocResumeTimeout.relaySwitchDelayMs(30_000L, 30_000L))
+        assertEquals(10_000L, CrocResumeTimeout.relaySwitchDelayMs(30_000L, 20_000L))
+        assertEquals(null, CrocResumeTimeout.relaySwitchDelayMs(30_000L, 10_000L))
+        assertEquals(6_000L, CrocResumeTimeout.relaySwitchDelayMs(7_000L, null))
+        assertEquals(10_000L, CrocResumeTimeout.relaySwitchDelayMs(30_000L, null))
+    }
+
+    @Test fun skipsDuplicateResolvedRelayEndpointsDuringRotation() {
+        // Two hostnames sharing the same backend IP (e.g. croc.fyrastack.com & 4.getcroc.com) must not rotate.
+        assertEquals(
+            null,
+            CrocResumeTimeout.nextDistinctRelayCandidate(
+                candidates = listOf("croc.fyrastack.com:9009", "4.getcroc.com:9009"),
+                currentIndex = 0,
+                triedResolved = setOf("144.225.80.238:9009"),
+                lastResolved = "144.225.80.238:9009",
+                resolve = { "144.225.80.238:9009" },
+            ),
+        )
+        // Skips duplicate-IP middle candidate to reach a genuinely distinct server.
+        assertEquals(
+            2 to "142.132.189.179:9009",
+            CrocResumeTimeout.nextDistinctRelayCandidate(
+                candidates = listOf("croc.fyrastack.com:9009", "4.getcroc.com:9009", "1.getcroc.com:9009"),
+                currentIndex = 0,
+                triedResolved = setOf("144.225.80.238:9009"),
+                lastResolved = "144.225.80.238:9009",
+                resolve = { ep -> if (ep.startsWith("1.")) "142.132.189.179:9009" else "144.225.80.238:9009" },
+            ),
+        )
+        // Cycles back to an earlier distinct IP after visiting another server.
+        assertEquals(
+            0 to "144.225.80.238:9009",
+            CrocResumeTimeout.nextDistinctRelayCandidate(
+                candidates = listOf("croc.fyrastack.com:9009", "4.getcroc.com:9009", "1.getcroc.com:9009"),
+                currentIndex = 2,
+                triedResolved = setOf("144.225.80.238:9009", "142.132.189.179:9009"),
+                lastResolved = "142.132.189.179:9009",
+                resolve = { ep -> if (ep.startsWith("1.")) "142.132.189.179:9009" else "144.225.80.238:9009" },
+            ),
+        )
+    }
 }

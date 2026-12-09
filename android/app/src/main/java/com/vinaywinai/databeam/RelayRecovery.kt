@@ -24,11 +24,17 @@ object RelayRecovery {
     private const val KEY_MANIFEST = "manifest"
     private const val KEY_CHECKED_AT_WALL_MS = "checked_at_wall_ms"
     private const val KEY_RETRY_AFTER_MS = "retry_after_ms"
-    private const val DEFAULT_REVISION = 1L
+    private const val KEY_RETRY_AFTER_WALL_MS = "retry_after_wall_ms"
+    private const val DEFAULT_REVISION = 2L
     internal const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
     private const val RETRY_INTERVAL_MS = 5L * 60L * 1000L
     private const val MAX_RELAYS = 16
     private const val MAX_MANIFEST_BYTES = 16 * 1024
+    private val DOH_TXT_URLS = listOf(
+        "https://1.1.1.1/dns-query?name=relays.getcroc.com&type=TXT",
+        "https://8.8.8.8/resolve?name=relays.getcroc.com&type=TXT",
+        "https://dns.google/resolve?name=relays.getcroc.com&type=TXT",
+    )
 
     val DEFAULT_RELAYS = listOf(
         "1.getcroc.com:9009",
@@ -36,13 +42,14 @@ object RelayRecovery {
         "3.getcroc.com:9009",
         "4.getcroc.com:9009",
         "croc.fyrastack.com:9009",
+        "relay.crocapp.dev:9009",
     )
 
     data class RelayPool(
         val version: Int = 1,
         val revision: Long = DEFAULT_REVISION,
         val relays: List<String> = DEFAULT_RELAYS,
-        val compatPoolSizes: List<Int> = listOf(4, 5),
+        val compatPoolSizes: List<Int> = listOf(4, 5, 6),
     ) {
         fun primaryRelay(code: String): String = relays[sha256Mod(code, relays.size)]
 
@@ -150,13 +157,71 @@ object RelayRecovery {
     fun newCode():String {
         val pool = currentPool
         var fallback: String? = null
-        repeat(512) {
+        repeat(4096) {
             val code = rawNewCode()
             if (pool.isCompatIntersectionCode(code)) return code
             fallback = code
         }
         return fallback ?: rawNewCode()
     }
+    fun compatIntersectionRelays(): List<String> {
+        val pool = currentPool
+        val minCompat = pool.compatPoolSizes.filter { it in 1..pool.relays.size }.minOrNull() ?: pool.relays.size
+        return pool.relays.take(minCompat)
+    }
+
+    fun fastestCompatRelay(
+        stopped: () -> Boolean,
+        slowThresholdNs: Long = NetworkStatus.SLOW_PATH_PROBE_THRESHOLD_NS,
+        onSlowPath: () -> Unit = { NetworkStatus.recordSlowPath() },
+        connect: (String) -> Boolean = { endpoint ->
+            val target = RelayDns.resolveEndpoint(endpoint, stopped = stopped)
+            val (host, port) = RelayDns.parseEndpoint(target) ?: (endpoint.substringBefore(':') to "9009")
+            Socket().use { socket -> socket.connect(InetSocketAddress(host, port.toIntOrNull() ?: 9009), 3000) }
+            true
+        },
+    ): String? {
+        val candidates = compatIntersectionRelays()
+        if (candidates.isEmpty() || stopped()) return null
+        val pool = Executors.newFixedThreadPool(candidates.size)
+        val completion = java.util.concurrent.ExecutorCompletionService<Pair<String?, Long>>(pool)
+        try {
+            candidates.forEach { endpoint ->
+                completion.submit {
+                    val startedNs = System.nanoTime()
+                    val ok = runCatching { !stopped() && connect(endpoint) }.getOrDefault(false)
+                    (if (ok) endpoint else null) to (System.nanoTime() - startedNs)
+                }
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(9)
+            repeat(candidates.size) {
+                if (stopped()) return null
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                if (remainingMs <= 0L) return null
+                val future = completion.poll(remainingMs, TimeUnit.MILLISECONDS) ?: return null
+                val (winner, elapsedNs) = runCatching { future.get() }.getOrNull() ?: (null to 0L)
+                if (winner != null) {
+                    if (elapsedNs >= slowThresholdNs) onSlowPath()
+                    return winner
+                }
+            }
+            return null
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    fun newFastestCode(
+        stopped: () -> Boolean = { false },
+        fastestPicker: () -> String? = { fastestCompatRelay(stopped) },
+    ): String {
+        val fastest = fastestPicker()
+        if (fastest != null) {
+            return replacement("", fastest, easySendMe = false)
+        }
+        return newCode()
+    }
+
     val relays: List<String> get() = currentPool.relays
     fun relay(code:String):String = currentPool.primaryRelay(code)
     fun receiveCandidates(code: String): List<String> = currentPool.receiveCandidates(code)
@@ -239,14 +304,97 @@ object RelayRecovery {
         } else {
             emptyList()
         }.ifEmpty {
-            val legacy = minOf(4, relays.size)
-            if (relays.size == legacy) listOf(legacy) else listOf(legacy, relays.size)
+            defaultCompatPoolSizes(relays.size)
         }
         return RelayPool(version = version, revision = revision, relays = relays, compatPoolSizes = compat)
     }
 
+    private fun defaultCompatPoolSizes(poolLen: Int): List<Int> =
+        if (poolLen >= 4) (4..poolLen).toList() else listOf(poolLen)
+
+    internal fun unquoteDnsTxt(raw: String): String {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith('"')) return trimmed
+        val out = StringBuilder(trimmed.length)
+        var inQuotes = false
+        var escaped = false
+        for (ch in trimmed) {
+            when {
+                escaped -> { out.append(ch); escaped = false }
+                ch == '\\' && inQuotes -> escaped = true
+                ch == '"' -> inQuotes = !inQuotes
+                inQuotes -> out.append(ch)
+            }
+        }
+        return out.toString()
+    }
+
+    internal fun parseDnsTxtPool(txtRecord: String, minRevision: Long = DEFAULT_REVISION): RelayPool {
+        val clean = unquoteDnsTxt(txtRecord)
+        var version: String? = null
+        var rawRelays: String? = null
+        for (part in clean.split(';')) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            val idx = trimmed.indexOf('=')
+            if (idx <= 0) continue
+            val key = trimmed.substring(0, idx).trim().lowercase()
+            val value = trimmed.substring(idx + 1).trim()
+            when (key) {
+                "v" -> version = value
+                "relays" -> rawRelays = value
+            }
+        }
+        require(version == "croc1") { "Unsupported Croc DNS directory version: $version" }
+        val relaysText = requireNotNull(rawRelays) { "Croc DNS directory missing relays" }
+        val relays = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (entry in relaysText.split(',')) {
+            val trimmed = entry.trim()
+            if (trimmed.isEmpty()) continue
+            require(relays.size < MAX_RELAYS) { "Relay pool size out of range" }
+            val valid = validateEndpoint(trimmed)
+            require(seen.add(valid)) { "Duplicate relay endpoint: $valid" }
+            relays.add(valid)
+        }
+        require(relays.isNotEmpty()) { "Relay pool is empty" }
+        return RelayPool(
+            version = 1,
+            revision = maxOf(minRevision, DEFAULT_REVISION),
+            relays = relays,
+            compatPoolSizes = defaultCompatPoolSizes(relays.size),
+        )
+    }
+
+    internal fun parseDohTxtResponse(rawJson: String, minRevision: Long = DEFAULT_REVISION): RelayPool {
+        require(rawJson.toByteArray(Charsets.UTF_8).size <= MAX_MANIFEST_BYTES) { "DoH DNS response exceeds size limit" }
+        val answers = JSONObject(rawJson).optJSONArray("Answer") ?: error("DoH response missing Answer")
+        var lastError: Throwable? = null
+        for (i in 0 until answers.length()) {
+            val entry = answers.optJSONObject(i) ?: continue
+            if (entry.optInt("type") != 16) continue
+            val parsed = runCatching { parseDnsTxtPool(entry.optString("data"), minRevision) }
+            if (parsed.isSuccess) return parsed.getOrThrow()
+            lastError = parsed.exceptionOrNull()
+        }
+        throw lastError ?: IllegalArgumentException("DoH response contained no valid Croc relay TXT record")
+    }
+
+    private fun serializeManifest(pool: RelayPool): String = JSONObject()
+        .put("version", pool.version)
+        .put("revision", pool.revision)
+        .put("relays", org.json.JSONArray(pool.relays))
+        .put("compat_pool_sizes", org.json.JSONArray(pool.compatPoolSizes))
+        .toString()
+
     internal fun shouldFetchManifest(checkedAtWallMs: Long, retryAfterElapsedMs: Long, nowWallMs: Long, nowElapsedMs: Long): Boolean {
         if (retryAfterElapsedMs > nowElapsedMs) return false
+        if (checkedAtWallMs <= 0L || nowWallMs < checkedAtWallMs) return true
+        return nowWallMs - checkedAtWallMs >= CHECK_INTERVAL_MS
+    }
+
+    internal fun shouldFetchManifestWall(checkedAtWallMs: Long, retryAfterWallMs: Long, nowWallMs: Long): Boolean {
+        if (retryAfterWallMs > nowWallMs && retryAfterWallMs - nowWallMs <= RETRY_INTERVAL_MS * 2) return false
         if (checkedAtWallMs <= 0L || nowWallMs < checkedAtWallMs) return true
         return nowWallMs - checkedAtWallMs >= CHECK_INTERVAL_MS
     }
@@ -264,26 +412,32 @@ object RelayRecovery {
         val appContext = context.applicationContext ?: context
         val prefs = appContext.getSharedPreferences(PREFS_NAME, 0)
         val checkedAt = prefs.getLong(KEY_CHECKED_AT_WALL_MS, 0L)
-        val retryAfter = prefs.getLong(KEY_RETRY_AFTER_MS, 0L)
+        val retryAfterWall = prefs.getLong(KEY_RETRY_AFTER_WALL_MS, 0L)
         val nowWall = System.currentTimeMillis()
-        val nowElapsed = SystemClock.elapsedRealtime()
-        if (!shouldFetchManifest(checkedAt, retryAfter, nowWall, nowElapsed)) return
+        if (!shouldFetchManifestWall(checkedAt, retryAfterWall, nowWall)) return
         if (!refreshing.compareAndSet(false, true)) return
         Thread {
             try {
-                val raw = fetchManifestRaw()
-                val pool = parseManifest(raw)
+                val minRev = maxOf(currentPool.revision, DEFAULT_REVISION)
+                val (pool, rawToPersist) = runCatching {
+                    val dnsPool = fetchDnsTxtPool(minRev)
+                    dnsPool to serializeManifest(dnsPool)
+                }.getOrElse {
+                    val backupRaw = fetchManifestRaw()
+                    parseManifest(backupRaw) to backupRaw
+                }
                 if (pool.revision >= DEFAULT_REVISION && pool.revision >= currentPool.revision) {
                     currentPool = pool
                     prefs.edit()
-                        .putString(KEY_MANIFEST, raw)
+                        .putString(KEY_MANIFEST, rawToPersist)
                         .putLong(KEY_CHECKED_AT_WALL_MS, System.currentTimeMillis())
+                        .putLong(KEY_RETRY_AFTER_WALL_MS, 0L)
                         .putLong(KEY_RETRY_AFTER_MS, 0L)
                         .apply()
                 }
             } catch (_: Exception) {
                 prefs.edit()
-                    .putLong(KEY_RETRY_AFTER_MS, SystemClock.elapsedRealtime() + RETRY_INTERVAL_MS)
+                    .putLong(KEY_RETRY_AFTER_WALL_MS, System.currentTimeMillis() + RETRY_INTERVAL_MS)
                     .apply()
             } finally {
                 refreshing.set(false)
@@ -291,27 +445,43 @@ object RelayRecovery {
         }.apply { isDaemon = true; name = "DataBeam-croc-relays"; start() }
     }
 
-    private fun fetchManifestRaw(): String {
+    private fun fetchDnsTxtPool(minRevision: Long): RelayPool {
+        var lastError: Exception? = null
+        for (url in DOH_TXT_URLS) {
+            try {
+                val body = fetchUrlText(url, accept = "application/dns-json")
+                return parseDohTxtResponse(body, minRevision)
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Croc DNS TXT lookup failed")
+    }
+
+    private fun fetchManifestRaw(): String = fetchUrlText(RELAYS_MANIFEST_URL)
+
+    private fun fetchUrlText(url: String, accept: String? = null): String {
         val start = SystemClock.elapsedRealtime()
-        val connection = URL(RELAYS_MANIFEST_URL).openConnection() as HttpsURLConnection
+        val connection = URL(url).openConnection() as HttpsURLConnection
         try {
             connection.useCaches = false
             connection.setRequestProperty("Cache-Control", "no-cache")
+            if (accept != null) connection.setRequestProperty("Accept", accept)
             connection.connectTimeout = 5000
             connection.readTimeout = 10000
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("User-Agent", "DataBeam-Android")
-            check(connection.responseCode == 200) { "Relay manifest unavailable" }
+            check(connection.responseCode == 200) { "Relay directory unavailable" }
             val bytes = java.io.ByteArrayOutputStream()
             connection.inputStream.use { input ->
                 val buffer = ByteArray(4096)
                 while (true) {
                     val remaining = 15000 - (SystemClock.elapsedRealtime() - start)
-                    check(remaining > 0) { "Relay manifest check timed out" }
+                    check(remaining > 0) { "Relay directory check timed out" }
                     connection.readTimeout = minOf(10000, remaining.toInt())
                     val n = input.read(buffer)
                     if (n < 0) break
-                    check(bytes.size() + n <= MAX_MANIFEST_BYTES) { "Relay manifest exceeds size limit" }
+                    check(bytes.size() + n <= MAX_MANIFEST_BYTES) { "Relay directory exceeds size limit" }
                     bytes.write(buffer, 0, n)
                 }
             }
@@ -357,7 +527,8 @@ object RelayRecovery {
             return "Could not establish a secure channel with the sender (wrong code, or the connection dropped during security handshake)."
         }
         if(lower.contains("waiting for peer to rejoin")){
-            return "Other device did not rejoin within 7s after the transfer was interrupted."
+            val wait=Regex("after\\s+(\\S+)\\s+waiting for peer to rejoin").find(lower)?.groupValues?.get(1) ?: "7s"
+            return "Other device did not rejoin within $wait after the transfer was interrupted."
         }
         if(lower=="eof" || lower.endsWith(": eof") || lower.contains("unexpected eof")){
             return "Connection was closed unexpectedly by the sender or relay (EOF)."
@@ -427,29 +598,42 @@ object RelayRecovery {
         return error?.let(::explainFailure)
             ?: "Croc exited with error (code $exit) without a specific reason. Check the code, network connection, and that the sender is still sharing."
     }
-    fun healthy(stopped:()->Boolean, connect:(String)->Boolean = {endpoint->
-        val target=RelayDns.resolveEndpoint(endpoint,stopped=stopped)
-        val (host,port)=RelayDns.parseEndpoint(target) ?: (endpoint.substringBefore(':') to "9009")
-        Socket().use{socket->socket.connect(InetSocketAddress(host,port.toIntOrNull() ?: 9009),3000)}
-        true
-    }):List<String> {
+    fun healthy(
+        stopped: () -> Boolean,
+        slowThresholdNs: Long = NetworkStatus.SLOW_PATH_PROBE_THRESHOLD_NS,
+        onSlowPath: () -> Unit = { NetworkStatus.recordSlowPath() },
+        connect: (String) -> Boolean = { endpoint ->
+            val target = RelayDns.resolveEndpoint(endpoint, stopped = stopped)
+            val (host, port) = RelayDns.parseEndpoint(target) ?: (endpoint.substringBefore(':') to "9009")
+            Socket().use { socket -> socket.connect(InetSocketAddress(host, port.toIntOrNull() ?: 9009), 3000) }
+            true
+        },
+    ): List<String> {
         val poolSize = relays.size.coerceIn(1, MAX_RELAYS)
-        val pool=Executors.newFixedThreadPool(poolSize)
+        val pool = Executors.newFixedThreadPool(poolSize)
         try {
-            val tasks=relays.map{endpoint->pool.submit(Callable {
-                runCatching {
-                    if(connect(endpoint))endpoint else null
-                }.getOrNull()
-            })}
-            val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
-            while(!stopped() && System.nanoTime()<deadline && tasks.any{!it.isDone})Thread.sleep(50)
-            return tasks.filter{it.isDone && !it.isCancelled}.mapNotNull{runCatching{it.get()}.getOrNull()}.sorted()
-        } finally {pool.shutdownNow()}
+            val tasks = relays.map { endpoint ->
+                pool.submit(Callable {
+                    val startedNs = System.nanoTime()
+                    val ok = runCatching { connect(endpoint) }.getOrDefault(false)
+                    if (ok) endpoint to (System.nanoTime() - startedNs) else null
+                })
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!stopped() && System.nanoTime() < deadline && tasks.any { !it.isDone }) Thread.sleep(50)
+            val results = tasks.filter { it.isDone && !it.isCancelled }.mapNotNull { runCatching { it.get() }.getOrNull() }
+            if (results.isNotEmpty() && results.minOf { it.second } >= slowThresholdNs) {
+                onSlowPath()
+            }
+            return results.map { it.first }.sorted()
+        } finally {
+            pool.shutdownNow()
+        }
     }
     fun replacement(old:String,endpoint:String,easySendMe:Boolean=false):String {
         val pool = currentPool
         if (pool.canSatisfyAllCompat(endpoint)) {
-            repeat(512) {
+            repeat(4096) {
                 val base = rawNewCode()
                 val code = if (easySendMe) QrSharing.newEasySendMeCode(base) else base
                 if (code != old && pool.primaryRelay(code) == endpoint && pool.isCompatIntersectionCode(code)) {

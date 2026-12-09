@@ -59,10 +59,64 @@ class RelayDnsTest {
         assertTrue(fallbackNotified.get())
     }
 
+    @Test fun parsesDohIpv6AnswerAndConcurrentRaceFallsBackFromStalledIpv4() {
+        val aaaaBody = """{"Status":0,"Answer":[{"name":"1.getcroc.com.","type":28,"data":"2a01:4f8:1c1e:621a::1"}]}"""
+        assertEquals("2a01:4f8:1c1e:621a::1", RelayDns.parseDohIpv6Answer(aaaaBody))
+        assertNull(RelayDns.parseDohIpv4Answer(aaaaBody))
+
+        val result = RelayDns.dohRace(
+            host = "1.getcroc.com",
+            budgetMs = 1_500L,
+            query = { url, recordType ->
+                if (url.contains("1.1.1.1") && recordType == 1) {
+                    Thread.sleep(2_000L)
+                    null
+                } else if (url.contains("8.8.8.8") && recordType == 28) {
+                    "2a01:4f8:1c1e:621a::1"
+                } else {
+                    null
+                }
+            },
+        )
+        assertEquals("2a01:4f8:1c1e:621a::1", result)
+    }
+
     @Test fun formatsIpv4AndIpv6EndpointsCorrectly() {
         assertEquals("142.132.189.179:9009", RelayDns.formatEndpoint("142.132.189.179", "9009"))
         assertEquals("[2a01:4f8::1]:9009", RelayDns.formatEndpoint("2a01:4f8::1", "9009"))
         assertEquals("1.getcroc.com" to "9009", RelayDns.parseEndpoint("1.getcroc.com:9009"))
         assertEquals("2a01:4f8::1" to "9009", RelayDns.parseEndpoint("[2a01:4f8::1]:9009"))
+    }
+
+    @Test fun dohSuccessCallbackFiresOnlyWhenDohResolvesAfterSystemStall() {
+        val clock = AtomicLong(0L)
+        val dohSuccess = AtomicBoolean(false)
+        val resolved = RelayDns.resolveHost(
+            host = "1.getcroc.com",
+            systemGraceMs = 50L,
+            totalTimeoutMs = 1_500L,
+            nowMs = { clock.get() },
+            sleepMs = { ms -> clock.addAndGet(ms); Thread.sleep(5) },
+            systemResolver = { null },
+            dohResolver = { "142.132.189.179" },
+            onDohSuccess = { dohSuccess.set(true) },
+        )
+        assertEquals("142.132.189.179", resolved)
+        assertTrue(dohSuccess.get())
+
+        val offlineClock = AtomicLong(0L)
+        val offlineDohSuccess = AtomicBoolean(false)
+        val offlineResolved = RelayDns.resolveHost(
+            host = "1.getcroc.com",
+            systemGraceMs = 50L,
+            totalTimeoutMs = 1_500L,
+            nowMs = { offlineClock.get() },
+            sleepMs = { ms -> offlineClock.addAndGet(ms); Thread.sleep(5) },
+            systemResolver = { null },
+            dohResolver = { null },
+            onDohSuccess = { offlineDohSuccess.set(true) },
+        )
+        assertNull(offlineResolved)
+        assertFalse(offlineDohSuccess.get())
     }
 }

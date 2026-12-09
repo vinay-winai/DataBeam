@@ -3,6 +3,40 @@ package com.vinaywinai.databeam
 internal object CrocResumeTimeout {
     const val TIMEOUT_MS = 7_000L
     const val RECONNECT_TIMEOUT_MS = 7_000L
+    const val VPN_TIMEOUT_MS = 30_000L
+    const val RELAY_SWITCH_DELAY_MS = 6_000L
+    const val VPN_RELAY_SWITCH_DELAY_MS = 10_000L
+    const val MAX_RELAY_ROTATION_HOPS = 12
+    private const val MIN_FINAL_RELAY_HOP_MS = 2_000L
+
+    fun relaySwitchDelayMs(connectionWaitMs: Long, remainingDeadlineMs: Long?): Long? {
+        val preferred = if (connectionWaitMs >= VPN_TIMEOUT_MS) VPN_RELAY_SWITCH_DELAY_MS else RELAY_SWITCH_DELAY_MS
+        if (remainingDeadlineMs == null) return preferred
+        val hop = minOf(preferred, (connectionWaitMs / 2L).coerceAtLeast(1_000L))
+        return if (remainingDeadlineMs >= hop + MIN_FINAL_RELAY_HOP_MS) hop else null
+    }
+
+    /** Avoids re-dialing the same resolved IP:port on consecutive relay-rotation hops. */
+    fun nextDistinctRelayCandidate(
+        candidates: List<String>,
+        currentIndex: Int,
+        triedResolved: Set<String>,
+        lastResolved: String?,
+        resolve: (String) -> String,
+    ): Pair<Int, String>? {
+        if (candidates.size <= 1) return null
+        val size = candidates.size
+        val last = lastResolved?.trim().orEmpty()
+        var fallback: Pair<Int, String>? = null
+        for (offset in 1 until size) {
+            val idx = (currentIndex + offset) % size
+            val resolved = resolve(candidates[idx]).trim().ifEmpty { candidates[idx] }
+            if (last.isNotEmpty() && resolved == last) continue
+            if (resolved !in triedResolved) return idx to resolved
+            if (fallback == null) fallback = idx to resolved
+        }
+        return fallback
+    }
 
     enum class Action { CONTINUE_WAITING, RESET_AND_WAIT, STOP_WATCHING, TIMED_OUT }
     enum class WatchdogAction { NONE, RESET_IDLE, STOP }
@@ -78,6 +112,7 @@ internal object CrocResumeTimeout {
         hasCrocReview: Boolean,
         hasPartialPrompt: Boolean,
         waitingDurationMs: Long,
+        timeoutMs: Long = TIMEOUT_MS,
     ): Action {
         if (currentDone != initialDone ||
             currentFilesDone != initialFilesDone ||
@@ -88,6 +123,6 @@ internal object CrocResumeTimeout {
         if (phase == "Sender is preparing files" || hasCrocReview || hasPartialPrompt) {
             return Action.RESET_AND_WAIT
         }
-        return if (waitingDurationMs >= TIMEOUT_MS) Action.TIMED_OUT else Action.CONTINUE_WAITING
+        return if (waitingDurationMs >= timeoutMs) Action.TIMED_OUT else Action.CONTINUE_WAITING
     }
 }

@@ -30,6 +30,7 @@ use tokio::select;
 pub struct SenderUnavailable;
 
 pub const TICKET_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(7);
+pub const METADATA_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TICKET_VERIFICATION_GUIDANCE: &str =
     "Could not verify the ticket. Ask the sender to restart sharing the same files and send their current code or ticket.";
 
@@ -60,6 +61,12 @@ async fn before_verification_idle<T>(
     Ok(work.await)
 }
 
+fn metadata_verification_idle(verification_idle: Option<Duration>) -> Option<Duration> {
+    // Once QUIC connects to the sender node, extend the metadata read stage
+    // to at least 30s so slow remote peers do not abort after peer proof.
+    verification_idle.map(|timeout| timeout.max(METADATA_VERIFICATION_TIMEOUT))
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn verification_deadline_is_reused_for_sender_and_metadata() {
@@ -85,6 +92,19 @@ async fn verification_idle_timeout_allows_advancing_stages_and_catches_stalls() 
         .await
         .expect_err("a stalled stage with no progress should time out");
     assert!(error.is::<SenderUnavailable>());
+}
+
+#[test]
+fn metadata_verification_idle_extends_connected_stage_to_at_least_30s() {
+    assert_eq!(metadata_verification_idle(None), None);
+    assert_eq!(
+        metadata_verification_idle(Some(Duration::from_secs(7))),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+        metadata_verification_idle(Some(Duration::from_secs(45))),
+        Some(Duration::from_secs(45))
+    );
 }
 
 fn emit_receive_output(app_handle: &AppHandle, path: &Path, wrapped: bool) {
@@ -308,8 +328,9 @@ pub async fn download(
                 }
             }));
 
+            let metadata_idle = metadata_verification_idle(verification_idle);
             let sizes_result = before_verification_idle(
-                verification_idle,
+                metadata_idle,
                 get_hash_seq_and_sizes(&connection, &hash_and_format.hash, 1024 * 1024 * 32, None),
             ).await?;
 

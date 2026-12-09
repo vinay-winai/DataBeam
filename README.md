@@ -58,7 +58,7 @@ Every GitHub Release attaches `SHA256SUMS.txt` checksums for its binaries. See [
 
 ### Android (`Android 8.0+ · ARM64`)
 - **Casual & Pro Profiles:** `Casual` (default) exposes **EasySendMe** alone on the home screen and sets Croc routing to **Prefer Relay (keep LAN)**; `Pro` enables choosing between **EasySendMe**, **Croc**, and **Sendme** on the home screen and sets Croc routing to **Prefer Direct**. Individual engines can also be toggled in Settings (keeping at least one enabled), while Quick actions, QR codes, and saved transfers continue to work with hidden engines.
-- **Built-in Camera QR Scanner:** Uses CameraX + offline ZXing (with tap focus, pinch zoom, and torch control) to fill transfer codes or replacement resume codes.
+- **Built-in Camera QR Scanner:** Uses CameraX + offline ZXing (with tap focus and automatic center focus sweep) to fill transfer codes or replacement resume codes.
 - **Share Sheet, Picker, & Foreground Transfers:** Supports "Send with DataBeam" from system Share and selected-text menus, seekable descriptor-based source reads, and foreground `dataSync` notifications with live progress, rate, Stop, and a 6-hour wake-lock bound (uses manual Pause/Resume & Retry; includes DoH `1.1.1.1`/`8.8.8.8` relay DNS fallback if local DNS times out).
 - **Storage Management (`~1x` vs `~2x`):** Default Croc receives on Android 10+ write directly into pending `Downloads/DataBeam` files using `~1x` free space, while Sendme and EasySendMe verify a private blob cache before exporting (`~2x` peak space on Android).
 

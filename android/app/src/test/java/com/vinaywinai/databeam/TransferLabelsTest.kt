@@ -119,4 +119,9 @@ class TransferLabelsTest {
         assertTrue(TransferLabels.isPendingStartStale("easy-2",pausedCroc,serviceBusy=false,elapsedMs=2_500L))
         assertFalse(TransferLabels.isPendingStartStale("easy-2",pausedCroc,serviceBusy=true,elapsedMs=5_000L))
     }
+    @Test fun receiveTimeoutReasonReportsDynamicWaitDuration() {
+        val reason = TransferLabels.receiveTimeoutReason("Croc", "Connecting to relay", "", false, "1.getcroc.com", waitSeconds = 30L)
+        assertTrue(reason, reason.contains("within 30s"))
+        assertFalse(reason, reason.contains("within 7s"))
+    }
 }

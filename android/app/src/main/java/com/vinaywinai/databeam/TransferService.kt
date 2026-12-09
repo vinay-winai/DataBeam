@@ -98,9 +98,9 @@ class TransferService : Service() {
         }
     }
     private val networkCallback=object:android.net.ConnectivityManager.NetworkCallback(){
-        override fun onAvailable(network:android.net.Network){NativeBridge.networkChanged()}
-        override fun onLost(network:android.net.Network){NativeBridge.networkChanged()}
-        override fun onLinkPropertiesChanged(network:android.net.Network,properties:android.net.LinkProperties){NativeBridge.networkChanged()}
+        override fun onAvailable(network:android.net.Network){NetworkStatus.clearSlowPath();NativeBridge.networkChanged()}
+        override fun onLost(network:android.net.Network){NetworkStatus.clearSlowPath();NativeBridge.networkChanged()}
+        override fun onLinkPropertiesChanged(network:android.net.Network,properties:android.net.LinkProperties){NetworkStatus.clearSlowPath();NativeBridge.networkChanged()}
     }
     override fun onCreate() {
         super.onCreate();NativeBridge.initialize(applicationContext)
@@ -230,6 +230,7 @@ class TransferService : Service() {
                             )
                         }
                         if(process!==child || !child.isAlive || snap.status!="running")return
+                        val waitMs=connectionTimeoutMs()
                         when(CrocResumeTimeout.evaluateRetainedResume(
                             initialDone=initialDone,
                             initialFilesDone=initialFilesDone,
@@ -239,6 +240,7 @@ class TransferService : Service() {
                             hasCrocReview=snap.hasReview,
                             hasPartialPrompt=partialLatch!=null || sasLatch!=null,
                             waitingDurationMs=SystemClock.elapsedRealtime()-waitingSince,
+                            timeoutMs=waitMs,
                         )){
                             CrocResumeTimeout.Action.STOP_WATCHING->{retainedCrocResumeWatchdog=null}
                             CrocResumeTimeout.Action.RESET_AND_WAIT->{
@@ -371,6 +373,8 @@ class TransferService : Service() {
         slowRelayAdvisor.reset()
         lastSpeedAdvanceMs=0L
         state.remove("cacheInfo");state.remove("awaitingCacheChoice");state.remove("cachedReceiveBytes")
+        state.put("vpnDetected",NetworkStatus.isVpnActive(this))
+        state.put("connectionWaitMs",connectionTimeoutMs(state.optBoolean("vpnDetected")))
         wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"DataBeam:transfer").apply { acquire(6*60*60*1000L) }
         wifiLock=runCatching {
             val mode=if(Build.VERSION.SDK_INT>=29) android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
@@ -445,11 +449,11 @@ class TransferService : Service() {
                             state.put("code",config.getString("code")).put("ticket",ticket)
                                 .put("ticketCode",config.getString("ticketCode"))
                         };persist()
-                        runNative(config,SystemClock.elapsedRealtime()+TICKET_VERIFICATION_TIMEOUT_MS)
+                        runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
                     }
                 } else {
                     val nativeDeadline=if(config.optString("action")=="receive")
-                        SystemClock.elapsedRealtime()+TICKET_VERIFICATION_TIMEOUT_MS else null
+                        SystemClock.elapsedRealtime()+connectionTimeoutMs() else null
                     runNative(config,nativeDeadline)
                 }
                 check(!stopping.get()){ "Paused" }
@@ -619,9 +623,11 @@ class TransferService : Service() {
                             timing.finishPayload(SystemClock.elapsedRealtime())
                             state.remove("crocSasResumeToken")
                             AppSettings.setVerifySas(this@TransferService,state.optString("action"),false)
-                            if(state.optString("action")=="send"){
+                            if(state.optString("action")=="send" && !state.optBoolean("browserSend")){
                                 state.put("text","").put("uris",JSONArray());state.remove("paths")
                                 AppSettings.setCode(this@TransferService,state.optString("mode"),"")
+                            } else if(state.optString("action")=="send"){
+                                state.put("text","").put("uris",JSONArray());state.remove("paths")
                             } else state.optJSONObject("published")?.let{published->state.put("payloadNames",JSONArray(published.keys().asSequence().toList()))}
                         }
                         timing.pause(SystemClock.elapsedRealtime());timing.save(state)
@@ -754,22 +760,46 @@ class TransferService : Service() {
         synchronized(this){persist();TransferCleanup.record(this,state)}
     }
 
-    private fun timeoutReason(mode:String,phase:String,stageDetail:String,retained:Boolean,relayHost:String="",crocLookup:Boolean=false):String =
-        TransferLabels.receiveTimeoutReason(mode,phase,stageDetail,retained,relayHost,crocLookup,TICKET_VERIFICATION_GUIDANCE,CROC_RESUME_GUIDANCE)
-    private fun crocAttempt(c:JSONObject,action:String,text:String?,allowRecovery:Boolean,deadline:Long?,candidateIndex:Int=0):String {
+    private fun connectionTimeoutMs(
+        vpnActive:Boolean=NetworkStatus.isVpnActive(this),
+        slowPath:Boolean=!vpnActive && NetworkStatus.isSlowPathRecent(),
+    ):Long = AppSettings.connectionDelayMode(this).waitMillis(vpnActive,slowPath)
+
+    private fun timeoutReason(mode:String,phase:String,stageDetail:String,retained:Boolean,relayHost:String="",crocLookup:Boolean=false):String {
+        val waitSeconds=(state.optLong("connectionWaitMs",7_000L)/1_000L).coerceAtLeast(1L)
+        return TransferLabels.receiveTimeoutReason(mode,phase,stageDetail,retained,relayHost,crocLookup,TICKET_VERIFICATION_GUIDANCE,CROC_RESUME_GUIDANCE,waitSeconds)
+    }
+    private fun crocAttempt(
+        c:JSONObject,
+        action:String,
+        text:String?,
+        allowRecovery:Boolean,
+        deadline:Long?,
+        candidateIndex:Int=0,
+        rotationHops:Int=0,
+        preResolvedRelay:String?=null,
+        triedResolved:MutableSet<String> = mutableSetOf(),
+        lastResolved:String?=null,
+    ):String {
         val isEasyCrocLookup=action=="receive" && c.optString("mode")=="EasySendMe"
         val customRelayInput=c.optString("relay")
         val initialRelayHint=RelayDns.parseEndpoint(customRelayInput.ifEmpty { c.optString("code").takeIf{it.length>=7}?.let{RelayRecovery.relay(it)} ?: "" })?.first.orEmpty()
         check(deadline==null || SystemClock.elapsedRealtime()<deadline){
             synchronized(this){timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),false,initialRelayHint,isEasyCrocLookup)}
         }
-        val oldCode=c.optString("code")
+        val isBrowserCrocSend=action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")
+        val oldCode=if(isBrowserCrocSend && allowRecovery) "" else c.optString("code")
         if(action=="send" && oldCode.isEmpty())c.put("randomCode",true)
         val code=when {
+            isBrowserCrocSend && oldCode.isEmpty() -> {
+                synchronized(this){state.put("message","Selecting fastest Croc relay…")};persist()
+                RelayRecovery.newFastestCode(stopped={stopping.get()})
+            }
             action=="send" && c.optString("mode")=="EasySendMe" ->
                 QrSharing.newEasySendMeCode(oldCode.ifEmpty { RelayRecovery.newCode() })
             else -> oldCode.ifEmpty { RelayRecovery.newCode() }
         }
+        check(!stopping.get()){"Stopped"}
         if(code!=oldCode){c.put("code",code);synchronized(this){state.put("code",code)};persist()}
         if(c.optString("mode")=="EasySendMe")require(QrSharing.easySendMeCode(code)!=null){"Enter an EasySendMe code with at least 7 characters and no spaces."}
         require(code.length>=7){"Code must have at least 7 characters"}
@@ -790,7 +820,7 @@ class TransferService : Service() {
             File(cacheDir,"croc-downloads-${c.getString("id")}.json") else null
         val relayHost=RelayDns.parseEndpoint(relay)?.first ?: relay
         synchronized(this){state.put("relayHost",relayHost)}
-        val resolvedRelay=if(RelayDns.needsDnsLookup(relayHost)){
+        val resolvedRelay=preResolvedRelay ?: if(RelayDns.needsDnsLookup(relayHost)){
             synchronized(this){state.put("phase","Resolving relay DNS").put("message","Looking up Croc relay $relayHost…")};persist()
             RelayDns.resolveEndpoint(relay,stopped={stopping.get()}){
                 synchronized(this){
@@ -808,6 +838,10 @@ class TransferService : Service() {
             RelayDns.resolveEndpoint(relay,stopped={stopping.get()})
         }
         check(!stopping.get()){"Stopped"}
+        if(!triedResolved.add(resolvedRelay)){
+            triedResolved.clear()
+            triedResolved.add(resolvedRelay)
+        }
         val args=mutableListOf(File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,"--yes","--ignore-stdin","--relay",resolvedRelay)
         if(c.optBoolean("confirmSas") && !(action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")))args.add("--confirm")
         if(action=="send") {
@@ -837,12 +871,14 @@ class TransferService : Service() {
             cacheDir.listFiles { _, name -> name.startsWith("croc-text-") && name.endsWith(".txt") }
                 ?.forEach { it.delete() }
         }
+        val connectionWaitMs=connectionTimeoutMs()
+        synchronized(this){state.put("connectionWaitMs",connectionWaitMs)}
         val textFile=if(sendText!=null) File(cacheDir,"croc-text-${attemptId}.txt").apply{writeText(sendText,Charsets.UTF_8)} else null
         val builder:ProcessBuilder
         try {
             val command=listOf("/system/bin/sh","-c","echo DATABEAM_CHILD_PID=$$; exec \"$@\"","databeam-croc")+args
             builder=ProcessBuilder(command).directory(output)
-            builder.environment().putAll(mapOf("CROC_SECRET" to code,"HOME" to filesDir.absolutePath,"TMPDIR" to cacheDir.absolutePath,"DATABEAM_CROC_PROGRESS" to "1","DATABEAM_CROC_SAS_GATE" to "1","CROC_NO_UPDATE_CHECK" to "1"))
+            builder.environment().putAll(mapOf("CROC_SECRET" to code,"HOME" to filesDir.absolutePath,"TMPDIR" to cacheDir.absolutePath,"DATABEAM_CROC_PROGRESS" to "1","DATABEAM_CROC_SAS_GATE" to "1","DATABEAM_CROC_RECONNECT_TIMEOUT_MS" to connectionWaitMs.toString(),"CROC_NO_UPDATE_CHECK" to "1"))
             textFile?.let{builder.environment()["DATABEAM_CROC_TEXT_FILE"]=it.absolutePath}
             if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend") && c.optBoolean("confirmSas")){
                 c.optString("crocSasResumeToken").takeIf{it.matches(SAS_TOKEN_HEX_REGEX)}?.let{
@@ -878,7 +914,7 @@ class TransferService : Service() {
             throw error
         }
         val effectiveDeadline=deadline ?: if(action=="receive" && (c.optString("mode")=="Croc" || isEasyCrocLookup))
-            SystemClock.elapsedRealtime()+CROC_RECONNECT_TIMEOUT_MS else null
+            SystemClock.elapsedRealtime()+connectionWaitMs else null
         val p=try{builder.start()}catch(error:Throwable){textFile?.delete();downloadMap?.delete();throw error}
         process=p;if(stopping.get())p.destroy()
         val waitingForSender=AtomicBoolean(true)
@@ -895,11 +931,13 @@ class TransferService : Service() {
                 p.destroy()
             }
         }
+        val nextRotationTarget=java.util.concurrent.atomic.AtomicReference<Pair<Int,String>?>(null)
         val switchRelayRunnable=Runnable{
-            if(!peerJoined.get() && !stopping.get() && p.isAlive && candidateIndex+1<receiveCandidates.size && switchingRelay.compareAndSet(false,true)){
+            val target=nextRotationTarget.get()
+            if(target!=null && !peerJoined.get() && !stopping.get() && p.isAlive && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && (effectiveDeadline==null || SystemClock.elapsedRealtime()<effectiveDeadline) && switchingRelay.compareAndSet(false,true)){
                 waitingForSender.set(false)
                 main.removeCallbacks(watchdog)
-                log("No sender waiting on $relay yet; checking compatible relay ${receiveCandidates[candidateIndex+1]}…")
+                log("No sender waiting on $relay yet; checking compatible relay ${receiveCandidates[target.first]}…")
                 p.destroyForcibly()
             }
         }
@@ -926,9 +964,26 @@ class TransferService : Service() {
                 if(CrocResumeTimeout.isPeerJoinedSignal(line,parsedPhase)){
                     peerJoined.set(true)
                     main.removeCallbacks(switchRelayRunnable)
-                } else if(CrocResumeTimeout.isWaitingForSenderPhase(parsedPhase) && receiveCandidates.size>1 && candidateIndex+1<receiveCandidates.size && switchScheduled.compareAndSet(false,true)){
-                    val switchDelay=if(deadline==null) 3_500L else minOf(3_500L,((effectiveDeadline!!-SystemClock.elapsedRealtime())/2).coerceAtLeast(1_000L))
-                    main.postDelayed(switchRelayRunnable,switchDelay)
+                } else if(CrocResumeTimeout.isWaitingForSenderPhase(parsedPhase) && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && switchScheduled.compareAndSet(false,true)){
+                    val remaining=effectiveDeadline?.let{it-SystemClock.elapsedRealtime()}
+                    CrocResumeTimeout.relaySwitchDelayMs(connectionWaitMs,remaining)?.let{switchDelay->
+                        val targetElapsedMs=SystemClock.elapsedRealtime()+switchDelay
+                        val triedSnapshot=triedResolved.toSet()
+                        Thread({
+                            val target=CrocResumeTimeout.nextDistinctRelayCandidate(
+                                candidates=receiveCandidates,
+                                currentIndex=candidateIndex,
+                                triedResolved=triedSnapshot,
+                                lastResolved=resolvedRelay,
+                                resolve={endpoint->RelayDns.resolveEndpoint(endpoint,stopped={stopping.get() || peerJoined.get() || !p.isAlive})}
+                            )
+                            if(target!=null && !peerJoined.get() && !stopping.get() && p.isAlive){
+                                nextRotationTarget.set(target)
+                                val delay=(targetElapsedMs-SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                                main.postDelayed(switchRelayRunnable,delay)
+                            }
+                        },"croc-relay-candidate-check").apply{isDaemon=true}.start()
+                    }
                 }
             }
             if(managedReceive && line.contains("Retrying securely",ignoreCase=true)){
@@ -942,10 +997,12 @@ class TransferService : Service() {
                     main.removeCallbacks(watchdog)
                 }
                 CrocResumeTimeout.WatchdogAction.RESET_IDLE->{
-                    val delay=if(reconnectingMidTransfer) CROC_RECONNECT_TIMEOUT_MS+1_000L else CROC_RECONNECT_TIMEOUT_MS
+                    val baseDelay=if(reconnectingMidTransfer) connectionWaitMs+1_000L else connectionWaitMs
+                    val waitBound=deadline ?: effectiveDeadline
+                    val cappedDelay=if(waitBound!=null && !reconnectingMidTransfer) minOf(baseDelay,(waitBound-SystemClock.elapsedRealtime()).coerceAtLeast(0L)) else baseDelay
                     waitingForSender.set(true)
                     main.removeCallbacks(watchdog)
-                    if(effectiveDeadline!=null)main.postDelayed(watchdog,delay)
+                    if(effectiveDeadline!=null)main.postDelayed(watchdog,cappedDelay)
                 }
                 CrocResumeTimeout.WatchdogAction.NONE->{}
             }
@@ -1223,8 +1280,12 @@ class TransferService : Service() {
         }
         if(cancelledPartialPrompt || switchedReadyToSave.get())return ""
         check(!stopping.get()){"Stopped"}
-        if(switchingRelay.get() && !peerJoined.get() && !payloadStarted.get() && candidateIndex+1<receiveCandidates.size){
-            return crocAttempt(c,action,text,allowRecovery,deadline,candidateIndex+1)
+        if(switchingRelay.get() && !peerJoined.get() && !payloadStarted.get()){
+            val target=nextRotationTarget.get()
+            if(target!=null && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && (effectiveDeadline==null || SystemClock.elapsedRealtime()<effectiveDeadline)){
+                return crocAttempt(c,action,text,allowRecovery,effectiveDeadline,target.first,rotationHops+1,target.second,triedResolved,resolvedRelay)
+            }
+            resumeTimedOut.set(true)
         }
         if(resumeTimedOut.get() || retainedCrocResumeTimedOut){
             val reason=timeoutMessage.get() ?: synchronized(this){

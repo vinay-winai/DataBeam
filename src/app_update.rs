@@ -30,166 +30,7 @@ fn has_socket_route() -> bool {
         .is_ok()
 }
 
-/// Queries Windows NCSI (`INetworkListManager::get_IsConnectedToInternet`) synchronously.
-/// Catches cases where a local router/VPN/virtual adapter still exposes a route with no WAN access.
-#[cfg(windows)]
-fn windows_is_connected_to_internet() -> Option<bool> {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
-
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoInitializeEx(reserved: *const c_void, coinit: u32) -> i32;
-        fn CoCreateInstance(
-            rclsid: *const Guid,
-            outer: *const c_void,
-            cls_context: u32,
-            riid: *const Guid,
-            out: *mut *mut c_void,
-        ) -> i32;
-        fn CoUninitialize();
-    }
-
-    const COINIT_APARTMENTTHREADED: u32 = 0x2;
-    const CLSCTX_ALL: u32 = 23;
-    const S_OK: i32 = 0;
-    const S_FALSE: i32 = 1;
-    const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
-    const CLSID_NETWORK_LIST_MANAGER: Guid = Guid {
-        data1: 0xDCB0_0C01,
-        data2: 0x570F,
-        data3: 0x4A9B,
-        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
-    };
-    const IID_INETWORK_LIST_MANAGER: Guid = Guid {
-        data1: 0xDCB0_0000,
-        data2: 0x570F,
-        data3: 0x4A9B,
-        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
-    };
-
-    unsafe {
-        let init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
-        let should_uninit = init == S_OK || init == S_FALSE;
-        if init < 0 && init != RPC_E_CHANGED_MODE {
-            return None;
-        }
-        let mut manager: *mut c_void = std::ptr::null_mut();
-        let hr = CoCreateInstance(
-            &CLSID_NETWORK_LIST_MANAGER,
-            std::ptr::null(),
-            CLSCTX_ALL,
-            &IID_INETWORK_LIST_MANAGER,
-            &mut manager,
-        );
-        let result = if hr >= 0 && !manager.is_null() {
-            let vtbl = *(manager as *const *const *const c_void);
-            let get_connected: unsafe extern "system" fn(*mut c_void, *mut i16) -> i32 =
-                std::mem::transmute(*vtbl.add(11));
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-                std::mem::transmute(*vtbl.add(2));
-            let mut connected: i16 = 0;
-            let hr_conn = get_connected(manager, &mut connected);
-            release(manager);
-            (hr_conn >= 0).then_some(connected != 0)
-        } else {
-            None
-        };
-        if should_uninit {
-            CoUninitialize();
-        }
-        result
-    }
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn parse_linux_nm_connectivity(output: &str) -> Option<bool> {
-    match output.trim().to_ascii_lowercase().as_str() {
-        "full" => Some(true),
-        "none" | "limited" | "portal" => Some(false),
-        _ => None,
-    }
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn parse_linux_busctl_connectivity(output: &str) -> Option<bool> {
-    match output.trim() {
-        "u 4" => Some(true),
-        "u 1" | "u 2" | "u 3" => Some(false),
-        _ => None,
-    }
-}
-
-/// Queries Linux NetworkManager connectivity state cleanly via `nmcli` or `busctl` without network probes.
-/// Returns `None` (`fail-open`) if NetworkManager is absent or connectivity checking is disabled (`unknown`).
-#[cfg(target_os = "linux")]
-fn linux_is_connected_to_internet() -> Option<bool> {
-    if let Ok(output) = std::process::Command::new("nmcli")
-        .args(["-t", "-f", "CONNECTIVITY", "general"])
-        .output()
-    {
-        if output.status.success() {
-            if let Some(connected) =
-                parse_linux_nm_connectivity(&String::from_utf8_lossy(&output.stdout))
-            {
-                return Some(connected);
-            }
-        }
-    }
-    if let Ok(output) = std::process::Command::new("busctl")
-        .args([
-            "--system",
-            "get-property",
-            "org.freedesktop.NetworkManager",
-            "/org/freedesktop/NetworkManager",
-            "org.freedesktop.NetworkManager",
-            "Connectivity",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            return parse_linux_busctl_connectivity(&String::from_utf8_lossy(&output.stdout));
-        }
-    }
-    None
-}
-
-#[cfg(any(test, target_os = "macos"))]
-fn parse_macos_nwi_reachable(output: &str) -> Option<bool> {
-    let trimmed = output.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.to_ascii_lowercase().contains("no network") {
-        return Some(false);
-    }
-    if !trimmed.contains("reach :") {
-        return None;
-    }
-    Some(trimmed.contains("(Reachable"))
-}
-
-/// Queries macOS `scutil --nwi` (`configd` network/DNS reachability state, zero packets).
-#[cfg(target_os = "macos")]
-fn macos_is_connected_to_internet() -> Option<bool> {
-    let output = std::process::Command::new("scutil")
-        .arg("--nwi")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_macos_nwi_reachable(&String::from_utf8_lossy(&output.stdout))
-}
-
-const WAN_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+const WAN_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 /// Races direct IP TCP connects (no DNS lookup) to verify real WAN reachability when OS caches are stale.
 /// Returns `true` immediately on the first SYN-ACK (~15 ms online) and fails in `<= 600 ms` on dead WAN.
@@ -222,34 +63,28 @@ fn any_tcp_reachable(endpoints: &[std::net::SocketAddr], timeout: Duration) -> b
 
 fn has_wan_reachability() -> bool {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    const ENDPOINTS: [SocketAddr; 4] = [
+    const ENDPOINTS: [SocketAddr; 6] = [
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 443),
         SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)), 443),
         SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x00fe)), 443),
     ];
     any_tcp_reachable(&ENDPOINTS, WAN_PROBE_TIMEOUT)
 }
 
-/// Fast synchronous online check: first checks local OS route & OS connectivity state (`0` packets),
-/// then verifies live WAN TCP reachability (`~15 ms` online, `<= 600 ms` if router WAN is unplugged).
+fn resolve_internet_route(socket_route: bool, wan_reachable: impl FnOnce() -> bool) -> bool {
+    // Only trust zero-packet route absence to reject offline immediately; OS connectivity caches
+    // (Windows NCSI / Linux NetworkManager / macOS scutil) frequently report false negatives when a
+    // VPN tunnel is active, so verify live TCP reachability instead of short-circuiting.
+    socket_route && wan_reachable()
+}
+
+/// Fast synchronous online check: first checks local kernel route (`0` packets), then verifies live
+/// WAN TCP reachability (`~15 ms` online, `<= 2.5 s` on dead WAN or slow VPN).
 pub fn has_internet_route() -> bool {
-    if !has_socket_route() {
-        return false;
-    }
-    #[cfg(windows)]
-    if matches!(windows_is_connected_to_internet(), Some(false)) {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    if matches!(linux_is_connected_to_internet(), Some(false)) {
-        return false;
-    }
-    #[cfg(target_os = "macos")]
-    if matches!(macos_is_connected_to_internet(), Some(false)) {
-        return false;
-    }
-    has_wan_reachability()
+    resolve_internet_route(has_socket_route(), has_wan_reachability)
 }
 
 pub fn managed_by_flatpak() -> bool {
@@ -390,6 +225,8 @@ fn curl(url: &str, max_bytes: u64, timeout_secs: u64) -> std::process::Command {
         &timeout_secs.to_string(),
         url,
     ]);
+    #[cfg(windows)]
+    command.arg("--ssl-revoke-best-effort");
     command
 }
 
@@ -930,38 +767,6 @@ mod tests {
         assert!(!is_offline_curl_output(&output(22, b"curl: (22) The requested URL returned error: 404")));
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_network_list_manager_queries_connectivity_cleanly() {
-        assert!(windows_is_connected_to_internet().is_some());
-    }
-
-    #[test]
-    fn linux_and_macos_connectivity_parsers_classify_states_cleanly() {
-        assert_eq!(parse_linux_nm_connectivity("full\n"), Some(true));
-        assert_eq!(parse_linux_nm_connectivity("limited\n"), Some(false));
-        assert_eq!(parse_linux_nm_connectivity("portal\n"), Some(false));
-        assert_eq!(parse_linux_nm_connectivity("none\n"), Some(false));
-        assert_eq!(parse_linux_nm_connectivity("unknown\n"), None);
-
-        assert_eq!(parse_linux_busctl_connectivity("u 4\n"), Some(true));
-        assert_eq!(parse_linux_busctl_connectivity("u 3\n"), Some(false));
-        assert_eq!(parse_linux_busctl_connectivity("u 2\n"), Some(false));
-        assert_eq!(parse_linux_busctl_connectivity("u 1\n"), Some(false));
-        assert_eq!(parse_linux_busctl_connectivity("u 0\n"), None);
-
-        assert_eq!(
-            parse_macos_nwi_reachable("IPv4 network interface information:\n     en0 : flags : 0x5 (IPv4,DNS)\n            reach : 0x00000002 (Reachable)\n"),
-            Some(true),
-        );
-        assert_eq!(
-            parse_macos_nwi_reachable("IPv4 network interface information:\n     en0 : flags : 0x1\n            reach : 0x00000000 (Not Reachable)\n"),
-            Some(false),
-        );
-        assert_eq!(parse_macos_nwi_reachable("No network information\n"), Some(false));
-        assert_eq!(parse_macos_nwi_reachable(""), None);
-    }
-
     #[test]
     fn tcp_reachability_race_succeeds_fast_and_fails_on_closed_ports() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -975,6 +780,13 @@ mod tests {
             &[closed_addr, open_addr],
             Duration::from_millis(250),
         ));
+    }
+
+    #[test]
+    fn route_without_os_cache_short_circuit_uses_live_wan_reachability() {
+        assert!(!resolve_internet_route(false, || panic!("must not probe WAN without socket route")));
+        assert!(resolve_internet_route(true, || true));
+        assert!(!resolve_internet_route(true, || false));
     }
 
     #[test]

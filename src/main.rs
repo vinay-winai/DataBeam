@@ -22,6 +22,7 @@ mod single_instance;
 // Native Windows/macOS tray menus and the Linux KSNI indicator backend.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod tray;
+mod vpn;
 mod widgets;
 
 use eframe::egui;
@@ -272,6 +273,48 @@ enum SendmeBlobDirMode {
     Custom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum ConnectionDelayMode {
+    #[default]
+    Auto,
+    SevenSec,
+    ThirtySec,
+}
+
+impl ConnectionDelayMode {
+    const ALL: [Self; 3] = [Self::Auto, Self::SevenSec, Self::ThirtySec];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (7s, 30s on VPN or slow path)",
+            Self::SevenSec => "7s",
+            Self::ThirtySec => "30s",
+        }
+    }
+
+    fn wait_secs(self, vpn_detected: bool) -> u64 {
+        self.wait_secs_for(vpn_detected, false)
+    }
+
+    fn wait_secs_for(self, vpn_detected: bool, slow_path: bool) -> u64 {
+        match self {
+            Self::Auto => {
+                if vpn_detected || slow_path {
+                    VPN_CONNECTION_TIMEOUT_SECS
+                } else {
+                    7
+                }
+            }
+            Self::SevenSec => 7,
+            Self::ThirtySec => VPN_CONNECTION_TIMEOUT_SECS,
+        }
+    }
+}
+
+const VPN_CONNECTION_TIMEOUT_SECS: u64 = 30;
+const VPN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UserSettings {
     #[serde(default)]
@@ -280,6 +323,8 @@ struct UserSettings {
     eazysendme_recent_codes: Vec<String>,
     #[serde(default)]
     croc_receive_recent_codes: Vec<String>,
+    #[serde(default)]
+    eazysendme_receive_recent_codes: Vec<String>,
     #[serde(default)]
     receive_output_dir: Option<String>,
     #[serde(default)]
@@ -336,6 +381,8 @@ struct UserSettings {
     troubleshoot_news: troubleshoot::GuideNews,
     #[serde(default)]
     theme_mode: ThemeMode,
+    #[serde(default)]
+    connection_delay_mode: ConnectionDelayMode,
 }
 
 const CURRENT_STORAGE_COMPAT_EPOCH: u32 = 2;
@@ -505,8 +552,9 @@ struct DataBeamApp {
     eazysendme_croc_handle: Option<ProcessHandle>,
     eazysendme_croc_rx: Option<mpsc::Receiver<TransferMsg>>,
 
-    // Croc receive
+    // Croc / EasySendMe receive
     croc_receive_recent_codes: Vec<String>,
+    eazysendme_receive_recent_codes: Vec<String>,
 
     // Croc self-update (`croc update --check` → `croc update`, 6h cadence)
     croc_update_phase: CrocUpdatePhase,
@@ -583,6 +631,12 @@ struct DataBeamApp {
     theme_mode: ThemeMode,
     theme_watcher: theme::SystemThemeWatcher,
     online_check: fn() -> bool,
+    connection_delay_mode: ConnectionDelayMode,
+    vpn_detected: bool,
+    vpn_checked_at: Option<Instant>,
+    vpn_check_rx: Option<mpsc::Receiver<bool>>,
+    vpn_check: fn() -> bool,
+    slow_link_check: fn() -> bool,
     history_cache_dirty: bool,
     history_cache_dir: Option<PathBuf>,
     history_cache_loaded_at: Option<Instant>,
@@ -785,6 +839,7 @@ impl Default for DataBeamApp {
             eazysendme_croc_handle: None,
             eazysendme_croc_rx: None,
             croc_receive_recent_codes: Vec::new(),
+            eazysendme_receive_recent_codes: Vec::new(),
             croc_relay_check_rx: None,
             croc_relay_results: Vec::new(),
             croc_relay_check_error: None,
@@ -836,6 +891,18 @@ impl Default for DataBeamApp {
             online_check: || true,
             #[cfg(not(test))]
             online_check: app_update::has_internet_route,
+            connection_delay_mode: ConnectionDelayMode::Auto,
+            vpn_detected: false,
+            vpn_checked_at: None,
+            vpn_check_rx: None,
+            #[cfg(test)]
+            vpn_check: || false,
+            #[cfg(not(test))]
+            vpn_check: vpn::is_vpn_active,
+            #[cfg(test)]
+            slow_link_check: || false,
+            #[cfg(not(test))]
+            slow_link_check: backend::is_slow_network_link_recent,
             history_cache_dirty: true,
             history_cache_dir: None,
             history_cache_loaded_at: None,
@@ -945,6 +1012,7 @@ impl DataBeamApp {
 
         // Start with EasySendMe when both engines are available.
         app.selected_tool = default_startup_tool(&app.tool_statuses);
+        app.start_vpn_check(&cc.egui_ctx);
         app.load_interrupted_send();
 
         if compat_cleared {
@@ -1082,6 +1150,7 @@ impl DataBeamApp {
                     settings.croc_recent_codes.clear();
                     settings.eazysendme_recent_codes.clear();
                     settings.croc_receive_recent_codes.clear();
+                    settings.eazysendme_receive_recent_codes.clear();
                     settings.eazysendme_code_ticket_map.clear();
                     settings.croc_custom_code.clear();
                     settings.croc_use_custom_code = false;
@@ -1204,6 +1273,7 @@ impl DataBeamApp {
             code: custom_code,
             ticket: None,
             broadcast: self.selected_tool == SelectedTool::Sendme && !self.sendme_one_shot,
+            browser: self.selected_tool == SelectedTool::Croc && self.croc_browser_send,
             total,
             complete: false,
             updated: 0,
@@ -1392,8 +1462,10 @@ impl DataBeamApp {
         self.croc_text_value = draft.text.unwrap_or_default();
         self.croc_browser_send = draft.browser;
         if draft.tool == SelectedTool::Croc {
-            self.croc_use_custom_code = draft.custom_code.is_some();
-            self.croc_custom_code = draft.custom_code.unwrap_or_default();
+            self.croc_use_custom_code = !draft.browser && draft.custom_code.is_some();
+            if !draft.browser {
+                self.croc_custom_code = draft.custom_code.unwrap_or_default();
+            }
         } else if draft.tool == SelectedTool::EazySendme {
             self.eazysendme_random_code = draft.custom_code.is_none();
             self.eazysendme_custom_code = draft.custom_code.unwrap_or_default();
@@ -1490,7 +1562,17 @@ impl DataBeamApp {
 
         self.croc_recent_codes = dedup_codes(settings.croc_recent_codes);
         self.eazysendme_recent_codes = dedup_codes(settings.eazysendme_recent_codes);
-        self.croc_receive_recent_codes = dedup_codes(settings.croc_receive_recent_codes);
+        if settings.eazysendme_receive_recent_codes.is_empty() {
+            let (legacy_esm, legacy_croc): (Vec<_>, Vec<_>) = settings
+                .croc_receive_recent_codes
+                .into_iter()
+                .partition(|c| backend::has_easy_sendme_wire_suffix(c.trim()));
+            self.croc_receive_recent_codes = dedup_codes(legacy_croc);
+            self.eazysendme_receive_recent_codes = dedup_codes(legacy_esm);
+        } else {
+            self.croc_receive_recent_codes = dedup_codes(settings.croc_receive_recent_codes);
+            self.eazysendme_receive_recent_codes = dedup_codes(settings.eazysendme_receive_recent_codes);
+        }
 
         // NOTE: selected_tool is intentionally NOT loaded — always starts as EazySendme.
         self.receive_output_dir = settings
@@ -1537,6 +1619,7 @@ impl DataBeamApp {
         Self::trim_eazy_ticket_map(&mut self.eazysendme_code_ticket_map);
         self.troubleshoot_news = settings.troubleshoot_news;
         self.theme_mode = settings.theme_mode;
+        self.connection_delay_mode = settings.connection_delay_mode;
     }
 
     fn trim_eazy_ticket_map(map: &mut HashMap<String, EazyCacheEntry>) {
@@ -1564,6 +1647,7 @@ impl DataBeamApp {
             croc_recent_codes: self.croc_recent_codes.clone(),
             eazysendme_recent_codes: self.eazysendme_recent_codes.clone(),
             croc_receive_recent_codes: self.croc_receive_recent_codes.clone(),
+            eazysendme_receive_recent_codes: self.eazysendme_receive_recent_codes.clone(),
             receive_output_dir: self
                 .receive_output_dir
                 .as_ref()
@@ -1596,6 +1680,7 @@ impl DataBeamApp {
             eazysendme_code_ticket_map: self.eazysendme_code_ticket_map.clone(),
             troubleshoot_news: self.troubleshoot_news.clone(),
             theme_mode: self.theme_mode,
+            connection_delay_mode: self.connection_delay_mode,
         };
         if let Some(parent) = path.parent() {
             let _ = secure_storage::write_encrypted_json_atomic(
@@ -1823,17 +1908,14 @@ impl DataBeamApp {
         }
     }
 
-    fn sendme_blob_dir_summary(&self, for_send: bool) -> String {
-        match (for_send, self.sendme_blob_dir_mode) {
-            (_, SendmeBlobDirMode::SystemTemp) => std::env::temp_dir().to_string_lossy().to_string(),
-            (true, SendmeBlobDirMode::DownloadDir) => {
-                format!("{} (receives use Downloads)", std::env::temp_dir().to_string_lossy())
-            }
-            (false, SendmeBlobDirMode::DownloadDir) => self
+    fn sendme_blob_dir_summary(&self) -> String {
+        match self.sendme_blob_dir_mode {
+            SendmeBlobDirMode::SystemTemp => std::env::temp_dir().to_string_lossy().to_string(),
+            SendmeBlobDirMode::DownloadDir => self
                 .effective_receive_folder()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Same as download folder".to_string()),
-            (_, SendmeBlobDirMode::Custom) => self
+            SendmeBlobDirMode::Custom => self
                 .sendme_blob_custom_dir
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
@@ -2692,7 +2774,13 @@ impl DataBeamApp {
         if lower.contains("could not secure channel") {
             Some("Couldn't establish a secure channel with the peer (wrong code, or the connection dropped during security handshake).".to_string())
         } else if lower.contains("waiting for peer to rejoin") {
-            Some("The other device did not rejoin within 7s after the transfer was interrupted.".to_string())
+            let wait = lower
+                .split_once("after ")
+                .and_then(|(_, rest)| rest.split_once(" waiting for peer to rejoin"))
+                .map(|(w, _)| w.trim())
+                .filter(|w| !w.is_empty())
+                .unwrap_or("7s");
+            Some(format!("The other device did not rejoin within {wait} after the transfer was interrupted."))
         } else if lower == "eof" || lower.ends_with(": eof") || lower.contains("unexpected eof") {
             Some("Connection was closed unexpectedly by the peer or relay (EOF).".to_string())
         } else if lower.contains("room not found") {
@@ -2771,17 +2859,20 @@ impl DataBeamApp {
             self.transfer_code = None; self.croc_qr_popup_open = false;
             if self.selected_tool == SelectedTool::EazySendme {
                 if !self.eazysendme_random_code {
-                    self.eazysendme_custom_code = code;
+                    self.eazysendme_custom_code = strip_easy_sendme_wire_suffix(&code).to_owned();
                 }
-            } else {
-                self.croc_use_custom_code = true; self.croc_custom_code = code;
+            } else if !self.croc_browser_send {
+                self.croc_custom_code = code;
             }
             self.persist_user_settings();
         }
     }
 
     fn fail_transfer(&mut self, e: String) {
-        let verifying_ticket = self.ticket_verification_deadline.take().is_some();
+        let ticket_deadline = self.ticket_verification_deadline.take();
+        let ticket_expired = ticket_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || e == TICKET_VERIFICATION_GUIDANCE
+            || e.starts_with(TICKET_VERIFICATION_GUIDANCE);
         self.sas_reject_deadline = None;
         self.invalidate_history_cache();
         self.respond_croc_sas_prompt(false);
@@ -2857,9 +2948,14 @@ impl DataBeamApp {
         };
         let sas_failure = sas_failure || Self::is_sas_error_message(&e);
 
+        let non_retryable_easy_error = e.starts_with("Transfer code was not found")
+            || e.starts_with("Another receiver is already using")
+            || e.starts_with("Transfer code mismatch")
+            || e == "Transfer was stopped by the other device.";
         if self.selected_tool == SelectedTool::EazySendme
             && self.eazysendme_auto_retry
-            && !verifying_ticket
+            && !ticket_expired
+            && !non_retryable_easy_error
             && !sas_failure
             && (self.active_transfer_is_send() || matches!(self.easy_receive_attempt, EasyReceiveAttempt::New))
             && self.eazy_retry_count < 3
@@ -2979,10 +3075,11 @@ impl DataBeamApp {
     }
 
     fn start_easy_sendme_download(&mut self, ticket: String, attempt: EasyReceiveAttempt) {
+        self.refresh_vpn_status();
         self.eazysendme_ticket = Some(ticket.clone());
         self.easy_receive_attempt = attempt;
-        self.ticket_verification_deadline = Some(Instant::now() + TICKET_VERIFICATION_TIMEOUT);
-        self.ticket_verification_status = "Connecting to sender";
+        self.ticket_verification_deadline = Some(Instant::now() + self.connection_wait_duration());
+        self.ticket_verification_status = "Starting receiver";
         let opts = self.native_receive_options(ticket);
         let (rx, handle) = sendme_receive(opts, "");
         self.transfer_rx = Some(rx);
@@ -3913,8 +4010,16 @@ impl DataBeamApp {
                                 if self.ticket_verification_deadline.is_some()
                                     && self.ticket_verification_status != status
                                 {
+                                    let mut wait = self.connection_wait_duration();
+                                    if status == SENDME_METADATA_STATUS
+                                        && self.connection_delay_mode != ConnectionDelayMode::SevenSec
+                                    {
+                                        wait = wait.max(std::time::Duration::from_secs(
+                                            VPN_CONNECTION_TIMEOUT_SECS,
+                                        ));
+                                    }
                                     self.ticket_verification_deadline =
-                                        Some(Instant::now() + TICKET_VERIFICATION_TIMEOUT);
+                                        Some(Instant::now() + wait);
                                 }
                                 self.ticket_verification_status = status;
                             }
@@ -3930,11 +4035,19 @@ impl DataBeamApp {
                                 let lower = line.to_lowercase();
                                 if matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme) {
                                     if let Some(detail) = Self::croc_phase_detail(&line) {
+                                        let peer_progress_detail = matches!(
+                                            detail,
+                                            "Sender found; verifying shared code…"
+                                                | "Code verified; opening direct or relay channels…"
+                                                | "Connected; reading file list…"
+                                                | "Sender is preparing files…"
+                                        );
                                         if self.ticket_verification_deadline.is_some()
+                                            && peer_progress_detail
                                             && self.croc_status_detail != detail
                                         {
                                             self.ticket_verification_deadline =
-                                                Some(Instant::now() + TICKET_VERIFICATION_TIMEOUT);
+                                                Some(Instant::now() + self.connection_wait_duration());
                                         }
                                         self.croc_status_detail = detail;
                                     }
@@ -4293,9 +4406,18 @@ impl DataBeamApp {
                                                     sas_resume_token: None,
                                                 };
                                                 let (croc_rx, croc_handle) =
-                                                    backend::croc_send_with_duplicate_filter(opts, &binary, false, self.custom_croc_relay());
+                                                    backend::croc_send_with_mode_and_wait(
+                                                        opts,
+                                                        &binary,
+                                                        false,
+                                                        self.custom_croc_relay(),
+                                                        false,
+                                                        Some(self.connection_wait_duration()),
+                                                    );
                                                 self.eazysendme_croc_handle = Some(croc_handle);
                                                 self.eazysendme_croc_rx = Some(croc_rx);
+                                            } else {
+                                                self.fail_transfer("Croc not found".to_string());
                                             }
                                         }
                                         // self.transfer_code = Some(code); // Do NOT show the sendme ticket as the code
@@ -4982,7 +5104,9 @@ impl DataBeamApp {
         }
         let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
         if !online_verified && !allow_lan_croc && !(self.online_check)() {
-            if !is_auto {
+            if is_auto && self.selected_tool == SelectedTool::EazySendme {
+                self.eazy_next_retry_time = Some(self.animation_time + 5.0);
+            } else if !is_auto {
                 self.show_toast(OFFLINE_TRANSFER_TOAST.to_owned(), WARNING);
             }
             return;
@@ -5007,6 +5131,7 @@ impl DataBeamApp {
             }
             return;
         }
+        self.refresh_vpn_status();
         if !is_auto {
             self.eazy_retry_count = 0;
             self.eazy_next_retry_time = None;
@@ -5041,7 +5166,7 @@ impl DataBeamApp {
         let mut croc_text_validated = None;
         match self.selected_tool {
             SelectedTool::Croc => {
-                let wants_custom = self.croc_use_custom_code;
+                let wants_custom = self.croc_use_custom_code && !self.croc_browser_send;
                 let custom_code = if wants_custom {
                     let trimmed = self.croc_custom_code.trim();
                     if trimmed.is_empty() {
@@ -5090,6 +5215,10 @@ impl DataBeamApp {
                     self.show_toast("Enter an EasySendMe code with at least 7 characters and no spaces.".to_string(), WARNING);
                     return;
                 }
+                if self.get_tool_binary(&Tool::Croc).is_none() {
+                    self.show_toast("Croc not found".to_string(), ERROR);
+                    return;
+                }
             }
             SelectedTool::Sendme => {}
         }
@@ -5136,7 +5265,14 @@ impl DataBeamApp {
                     known_total.unwrap_or(0),
                     is_auto,
                 );
-                let (rx, handle) = backend::croc_send_with_duplicate_filter(opts, &binary, self.skip_duplicate_files, relay);
+                let (rx, handle) = backend::croc_send_with_mode_and_wait(
+                    opts,
+                    &binary,
+                    self.skip_duplicate_files,
+                    relay,
+                    self.croc_browser_send,
+                    Some(self.connection_wait_duration()),
+                );
                 self.transfer_rx = Some(rx);
                 self.transfer_handle = Some(handle);
             }
@@ -5197,7 +5333,9 @@ impl DataBeamApp {
         let effective_tool = if easy_code.is_some() { SelectedTool::EazySendme } else { self.selected_tool };
         let allow_lan_croc = self.allows_offline_lan_croc(effective_tool, false);
         if !online_verified && !allow_lan_croc && !(self.online_check)() {
-            if !is_auto {
+            if is_auto && effective_tool == SelectedTool::EazySendme {
+                self.eazy_next_retry_time = Some(self.animation_time + 5.0);
+            } else if !is_auto {
                 self.show_toast(OFFLINE_TRANSFER_TOAST.to_owned(), WARNING);
             }
             return;
@@ -5239,6 +5377,7 @@ impl DataBeamApp {
             }
             return;
         }
+        self.refresh_vpn_status();
         if !is_auto {
             self.eazy_retry_count = 0;
             self.eazy_next_retry_time = None;
@@ -5252,6 +5391,12 @@ impl DataBeamApp {
             self.show_toast("Code phrase is not entered".to_string(), WARNING);
             return;
         }
+        if self.selected_tool == SelectedTool::Croc {
+            if let Some(reason) = unsupported_croc_link_feature(&self.receive_code) {
+                self.show_toast(reason, WARNING);
+                return;
+            }
+        }
         let binary = if needs_croc {
             let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
                 self.show_toast("Croc not found".to_string(), ERROR);
@@ -5262,6 +5407,9 @@ impl DataBeamApp {
             String::new()
         };
 
+        if !is_auto {
+            self.refresh_vpn_status();
+        }
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
             self.remember_sendme_blob_dir();
         }
@@ -5272,16 +5420,17 @@ impl DataBeamApp {
                 self.croc_verify_sas_receive && self.selected_tool == SelectedTool::EazySendme;
             self.croc_verify_sas_receive
         };
+        let wait_duration = self.connection_wait_duration();
         self.reset_transfer();
         self.transfer_is_send = Some(false);
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
-            self.ticket_verification_deadline = Some(Instant::now() + TICKET_VERIFICATION_TIMEOUT);
+            self.ticket_verification_deadline = Some(Instant::now() + wait_duration);
             self.ticket_verification_status = if cached_ticket.is_some() {
                 "Checking saved data"
             } else if self.selected_tool == SelectedTool::EazySendme {
                 "Getting the Sendme ticket through Croc"
             } else {
-                "Finding the sender"
+                "Starting receiver"
             };
         }
         if let Some(hash) = expected_hash {
@@ -5290,22 +5439,29 @@ impl DataBeamApp {
         let raw_code = self.receive_code.trim().to_owned();
         self.transfer_code = Some(raw_code.clone());
 
-        // Persist custom receive codes into recent history for Croc / EazySendme
-        if (self.selected_tool == SelectedTool::Croc
-            || self.selected_tool == SelectedTool::EazySendme)
-            && Self::record_recent_custom_code(&mut self.croc_receive_recent_codes, &self.receive_code)
-        {
+        // Persist custom receive codes into engine-specific recent history.
+        let receive_recorded = match self.selected_tool {
+            SelectedTool::Croc => {
+                Self::record_recent_custom_code(&mut self.croc_receive_recent_codes, &self.receive_code)
+            }
+            SelectedTool::EazySendme => {
+                Self::record_recent_custom_code(&mut self.eazysendme_receive_recent_codes, &self.receive_code)
+            }
+            SelectedTool::Sendme => false,
+        };
+        if receive_recorded {
             self.persist_user_settings();
         }
 
         match self.selected_tool {
             SelectedTool::Croc => {
                 let code = self.receive_code.trim().to_string();
+                let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                 let result = Self::croc_history_path()
                     .zip(self.effective_receive_folder())
                     .ok_or_else(|| std::io::Error::other("Choose a receive destination"))
                     .and_then(|(history, destination)| {
-                        croc_history::start_with_sas(
+                        croc_history::start_with_sas_and_timeouts(
                             history,
                             destination,
                             code,
@@ -5314,6 +5470,8 @@ impl DataBeamApp {
                             self.always_unwrap,
                             self.custom_croc_relay(),
                             verify_sas,
+                            alternate_wait,
+                            wait_duration,
                         )
                     });
                 match result {
@@ -5364,7 +5522,15 @@ impl DataBeamApp {
                 }
 
                 // Fall back to Phase 1 (Croc)
-                let (rx, handle) = match crate::backend::croc_receive_ticket(code_key, &binary, self.custom_croc_relay(), verify_sas) {
+                let alternate_wait = backend::croc_alternate_relay_wait(true, wait_duration);
+                let (rx, handle) = match crate::backend::croc_receive_ticket_with_timeouts(
+                    code_key,
+                    &binary,
+                    self.custom_croc_relay(),
+                    verify_sas,
+                    alternate_wait,
+                    Some(wait_duration),
+                ) {
                     Ok(transfer) => transfer,
                     Err(error) => {
                         if let EasyReceiveAttempt::RefreshingTicket(hash) = &self.easy_receive_attempt {
@@ -5551,6 +5717,18 @@ impl DataBeamApp {
                             })
                             .response.on_hover_text("Auto uses Tailcat remotely for 128 MiB+. Prefer Direct tries Tailcat at any file size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.");
                         if previous != self.croc_route_preference {
+                            self.persist_user_settings();
+                        }
+                        let previous_delay = self.connection_delay_mode;
+                        egui::ComboBox::from_label("Connection wait timeout")
+                            .selected_text(previous_delay.label())
+                            .show_ui(ui, |ui| {
+                                for mode in ConnectionDelayMode::ALL {
+                                    ui.selectable_value(&mut self.connection_delay_mode, mode, mode.label());
+                                }
+                            })
+                            .response.on_hover_text("How long Receive and relay reconnects wait before timing out. Auto uses 7s normally and 30s on VPN or slow paths; choose 30s if the other device is on a slow or VPN connection.");
+                        if previous_delay != self.connection_delay_mode {
                             self.persist_user_settings();
                         }
                         if ui.checkbox(&mut self.skip_duplicate_files, "Skip identical files when sending")
@@ -5883,6 +6061,86 @@ impl DataBeamApp {
         }
     }
 
+    fn refresh_vpn_status(&mut self) {
+        let prev = self.vpn_detected;
+        self.vpn_detected = (self.vpn_check)();
+        self.vpn_checked_at = Some(Instant::now());
+        if self.vpn_detected != prev {
+            clear_slow_network_link();
+            sendme_native::notify_network_change();
+        }
+    }
+
+    fn start_vpn_check(&mut self, ctx: &egui::Context) {
+        if self.vpn_check_rx.is_some() {
+            return;
+        }
+        let check = self.vpn_check;
+        let (tx, rx) = mpsc::channel();
+        self.vpn_check_rx = Some(rx);
+        self.vpn_checked_at = Some(Instant::now());
+        let wake = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(check());
+            wake.request_repaint();
+        });
+    }
+
+    fn poll_vpn_check(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.vpn_check_rx {
+            match rx.try_recv() {
+                Ok(active) => {
+                    if active != self.vpn_detected {
+                        clear_slow_network_link();
+                        sendme_native::notify_network_change();
+                    }
+                    self.vpn_detected = active;
+                    self.vpn_checked_at = Some(Instant::now());
+                    self.vpn_check_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.vpn_check_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.vpn_check_rx.is_none()
+            && self
+                .vpn_checked_at
+                .is_none_or(|at| at.elapsed() >= VPN_POLL_INTERVAL)
+        {
+            self.start_vpn_check(ctx);
+        }
+        let repaint_in = self
+            .vpn_checked_at
+            .map_or(VPN_POLL_INTERVAL, |at| VPN_POLL_INTERVAL.saturating_sub(at.elapsed()))
+            .max(std::time::Duration::from_millis(250));
+        ctx.request_repaint_after(repaint_in);
+    }
+
+    fn connection_wait_duration(&self) -> std::time::Duration {
+        let slow_path = !self.vpn_detected && (self.slow_link_check)();
+        let secs = self
+            .connection_delay_mode
+            .wait_secs_for(self.vpn_detected, slow_path);
+        if secs == TICKET_VERIFICATION_TIMEOUT.as_secs() {
+            TICKET_VERIFICATION_TIMEOUT
+        } else {
+            std::time::Duration::from_secs(secs)
+        }
+    }
+
+    fn vpn_status_badge(&self) -> Option<&'static str> {
+        if !self.vpn_detected {
+            return None;
+        }
+        Some(if self.connection_delay_mode.wait_secs(true) >= VPN_CONNECTION_TIMEOUT_SECS {
+            "VPN detected · 30s wait"
+        } else {
+            "VPN detected · 7s wait"
+        })
+    }
+
     fn custom_croc_relay(&self) -> Option<String> {
         let relay = self.croc_custom_relay.trim();
         (!relay.is_empty()).then(|| relay.to_owned())
@@ -5921,7 +6179,9 @@ impl DataBeamApp {
         let code_opt = self.transfer_code.clone();
         let accent = self.engine_color();
         let qr_side: f32 = if self.selected_tool == SelectedTool::Sendme { 420.0 } else { 320.0 };
+        let browser_send = self.selected_tool == SelectedTool::Croc && self.croc_browser_send;
         let (title, share_label) = match self.selected_tool {
+            SelectedTool::Croc if browser_send => ("Croc QR", "Scan in a browser or copy link"),
             SelectedTool::Croc => ("Croc QR", "Scan or copy this code"),
             SelectedTool::Sendme => ("Sendme QR", "Scan or copy this ticket"),
             SelectedTool::EazySendme => ("EasySendMe QR", "Scan or copy this code"),
@@ -5937,16 +6197,25 @@ impl DataBeamApp {
                     return;
                 };
                 let p = Palette::for_ui(ui);
+                let qr_payload = qr_payload_for_transfer(self.selected_tool, browser_send, code);
                 ui.label(RichText::new(share_label).color(p.text_secondary));
-                if accent_button_sized(ui, "📋 Copy Code", accent, Vec2::new(100.0, 24.0)).clicked()
-                {
-                    ui.ctx().copy_text(code.clone());
-                    self.show_toast("Code copied".to_string(), SUCCESS);
-                }
+                ui.horizontal(|ui| {
+                    if accent_button_sized(ui, "📋 Copy Code", accent, Vec2::new(100.0, 24.0)).clicked()
+                    {
+                        ui.ctx().copy_text(code.clone());
+                        self.show_toast("Code copied".to_string(), SUCCESS);
+                    }
+                    if browser_send
+                        && accent_button_sized(ui, "🔗 Copy Link", accent, Vec2::new(100.0, 24.0)).clicked()
+                    {
+                        ui.ctx().copy_text(qr_payload.clone());
+                        self.show_toast("Browser link copied".to_string(), SUCCESS);
+                    }
+                });
                 ui.add_space(4.0);
-                render_qr_blocks(ui, code, qr_side);
+                render_qr_blocks(ui, &qr_payload, qr_side);
                 ui.label(
-                    RichText::new(code)
+                    RichText::new(&qr_payload)
                         .monospace()
                         .size(11.0)
                         .color(p.text_primary),
@@ -6166,6 +6435,7 @@ impl eframe::App for DataBeamApp {
         }
         // Automatic checks are Windows-only; macOS/Linux remain manual-only.
         self.poll_tool_detection();
+        self.poll_vpn_check(ctx);
         self.poll_managed_install(ctx);
         self.poll_croc_update(ctx);
         self.maybe_trigger_croc_update_check(ctx);
@@ -6391,7 +6661,13 @@ impl DataBeamApp {
     fn show_top_bar(&mut self, ctx: &egui::Context) {
         // ── Top Bar ─────────────────────────────────────────
         let p = Palette::for_ctx(ctx);
-        let min_height = if ctx.available_rect().width() < WINDOW_MIN_W { 70.0 } else { 42.0 };
+        let narrow = ctx.available_rect().width() < WINDOW_MIN_W;
+        let vpn_height = match (self.vpn_status_badge().is_some(), narrow) {
+            (true, true) => 46.0,
+            (true, false) => 26.0,
+            (false, _) => 0.0,
+        };
+        let min_height = if narrow { 70.0 } else { 42.0 } + vpn_height;
         egui::TopBottomPanel::top("top_bar")
             .min_height(min_height)
             .frame(
@@ -6521,7 +6797,9 @@ impl DataBeamApp {
                         }
                     });
 
-                    let tools_width = status_badge_width(ui, engine_name) + ui.spacing().item_spacing.x + 26.0;
+                    let tools_width = status_badge_width(ui, engine_name)
+                        + ui.spacing().item_spacing.x
+                        + 26.0;
                     if ui.available_size_before_wrap().x >= tools_width {
                         self.show_header_tools(ui, engine_name, engine_color);
                         tools_on_second_row = false;
@@ -6531,6 +6809,10 @@ impl DataBeamApp {
                     ui.horizontal(|ui| {
                         self.show_header_tools(ui, engine_name, engine_color);
                     });
+                }
+                if let Some(badge) = self.vpn_status_badge() {
+                    ui.add_space(2.0);
+                    status_badge(ui, badge, WARNING);
                 }
             });
     }
@@ -7105,7 +7387,7 @@ impl DataBeamApp {
                 paths: entry.paths,
                 text: entry.text,
                 custom_code: entry.code,
-                browser: false,
+                browser: entry.browser,
                 broadcast: entry.broadcast,
                 sas_resume_token: (!entry.complete).then_some(entry.sas_resume_token).flatten(),
             };
@@ -7217,10 +7499,14 @@ impl DataBeamApp {
                             return;
                         };
                         let review_entry = entry.id.clone();
+                        self.refresh_vpn_status();
                         let verify_sas = self.croc_verify_sas_receive;
-                        match croc_history::start_with_sas(
+                        let wait_duration = self.connection_wait_duration();
+                        let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
+                        match croc_history::start_with_sas_and_timeouts(
                             directory.clone(), entry.destination.clone(), code.clone(), &binary,
                             Some(entry), self.always_unwrap, self.custom_croc_relay(), verify_sas,
+                            alternate_wait, wait_duration,
                         ) {
                             Ok((rx, handle)) => {
                                 self.switch_tool(SelectedTool::Croc);
@@ -7554,81 +7840,90 @@ impl DataBeamApp {
             );
             ui.add_space(4.0);
             ui.add_enabled_ui(!send_locked, |ui| {
-                let prev_custom = self.croc_use_custom_code;
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.croc_use_custom_code, false, "Random code");
-                    ui.radio_value(&mut self.croc_use_custom_code, true, "Custom code");
-                });
-                if self.croc_use_custom_code != prev_custom {
-                    self.clear_send_sas_resume_token();
-                }
-
-                if self.croc_use_custom_code
-                    && !prev_custom
-                    && self.croc_custom_code.trim().is_empty()
-                {
-                    if let Some(latest) = self.croc_recent_codes.first() {
-                        self.croc_custom_code = latest.clone();
-                    }
-                }
-
-                if self.croc_use_custom_code {
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Custom code")
-                                .color(p.text_secondary)
-                                .size(11.0),
-                        );
-                        if ui.add(
-                            egui::TextEdit::singleline(&mut self.croc_custom_code)
-                                .id(egui::Id::new("croc_custom_code_input"))
-                                .desired_width(220.0)
-                                .hint_text("More than 6 characters"),
-                        ).changed() {
-                            self.clear_send_sas_resume_token();
-                        }
-                        if !self.croc_custom_code.is_empty()
-                            && ui.small_button("×").on_hover_text("Clear code").clicked()
-                        {
-                            self.croc_custom_code.clear();
-                            self.clear_send_sas_resume_token();
-                        }
-                    });
-                    let custom_len = self.croc_custom_code.trim().chars().count();
-                    if custom_len > 0 && custom_len <= 6 {
-                        ui.label(
-                            RichText::new("Custom code must be more than 6 characters.")
-                                .size(10.0)
-                                .color(p.warning_text),
-                        );
-                    }
-
-                    match show_recent_codes_ui(
-                        ui,
-                        egui::Id::new("croc_send_recent"),
-                        "Select recent",
-                        &self.croc_recent_codes,
-                        true,
-                    ) {
-                        Some(RecentCodeAction::Pick(code)) => {
-                            if self.croc_custom_code != code {
-                                self.clear_send_sas_resume_token();
-                                self.croc_custom_code = code;
-                            }
-                        }
-                        Some(RecentCodeAction::Clear) => {
-                            self.croc_recent_codes.clear();
-                            self.persist_user_settings();
-                        }
-                        None => {}
-                    }
-
+                if self.croc_browser_send {
+                    ui.label(RichText::new("Random code (fastest relay)").strong().size(11.5).color(p.text_primary));
                     ui.label(
-                        RichText::new("Must use more than 6 characters.")
-                            .size(10.0)
+                        RichText::new("Custom codes are disabled in Send to browser so the link and code use your fastest relay reliably.")
+                            .size(10.5)
                             .color(p.text_muted),
                     );
+                } else {
+                    let prev_custom = self.croc_use_custom_code;
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.croc_use_custom_code, false, "Random code");
+                        ui.radio_value(&mut self.croc_use_custom_code, true, "Custom code");
+                    });
+                    if self.croc_use_custom_code != prev_custom {
+                        self.clear_send_sas_resume_token();
+                    }
+
+                    if self.croc_use_custom_code
+                        && !prev_custom
+                        && self.croc_custom_code.trim().is_empty()
+                    {
+                        if let Some(latest) = self.croc_recent_codes.first() {
+                            self.croc_custom_code = latest.clone();
+                        }
+                    }
+
+                    if self.croc_use_custom_code {
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Custom code")
+                                    .color(p.text_secondary)
+                                    .size(11.0),
+                            );
+                            if ui.add(
+                                egui::TextEdit::singleline(&mut self.croc_custom_code)
+                                    .id(egui::Id::new("croc_custom_code_input"))
+                                    .desired_width(220.0)
+                                    .hint_text("More than 6 characters"),
+                            ).changed() {
+                                self.clear_send_sas_resume_token();
+                            }
+                            if !self.croc_custom_code.is_empty()
+                                && ui.small_button("×").on_hover_text("Clear code").clicked()
+                            {
+                                self.croc_custom_code.clear();
+                                self.clear_send_sas_resume_token();
+                            }
+                        });
+                        let custom_len = self.croc_custom_code.trim().chars().count();
+                        if custom_len > 0 && custom_len <= 6 {
+                            ui.label(
+                                RichText::new("Custom code must be more than 6 characters.")
+                                    .size(10.0)
+                                    .color(p.warning_text),
+                            );
+                        }
+
+                        match show_recent_codes_ui(
+                            ui,
+                            egui::Id::new("croc_send_recent"),
+                            "Select recent",
+                            &self.croc_recent_codes,
+                            true,
+                        ) {
+                            Some(RecentCodeAction::Pick(code)) => {
+                                if self.croc_custom_code != code {
+                                    self.clear_send_sas_resume_token();
+                                    self.croc_custom_code = code;
+                                }
+                            }
+                            Some(RecentCodeAction::Clear) => {
+                                self.croc_recent_codes.clear();
+                                self.persist_user_settings();
+                            }
+                            None => {}
+                        }
+
+                        ui.label(
+                            RichText::new("Must use more than 6 characters.")
+                                .size(10.0)
+                                .color(p.text_muted),
+                        );
+                    }
                 }
                 ui.add_space(4.0);
                 self.render_sas_verify_checkbox(ui, true, !self.croc_browser_send);
@@ -7636,7 +7931,7 @@ impl DataBeamApp {
         });
     }
 
-    fn show_sendme_blob_dir_setup(&mut self, ui: &mut egui::Ui, locked: bool, for_send: bool) {
+    fn show_sendme_blob_dir_setup(&mut self, ui: &mut egui::Ui, locked: bool) {
         if self.selected_tool != SelectedTool::Sendme
             && self.selected_tool != SelectedTool::EazySendme
         {
@@ -7653,7 +7948,7 @@ impl DataBeamApp {
                         .size(13.0),
                 );
                 ui.label(
-                    RichText::new(truncate_middle(&self.sendme_blob_dir_summary(for_send), 46))
+                    RichText::new(truncate_middle(&self.sendme_blob_dir_summary(), 46))
                         .color(p.text_muted)
                         .size(11.0),
                 );
@@ -7854,10 +8149,12 @@ impl DataBeamApp {
                             self.eazysendme_custom_code.clear();
                         }
                     });
-                    let custom_len = self.eazysendme_custom_code.trim().chars().count();
-                    if custom_len > 0 && custom_len <= 6 {
+                    let custom_trimmed = self.eazysendme_custom_code.trim();
+                    if !custom_trimmed.is_empty()
+                        && easy_sendme_code(&new_easy_sendme_code(custom_trimmed)).is_none()
+                    {
                         ui.label(
-                            RichText::new("Custom code must be more than 6 characters.")
+                            RichText::new("Custom code must be >6 chars with no spaces or URLs.")
                                 .size(10.0)
                                 .color(p.warning_text),
                         );
@@ -7891,13 +8188,6 @@ impl DataBeamApp {
         }
 
         // ── File list ──
-        self.show_sendme_blob_dir_setup(ui, send_locked, true);
-        if self.selected_tool == SelectedTool::Sendme
-            || self.selected_tool == SelectedTool::EazySendme
-        {
-            ui.add_space(6.0);
-        }
-
         card_frame(ui, |ui| {
             if croc_text_conflict {
                 ui.vertical_centered(|ui| {
@@ -8246,20 +8536,23 @@ impl DataBeamApp {
                 });
             });
 
-            // Recent codes for Croc / EazySendme receivers
-            if self.selected_tool == SelectedTool::Croc
-                || self.selected_tool == SelectedTool::EazySendme
-            {
+            // Recent codes kept separate for Croc vs EazySendme receivers
+            let receive_recent = match self.selected_tool {
+                SelectedTool::Croc => Some(("croc_receive_recent", &mut self.croc_receive_recent_codes)),
+                SelectedTool::EazySendme => Some(("eazysendme_receive_recent", &mut self.eazysendme_receive_recent_codes)),
+                SelectedTool::Sendme => None,
+            };
+            if let Some((recent_id, recent_list)) = receive_recent {
                 match show_recent_codes_ui(
                     ui,
-                    egui::Id::new("croc_receive_recent"),
+                    egui::Id::new(recent_id),
                     "Recent codes",
-                    &self.croc_receive_recent_codes,
+                    recent_list,
                     true,
                 ) {
                     Some(RecentCodeAction::Pick(code)) => self.receive_code = code,
                     Some(RecentCodeAction::Clear) => {
-                        self.croc_receive_recent_codes.clear();
+                        recent_list.clear();
                         self.persist_user_settings();
                     }
                     None => {}
@@ -8410,7 +8703,6 @@ impl DataBeamApp {
         self.show_sendme_blob_dir_setup(
             ui,
             self.transfer_state == TransferState::Running,
-            false,
         );
         if self.selected_tool == SelectedTool::Sendme
             || self.selected_tool == SelectedTool::EazySendme
@@ -8607,6 +8899,19 @@ impl DataBeamApp {
                     });
                     if self.ticket_verification_deadline.is_some() && !self.ticket_verification_status.is_empty() {
                         ui.label(RichText::new(self.ticket_verification_status).color(p.text_secondary).size(12.0));
+                    }
+                    let connecting = self.ticket_verification_deadline.is_some()
+                        || (!self.active_transfer_is_send()
+                            && self.transfer_phase != TransferPhase::Transferring)
+                        || matches!(
+                            self.transfer_phase,
+                            TransferPhase::Preparing | TransferPhase::EazySharingTicket
+                        );
+                    if connecting {
+                        if let Some(badge) = self.vpn_status_badge() {
+                            ui.add_space(2.0);
+                            status_badge(ui, badge, WARNING);
+                        }
                     }
                     ui.add_space(4.0);
 
@@ -9026,6 +9331,51 @@ impl DataBeamApp {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
+
+fn encode_uri_query_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+fn unsupported_croc_link_feature(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.contains("://") && !trimmed.to_ascii_lowercase().starts_with("getcroc.com/") {
+        return None;
+    }
+    let query = trimmed.split('#').next()?.split_once('?')?.1;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        if k.eq_ignore_ascii_case("pake") {
+            let val_lower = v.trim().to_ascii_lowercase();
+            if !val_lower.is_empty() && val_lower != "auto" && val_lower != "spake2" {
+                return Some(format!("Croc transfer feature pake={val_lower} is not yet supported."));
+            }
+        }
+    }
+    None
+}
+
+fn qr_payload_for_transfer(tool: SelectedTool, croc_browser_send: bool, code: &str) -> String {
+    if tool == SelectedTool::Croc && croc_browser_send {
+        let pool = crate::croc_relays::current_pool();
+        let relay = pool.primary_relay(code);
+        format!(
+            "https://getcroc.com/?code={}&relay={}",
+            encode_uri_query_component(code),
+            encode_uri_query_component(relay),
+        )
+    } else {
+        code.to_string()
+    }
+}
 
 // Shared by the desktop widget and interoperability fixtures. Include the QR
 // quiet zone and rasterize whole pixels instead of anti-aliased vector modules.
@@ -10138,32 +10488,117 @@ mod parse_tests {
             }
         }
         for width in [super::WINDOW_MIN_W, 340.0] {
-            let mut app = DataBeamApp::default();
-            app.selected_tool = SelectedTool::EazySendme;
-            let context = egui::Context::default();
-            crate::theme::apply_theme(&context);
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.0));
-            let output = context.run(
-                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                |context| app.show_top_bar(context),
-            );
-            let mut labels = Vec::new();
-            let mut paths = 0;
-            for shape in &output.shapes {
-                inspect(&shape.shape, &mut labels, &mut paths);
+            for vpn_on in [false, true] {
+                let mut app = DataBeamApp::default();
+                app.selected_tool = SelectedTool::EazySendme;
+                app.vpn_detected = vpn_on;
+                let context = egui::Context::default();
+                crate::theme::apply_theme(&context);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.0));
+                let output = context.run(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |context| app.show_top_bar(context),
+                );
+                let mut labels = Vec::new();
+                let mut paths = 0;
+                for shape in &output.shapes {
+                    inspect(&shape.shape, &mut labels, &mut paths);
+                }
+                assert!(paths >= 3, "the history icon should have a drawn outline and hands");
+                let bounds = |name: &str| labels.iter().find(|(text, _)| text.ends_with(name))
+                    .unwrap_or_else(|| panic!("missing {name} at width {width} (vpn={vpn_on}), header labels: {labels:?}")).1;
+                let engine = bounds("eazysendme");
+                let settings = bounds("⚙");
+                assert!(screen.contains_rect(engine) && screen.contains_rect(settings));
+                for name in ["Home", "Send", "Receive", "?"] {
+                    let control = bounds(name);
+                    assert!(!engine.intersects(control) && !settings.intersects(control));
+                }
+                assert!(!engine.intersects(settings));
+                if vpn_on {
+                    let vpn = bounds("VPN detected · 30s wait");
+                    assert!(
+                        screen.contains_rect(vpn),
+                        "out of bounds at {width}: vpn={vpn:?}"
+                    );
+                    assert!(!vpn.intersects(engine) && !vpn.intersects(settings));
+                    for name in ["Home", "Send", "Receive", "?"] {
+                        let control = bounds(name);
+                        assert!(!vpn.intersects(control));
+                    }
+                }
             }
-            assert!(paths >= 3, "the history icon should have a drawn outline and hands");
-            let bounds = |name: &str| labels.iter().find(|(text, _)| text.ends_with(name))
-                .unwrap_or_else(|| panic!("missing {name} at width {width}, header labels: {labels:?}")).1;
-            let engine = bounds("eazysendme");
-            let settings = bounds("⚙");
-            assert!(screen.contains_rect(engine) && screen.contains_rect(settings));
-            for name in ["Home", "Send", "Receive", "?"] {
-                let control = bounds(name);
-                assert!(!engine.intersects(control) && !settings.intersects(control));
-            }
-            assert!(!engine.intersects(settings));
         }
+    }
+
+    #[test]
+    fn connection_delay_mode_defaults_to_auto_and_drives_timeout_and_badge() {
+        use super::ConnectionDelayMode;
+        let settings: super::UserSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.connection_delay_mode, ConnectionDelayMode::Auto);
+
+        let mut app = DataBeamApp::default();
+        assert_eq!(app.connection_delay_mode, ConnectionDelayMode::Auto);
+        assert_eq!(app.connection_wait_duration().as_secs(), 7);
+        assert_eq!(app.vpn_status_badge(), None);
+
+        app.vpn_detected = true;
+        assert_eq!(app.connection_wait_duration().as_secs(), 30);
+        assert_eq!(app.vpn_status_badge(), Some("VPN detected · 30s wait"));
+
+        app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+        assert_eq!(app.connection_wait_duration().as_secs(), 7);
+        assert_eq!(app.vpn_status_badge(), Some("VPN detected · 7s wait"));
+
+        app.vpn_detected = false;
+        assert_eq!(app.connection_wait_duration().as_secs(), 7);
+        assert_eq!(app.vpn_status_badge(), None);
+
+        app.connection_delay_mode = ConnectionDelayMode::Auto;
+        app.slow_link_check = || true;
+        assert_eq!(app.connection_wait_duration().as_secs(), 30);
+        assert_eq!(app.vpn_status_badge(), None);
+
+        app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+        assert_eq!(app.connection_wait_duration().as_secs(), 7);
+
+        app.connection_delay_mode = ConnectionDelayMode::Auto;
+        app.slow_link_check = || false;
+        app.transfer_state = super::TransferState::Running;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.transfer_rx = Some(rx);
+        app.ticket_verification_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(7));
+        let _ = tx.send(super::TransferMsg::SendmeTicketStatus(super::backend::SENDME_METADATA_STATUS));
+        app.poll_transfer();
+        let expanded = app
+            .ticket_verification_deadline
+            .unwrap()
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(expanded >= std::time::Duration::from_secs(28), "expanded={expanded:?}");
+
+        app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+        app.ticket_verification_status = "";
+        app.ticket_verification_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(7));
+        let _ = tx.send(super::TransferMsg::SendmeTicketStatus(super::backend::SENDME_METADATA_STATUS));
+        app.poll_transfer();
+        let capped = app
+            .ticket_verification_deadline
+            .unwrap()
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(capped <= std::time::Duration::from_secs(8), "capped={capped:?}");
+
+        app.vpn_detected = false;
+        app.connection_delay_mode = ConnectionDelayMode::ThirtySec;
+        assert_eq!(app.connection_wait_duration().as_secs(), 30);
+        assert_eq!(app.vpn_status_badge(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let _guard = SettingsFileGuard::set(&path);
+        app.persist_user_settings();
+        let mut reloaded = DataBeamApp::default();
+        reloaded.load_user_settings();
+        assert_eq!(reloaded.connection_delay_mode, ConnectionDelayMode::ThirtySec);
     }
 
     #[test]
@@ -10215,6 +10650,50 @@ mod parse_tests {
     }
 
     #[test]
+    fn croc_browser_qr_payload_prepends_getcroc_url_only_for_browser_send() {
+        let pool = crate::croc_relays::current_pool();
+        let expected_amber = format!(
+            "https://getcroc.com/?code=1234-amber-river-cloud&relay={}",
+            super::encode_uri_query_component(pool.primary_relay("1234-amber-river-cloud"))
+        );
+        assert_eq!(
+            super::qr_payload_for_transfer(SelectedTool::Croc, true, "1234-amber-river-cloud"),
+            expected_amber
+        );
+        assert_eq!(
+            super::qr_payload_for_transfer(SelectedTool::Croc, true, "goodboy"),
+            "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009"
+        );
+        let expected_custom = format!(
+            "https://getcroc.com/?code=custom%2B123&relay={}",
+            super::encode_uri_query_component(pool.primary_relay("custom+123"))
+        );
+        assert_eq!(
+            super::qr_payload_for_transfer(SelectedTool::Croc, true, "custom+123"),
+            expected_custom
+        );
+        assert_eq!(
+            super::qr_payload_for_transfer(SelectedTool::Croc, false, "1234-amber-river-cloud"),
+            "1234-amber-river-cloud"
+        );
+        assert_eq!(
+            super::qr_payload_for_transfer(SelectedTool::EazySendme, true, "1234-amber-river-cloud-esm"),
+            "1234-amber-river-cloud-esm"
+        );
+        assert_eq!(
+            super::qr_payload_for_transfer(SelectedTool::Sendme, true, "blobticket123"),
+            "blobticket123"
+        );
+        assert!(super::desktop_qr_image(&expected_amber, 5).is_ok());
+        assert_eq!(
+            super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=pq").as_deref(),
+            Some("Croc transfer feature pake=pq is not yet supported.")
+        );
+        assert_eq!(super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=auto"), None);
+        assert_eq!(super::unsupported_croc_link_feature("amber-river-cloud"), None);
+    }
+
+    #[test]
     #[ignore = "writes exact desktop QR image fixtures into DATABEAM_QR_FIXTURE_DIR"]
     fn desktop_qr_interop_fixtures() {
         let folder = std::path::PathBuf::from(std::env::var("DATABEAM_QR_FIXTURE_DIR").unwrap());
@@ -10254,7 +10733,7 @@ mod parse_tests {
         assert_eq!(croc.len(), super::backend::public_croc_relays().len());
         assert!(croc.len() >= 5);
         for result in croc {println!("{} reachable={}",result.endpoint,result.reachable);}
-        let sendme=super::backend::check_public_sendme_relay().recv_timeout(std::time::Duration::from_secs(16)).unwrap().unwrap();
+        let sendme=super::backend::check_public_sendme_relay().recv_timeout(std::time::Duration::from_secs(24)).unwrap().unwrap();
         assert!(!sendme.is_empty());println!("Sendme Iroh relay connected: {}",sendme.join(", "));
     }
 
@@ -10386,7 +10865,7 @@ mod parse_tests {
             serde_json::json!({
                 "croc_recent_codes": [random_croc.clone(), "custom-croc-pass"],
                 "eazysendme_recent_codes": [random_easy.clone(), "custom-easy-esm"],
-                "croc_receive_recent_codes": [crate::backend::random_croc_code(), "doggydog"]
+                "croc_receive_recent_codes": [crate::backend::random_croc_code(), "doggydog", "legacy-easy-esm"]
             })
             .to_string(),
         )
@@ -10398,6 +10877,7 @@ mod parse_tests {
         assert_eq!(app.croc_recent_codes, vec!["custom-croc-pass"]);
         assert_eq!(app.eazysendme_recent_codes, vec!["custom-easy-esm"]);
         assert_eq!(app.croc_receive_recent_codes, vec!["doggydog"]);
+        assert_eq!(app.eazysendme_receive_recent_codes, vec!["legacy-easy-esm"]);
 
         // EasySendMe random send codes emitted via TransferMsg::Code must not be recorded.
         let mut easy_sender = DataBeamApp::default();
@@ -10423,10 +10903,12 @@ mod parse_tests {
         custom_sender.poll_transfer();
         assert_eq!(custom_sender.eazysendme_recent_codes, vec!["team-share-esm"]);
 
-        // Receive code recording skips EFF random codes but keeps custom codes.
+        // Receive code recording skips EFF random codes and tracks Croc vs EazySendme separately.
         assert!(!DataBeamApp::record_recent_custom_code(&mut app.croc_receive_recent_codes, &random_croc));
         assert!(DataBeamApp::record_recent_custom_code(&mut app.croc_receive_recent_codes, "crazydog"));
+        assert!(DataBeamApp::record_recent_custom_code(&mut app.eazysendme_receive_recent_codes, "team-rx-esm"));
         assert_eq!(app.croc_receive_recent_codes, vec!["crazydog", "doggydog"]);
+        assert_eq!(app.eazysendme_receive_recent_codes, vec!["team-rx-esm", "legacy-easy-esm"]);
     }
 
     #[test]
@@ -11511,6 +11993,7 @@ mod parse_tests {
                 code: None,
                 ticket: None,
                 broadcast: false,
+                browser: false,
                 total: 1024,
                 complete: false,
                 updated: 0,
@@ -12691,6 +13174,12 @@ mod parse_tests {
             version: Some("1.0".into()),
             path: Some(fake_sendme.to_string_lossy().into_owned()),
         });
+        app.tool_statuses.push(super::ToolStatus {
+            tool: super::Tool::Croc,
+            available: true,
+            version: Some("11.6.9".into()),
+            path: Some(fake_sendme.to_string_lossy().into_owned()),
+        });
         app.add_path(payload);
         app.start_send(false);
         app.reset_transfer();
@@ -13347,6 +13836,7 @@ mod parse_tests {
             code: Some("alpha-bravo-charlie".into()),
             ticket: None,
             broadcast: false,
+            browser: false,
             total: 5,
             complete: false,
             updated: 1,
@@ -13960,5 +14450,86 @@ mod parse_tests {
         assert!(!labels.iter().any(|(s, _)| s.contains("16 B of 16 B")));
         assert_eq!(app.cached_receive_history.len(), 1);
         assert_eq!(super::croc_history::read_received_text(&history_dir, &id).unwrap(), payload);
+    }
+
+    #[test]
+    fn easysendme_auto_retry_triggers_on_phase1_drop_and_ignores_relay_rotation_reset() {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::EazySendme;
+        app.view = AppView::Receive;
+        app.transfer_is_send = Some(false);
+        app.eazysendme_auto_retry = true;
+        app.transfer_state = TransferState::Running;
+        let initial_deadline = Instant::now() + std::time::Duration::from_secs(30);
+        app.ticket_verification_deadline = Some(initial_deadline);
+        app.croc_status_detail = "Connecting to Croc relay…";
+
+        // Relay rotation oscillations must NOT extend ticket_verification_deadline.
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Output("looking for sender...".into())).unwrap();
+        app.poll_transfer();
+        drop(tx);
+        assert_eq!(app.ticket_verification_status, "");
+        assert_eq!(app.ticket_verification_deadline, Some(initial_deadline));
+
+        // Transient Phase 1 EOF while deadline has NOT expired must allow auto-retry.
+        app.eazy_retry_count = 0;
+        app.fail_transfer("EOF".into());
+        assert_eq!(app.eazy_retry_count, 1);
+        assert!(app.eazy_next_retry_time.is_some());
+
+        // Offline auto-retry re-arms instead of abandoning retry loop.
+        app.online_check = || false;
+        app.eazy_next_retry_time = None;
+        app.receive_code = "alpha-bravo-charlie-esm".into();
+        app.retry_receive(true);
+        assert!(app.eazy_next_retry_time.is_some());
+    }
+
+    #[test]
+    fn relay_replacement_preserves_random_and_browser_flags_and_reports_dynamic_wait() {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.croc_browser_send = true;
+        app.croc_use_custom_code = false;
+        app.croc_custom_code = "user-saved".into();
+        app.handle_croc_relay_status("Replaced".into(), Some("new-browser-code".into()), false);
+        assert!(!app.croc_use_custom_code);
+        assert_eq!(app.croc_custom_code, "user-saved");
+
+        assert!(DataBeamApp::explain_croc_failure("timed out after 30s waiting for peer to rejoin")
+            .unwrap()
+            .contains("within 30s"));
+    }
+
+    #[test]
+    fn send_entry_persists_browser_flag_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let send_dir = dir.path().join("send");
+        let mut entry = super::croc_history::SendEntry {
+            id: format!("{:032x}", 99u128),
+            mode: super::croc_history::TransferEngine::Croc,
+            title: "clip.bin".into(),
+            paths: vec![dir.path().join("clip.bin")],
+            text: None,
+            code: None,
+            ticket: None,
+            broadcast: false,
+            browser: true,
+            total: 10,
+            complete: false,
+            updated: 0,
+            updated_subsec_nanos: 0,
+            completed_at: None,
+            elapsed_ms: None,
+            route: None,
+            sas_resume_token: None,
+            error: String::new(),
+        };
+        super::croc_history::save_send(&send_dir, &mut entry).unwrap();
+        let loaded = super::croc_history::send_entries(&send_dir);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].browser);
     }
 }

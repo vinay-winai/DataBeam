@@ -108,26 +108,29 @@ impl GuideMonitor {
 fn fetch_revision() -> Result<String, String> {
     // curl is already used by DataBeam on macOS/Linux and is included in
     // supported Windows versions. Keep TLS verification enabled on every OS.
-    let output = crate::backend::new_hidden_command("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            "1048576",
-            "--user-agent",
-            "DataBeam",
-            RAW_GUIDE_URL,
-        ])
+    let mut cmd = crate::backend::new_hidden_command("curl");
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "15",
+        "--max-filesize",
+        "1048576",
+        "--user-agent",
+        "DataBeam",
+        RAW_GUIDE_URL,
+    ]);
+    #[cfg(windows)]
+    cmd.arg("--ssl-revoke-best-effort");
+    let output = cmd
         .output()
         .map_err(|error| error.to_string())?;
     if !output.status.success() {

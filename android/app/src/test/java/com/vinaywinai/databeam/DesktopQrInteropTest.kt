@@ -53,4 +53,21 @@ class DesktopQrInteropTest {
             assertEquals("$engine dark dialog",expected,QrScannerActivity.decodeYuv(toLuma(dialog),dialog.width,dialog.height,frameIndex=1))
         }
     }
+    @Test fun largeNoisyScreenFrameDecodesAcrossCropAndDownsamplePasses() {
+        val url="https://crocapp.dev/r/#amber-river-cloud"
+        val matrix=QrSharing.matrix(url)
+        val w=1280;val h=960
+        val luma=ByteArray(w*h){row->if((row%4)==0) 210.toByte() else 230.toByte()}
+        val qrSize=220;val ox=(w-qrSize)/2;val oy=(h-qrSize)/2
+        for(y in 0 until qrSize) for(x in 0 until qrSize) {
+            val mx=(x*matrix.width)/qrSize;val my=(y*matrix.height)/qrSize
+            val dark=matrix[mx,my]
+            // Simulate mild LCD moire striping on bright pixels.
+            val px=if(dark) 22 else if(((x+y)%2)==0) 245 else 210
+            luma[(oy+y)*w+(ox+x)]=px.toByte()
+        }
+        val decoded=QrScannerActivity.decodeYuv(luma,w,h,frameIndex=1)
+        assertEquals(url,decoded)
+        assertEquals("amber-river-cloud",QrSharing.parse(decoded!!).value)
+    }
 }

@@ -8,15 +8,21 @@ use std::sync::{mpsc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const RELAYS_MANIFEST_URL: &str = "https://wisesloth.pages.dev/DataBeam/croc-relays.json";
-pub const DEFAULT_CROC_PUBLIC_RELAYS: [&str; 5] = [
+const DOH_TXT_URLS: [&str; 3] = [
+    "https://1.1.1.1/dns-query?name=relays.getcroc.com&type=TXT",
+    "https://8.8.8.8/resolve?name=relays.getcroc.com&type=TXT",
+    "https://dns.google/resolve?name=relays.getcroc.com&type=TXT",
+];
+pub const DEFAULT_CROC_PUBLIC_RELAYS: [&str; 6] = [
     "1.getcroc.com:9009",
     "2.getcroc.com:9009",
     "3.getcroc.com:9009",
     "4.getcroc.com:9009",
     "croc.fyrastack.com:9009",
+    "relay.crocapp.dev:9009",
 ];
-const DEFAULT_COMPAT_POOL_SIZES: [usize; 2] = [4, 5];
-const DEFAULT_MANIFEST_REVISION: u64 = 1;
+const DEFAULT_COMPAT_POOL_SIZES: [usize; 3] = [4, 5, 6];
+const DEFAULT_MANIFEST_REVISION: u64 = 2;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_RELAYS: usize = 16;
@@ -137,11 +143,7 @@ pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {
     compat.sort_unstable();
     compat.dedup();
     if compat.is_empty() {
-        let legacy = 4.min(relays.len());
-        compat.push(legacy);
-        if relays.len() != legacy {
-            compat.push(relays.len());
-        }
+        compat = default_compat_pool_sizes(relays.len());
     }
     Ok(CrocRelayPool {
         version: parsed.version,
@@ -149,6 +151,114 @@ pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {
         relays,
         compat_pool_sizes: compat,
     })
+}
+
+fn default_compat_pool_sizes(pool_len: usize) -> Vec<usize> {
+    if pool_len >= 4 {
+        (4..=pool_len).collect()
+    } else {
+        vec![pool_len]
+    }
+}
+
+fn unquote_dns_txt(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('"') {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' && in_quotes {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if in_quotes {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn parse_dns_txt_pool(txt_record: &str, min_revision: u64) -> Result<CrocRelayPool, String> {
+    let clean = unquote_dns_txt(txt_record);
+    let mut version = None;
+    let mut raw_relays = None;
+    for part in clean.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "v" => version = Some(value.trim()),
+            "relays" => raw_relays = Some(value.trim()),
+            _ => {}
+        }
+    }
+    if version != Some("croc1") {
+        return Err(format!("Unsupported Croc DNS directory version: {:?}", version));
+    }
+    let raw_relays = raw_relays.ok_or_else(|| "Croc DNS directory missing relays".to_string())?;
+    let mut relays = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw_relays.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if relays.len() >= MAX_RELAYS {
+            return Err("Croc DNS directory pool size out of range".to_string());
+        }
+        let valid = validate_relay_endpoint(trimmed)?;
+        if !seen.insert(valid.clone()) {
+            return Err(format!("Duplicate Croc relay endpoint: {valid}"));
+        }
+        relays.push(valid);
+    }
+    if relays.is_empty() {
+        return Err("Croc DNS directory pool is empty".to_string());
+    }
+    Ok(CrocRelayPool {
+        version: 1,
+        revision: min_revision.max(DEFAULT_MANIFEST_REVISION),
+        compat_pool_sizes: default_compat_pool_sizes(relays.len()),
+        relays,
+    })
+}
+
+pub fn parse_doh_txt_response(raw_json: &str, min_revision: u64) -> Result<CrocRelayPool, String> {
+    if raw_json.len() > MAX_MANIFEST_BYTES {
+        return Err("DoH DNS response exceeds size limit".to_string());
+    }
+    #[derive(Deserialize)]
+    struct DohResponse {
+        #[serde(rename = "Answer", default)]
+        answers: Vec<DohAnswer>,
+    }
+    #[derive(Deserialize)]
+    struct DohAnswer {
+        #[serde(rename = "type", default)]
+        record_type: u16,
+        #[serde(default)]
+        data: String,
+    }
+    let parsed: DohResponse =
+        serde_json::from_str(raw_json).map_err(|e| format!("Invalid DoH JSON response: {e}"))?;
+    let mut last_err = None;
+    for answer in parsed.answers.into_iter().filter(|a| a.record_type == 16) {
+        match parse_dns_txt_pool(&answer.data, min_revision) {
+            Ok(pool) => return Ok(pool),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "DoH response contained no valid Croc relay TXT record".to_string()))
 }
 
 impl CrocRelayPool {
@@ -187,17 +297,22 @@ impl CrocRelayPool {
             .all(|&n| self.relays[Self::sha256_mod(code, n)] == primary)
     }
 
-    pub fn can_satisfy_all_compat(&self, endpoint: &str) -> bool {
-        let min_compat = self
-            .compat_pool_sizes
+    pub fn min_compat_pool_size(&self) -> usize {
+        self.compat_pool_sizes
             .iter()
             .copied()
             .filter(|&n| n >= 1 && n <= self.relays.len())
             .min()
-            .unwrap_or(self.relays.len());
-        self.relays
+            .unwrap_or(self.relays.len())
+    }
+
+    pub fn compat_intersection_relays(&self) -> &[String] {
+        &self.relays[..self.min_compat_pool_size()]
+    }
+
+    pub fn can_satisfy_all_compat(&self, endpoint: &str) -> bool {
+        self.compat_intersection_relays()
             .iter()
-            .take(min_compat)
             .any(|entry| entry == endpoint)
     }
 }
@@ -347,10 +462,11 @@ impl CrocRelayMonitor {
                 .map(|next| next.saturating_duration_since(now))
                 .unwrap_or_default();
             if delay.is_zero() {
+                let min_revision = current_pool().revision.max(DEFAULT_MANIFEST_REVISION);
                 let (tx, rx) = mpsc::channel();
                 self.pending = Some(rx);
                 std::thread::spawn(move || {
-                    let result = fetch_manifest();
+                    let result = fetch_pool_primary_dns_with_backup(min_revision);
                     let _ = tx.send(result);
                     wake();
                 });
@@ -362,37 +478,75 @@ impl CrocRelayMonitor {
     }
 }
 
-fn fetch_manifest() -> Result<CrocRelayPool, String> {
-    let output = crate::backend::new_hidden_command("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "5",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            "16384",
-            "--user-agent",
-            "DataBeam",
-            "--header",
-            "Cache-Control: no-cache",
-            RELAYS_MANIFEST_URL,
-        ])
+pub(crate) fn curl_https_get(url: &str, accept_header: Option<&str>) -> Result<String, String> {
+    let mut cmd = crate::backend::new_hidden_command("curl");
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "15",
+        "--max-filesize",
+        "16384",
+        "--user-agent",
+        "DataBeam",
+        "--header",
+        "Cache-Control: no-cache",
+    ]);
+    #[cfg(windows)]
+    cmd.arg("--ssl-revoke-best-effort");
+    if let Some(accept) = accept_header {
+        cmd.args(["--header", &format!("Accept: {accept}")]);
+    }
+    let output = cmd
+        .arg(url)
         .output()
         .map_err(|e| format!("Failed to run curl: {e}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
-    let body = String::from_utf8(output.stdout)
-        .map_err(|_| "Croc relay manifest is not valid UTF-8".to_string())?;
+    String::from_utf8(output.stdout).map_err(|_| "Response is not valid UTF-8".to_string())
+}
+
+fn fetch_dns_txt_pool(min_revision: u64) -> Result<CrocRelayPool, String> {
+    let (tx, rx) = mpsc::channel();
+    for url in DOH_TXT_URLS {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let res = curl_https_get(url, Some("application/dns-json"))
+                .and_then(|body| parse_doh_txt_response(&body, min_revision));
+            let _ = tx.send(res);
+        });
+    }
+    drop(tx);
+    let mut last_err = "Croc DNS TXT lookup failed".to_string();
+    for result in rx {
+        match result {
+            Ok(pool) => return Ok(pool),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+fn fetch_manifest() -> Result<CrocRelayPool, String> {
+    let body = curl_https_get(RELAYS_MANIFEST_URL, None)?;
     parse_manifest(&body)
+}
+
+fn fetch_pool_primary_dns_with_backup(min_revision: u64) -> Result<CrocRelayPool, String> {
+    fetch_dns_txt_pool(min_revision).or_else(|dns_err| {
+        fetch_manifest().map_err(|manifest_err| {
+            format!("DNS TXT failed ({dns_err}); backup manifest failed ({manifest_err})")
+        })
+    })
 }
 
 #[cfg(test)]
@@ -425,37 +579,68 @@ mod tests {
 
     #[test]
     fn sha256_mod_matches_full_big_endian_modulo() {
-        // Test cases verified against full big-endian SHA-256 modulo 4 & 5.
+        // Test cases verified against full big-endian SHA-256 modulo 4, 5 & 6.
         let pool = CrocRelayPool::default();
-        assert_eq!(pool.relays.len(), 5);
+        assert_eq!(pool.relays.len(), 6);
+        assert_eq!(pool.primary_relay("goodboy"), "3.getcroc.com:9009");
         // Existing 4-relay codes keep 4-relay routing in receive_candidates.
         for code in ["stew-skate-blog", "maker-decal-from"] {
             let candidates = pool.receive_candidates(code);
             assert!(candidates.contains(&"4.getcroc.com:9009".to_string()));
         }
-        // Verify index 4 (croc.fyrastack.com:9009) is reachable and distinct from pool 4.
+        // Verify index 5 (relay.crocapp.dev:9009) and index 4 (croc.fyrastack.com:9009) are reachable.
         let found_fyrastack = (0..100)
             .map(|i| format!("code-{i}-relay-check"))
-            .any(|c| pool.primary_relay(&c) == "croc.fyrastack.com:9009" && pool.receive_candidates(&c).len() == 2);
+            .any(|c| pool.primary_relay(&c) == "croc.fyrastack.com:9009");
         assert!(found_fyrastack);
+        let found_crocapp = (0..100)
+            .map(|i| format!("code-{i}-relay-check"))
+            .any(|c| pool.primary_relay(&c) == "relay.crocapp.dev:9009");
+        assert!(found_crocapp);
     }
 
     #[test]
     fn cached_pool_ignores_older_revision_than_bundled_default() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("croc-relays.json");
-        fs::write(&file, r#"{"version":1,"revision":0,"relays":["1.getcroc.com:9009"]}"#).unwrap();
+        fs::write(
+            &file,
+            r#"{"version":1,"revision":1,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009"],"compat_pool_sizes":[4,5]}"#,
+        )
+        .unwrap();
         assert!(load_cached_pool(&file).is_none());
 
         fs::write(
             &file,
-            r#"{"version":1,"revision":2,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","6.example.org:9009"],"compat_pool_sizes":[4,5,6]}"#,
+            r#"{"version":1,"revision":3,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6]}"#,
         )
         .unwrap();
         let loaded = load_cached_pool(&file).unwrap();
-        assert_eq!(loaded.revision, 2);
+        assert_eq!(loaded.revision, 3);
         assert_eq!(loaded.relays.len(), 6);
         assert_eq!(loaded.compat_pool_sizes, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn doh_txt_discovery_parses_quoted_and_unquoted_and_derives_compat_sizes() {
+        let cf_json = r#"{"Status":0,"Answer":[{"name":"relays.getcroc.com","type":16,"TTL":60,"data":"\"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009\""}]}"#;
+        let cf_pool = parse_doh_txt_response(cf_json, 2).unwrap();
+        assert_eq!(cf_pool, CrocRelayPool::default());
+
+        let google_json = r#"{"Status":0,"Answer":[{"name":"relays.getcroc.com.","type":16,"TTL":60,"data":"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009,7.example.org:9009"}]}"#;
+        let grown = parse_doh_txt_response(google_json, 2).unwrap();
+        assert_eq!(grown.relays.len(), 7);
+        assert_eq!(grown.compat_pool_sizes, vec![4, 5, 6, 7]);
+        assert_eq!(grown.revision, 2);
+
+        for bad in [
+            r#"{"Status":0,"Answer":[{"type":1,"data":"1.2.3.4"}]}"#,
+            r#"{"Status":0,"Answer":[{"type":16,"data":"v=croc2;relays=1.getcroc.com:9009"}]}"#,
+            r#"{"Status":0,"Answer":[{"type":16,"data":"v=croc1;relays=localhost:9009"}]}"#,
+            r#"{"Status":0,"Answer":[{"type":16,"data":"v=croc1;relays=1.getcroc.com:9009,1.getcroc.com:9009"}]}"#,
+        ] {
+            assert!(parse_doh_txt_response(bad, 2).is_err(), "expected failure for {bad}");
+        }
     }
 
     #[test]

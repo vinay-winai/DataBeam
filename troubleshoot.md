@@ -3,6 +3,10 @@
 **Please join this group to participate in google play closed testing**
 https://groups.google.com/g/databeam-closed-test
 
+## DataBeam 1.0.3 released
+
+`v1.0.3` (Desktop and Android `versionCode` 820) expands the public Croc relay pool to **6 relays** (`relay.crocapp.dev:9009`, `compat_pool_sizes [4, 5, 6]`) with live `relays.getcroc.com` DoH TXT discovery and Cloudflare backup, fixes **VPN, high-latency, DNS, and IPv6 stalls** across Go `croc`, Sendme, Desktop, and Android (concurrent `2.5s`-grace DoH `A`/`AAAA` fallback, `45s` bounded Go writes, `25ms` header peeks, `1500ms` parallel local dials, `candidate-0` rotation, dynamic reconnect handshakes, `SENDME_RECEIVE_LOCK` wait exclusion, post-connect `>= 30s` Sendme metadata stage split, and adaptive `Auto` `7s → 30s` slow-path promotion), enables EasySendMe Phase 1 transient auto-retry, separates Croc/EasySendMe recent custom codes, blocks custom codes in **Send to browser**, warns on unsupported `&pake=pq` links, and adds Send-to-browser QR/link troubleshooting guidance.
+
 ## DataBeam 1.0.2 released
 
 `v1.0.2` (Desktop and Android `versionCode` 819) upgrades the bundled **Croc engine to `v11.6.9` (`11.6.9-databeam`)** with `pake/v3 v3.2.2`, expands the default public Croc pool to **5 relays** (adding `croc.fyrastack.com:9009`), adds **6-hour cached Cloudflare relay-pool updates** (`croc-relays.json`) with **cross-pool compatible random send codes** and **automatic alternate-relay fallback** when receiving from older `4`-relay peers (`v1.0.1`, `croc v11.6.8`, `getcroc.com`), isolates Croc logger output to `stderr` so offline diagnostics never mix into received text, isolates Desktop `CROC_CONFIG_DIR` (`#34`), and aligns the Android navigation arrow.
@@ -54,6 +58,7 @@ Always prefer this order:
 ## Croc / EasySendMe Transfer Issues
 
 - If transfer does not start and logs show any errors like (including not limited to) room not found or room unavailable/room full/peer left, sender should **retry with a different Code Phrase**. Avoid using simple codes like `1234567` or `aaaaaaa`.
+- **Send to browser (`getcroc.com`):** Prefer scanning the **QR code** or opening the **Copy Link** URL instead of manually typing the code on `getcroc.com`. Manual typing has a higher failure rate (especially on slower connections or VPNs) because `getcroc.com` aborts unpinned relay checks after 3 seconds, whereas the QR/link pins the exact relay.
 
 ## Common UI Issues
 

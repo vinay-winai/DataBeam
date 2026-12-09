@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "databeam"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1181,6 +1181,7 @@ dependencies = [
  "flate2",
  "image",
  "libc",
+ "netdev",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "open",

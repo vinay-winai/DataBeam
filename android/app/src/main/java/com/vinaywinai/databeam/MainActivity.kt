@@ -9,6 +9,9 @@ import androidx.core.view.doOnPreDraw
 import android.graphics.Bitmap
 import android.content.*
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.*
 import android.view.*
@@ -73,6 +76,17 @@ class MainActivity:ComponentActivity() {
     private var easySendMeEngineToggle:Switch?=null
     private var defaultEngineButton:Button?=null
     private lateinit var backgroundNotice:TextView
+    private lateinit var headerVpnRow:LinearLayout
+    private lateinit var headerVpnBadge:TextView
+    private var vpnCallbackRegistered=false
+    private var lastKnownVpnActive:Boolean?=null
+    private val vpnNetworkCallback=object:ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network:Network) { NetworkStatus.clearSlowPath(); runOnUiThread { if(!isDestroyed) updateVpnBadges() } }
+        override fun onLost(network:Network) { NetworkStatus.clearSlowPath(); runOnUiThread { if(!isDestroyed) updateVpnBadges() } }
+        override fun onCapabilitiesChanged(network:Network,caps:NetworkCapabilities) {
+            runOnUiThread { if(!isDestroyed) updateVpnBadges() }
+        }
+    }
     private val folderPicker=registerForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
         if(uri!=null && !configurationLocked())runCatching {
             contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
@@ -334,7 +348,7 @@ class MainActivity:ComponentActivity() {
         RelayRecovery.ensureInitializedAsync(applicationContext)
         sendKind=savedInstanceState?.getString("sendKind") ?: "files"
         val current=TransferService.state(this)
-        if(savedInstanceState==null && current.optString("action")=="send" && current.optString("status") in listOf("interrupted","stopped") && current.optString("mode") in listOf("Croc","EasySendMe") && current.optString("code").isNotEmpty())
+        if(savedInstanceState==null && current.optString("action")=="send" && current.optString("status") in listOf("interrupted","stopped") && !current.optBoolean("browserSend") && current.optString("mode") in listOf("Croc","EasySendMe") && current.optString("code").isNotEmpty())
             AppSettings.setCode(this,current.optString("mode"),current.optString("code"))
         clearedPayloadSession=savedInstanceState?.getString("clearedPayloadSession") ?: current.optString("id").takeIf{current.optString("status")=="complete"}.orEmpty()
         retainedCodeSession=savedInstanceState?.getString("retainedCodeSession") ?: current.optString("id").takeIf{current.optString("status") in listOf("interrupted","stopped")}.orEmpty()
@@ -406,6 +420,18 @@ class MainActivity:ComponentActivity() {
         val header=row(layout).apply{gravity=Gravity.CENTER_VERTICAL}
         header.addView(ImageView(this).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(44),dp(48)).apply{marginEnd=dp(10)})
         pageTitle=label(header,"",26f).apply{setTypeface(typeface,android.graphics.Typeface.BOLD);layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
+        headerVpnRow=LinearLayout(this).apply{
+            orientation=LinearLayout.HORIZONTAL
+            gravity=Gravity.CENTER_VERTICAL
+            visibility=View.GONE
+            layout.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)})
+        }
+        headerVpnBadge=TextView(this).apply{
+            textSize=11.5f;setTextColor(Color.BLACK);setTypeface(typeface,android.graphics.Typeface.BOLD)
+            background=rounded(Color.rgb(255,193,7)).apply{cornerRadius=dp(12).toFloat()}
+            setPadding(dp(10),dp(3),dp(10),dp(3))
+            headerVpnRow.addView(this,LinearLayout.LayoutParams(-2,-2))
+        }
         backgroundNotice=label(layout,"",12f).apply{
             setTextColor(Color.rgb(255,205,110));visibility=View.GONE;minHeight=dp(48)
             setOnClickListener{showSettings("background")}
@@ -1066,6 +1092,24 @@ class MainActivity:ComponentActivity() {
         }
         settingsConfiguration.add(crocRouteButton)
         label(transfers,"Prefer Direct tries Tailcat at any size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.").textSize=12f
+        val connectionDelayButton=Button(this).apply{
+            text="Connection wait timeout · ${AppSettings.connectionDelayMode(this@MainActivity).label}"
+            isAllCaps=false
+            transfers.addView(this)
+            setOnClickListener{
+                val modes=ConnectionDelayMode.entries
+                AlertDialog.Builder(this@MainActivity).setTitle("Connection wait timeout")
+                    .setSingleChoiceItems(modes.map{it.label}.toTypedArray(),AppSettings.connectionDelayMode(this@MainActivity).ordinal){dialog,index->
+                        val mode=modes[index]
+                        AppSettings.setConnectionDelayMode(this@MainActivity,mode)
+                        text="Connection wait timeout · ${mode.label}"
+                        updateVpnBadges()
+                        dialog.dismiss()
+                    }.setNegativeButton("Cancel",null).show()
+            }
+        }
+        settingsConfiguration.add(connectionDelayButton)
+        label(transfers,"Auto uses 7s normally and 30s on VPN or slow paths. Choose 30s if the other device is on a slow or VPN connection.").textSize=12f
         settingsConfiguration.add(Switch(this).apply{
             text="Skip identical files when sending"
             isChecked=AppSettings.skipDuplicateFiles(this@MainActivity)
@@ -1179,7 +1223,12 @@ class MainActivity:ComponentActivity() {
             if(!ensureOnlineForAction())return@setOnClickListener
             checkSendme.isEnabled=false;sendmeResults.visibility=View.VISIBLE;sendmeResults.text="Connecting to a Sendme public relay…"
             Thread{
+                val startedNs=System.nanoTime()
                 val outcome=runCatching{JSONObject(NativeBridge.checkSendmeRelay())}
+                val elapsedNs=System.nanoTime()-startedNs
+                if(outcome.getOrNull()?.optBoolean("reachable")==true && elapsedNs>=NetworkStatus.SLOW_SENDME_PROBE_THRESHOLD_NS){
+                    NetworkStatus.recordSlowPath()
+                }
                 runOnUiThread{
                     if(isDestroyed)return@runOnUiThread
                     checkSendme.isEnabled=true
@@ -1320,7 +1369,7 @@ class MainActivity:ComponentActivity() {
         val parsed=QrSharing.parse(raw)
         selectMode(when {
             parsed.easySendMe->"EasySendMe"
-            NativeBridge.hash(parsed.value).isNotEmpty()->"Sendme"
+            parsed.sendme || NativeBridge.hash(parsed.value).isNotEmpty()->"Sendme"
             else->"Croc"
         })
         selectTab("receive");code.setText(parsed.value)
@@ -1365,8 +1414,8 @@ class MainActivity:ComponentActivity() {
         updateAccent(selected)
         pageTitle.text=when(tab){"receive"->"Receive";"transfer"->"Transfer";"history"->"Transfer history";"settings"->"Settings";else->"Send"}
         val setupPage=tab in listOf("send","receive")
-        quickActionsRow.visibility=if(tab=="send")View.VISIBLE else View.GONE
-        quickBack.visibility=if(tab=="send" && quickActionReturn!=null)View.VISIBLE else View.GONE
+        quickActionsRow.visibility=if(setupPage)View.VISIBLE else View.GONE
+        quickBack.visibility=if(setupPage && quickActionReturn!=null)View.VISIBLE else View.GONE
         enginePanel.visibility=if(setupPage)View.VISIBLE else View.GONE
         showTransferPage()
         if(selected!="Croc"){browserSend=false;quickCrocRelayKeepLan=false}
@@ -1394,12 +1443,13 @@ class MainActivity:ComponentActivity() {
         historyPanel.visibility=if(tab=="history")View.VISIBLE else View.GONE
         settingsPanel.visibility=if(tab=="settings")View.VISIBLE else View.GONE
         if(tab=="history")refreshHistoryPanel(true)
-        sendCodeRow.visibility=if(selectedMode()=="Sendme")View.GONE else View.VISIBLE
+        val hideSendCode=selectedMode()=="Sendme" || (selectedMode()=="Croc" && browserSend)
+        sendCodeRow.visibility=if(hideSendCode)View.GONE else View.VISIBLE
         sendCode.visibility=sendCodeRow.visibility
-        clearSendCode.visibility=if(sendCodeRow.visibility==View.VISIBLE && sendCode.text.isNotEmpty())View.VISIBLE else View.GONE
+        clearSendCode.visibility=if(!hideSendCode && sendCode.text.isNotEmpty())View.VISIBLE else View.GONE
         clearReceiveCode.visibility=if(code.text.isNotEmpty())View.VISIBLE else View.GONE
         sendCodeActions.visibility=sendCodeRow.visibility
-        sendRecent.visibility=if(AppSettings.recent(this,selected,"send").isNotEmpty())View.VISIBLE else View.GONE
+        sendRecent.visibility=if(!hideSendCode && AppSettings.recent(this,selected,"send").isNotEmpty())View.VISIBLE else View.GONE
         receiveRecent.visibility=if(selected!="Sendme" && AppSettings.recent(this,selected,"receive").isNotEmpty())View.VISIBLE else View.GONE
         val croc=selectedMode()=="Croc"
         contentSwitch.visibility=if(croc)View.VISIBLE else View.GONE
@@ -1481,9 +1531,13 @@ class MainActivity:ComponentActivity() {
             text="×";textSize=20f;isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER;minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0;setPadding(0,0,0,0);setTextColor(ink);background=rounded(Color.rgb(28,28,28))
             contentDescription="Close quick actions";setOnClickListener{dialog.dismiss()}
         },LinearLayout.LayoutParams(dp(48),dp(48)))
-        val actions=buildList{
-            if(!AppSettings.engineEnabled(this@MainActivity,"Croc"))add(5 to "Croc relay")
-            addAll(listOf(1 to "Send text",4 to "EasySendMe",2 to "Broadcast",3 to "Send to browser"))
+        val actions=if(tab=="receive"){
+            listOf(6 to "Sendme",7 to "EasySendMe",8 to "Croc")
+        }else{
+            buildList{
+                if(!AppSettings.engineEnabled(this@MainActivity,"Croc"))add(5 to "Croc relay")
+                addAll(listOf(1 to "Send text",4 to "EasySendMe",2 to "Broadcast",3 to "Send to browser"))
+            }
         }
         for((id,title) in actions){
             panel.addView(Button(this).apply{
@@ -1510,6 +1564,7 @@ class MainActivity:ComponentActivity() {
         require(!configurationLocked()){"Finish or stop the active transfer first"}
         if(quickActionReturn==null){
             quickActionReturn=JSONObject()
+                .put("tab",tab)
                 .put("mode",selectedMode())
                 .put("sendKind",sendKind)
                 .put("browserSend",browserSend)
@@ -1517,15 +1572,18 @@ class MainActivity:ComponentActivity() {
                 .put("quickCrocRelayKeepLan",quickCrocRelayKeepLan)
         }
         quickCrocRelayKeepLan=action==5
-        when(action){
-            1->{if(selectedMode()!="Croc" || sendKind!="text" || browserSend)clearSendSasToken();selectMode("Croc");sendKind="text";browserSend=false}
-            2->{selectMode("Sendme");sendKind="files";browserSend=false;broadcastChoice.isChecked=true}
-            3->{if(selectedMode()!="Croc" || sendKind!="files" || !browserSend)clearSendSasToken();selectMode("Croc");sendKind="files";browserSend=true}
-            4->{selectMode("EasySendMe");sendKind="files";browserSend=false}
-            5->{if(selectedMode()!="Croc" || sendKind!="files" || browserSend)clearSendSasToken();selectMode("Croc");sendKind="files";browserSend=false}
+        val targetTab=when(action){
+            1->{if(selectedMode()!="Croc" || sendKind!="text" || browserSend)clearSendSasToken();selectMode("Croc");sendKind="text";browserSend=false;"send"}
+            2->{selectMode("Sendme");sendKind="files";browserSend=false;broadcastChoice.isChecked=true;"send"}
+            3->{if(selectedMode()!="Croc" || sendKind!="files" || !browserSend)clearSendSasToken();selectMode("Croc");sendKind="files";browserSend=true;"send"}
+            4->{selectMode("EasySendMe");sendKind="files";browserSend=false;"send"}
+            5->{if(selectedMode()!="Croc" || sendKind!="files" || browserSend)clearSendSasToken();selectMode("Croc");sendKind="files";browserSend=false;"send"}
+            6->{selectMode("Sendme");"receive"}
+            7->{selectMode("EasySendMe");"receive"}
+            8->{selectMode("Croc");"receive"}
             else->error("Unknown quick action")
         }
-        selectTab("send")
+        selectTab(targetTab)
     }
     private fun returnFromQuickAction(){
         require(!configurationLocked()){"Finish or stop the active transfer first"}
@@ -1537,7 +1595,7 @@ class MainActivity:ComponentActivity() {
         broadcastChoice.isChecked=saved.optBoolean("broadcast")
         quickCrocRelayKeepLan=saved.optBoolean("quickCrocRelayKeepLan")
         selectMode(targetMode)
-        updatePanels()
+        selectTab(saved.optString("tab",tab))
     }
     private fun updateTroubleshootBadge(){
         val unread=TroubleshootNews.hasUnread(this)
@@ -1552,14 +1610,13 @@ class MainActivity:ComponentActivity() {
         val value=code.text.toString().trim()
         if(NativeBridge.hash(value).isNotEmpty()){selectMode("Sendme");code.setText(value);return}
         QrSharing.easySendMeCode(value)?.let{wireCode->selectMode("EasySendMe");code.setText(wireCode);return}
-        if(value.contains("://")){val parsed=QrSharing.parse(value);if(parsed.crocLink)selectMode("Croc");code.setText(parsed.value)}
+        if(QrSharing.looksLikeLink(value)){val parsed=QrSharing.parse(value);when{parsed.sendme->selectMode("Sendme");parsed.crocLink->selectMode("Croc")};code.setText(parsed.value)}
     }
     private fun receivedCodeText(state:JSONObject):String {
         val mode=state.optString("mode")
         return state.optString(if(mode=="Sendme")"ticket" else "code")
     }
-    private fun shareValue():String {
-        val saved=TransferService.state(this)
+    private fun shareValue(saved:JSONObject=TransferService.state(this)):String {
         require(saved.optString("action")=="send" && saved.optString("status")=="running" && !saved.optBoolean("troubleshooting")){"Start sharing first"}
         val mode=saved.optString("mode")
         val value=if(mode=="Sendme")saved.optString("ticket") else saved.optString("code")
@@ -1567,7 +1624,10 @@ class MainActivity:ComponentActivity() {
         return value
     }
     private fun showQr(){
-        val value=shareValue()
+        val saved=TransferService.state(this)
+        val rawValue=shareValue(saved)
+        val publicRelay=saved.optString("relay").takeIf{it in RelayRecovery.relays}
+        val value=QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay)
         val bitmap=if(value==cachedQrValue && cachedQrBitmap!=null) cachedQrBitmap!! else {
             val matrix=QrSharing.matrix(value)
             val pixels=IntArray(matrix.width*matrix.height){i->if(matrix[i%matrix.width,i/matrix.width])Color.BLACK else Color.WHITE}
@@ -1611,10 +1671,14 @@ class MainActivity:ComponentActivity() {
             }
         }
         val sendingText=selectedMode()=="Croc" && sendKind=="text"
-        val outgoingCode=sendCode.text.toString().trim()
-        if(action=="send" && selectedMode()=="Croc")require(!outgoingCode.endsWith("esm",true)){"Choose a Croc code that ends with something other than esm."}
-        if(action=="send" && selectedMode()=="EasySendMe" && outgoingCode.isNotEmpty()){
-            require(QrSharing.easySendMeCode(QrSharing.newEasySendMeCode(outgoingCode))!=null){"Enter an EasySendMe code with at least 7 characters and no spaces."}
+        val rawOutgoing=if(selectedMode()=="Croc" && browserSend)"" else sendCode.text.toString().trim()
+        if(action=="send" && selectedMode()=="Croc")require(!rawOutgoing.endsWith("esm",true)){"Choose a Croc code that ends with something other than esm."}
+        val outgoingCode=if(selectedMode()=="EasySendMe" && rawOutgoing.isNotEmpty()){
+            QrSharing.newEasySendMeCode(rawOutgoing).also{
+                require(QrSharing.easySendMeCode(it)!=null){"Enter an EasySendMe code with at least 7 characters and no spaces."}
+            }
+        } else {
+            rawOutgoing
         }
         val confirmSas=shouldConfirmSas(
             action=action,
@@ -1623,7 +1687,8 @@ class MainActivity:ComponentActivity() {
             sendChecked=verifySasSendChoice.isChecked,
             receiveChecked=verifySasReceiveChoice.isChecked,
         )
-        val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",selectedMode()).put("action",action).put("code",if(selectedMode()=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(selectedMode()=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(sendingText)emptyList<String>() else sources.map{it.toString()})).put("payloadNames",JSONArray(if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",AppSettings.relay(this)).put("broadcast",action=="send" && selectedMode()=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
+        val effectiveRelay=if(action=="send" && selectedMode()=="Croc" && browserSend) "" else AppSettings.relay(this)
+        val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",selectedMode()).put("action",action).put("code",if(selectedMode()=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(selectedMode()=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(sendingText)emptyList<String>() else sources.map{it.toString()})).put("payloadNames",JSONArray(if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("broadcast",action=="send" && selectedMode()=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
         if(action=="send" && selectedMode()=="Croc" && !browserSend && confirmSas && activeSendSasToken.isNotEmpty()){
             c.put("crocSasResumeToken",activeSendSasToken)
         }
@@ -1633,7 +1698,7 @@ class MainActivity:ComponentActivity() {
         if(action=="send")c.put("skipDuplicateFiles",AppSettings.skipDuplicateFiles(this))
         if(action=="send") require(if(sendingText)message.text.isNotBlank() else sources.isNotEmpty()){if(sendingText)"Enter text to send" else "Select files or a folder"}
         if(selectedMode()!="Croc") c.put("text","")
-        if(action=="send" && selectedMode()!="Sendme"){
+        if(action=="send" && selectedMode()!="Sendme" && !(selectedMode()=="Croc" && browserSend)){
             if(outgoingCode.isNotEmpty()){
                 val remembered=if(selectedMode()=="EasySendMe")QrSharing.newEasySendMeCode(outgoingCode) else outgoingCode
                 AppSettings.remember(this,selectedMode(),"send",remembered)
@@ -2333,10 +2398,13 @@ class MainActivity:ComponentActivity() {
                 refreshSelection()
             } else {
                 setVerifySasChecked(false,false)
+                code.setText("")
             }
-            AppSettings.setCode(this,"Croc","");AppSettings.setCode(this,"EasySendMe","")
-            setSendCodeQuietly("")
-            code.setText("")
+            if(!receiving && !s.optBoolean("browserSend") && s.optString("mode") in listOf("Croc","EasySendMe")) {
+                val finishedMode=s.optString("mode")
+                AppSettings.setCode(this,finishedMode,"")
+                if(selectedMode()==finishedMode)setSendCodeQuietly("")
+            }
             updatePanels()
         }
         if(!receiving && s.optString("mode")=="Croc" && !s.optBoolean("browserSend") && s.optString("status")!="complete" && s.has("crocSasResumeToken") && s.optString("id")!=capturedSendSasSession){
@@ -2352,12 +2420,14 @@ class MainActivity:ComponentActivity() {
         transferDirection.text="${s.optString("mode")} · ${if(receiving)"Receive on this phone" else "Send from this phone"}"
         sendCode.isEnabled=!running && !stopping;clearSendCode.isEnabled=!running && !stopping;clearReceiveCode.isEnabled=!running && !stopping;sendCodeActions.isEnabled=!running && !stopping
         for(index in 0 until sendCodeActions.childCount)sendCodeActions.getChildAt(index).isEnabled=!running && !stopping
-        sendRecent.visibility=if(AppSettings.recent(this,selectedMode(),"send").isNotEmpty())View.VISIBLE else View.GONE
+        val hideSendCode=selectedMode()=="Sendme" || (selectedMode()=="Croc" && browserSend)
+        sendRecent.visibility=if(!hideSendCode && AppSettings.recent(this,selectedMode(),"send").isNotEmpty())View.VISIBLE else View.GONE
         receiveRecent.visibility=if(selectedMode()!="Sendme" && AppSettings.recent(this,selectedMode(),"receive").isNotEmpty())View.VISIBLE else View.GONE
         status.text=TransferLabels.title(s)
         val connectionText=TransferRoute.connectionSummary(s)
         route.text=connectionText.orEmpty()
         route.visibility=if(connectionText!=null)View.VISIBLE else View.GONE
+        updateVpnBadges()
         val m=ProgressEvents.metrics(s)
         val progress=if(m.total>0 || s.optInt("filesTotal")>0)"${m.percentText} · ${ProgressEvents.size(m.done)} of ${ProgressEvents.size(m.total)}" else if(s.has("percent"))"${m.percentText} · ${s.optString("progress")}" else s.optString("progress")
         val rate=if(running && m.speed>0)"${ProgressEvents.size(m.speed.toLong())}/s"+ (ProgressEvents.eta(m.done,m.total,m.speed)?.let{" · $it left"} ?: "") else ""
@@ -2472,6 +2542,30 @@ class MainActivity:ComponentActivity() {
         render()
         acceptShare(intent)
     }
+    private fun updateVpnBadges(){
+        val liveVpn=NetworkStatus.isVpnActive(this)
+        if(lastKnownVpnActive!=null && lastKnownVpnActive!=liveVpn) NetworkStatus.clearSlowPath()
+        lastKnownVpnActive=liveVpn
+        val delayMode=AppSettings.connectionDelayMode(this)
+        val headerBadge=NetworkStatus.vpnBadgeText(liveVpn,delayMode)
+        headerVpnBadge.text=headerBadge.orEmpty()
+        headerVpnRow.visibility=if(headerBadge!=null)View.VISIBLE else View.GONE
+    }
+    override fun onStart(){
+        super.onStart()
+        val cm=getSystemService(ConnectivityManager::class.java)
+        if(cm!=null && !vpnCallbackRegistered){
+            vpnCallbackRegistered=runCatching{cm.registerDefaultNetworkCallback(vpnNetworkCallback)}.isSuccess
+        }
+        updateVpnBadges()
+    }
+    override fun onStop(){
+        if(vpnCallbackRegistered){
+            runCatching{getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(vpnNetworkCallback)}
+            vpnCallbackRegistered=false
+        }
+        super.onStop()
+    }
     override fun onResume(){
         super.onResume()
         if(!configurationLocked()){
@@ -2480,7 +2574,7 @@ class MainActivity:ComponentActivity() {
             val savedReceiveSas=AppSettings.verifySas(this,"receive")
             if(verifySasReceiveChoice.isChecked!=savedReceiveSas)setVerifySasChecked(false,savedReceiveSas,persist=false)
         }
-        updateBackgroundStatus();render();handler.removeCallbacks(ticker);handler.postDelayed(ticker,500);updateTroubleshootBadge()
+        updateBackgroundStatus();updateVpnBadges();render();handler.removeCallbacks(ticker);handler.postDelayed(ticker,500);updateTroubleshootBadge()
         TroubleshootNews.check(applicationContext,force=true){runOnUiThread{if(!isDestroyed)updateTroubleshootBadge()}}
         RelayRecovery.refreshRelaysAsync(applicationContext)
         // The first scan also clears inactive senders and expired transfer data.

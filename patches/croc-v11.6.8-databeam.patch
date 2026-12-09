@@ -1,5 +1,5 @@
 diff --git a/src/cli/cli.go b/src/cli/cli.go
-index 8646e5c..bfdd25f 100644
+index 30a960b..7dad36c 100644
 --- a/src/cli/cli.go
 +++ b/src/cli/cli.go
 @@ -2,6 +2,7 @@ package cli
@@ -10,7 +10,7 @@ index 8646e5c..bfdd25f 100644
  	"encoding/json"
  	"errors"
  	"fmt"
-@@ -687,11 +688,13 @@ func send(c *cli.Context) (err error) {
+@@ -694,11 +695,13 @@ func send(c *cli.Context) (err error) {
  		RelayPorts:        ports,
  		Ask:               c.Bool("ask"),
  		Confirm:           c.Bool("confirm"),
@@ -26,7 +26,7 @@ index 8646e5c..bfdd25f 100644
  		NoCompress:        c.Bool("no-compress"),
  		Overwrite:         c.Bool("overwrite"),
  		Rename:            c.Bool("rename"),
-@@ -756,6 +759,22 @@ func send(c *cli.Context) (err error) {
+@@ -763,6 +766,22 @@ func send(c *cli.Context) (err error) {
  				log.Error(e)
  			}
  		}()
@@ -49,7 +49,7 @@ index 8646e5c..bfdd25f 100644
  	} else if c.String("text") != "" {
  		fnames, err = makeTempFileWithString(c.String("text"))
  		if err != nil {
-@@ -1000,6 +1019,25 @@ func saveConfig(c *cli.Context, crocOptions croc.Options) {
+@@ -1007,6 +1026,25 @@ func saveConfig(c *cli.Context, crocOptions croc.Options) {
  	}
  }
  
@@ -75,7 +75,7 @@ index 8646e5c..bfdd25f 100644
  func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, remembered croc.Options) {
  	// update anything that isn't explicitly Globally set
  	if !c.IsSet("yes") {
-@@ -1037,7 +1075,7 @@ func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, rememb
+@@ -1044,7 +1082,7 @@ func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, rememb
  	if !c.IsSet("ask") {
  		options.Ask = remembered.Ask
  	}
@@ -84,7 +84,7 @@ index 8646e5c..bfdd25f 100644
  		options.Confirm = remembered.Confirm
  	}
  	if !c.IsSet("quiet") {
-@@ -1066,7 +1104,9 @@ func receive(c *cli.Context) (err error) {
+@@ -1073,7 +1111,9 @@ func receive(c *cli.Context) (err error) {
  		Stdout:            c.Bool("stdout"),
  		Ask:               c.Bool("ask"),
  		Confirm:           c.Bool("confirm"),
@@ -133,6 +133,231 @@ index d2141df..1d0082e 100644
  func approvesSAS(answer string) bool {
  	answer = strings.ToLower(strings.TrimSpace(answer))
  	return answer == "y" || answer == "yes"
+diff --git a/src/comm/comm.go b/src/comm/comm.go
+index 370acb3..aaf0856 100644
+--- a/src/comm/comm.go
++++ b/src/comm/comm.go
+@@ -38,8 +38,16 @@ const messageBodyReadTimeout = 10 * time.Minute
+ 
+ // Comm is some basic TCP communication
+ type Comm struct {
+-	connection net.Conn
+-	writeMu    sync.Mutex
++	connection   net.Conn
++	writeMu      sync.Mutex
++	writeTimeout time.Duration
++}
++
++// SetWriteTimeout sets a per-message write deadline applied to subsequent writes.
++func (c *Comm) SetWriteTimeout(timeout time.Duration) {
++	c.writeMu.Lock()
++	c.writeTimeout = timeout
++	c.writeMu.Unlock()
+ }
+ 
+ // NewConnection gets a new comm to a tcp address
+@@ -202,11 +210,33 @@ func (c *Comm) Write(b []byte) (n int, err error) {
+ }
+ 
+ func (c *Comm) writeWithLimit(b []byte, maxMessageSize int) (n int, err error) {
++	return c.writeWithTimeout(b, maxMessageSize, 0)
++}
++
++func (c *Comm) writeWithTimeout(b []byte, maxMessageSize int, timeout time.Duration) (n int, err error) {
+ 	if err = validateMessageSize(len(b), maxMessageSize); err != nil {
+ 		return 0, err
+ 	}
+ 	c.writeMu.Lock()
+ 	defer c.writeMu.Unlock()
++	if timeout > 0 {
++		if err = c.connection.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
++			return 0, fmt.Errorf("error setting write deadline: %w", err)
++		}
++		if c.writeTimeout != timeout {
++			defer func() {
++				restore := 3 * time.Hour
++				if c.writeTimeout > 0 {
++					restore = c.writeTimeout
++				}
++				_ = c.connection.SetWriteDeadline(time.Now().Add(restore))
++			}()
++		}
++	} else if c.writeTimeout > 0 {
++		if err = c.connection.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
++			return 0, fmt.Errorf("error setting write deadline: %w", err)
++		}
++	}
+ 	var header [8]byte
+ 	copy(header[:4], MAGIC_BYTES)
+ 	binary.LittleEndian.PutUint32(header[4:], uint32(len(b)))
+@@ -224,6 +254,12 @@ func (c *Comm) writeWithLimit(b []byte, maxMessageSize int) (n int, err error) {
+ 	return
+ }
+ 
++// SendWithTimeout writes one framed message bounded by timeout.
++func (c *Comm) SendWithTimeout(message []byte, timeout time.Duration) error {
++	_, err := c.writeWithTimeout(message, maxReadMessageSize, timeout)
++	return err
++}
++
+ func validateMessageSize(size, maxMessageSize int) error {
+ 	if size > maxMessageSize {
+ 		return fmt.Errorf("%w: %d > %d", ErrMessageTooLarge, size, maxMessageSize)
+@@ -243,13 +279,6 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
+ 	if maxMessageSize < 0 || uint64(maxMessageSize) > uint64(^uint32(0)) {
+ 		return nil, 0, nil, fmt.Errorf("invalid maximum message size %d", maxMessageSize)
+ 	}
+-	// Clear stale connection deadlines before applying the deadline for this
+-	// read. The previous ordering cleared the read deadline immediately after
+-	// setting it, leaving header reads unbounded.
+-	if err = c.connection.SetDeadline(time.Time{}); err != nil {
+-		err = fmt.Errorf("failed to clear deadline: %w", err)
+-		return
+-	}
+ 	if err = c.connection.SetReadDeadline(readDeadline); err != nil {
+ 		err = fmt.Errorf("error setting read deadline: %w", err)
+ 		return
+@@ -261,6 +290,10 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
+ 		log.Debugf("initial read error: %v", err)
+ 		return
+ 	}
++	return c.readFrameBody(dst, header, readDeadline, maxMessageSize)
++}
++
++func (c *Comm) readFrameBody(dst []byte, header [8]byte, readDeadline time.Time, maxMessageSize int) (buf []byte, numBytes int, bs []byte, err error) {
+ 	if !bytes.Equal(header[:4], MAGIC_BYTES) {
+ 		err = fmt.Errorf("initial bytes are not magic: %x", header[:4])
+ 		return
+@@ -297,6 +330,33 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
+ 	return
+ }
+ 
++// ReceiveWithHeaderTimeoutLimit waits until firstByteDeadline for the first
++// byte of a framed message without consuming partial headers on timeout. Once
++// the first byte arrives, the rest of the frame is read using fullDeadline.
++func (c *Comm) ReceiveWithHeaderTimeoutLimit(firstByteDeadline, fullDeadline time.Time, maxMessageSize int) (b []byte, err error) {
++	if maxMessageSize < 0 || uint64(maxMessageSize) > uint64(^uint32(0)) {
++		return nil, fmt.Errorf("invalid maximum message size %d", maxMessageSize)
++	}
++	if err = c.connection.SetReadDeadline(firstByteDeadline); err != nil {
++		return nil, fmt.Errorf("error setting read deadline: %w", err)
++	}
++	var first [1]byte
++	if _, err = io.ReadFull(c.connection, first[:]); err != nil {
++		return nil, err
++	}
++	var header [8]byte
++	header[0] = first[0]
++	if err = c.connection.SetReadDeadline(fullDeadline); err != nil {
++		return nil, fmt.Errorf("error setting read deadline: %w", err)
++	}
++	if _, err = io.ReadFull(c.connection, header[1:]); err != nil {
++		log.Debugf("initial read error: %v", err)
++		return nil, err
++	}
++	b, _, _, err = c.readFrameBody(nil, header, fullDeadline, maxMessageSize)
++	return
++}
++
+ // Send a message
+ func (c *Comm) Send(message []byte) (err error) {
+ 	_, err = c.Write(message)
+diff --git a/src/comm/comm_test.go b/src/comm/comm_test.go
+index 0d02700..2cb7828 100644
+--- a/src/comm/comm_test.go
++++ b/src/comm/comm_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"context"
+ 	"crypto/rand"
+ 	"encoding/binary"
++	"errors"
+ 	"io"
+ 	"net"
+ 	"testing"
+@@ -303,3 +304,75 @@ func benchmarkFrameWriter(b *testing.B, payloadSize int, write func(net.Conn) er
+ 		b.Fatal(err)
+ 	}
+ }
++
++func TestReadWithDeadlineDoesNotClearWriteDeadline(t *testing.T) {
++	clientConn, serverConn := net.Pipe()
++	defer clientConn.Close()
++	defer serverConn.Close()
++
++	assert.NoError(t, clientConn.SetWriteDeadline(time.Now().Add(80*time.Millisecond)))
++	c := New(clientConn)
++	// Restore short write deadline since New() initializes 3h.
++	assert.NoError(t, clientConn.SetWriteDeadline(time.Now().Add(80*time.Millisecond)))
++
++	go func() {
++		_, _ = New(serverConn).Write([]byte("ping"))
++	}()
++	msg, err := c.ReceiveWithDeadline(time.Now().Add(time.Second))
++	assert.NoError(t, err)
++	assert.Equal(t, []byte("ping"), msg)
++
++	time.Sleep(100 * time.Millisecond)
++	_, err = clientConn.Write([]byte("blocked"))
++	assertTimeoutError(t, err)
++}
++
++func TestReceiveWithHeaderTimeoutLimitPreservesUnreadStreamOnTimeout(t *testing.T) {
++	clientConn, serverConn := net.Pipe()
++	defer clientConn.Close()
++	defer serverConn.Close()
++
++	c := New(clientConn)
++	_, err := c.ReceiveWithHeaderTimeoutLimit(time.Now().Add(20*time.Millisecond), time.Now().Add(time.Second), maxReadMessageSize)
++	assertTimeoutError(t, err)
++
++	go func() {
++		_, _ = New(serverConn).Write([]byte("after-timeout"))
++	}()
++	got, err := c.ReceiveWithDeadline(time.Now().Add(time.Second))
++	assert.NoError(t, err)
++	assert.Equal(t, []byte("after-timeout"), got)
++}
++
++func TestReceiveWithHeaderTimeoutLimitCompletesSplitFrameAfterFirstByteDeadline(t *testing.T) {
++	clientConn, serverConn := net.Pipe()
++	defer clientConn.Close()
++	defer serverConn.Close()
++
++	payload := []byte("split-room")
++	frame := make([]byte, 0, 8+len(payload))
++	frame = append(frame, MAGIC_BYTES...)
++	frame = binary.LittleEndian.AppendUint32(frame, uint32(len(payload)))
++	frame = append(frame, payload...)
++
++	go func() {
++		_, _ = serverConn.Write(frame[:2])
++		time.Sleep(50 * time.Millisecond)
++		_, _ = serverConn.Write(frame[2:])
++	}()
++
++	got, err := New(clientConn).ReceiveWithHeaderTimeoutLimit(time.Now().Add(25*time.Millisecond), time.Now().Add(time.Second), maxReadMessageSize)
++	assert.NoError(t, err)
++	assert.Equal(t, payload, got)
++}
++
++func TestSendWithTimeoutExpiresWhenUnacknowledged(t *testing.T) {
++	clientConn, serverConn := net.Pipe()
++	defer clientConn.Close()
++	defer serverConn.Close()
++
++	c := New(clientConn)
++	err := c.SendWithTimeout([]byte("hello"), 30*time.Millisecond)
++	var netErr net.Error
++	assert.True(t, errors.As(err, &netErr) && netErr.Timeout(), "got %v", err)
++}
+diff --git a/src/croc/.gitignore b/src/croc/.gitignore
+new file mode 100644
+index 0000000..7a694c9
+--- /dev/null
++++ b/src/croc/.gitignore
+@@ -0,0 +1 @@
++LICENSE
+\ No newline at end of file
 diff --git a/src/croc/bundle.go b/src/croc/bundle.go
 index 662bf02..4e98f64 100644
 --- a/src/croc/bundle.go
@@ -172,12 +397,33 @@ index 662bf02..4e98f64 100644
  		}
  		for current < last && done[current] == sizes[current] {
  			current++
+diff --git a/src/croc/client_state.go b/src/croc/client_state.go
+index 8e96b79..a07b1c5 100644
+--- a/src/croc/client_state.go
++++ b/src/croc/client_state.go
+@@ -102,6 +102,7 @@ func (c *Client) installRelayDataConnection(index int, connection *comm.Comm) bo
+ 	if connection == nil {
+ 		return false
+ 	}
++	connection.SetWriteTimeout(relayMessageWriteTimeout)
+ 	c.connectionsMu.Lock()
+ 	defer c.connectionsMu.Unlock()
+ 	if c.selectedDataTransport.Load() == selectedTransportTailcat {
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 46904a0..6a85458 100644
+index 46904a0..17e4fe1 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -85,7 +85,11 @@ const (
+@@ -79,12 +79,20 @@ const (
+ 	ReconnectVersion                   = 1
+ 	maxReconnectAttempts               = 10
+ 	reconnectCandidateHandshakeTimeout = 2 * time.Second
++	relayMessageWriteTimeout           = 45 * time.Second
++	localCandidateConnectTimeout       = 1500 * time.Millisecond
+ 	maxDecompressedChunkSize           = models.TCP_BUFFER_SIZE/2 + 8
+ )
  
++var errPeerRejoinTimeout = errors.New("waiting for peer to rejoin")
++
  func init() {
  	log.SetLevel("debug")
 -	log.SetOutput(termui.LoggerOutput(os.Stdout))
@@ -189,7 +435,7 @@ index 46904a0..6a85458 100644
  }
  
  // Debug toggles debug mode
-@@ -152,6 +156,11 @@ type Options struct {
+@@ -152,6 +160,11 @@ type Options struct {
  	// stdin. It runs on a croc goroutine and must return when ctx ends. An
  	// error other than ctx's counts as no.
  	Prompt func(ctx context.Context, q Question) (bool, error) `json:"-"`
@@ -201,7 +447,7 @@ index 46904a0..6a85458 100644
  }
  
  // TransportMode controls how a sender selects the file-data connection after
-@@ -263,6 +268,8 @@ type Client struct {
+@@ -263,6 +276,8 @@ type Client struct {
  	peerSAS                    bool
  	sasVerified                bool
  	sasPending                 bool
@@ -210,7 +456,7 @@ index 46904a0..6a85458 100644
  	nextReconnectRoom          string
  	relayControlAddress        string
  	relayCapability            string
-@@ -319,6 +326,11 @@ type Client struct {
+@@ -319,6 +334,11 @@ type Client struct {
  	sourceSnapshots          []os.FileInfo
  	remainingPreparationOnce sync.Once
  	preparationErr           atomic.Value
@@ -222,7 +468,7 @@ index 46904a0..6a85458 100644
  	exactHashMu              sync.Mutex
  	exactHashPending         int
  	exactHashLocal           []byte
-@@ -406,8 +418,8 @@ const (
+@@ -406,8 +426,8 @@ const (
  	implicitTailcatReadyFeature = "implicit-tailcat-ready-v1"
  	selectedTransportUnset      = 0
  	selectedTransportRelay      = 2
@@ -233,7 +479,7 @@ index 46904a0..6a85458 100644
  	// Keep in sync with web/src/protocol/types.ts maxTextTransferBytes.
  	maxTextTransferBytes = 1 << 20
  )
-@@ -515,6 +527,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
+@@ -515,6 +535,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
  	c.senderRouteReady = make(chan struct{})
  	c.externalIPReady = make(chan struct{})
  	c.stop = newStop(context.Background())
@@ -243,7 +489,121 @@ index 46904a0..6a85458 100644
  	return
  }
  
-@@ -1374,6 +1389,9 @@ func exactPathExcluded(exclusions []string, candidate string) bool {
+@@ -839,13 +862,70 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
+ 	return nil
+ }
+ 
++func (c *Client) reconnectRelayTimeout() time.Duration {
++	if c != nil && c.reconnectRelayTimeoutOverride > 0 {
++		return c.reconnectRelayTimeoutOverride
++	}
++	if raw := strings.TrimSpace(os.Getenv("DATABEAM_CROC_RECONNECT_TIMEOUT_MS")); raw != "" {
++		if ms, err := strconv.ParseInt(raw, 10, 64); err == nil && ms > 0 {
++			timeout := time.Duration(ms) * time.Millisecond
++			if timeout > 5*time.Minute {
++				timeout = 5 * time.Minute
++			}
++			return timeout
++		}
++	}
++	return 7 * time.Second
++}
++
++func isReconnectableConnectError(err error) bool {
++	if err == nil || errors.Is(err, errPeerRejoinTimeout) || errors.Is(err, context.Canceled) || isFatalSenderRouteError(err) {
++		return false
++	}
++	msg := err.Error()
++	return !strings.Contains(msg, "missing reconnect room") &&
++		!strings.Contains(msg, "missing relay control address")
++}
++
++func isTransientControlIOError(err error) bool {
++	if err == nil || errors.Is(err, errPeerRejoinTimeout) || errors.Is(err, context.Canceled) {
++		return false
++	}
++	if isTransferDisconnectError(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
++		return true
++	}
++	var netErr net.Error
++	if errors.As(err, &netErr) {
++		return true
++	}
++	msg := err.Error()
++	return strings.Contains(msg, "connection write failed") ||
++		strings.Contains(msg, "initial read error") ||
++		strings.Contains(msg, "consecutive read error") ||
++		strings.Contains(msg, "EOF")
++}
++
+ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) error {
+ 	defer c.clearIncomingFileManifest()
+ 	var lastErr error
+ 	var lastDisconnectErr error
++	var reconnectDeadline time.Time
+ 	for attempt := 0; attempt <= maxReconnectAttempts; attempt++ {
+ 		if attempt > 0 {
++			if reconnectDeadline.IsZero() {
++				budget := max(2*c.reconnectRelayTimeout(), 15*time.Second)
++				reconnectDeadline = time.Now().Add(budget)
++			}
++			if !time.Now().Before(reconnectDeadline) {
++				if lastDisconnectErr != nil {
++					return fmt.Errorf("transfer disconnected after reconnect timeout: %w", lastDisconnectErr)
++				}
++				return fmt.Errorf("transfer disconnected after %d reconnect attempts: %w", attempt, lastErr)
++			}
+ 			delay := reconnectBackoff(attempt)
++			if remaining := time.Until(reconnectDeadline); delay > remaining {
++				delay = remaining
++			}
+ 			log.Debugf("reconnect attempt %d after %s", attempt, delay)
+ 			timer := time.NewTimer(delay)
+ 			select {
+@@ -859,10 +939,17 @@ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) e
+ 			}
+ 		}
+ 		if err := connectAttempt(attempt); err != nil {
+-			if attempt > 0 && lastDisconnectErr != nil {
+-				return fmt.Errorf("%w (reconnect attempt %d failed: %v)", lastDisconnectErr, attempt, err)
++			if attempt > 0 {
++				if !isReconnectableConnectError(err) || attempt >= maxReconnectAttempts || (!reconnectDeadline.IsZero() && !time.Now().Before(reconnectDeadline)) {
++					if lastDisconnectErr != nil {
++						return fmt.Errorf("%w (reconnect attempt %d failed: %v)", lastDisconnectErr, attempt, err)
++					}
++					return err
++				}
++				lastErr = transferDisconnectError{err: err}
++			} else {
++				lastErr = err
+ 			}
+-			lastErr = err
+ 		} else {
+ 			lastErr = c.transfer()
+ 		}
+@@ -876,13 +963,15 @@ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) e
+ 		if !c.canRetryTransfer(lastErr, attempt) {
+ 			return lastErr
+ 		}
+-		role := "Receiver"
+-		if c.Options.IsSender {
+-			role = "Sender"
++		if lastDisconnectErr == nil {
++			lastDisconnectErr = lastErr
++			role := "Receiver"
++			if c.Options.IsSender {
++				role = "Sender"
++			}
++			output, colorEnabled := termui.Output(os.Stderr)
++			fmt.Fprintf(output, "\n%s detected a transfer interruption. %s\n", role, termui.Warning("Retrying securely...", colorEnabled))
+ 		}
+-		output, colorEnabled := termui.Output(os.Stderr)
+-		fmt.Fprintf(output, "\n%s detected a transfer interruption. %s\n", role, termui.Warning("Retrying securely...", colorEnabled))
+-		lastDisconnectErr = lastErr
+ 		c.closeAttempt()
+ 	}
+ 	return fmt.Errorf("transfer disconnected after %d reconnect attempts: %w", maxReconnectAttempts, lastErr)
+@@ -1374,6 +1463,9 @@ func exactPathExcluded(exclusions []string, candidate string) bool {
  }
  
  func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
@@ -253,7 +613,7 @@ index 46904a0..6a85458 100644
  	c.FilesToTransfer = filesInfo
  	c.sourceSnapshots = make([]os.FileInfo, len(filesInfo))
  	totalFilesSize := int64(0)
-@@ -1452,6 +1470,9 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
+@@ -1452,6 +1544,9 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
  	} else {
  		fmt.Fprintf(output, "\rSending %s (%s)\n", fname, utils.ByteCountDecimal(totalFilesSize))
  	}
@@ -263,7 +623,7 @@ index 46904a0..6a85458 100644
  	return
  }
  
-@@ -1605,12 +1626,12 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
+@@ -1605,12 +1700,12 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
  		c.Options.RelayPorts = []string{c.Options.RelayPorts[0]}
  	}
  	c.markSenderRouteReady()
@@ -278,7 +638,37 @@ index 46904a0..6a85458 100644
  }
  
  func (c *Client) senderWaitForHandshake(conn *comm.Comm) error {
-@@ -1772,7 +1793,38 @@ func isFatalSenderRouteError(err error) bool {
+@@ -1743,9 +1838,17 @@ func (c *Client) senderWaitForHandshake(conn *comm.Comm) error {
+ // that will next be used for compressed transfer messages. An actual read error
+ // makes the connection unusable and must abort the transfer.
+ func receiveControlFrame(conn *comm.Comm) ([]byte, error) {
++	return receiveControlFrameWithTimeouts(conn, localProbeResponseTimeout, localProbeReadTimeout)
++}
++
++// receiveControlFrameWithTimeouts reads the next non-keepalive control frame.
++// Relay keepalives ([]byte{1}) mean the peer has not joined the room yet, so
++// each keepalive refreshes both timeouts while true socket/peer silence still
++// times out at readTimeout.
++func receiveControlFrameWithTimeouts(conn *comm.Comm, responseTimeout, readTimeout time.Duration) ([]byte, error) {
+ 	started := time.Now()
+-	budget := started.Add(localProbeResponseTimeout)
+-	deadline := started.Add(localProbeReadTimeout)
++	budget := started.Add(responseTimeout)
++	deadline := started.Add(readTimeout)
+ 	for {
+ 		data, err := conn.ReceiveWithDeadline(deadline)
+ 		if err != nil {
+@@ -1753,6 +1856,9 @@ func receiveControlFrame(conn *comm.Comm) ([]byte, error) {
+ 		}
+ 		if bytes.Equal(data, []byte{1}) {
+ 			log.Trace("got ping")
++			now := time.Now()
++			budget = now.Add(responseTimeout)
++			deadline = now.Add(readTimeout)
+ 			continue
+ 		}
+ 		if time.Now().After(budget) {
+@@ -1772,7 +1878,38 @@ func isFatalSenderRouteError(err error) bool {
  		strings.Contains(errString, "message authentication failed")
  }
  
@@ -317,7 +707,7 @@ index 46904a0..6a85458 100644
  	wait := c.senderRouteWaitOverride
  	if wait <= 0 {
  		wait = defaultAlternateSenderRouteTimeout
-@@ -1784,15 +1836,15 @@ func (c *Client) waitForAlternateSenderRoute(errchan <-chan error, originalErr e
+@@ -1784,15 +1921,15 @@ func (c *Client) waitForAlternateSenderRoute(errchan <-chan error, originalErr e
  	case <-c.senderRouteReady:
  		select {
  		case err := <-errchan:
@@ -336,28 +726,154 @@ index 46904a0..6a85458 100644
  	case <-c.stop.ctx.Done():
  		return c.stop.ctx.Err()
  	}
-@@ -1814,10 +1866,19 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
+@@ -1805,6 +1942,71 @@ func (c *Client) lookupLocalIPs() ([]string, error) {
+ 	return utils.GetLocalIPs()
+ }
+ 
++type localCandidateDialResult struct {
++	conn       *comm.Comm
++	banner     string
++	externalIP string
++	addr       string
++	err        error
++}
++
++func connectLocalRelayCandidates(
++	ctx context.Context,
++	port string,
++	ips []string,
++	connectFn func(context.Context, string) (*comm.Comm, string, string, error),
++	onFailure func(string, error),
++) (*comm.Comm, string, string, string, bool) {
++	seen := make(map[string]struct{}, len(ips))
++	candidates := make([]string, 0, len(ips))
++	for _, ip := range ips {
++		ip = strings.TrimSpace(ip)
++		if ip == "" {
++			continue
++		}
++		serverTry := net.JoinHostPort(ip, port)
++		if _, exists := seen[serverTry]; exists {
++			continue
++		}
++		seen[serverTry] = struct{}{}
++		candidates = append(candidates, serverTry)
++	}
++	if len(candidates) == 0 {
++		return nil, "", "", "", false
++	}
++	probeCtx, cancelProbes := context.WithTimeout(ctx, localCandidateConnectTimeout)
++	defer cancelProbes()
++	results := make(chan localCandidateDialResult, len(candidates))
++	for _, serverTry := range candidates {
++		go func(addr string) {
++			conn, banner, externalIP, err := connectFn(probeCtx, addr)
++			res := localCandidateDialResult{conn: conn, banner: banner, externalIP: externalIP, addr: addr, err: err}
++			select {
++			case results <- res:
++			case <-probeCtx.Done():
++				if conn != nil {
++					conn.Close()
++				}
++			}
++		}(serverTry)
++	}
++	for range candidates {
++		select {
++		case res := <-results:
++			if res.err == nil && res.conn != nil {
++				cancelProbes()
++				return res.conn, res.banner, res.externalIP, res.addr, true
++			}
++			if onFailure != nil && res.err != nil {
++				onFailure(res.addr, res.err)
++			}
++		case <-probeCtx.Done():
++			return nil, "", "", "", false
++		}
++	}
++	return nil, "", "", "", false
++}
++
+ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
+ 	room := c.nextReconnectRoom
+ 	if room == "" {
+@@ -1814,26 +2016,58 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
  	if len(candidates) == 0 {
  		return fmt.Errorf("missing relay control address")
  	}
-+	timeout := c.reconnectRelayTimeoutOverride
-+	if timeout <= 0 {
-+		timeout = 7 * time.Second
-+	}
++	timeout := c.reconnectRelayTimeout()
++	deadline := time.Now().Add(timeout)
  	var reconnectErrors []string
- 	for _, address := range candidates {
+-	for _, address := range candidates {
 -		conn, banner, ipaddr, capability, err := tcp.ConnectToTCPServerControlContext(c.stop.ctx, address, c.Options.RelayPassword, room)
-+		attemptCtx, cancelAttempt := context.WithTimeout(c.stop.ctx, timeout)
-+		conn, banner, ipaddr, capability, err := tcp.ConnectToTCPServerControlContext(attemptCtx, address, c.Options.RelayPassword, room, timeout)
++	timedOutWaiting := false
++	for i, address := range candidates {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			reconnectErrors = append(reconnectErrors, fmt.Sprintf("%s: timed out after %s %v", address, timeout, errPeerRejoinTimeout))
++			timedOutWaiting = true
++			break
++		}
++		candidateBudget := remaining / time.Duration(len(candidates)-i)
++		if candidateBudget <= 0 {
++			candidateBudget = remaining
++		}
++		attemptCtx, cancelAttempt := context.WithTimeout(c.stop.ctx, candidateBudget)
++		conn, banner, ipaddr, capability, err := tcp.ConnectToTCPServerControlContext(attemptCtx, address, c.Options.RelayPassword, room, candidateBudget)
 +		cancelAttempt()
  		if err != nil {
 +			if errors.Is(err, context.DeadlineExceeded) && c.stop.ctx.Err() == nil {
-+				err = fmt.Errorf("timed out after %s waiting for peer to rejoin", timeout)
++				err = fmt.Errorf("timed out after %s %w", timeout, errPeerRejoinTimeout)
++				timedOutWaiting = true
 +			}
  			reconnectErrors = append(reconnectErrors, fmt.Sprintf("%s: %v", address, err))
  			continue
  		}
-@@ -1861,6 +1922,7 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
++		handshakeTimeout := max(reconnectCandidateHandshakeTimeout, candidateBudget/2)
++		if rem := time.Until(deadline); rem <= 0 {
++			handshakeTimeout = time.Millisecond
++		} else if handshakeTimeout > rem {
++			handshakeTimeout = rem
++		}
++		handshakeTimer := time.NewTimer(handshakeTimeout)
+ 		errc := make(chan error, 1)
+ 		go func() {
+ 			errc <- handshake(conn)
+ 		}()
+ 		select {
+ 		case err = <-errc:
+-		case <-time.After(reconnectCandidateHandshakeTimeout):
++			handshakeTimer.Stop()
++		case <-handshakeTimer.C:
+ 			err = fmt.Errorf("timed out waiting for reconnect handshake")
++			timedOutWaiting = true
+ 		case <-c.stop.ctx.Done():
++			handshakeTimer.Stop()
+ 			err = c.stop.ctx.Err()
+ 		}
+ 		if err != nil {
+ 			conn.Close()
++			if errors.Is(err, context.Canceled) && c.stop.ctx.Err() != nil {
++				return err
++			}
+ 			reconnectErrors = append(reconnectErrors, fmt.Sprintf("%s: %v", address, err))
+ 			continue
+ 		}
+@@ -1847,6 +2081,12 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
+ 		c.ExternalIP = ipaddr
+ 		return nil
+ 	}
++	if ctxErr := c.stop.ctx.Err(); ctxErr != nil {
++		return ctxErr
++	}
++	if timedOutWaiting {
++		return fmt.Errorf("could not reconnect to any relay (%w): %s", errPeerRejoinTimeout, strings.Join(reconnectErrors, "; "))
++	}
+ 	return fmt.Errorf("could not reconnect to any relay: %s", strings.Join(reconnectErrors, "; "))
+ }
+ 
+@@ -1861,6 +2101,7 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
  	}); err != nil {
  		return err
  	}
@@ -365,7 +881,7 @@ index 46904a0..6a85458 100644
  	log.Debug("exchanged reconnect header message")
  	c.setReceiveStatus(receiveStatusWaitingForSender)
  	return nil
-@@ -1978,12 +2040,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -1978,12 +2219,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  			}
  			log.Debug("exchanged header message")
  			c.markSenderRouteReady()
@@ -380,7 +896,7 @@ index 46904a0..6a85458 100644
  		}()
  	} else {
  		c.markExternalIPReady()
-@@ -2002,17 +2064,17 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -2002,17 +2243,17 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  	} else {
  		log.Debugf("error from errchan: %v", c.redactError(err))
  		if strings.Contains(err.Error(), "could not secure channel") {
@@ -401,7 +917,67 @@ index 46904a0..6a85458 100644
  }
  
  func showReceiveCommandQrCode(command string) {
-@@ -2416,6 +2478,19 @@ func (c *Client) transfer() (err error) {
+@@ -2279,39 +2520,19 @@ func (c *Client) Receive() (err error) {
+ 		if len(ips) > 1 {
+ 			port := ips[0]
+ 			ips = ips[1:]
+-			for _, ip := range ips {
+-				ipv4Addr, ipv4Net, errNet := net.ParseCIDR(fmt.Sprintf("%s/24", ip))
+-				log.Debugf("ipv4Add4: %+v, ipv4Net: %+v, err: %+v", ipv4Addr, ipv4Net, errNet)
+-
+-				// For peer-to-peer connectivity within a LAN, the sender and receiver don't need to be on the same subnet.
+-				// Even with NAT routers in their respective local networks,
+-				// a receiver behind NAT can establish direct access to the sender without requiring internet connectivity.
+-				// Conversely, the local networks on the sender and receiver may overlap but not be connected.
+-				// This often occurs with 192.168.0.0/30 and 192.168.1.0/30 subnets.
+-
+-				// localIps, _ := utils.GetLocalIPs()
+-				// haveLocalIP := false
+-				// for _, localIP := range localIps {
+-				// 	localIPparsed := net.ParseIP(localIP)
+-				// 	log.Debugf("localIP: %+v, localIPparsed: %+v", localIP, localIPparsed)
+-				// 	if ipv4Net.Contains(localIPparsed) {
+-				// 		haveLocalIP = true
+-				// 		log.Debugf("ip: %+v is a local IP", ip)
+-				// 		break
+-				// 	}
+-				// }
+-				// if !haveLocalIP {
+-				// 	log.Debugf("%s is not a local IP, skipping", ip)
+-				// 	continue
+-				// }
+-
+-				serverTry := net.JoinHostPort(ip, port)
+-				conn, banner2, externalIP, _, errConn := tcp.ConnectToTCPServerControlContext(c.stop.ctx, serverTry, c.Options.RelayPassword, c.Options.RoomName, 500*time.Millisecond)
+-				if errConn != nil {
++			if conn, banner2, externalIP, serverTry, ok := connectLocalRelayCandidates(
++				c.stop.ctx,
++				port,
++				ips,
++				func(connectCtx context.Context, addr string) (*comm.Comm, string, string, error) {
++					conn, banner2, externalIP, _, errConn := tcp.ConnectToTCPServerControlContext(connectCtx, addr, c.Options.RelayPassword, c.Options.RoomName, localCandidateConnectTimeout)
++					return conn, banner2, externalIP, errConn
++				},
++				func(addr string, errConn error) {
+ 					log.Debug(c.redactError(errConn))
+-					log.Debug("could not connect to " + serverTry)
+-					continue
+-				}
++					log.Debug("could not connect to " + addr)
++				},
++			); ok {
+ 				log.Debugf("local connection established to %s", serverTry)
+ 				log.Debugf("banner: %s", banner2)
+ 				// reset to the local port
+@@ -2321,7 +2542,6 @@ func (c *Client) Receive() (err error) {
+ 				c.ExternalIP = externalIP
+ 				c.connection(0).Close()
+ 				c.setConnection(0, conn)
+-				break
+ 			}
+ 		}
+ 	}
+@@ -2416,6 +2636,16 @@ func (c *Client) transfer() (err error) {
  		}
  	}
  
@@ -409,10 +985,7 @@ index 46904a0..6a85458 100644
 +	var reconnectTimeoutC <-chan time.Time
 +	var reconnectTimeout time.Duration
 +	if !c.Options.IsSender && c.awaitingReconnectMessage {
-+		reconnectTimeout = c.reconnectRelayTimeoutOverride
-+		if reconnectTimeout <= 0 {
-+			reconnectTimeout = 7 * time.Second
-+		}
++		reconnectTimeout = c.reconnectRelayTimeout()
 +		reconnectTimer = time.NewTimer(reconnectTimeout)
 +		reconnectTimeoutC = reconnectTimer.C
 +		defer reconnectTimer.Stop()
@@ -421,7 +994,7 @@ index 46904a0..6a85458 100644
  	type controlResult struct {
  		data []byte
  		err  error
-@@ -2471,6 +2546,12 @@ controlLoop:
+@@ -2471,6 +2701,12 @@ controlLoop:
  				break controlLoop
  			}
  			continue
@@ -429,12 +1002,32 @@ index 46904a0..6a85458 100644
 +			c.awaitingReconnectMessage = false
 +			reconnectTimer = nil
 +			reconnectTimeoutC = nil
-+			err = fmt.Errorf("timed out after %s waiting for peer to rejoin", reconnectTimeout)
++			err = fmt.Errorf("timed out after %s %w", reconnectTimeout, errPeerRejoinTimeout)
 +			break controlLoop
  		case <-attempt.ctx.Done():
  			err = context.Cause(attempt.ctx)
  			break controlLoop
-@@ -2511,6 +2592,12 @@ controlLoop:
+@@ -2499,10 +2735,16 @@ controlLoop:
+ 			case reportedErr := <-attempt.errc:
+ 				err = reportedErr
+ 			default:
+-				if !c.lifecycleSnapshot().ChannelSecured {
+-					err = fmt.Errorf("could not secure channel")
++				if errors.Is(err, errPeerRejoinTimeout) {
++					// Preserve explicit peer rejoin timeout even when ChannelSecured was reset for reconnect.
+ 				} else if c.activeTransferStarted() {
+-					err = transferDisconnectError{err: err}
++					if !isTransferDisconnectError(err) && (c.lifecycleSnapshot().ChannelSecured || isTransientControlIOError(err)) {
++						err = transferDisconnectError{err: err}
++					} else if !isTransferDisconnectError(err) && !c.lifecycleSnapshot().ChannelSecured {
++						err = fmt.Errorf("could not secure channel")
++					}
++				} else if !c.lifecycleSnapshot().ChannelSecured {
++					err = fmt.Errorf("could not secure channel")
+ 				}
+ 			}
+ 			break
+@@ -2511,6 +2753,12 @@ controlLoop:
  			log.Trace("got ping")
  			continue
  		}
@@ -447,7 +1040,27 @@ index 46904a0..6a85458 100644
  		done, err = c.processMessage(data, attempt)
  		if err != nil {
  			log.Debugf("failed to process transfer frame (%d bytes)", len(data))
-@@ -3229,6 +3316,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
+@@ -3161,6 +3409,9 @@ func (c *Client) finishDataTransportActivation() error {
+ 		return nil
+ 	}
+ 	log.Debug("peer endpoint metadata will use existing transfer messages")
++	if ctrl := c.connection(0); ctrl != nil {
++		ctrl.SetWriteTimeout(relayMessageWriteTimeout)
++	}
+ 	c.updateLifecycle(func(state *transferLifecycle) { state.ChannelSecured = true })
+ 	c.markStartup("transport-ready")
+ 	if !c.Options.IsSender {
+@@ -3186,6 +3437,9 @@ func (c *Client) processExternalIP(m message.Message) (done bool, err error) {
+ 	}
+ 	c.ExternalIPConnected = preferredPeerIP(c.ExternalIPConnected, m.Message)
+ 	log.Debug("peer endpoint metadata exchange completed")
++	if ctrl := c.connection(0); ctrl != nil {
++		ctrl.SetWriteTimeout(relayMessageWriteTimeout)
++	}
+ 	c.updateLifecycle(func(state *transferLifecycle) { state.ChannelSecured = true })
+ 	c.markStartup("transport-ready")
+ 	if !c.Options.IsSender {
+@@ -3229,6 +3483,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
  	case message.TypeBundleRequest, message.TypeBundleOffer, message.TypeBundleReady, message.TypeBundleDone, message.TypeBundleClosed:
  		err = bundleVisibleError(c.processBundleMessage(m, attempt))
  	case message.TypeFinished:
@@ -455,7 +1068,7 @@ index 46904a0..6a85458 100644
  		err = message.Send(c.connection(0), c.Key, message.Message{
  			Type: message.TypeFinished,
  		})
-@@ -3481,6 +3569,7 @@ func (c *Client) recipientInitializeFile() (err error) {
+@@ -3481,6 +3736,7 @@ func (c *Client) recipientInitializeFile() (err error) {
  
  func (c *Client) recipientGetFileReady(finished bool) (err error) {
  	if finished {
@@ -463,7 +1076,7 @@ index 46904a0..6a85458 100644
  		// TODO: do the last finishing stuff
  		log.Debug("finished")
  		err = message.Send(c.connection(0), c.Key, message.Message{
-@@ -3800,6 +3889,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+@@ -3800,6 +4056,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
  }
  
  func (c *Client) setBar() {
@@ -471,7 +1084,7 @@ index 46904a0..6a85458 100644
  	description := fmt.Sprintf("%-*s", c.longestFilename, c.FilesToTransfer[c.FilesToTransferCurrentNum].Name)
  	folder, _ := filepath.Split(c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderRemote)
  	if folder == "./" {
-@@ -3817,6 +3907,13 @@ func (c *Client) setBar() {
+@@ -3817,6 +4074,13 @@ func (c *Client) setBar() {
  		c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
  		models.TCP_BUFFER_SIZE/2,
  	)
@@ -485,7 +1098,7 @@ index 46904a0..6a85458 100644
  	if byteToDo > 0 {
  		bytesDone := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size - byteToDo
  		log.Debug(byteToDo)
-@@ -3946,6 +4043,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+@@ -3946,6 +4210,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
  			return
  		}
  		c.TotalSent += int64(len(data[8:]))
@@ -493,7 +1106,7 @@ index 46904a0..6a85458 100644
  		c.TotalChunksTransferred++
  		finished := c.TotalChunksTransferred == c.CurrentFileChunkCount ||
  			c.TotalSent == c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
-@@ -3955,6 +4053,12 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+@@ -3955,6 +4220,12 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
  		c.receiveMutex.Unlock()
  
  		c.addProgress(int64(len(data[8:])))
@@ -506,7 +1119,7 @@ index 46904a0..6a85458 100644
  		if finished {
  			log.Debug("finished receiving!")
  			if err = receiveFile.Close(); err != nil {
-@@ -4021,6 +4125,7 @@ func chunkFits(size int64, position uint64, payloadLength int) error {
+@@ -4021,6 +4292,7 @@ func chunkFits(size int64, position uint64, payloadLength int) error {
  }
  
  func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *requestedChunkQueue, attempt *transferAttemptState) {
@@ -514,7 +1127,7 @@ index 46904a0..6a85458 100644
  	defer func() {
  		if r := recover(); r != nil {
  			attempt.report(fmt.Errorf("send data panic: %v", r))
-@@ -4098,6 +4203,12 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
+@@ -4098,6 +4370,12 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
  				queue.progress(readingPos, n)
  			} else {
  				c.addProgress(int64(n))
@@ -528,7 +1141,7 @@ index 46904a0..6a85458 100644
  			c.mutex.Lock()
  			c.TotalSent += int64(n)
 diff --git a/src/croc/ctx.go b/src/croc/ctx.go
-index 67089a2..8495454 100644
+index 67089a2..81013c8 100644
 --- a/src/croc/ctx.go
 +++ b/src/croc/ctx.go
 @@ -3,13 +3,16 @@ package croc
@@ -575,10 +1188,10 @@ index 67089a2..8495454 100644
  			c.closeAttempt()
 diff --git a/src/croc/databeam_compatibility_test.go b/src/croc/databeam_compatibility_test.go
 new file mode 100644
-index 0000000..800d502
+index 0000000..db66ede
 --- /dev/null
 +++ b/src/croc/databeam_compatibility_test.go
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,190 @@
 +package croc
 +
 +import (
@@ -615,6 +1228,67 @@ index 0000000..800d502
 +	got, err := receiveControlFrame(reader)
 +	if err != nil || string(got) != "delayed PAKE response" {
 +		t.Fatalf("delayed probe = %q, %v", got, err)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestDataBeamLocalProbeKeepalivesExtendWaitAcrossReadTimeout(t *testing.T) {
++	left, right := net.Pipe()
++	reader, writer := comm.New(left), comm.New(right)
++	defer reader.Close()
++	defer writer.Close()
++	done := make(chan error, 1)
++	go func() {
++		for i := 0; i < 5; i++ {
++			time.Sleep(20 * time.Millisecond)
++			if err := writer.Send([]byte{1}); err != nil {
++				done <- err
++				return
++			}
++		}
++		time.Sleep(10 * time.Millisecond)
++		done <- writer.Send([]byte("late-pake-response"))
++	}()
++	got, err := receiveControlFrameWithTimeouts(reader, 30*time.Millisecond, 50*time.Millisecond)
++	if err != nil || string(got) != "late-pake-response" {
++		t.Fatalf("keepalive extended probe = %q, %v", got, err)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestDataBeamLocalProbeTimesOutWithoutKeepalives(t *testing.T) {
++	left, right := net.Pipe()
++	reader, writer := comm.New(left), comm.New(right)
++	defer reader.Close()
++	defer writer.Close()
++	_, err := receiveControlFrameWithTimeouts(reader, 20*time.Millisecond, 40*time.Millisecond)
++	var netErr net.Error
++	if !errors.As(err, &netErr) || !netErr.Timeout() {
++		t.Fatalf("got %v; want net timeout error on silent channel", err)
++	}
++}
++
++func TestDataBeamLocalProbeExpiredAfterKeepaliveStops(t *testing.T) {
++	left, right := net.Pipe()
++	reader, writer := comm.New(left), comm.New(right)
++	defer reader.Close()
++	defer writer.Close()
++	done := make(chan error, 1)
++	go func() {
++		if err := writer.Send([]byte{1}); err != nil {
++			done <- err
++			return
++		}
++		time.Sleep(45 * time.Millisecond)
++		done <- writer.Send([]byte("slow-pake-response"))
++	}()
++	_, err := receiveControlFrameWithTimeouts(reader, 20*time.Millisecond, 150*time.Millisecond)
++	if !errors.Is(err, errLocalProbeExpired) {
++		t.Fatalf("got %v; want errLocalProbeExpired", err)
 +	}
 +	if err := <-done; err != nil {
 +		t.Fatal(err)
@@ -1409,14 +2083,15 @@ index 0000000..88dcd1a
 +}
 diff --git a/src/croc/databeam_transfer_test.go b/src/croc/databeam_transfer_test.go
 new file mode 100644
-index 0000000..f9fccf2
+index 0000000..9846ed6
 --- /dev/null
 +++ b/src/croc/databeam_transfer_test.go
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,228 @@
 +package croc
 +
 +import (
 +	"bytes"
++	"context"
 +	"encoding/json"
 +	"fmt"
 +	"net"
@@ -1424,6 +2099,7 @@ index 0000000..f9fccf2
 +	"testing"
 +	"time"
 +
++	"github.com/schollz/croc/v11/src/comm"
 +	"github.com/schollz/croc/v11/src/models"
 +)
 +
@@ -1530,6 +2206,115 @@ index 0000000..f9fccf2
 +		t.Fatalf("transfer wait hung for %s", time.Since(started))
 +	}
 +}
++
++func TestDataBeamTransferPreservesPeerRejoinTimeoutWhenChannelUnsecured(t *testing.T) {
++	controlPort, stopRelay := startReconnectRelay(t)
++	defer stopRelay()
++	relayAddress := net.JoinHostPort("127.0.0.1", controlPort)
++	receiver, err := newTestClient(Options{
++		IsSender:       false,
++		SharedSecret:   fmt.Sprintf("unsecured-%d", time.Now().UnixNano()),
++		RelayAddress:   relayAddress,
++		RelayPassword:  models.DEFAULT_PASSPHRASE,
++		NoPrompt:       true,
++		DisableLocal:   true,
++		Curve:          "siec",
++		NoMultiplexing: true,
++	})
++	if err != nil {
++		t.Fatalf("create receiver: %v", err)
++	}
++	receiver.nextReconnectRoom = fmt.Sprintf("missing-peer-%d", time.Now().UnixNano())
++	receiver.rememberReconnectRelayAddress(relayAddress)
++	receiver.setRelayControlRoute(relayAddress, "", false)
++	receiver.reconnectRelayTimeoutOverride = 2 * time.Second
++	if err := receiver.receiverReconnectRelayAttempt(1); err != nil {
++		t.Fatalf("join live relay: %v", err)
++	}
++	// resetForReconnectAttempt resets ChannelSecured=false while awaitingReconnectMessage is true.
++	receiver.reconnectRelayTimeoutOverride = 120 * time.Millisecond
++	started := time.Now()
++	err = receiver.transfer()
++	if err == nil || !strings.Contains(err.Error(), "waiting for peer to rejoin") {
++		t.Fatalf("expected waiting for peer to rejoin, got: %v", err)
++	}
++	if strings.Contains(err.Error(), "could not secure channel") {
++		t.Fatalf("peer rejoin timeout masked by channel security error: %v", err)
++	}
++	if time.Since(started) > 2*time.Second {
++		t.Fatalf("transfer wait hung for %s", time.Since(started))
++	}
++}
++
++func TestDataBeamReconnectRelayTimeoutReadsEnvVar(t *testing.T) {
++	t.Setenv("DATABEAM_CROC_RECONNECT_TIMEOUT_MS", "30000")
++	c := &Client{}
++	if got := c.reconnectRelayTimeout(); got != 30*time.Second {
++		t.Fatalf("reconnectRelayTimeout = %s, want 30s", got)
++	}
++	c.reconnectRelayTimeoutOverride = 2 * time.Second
++	if got := c.reconnectRelayTimeout(); got != 2*time.Second {
++		t.Fatalf("override = %s, want 2s", got)
++	}
++}
++
++func TestDataBeamTransferWithReconnectRetriesTransientConnectError(t *testing.T) {
++	c, err := newTestClient(Options{
++		IsSender:       false,
++		SharedSecret:   fmt.Sprintf("retry-%d", time.Now().UnixNano()),
++		RelayAddress:   "127.0.0.1:9009",
++		RelayPassword:  models.DEFAULT_PASSPHRASE,
++		NoPrompt:       true,
++		DisableLocal:   true,
++		Curve:          "siec",
++		NoMultiplexing: true,
++	})
++	if err != nil {
++		t.Fatalf("create client: %v", err)
++	}
++	c.reconnectVersion = ReconnectVersion
++	c.peerReconnectVersion = ReconnectVersion
++	c.nextReconnectRoom = "reconnect-room"
++	c.reconnectRelayTimeoutOverride = 2 * time.Second
++	var calls int
++	err = c.transferWithReconnect(func(attempt int) error {
++		calls++
++		if attempt == 0 {
++			return transferDisconnectError{err: fmt.Errorf("initial drop")}
++		}
++		if attempt == 1 {
++			return fmt.Errorf("dial tcp 127.0.0.1:9009: connection refused")
++		}
++		return fmt.Errorf("timed out after 2s %w", errPeerRejoinTimeout)
++	})
++	if err == nil || calls != 3 {
++		t.Fatalf("calls=%d err=%v, want 3 attempts before peer rejoin timeout", calls, err)
++	}
++}
++
++func TestDataBeamConnectLocalCandidatesParallel(t *testing.T) {
++	ips := []string{"172.25.112.1", "192.168.56.1", "192.168.1.64"}
++	started := time.Now()
++	conn, banner, ext, chosen, ok := connectLocalRelayCandidates(
++		context.Background(),
++		"9009",
++		ips,
++		func(ctx context.Context, addr string) (*comm.Comm, string, string, error) {
++			if addr == "192.168.1.64:9009" {
++				return &comm.Comm{}, "9010", addr, nil
++			}
++			<-ctx.Done()
++			return nil, "", "", ctx.Err()
++		},
++		nil,
++	)
++	if !ok || conn == nil || chosen != "192.168.1.64:9009" || banner != "9010" || ext != "192.168.1.64:9009" {
++		t.Fatalf("unexpected candidate result: ok=%v chosen=%q banner=%q ext=%q", ok, chosen, banner, ext)
++	}
++	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
++		t.Fatalf("expected parallel local candidate connect in <500ms, took %v", elapsed)
++	}
++}
 diff --git a/src/croc/file_preparation.go b/src/croc/file_preparation.go
 index 8de8a0d..e64d52e 100644
 --- a/src/croc/file_preparation.go
@@ -1579,8 +2364,21 @@ index 9d5b51f..74602e4 100644
  		hash, err := c.hashReceiveFile(c.clientContext(), destination, c.Options.HashAlgorithm, receiveFileHash)
  		if err != nil {
  			return receiveDecision{}, fmt.Errorf("hash existing destination %q: %w", destination, err)
+diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
+index 2c3e529..428ff6c 100644
+--- a/src/croc/relay_dial.go
++++ b/src/croc/relay_dial.go
+@@ -114,7 +114,7 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
+ }
+ 
+ func (c *Client) connectRelayControlContext(ctx context.Context, addresses ...string) (relayControlResult, error) {
+-	connection, address, err := raceRelayTCP(ctx, addresses, 5*time.Second, relayHappyEyeballsDelay)
++	connection, address, err := raceRelayTCP(ctx, addresses, 12*time.Second, relayHappyEyeballsDelay)
+ 	if err != nil {
+ 		return relayControlResult{}, err
+ 	}
 diff --git a/src/croc/sas.go b/src/croc/sas.go
-index aab3573..3074ac7 100644
+index aab3573..dd61ff1 100644
 --- a/src/croc/sas.go
 +++ b/src/croc/sas.go
 @@ -4,9 +4,11 @@ import (
@@ -1804,6 +2602,156 @@ index 5360a78..d32c4dd 100644
  	Num      int      `json:"n,omitempty"`
  	Features []string `json:"f,omitempty"`
  }
+diff --git a/src/tcp/tcp.go b/src/tcp/tcp.go
+index 7d3b3a9..8132b39 100644
+--- a/src/tcp/tcp.go
++++ b/src/tcp/tcp.go
+@@ -362,14 +362,15 @@ func (s *server) serve(listener net.Listener) error {
+ 					s.rooms.Unlock()
+ 					break
+ 				}
+-				if roomData.first != nil {
+-					errSend := roomData.first.Send([]byte{1})
++				firstConn := roomData.first
++				s.rooms.Unlock()
++				if firstConn != nil {
++					errSend := firstConn.SendWithTimeout([]byte{1}, 5*time.Second)
+ 					if errSend != nil {
+ 						log.Debug(errSend)
+ 						deleteIt = true
+ 					}
+ 				}
+-				s.rooms.Unlock()
+ 				if deleteIt {
+ 					s.deleteRoom(room)
+ 					break
+@@ -528,11 +529,11 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
+ 	// after this bounded wait and then send the room as before.
+ 	var earlyRoom []byte
+ 	if s.fastAdmission != nil && s.banner != "" {
+-		earlyDeadline := time.Now().Add(5 * time.Millisecond)
++		earlyDeadline := time.Now().Add(25 * time.Millisecond)
+ 		if earlyDeadline.After(deadline) {
+ 			earlyDeadline = deadline
+ 		}
+-		earlyRoom, err = c.ReceiveWithDeadlineLimit(earlyDeadline, maxHandshakeRoomSize)
++		earlyRoom, err = c.ReceiveWithHeaderTimeoutLimit(earlyDeadline, deadline, maxHandshakeRoomSize)
+ 		if err != nil {
+ 			if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+ 				return handshakeResult{}, err
+@@ -893,18 +894,27 @@ func ConnectToTCPServerControl(address, password, room string, timelimit ...time
+ // connection if the caller cancels during dialing or relay authentication.
+ func ConnectToTCPServerControlContext(ctx context.Context, address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, capability string, err error) {
+ 	defer func() { err = redact.Error(err, password, room) }()
+-	c, err = comm.NewConnectionContext(ctx, address, timelimit...)
++	handshakeCtx := ctx
++	cancelHandshake := func() {}
++	if len(timelimit) > 0 && timelimit[0] > 0 {
++		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
++			handshakeCtx, cancelHandshake = context.WithTimeout(ctx, timelimit[0])
++		}
++	}
++	c, err = comm.NewConnectionContext(handshakeCtx, address, timelimit...)
+ 	if err != nil {
++		cancelHandshake()
+ 		log.Debug(err)
+ 		return
+ 	}
+-	stopClose := context.AfterFunc(ctx, c.Close)
+-	defer stopClose()
++	stopClose := context.AfterFunc(handshakeCtx, c.Close)
+ 	banner, ipaddr, capability, err = HandshakeTCPServerCapability(c, password, room)
+-	if ctxErr := ctx.Err(); ctxErr != nil {
++	closeStopped := stopClose()
++	if ctxErr := handshakeCtx.Err(); ctxErr != nil {
+ 		err = ctxErr
+ 	}
+-	if err != nil {
++	cancelHandshake()
++	if err != nil || !closeStopped {
+ 		c.Close()
+ 		c = nil
+ 		log.Debug(err)
+@@ -927,10 +937,16 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+ 		if len(timelimit) > 0 {
+ 			timeout = timelimit[0]
+ 		}
+-		c, err = comm.NewConnectionContext(ctx, address, timeout)
++		handshakeCtx := ctx
++		cancelHandshake := func() {}
++		if timeout > 0 {
++			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
++				handshakeCtx, cancelHandshake = context.WithTimeout(ctx, timeout)
++			}
++		}
++		c, err = comm.NewConnectionContext(handshakeCtx, address, timeout)
+ 		if err == nil {
+-			stopClose := context.AfterFunc(ctx, c.Close)
+-			defer stopClose()
++			stopClose := context.AfterFunc(handshakeCtx, c.Close)
+ 			var request []byte
+ 			request, err = encodeFastAdmissionRequest(capability, room)
+ 			if err == nil {
+@@ -940,17 +956,23 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+ 				var confirmation []byte
+ 				confirmation, err = c.Receive()
+ 				if err == nil && bytes.Equal(confirmation, []byte("ok")) {
+-					if !stopClose() || ctx.Err() != nil {
++					if !stopClose() || handshakeCtx.Err() != nil {
++						cancelHandshake()
+ 						c.Close()
+-						return nil, "", "", false, ctx.Err()
++						return nil, "", "", false, handshakeCtx.Err()
+ 					}
++					cancelHandshake()
+ 					return c, "", "", true, nil
+ 				}
+ 				if err == nil && bytes.Equal(confirmation, []byte("rate limited")) {
++					stopClose()
++					cancelHandshake()
+ 					c.Close()
+ 					return nil, "", "", false, ErrAdmissionLimited
+ 				}
+ 				if err == nil && bytes.Equal(confirmation, []byte("room full")) {
++					stopClose()
++					cancelHandshake()
+ 					c.Close()
+ 					return nil, "", "", false, errors.New("relay room full")
+ 				}
+@@ -958,6 +980,7 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+ 			stopClose()
+ 			c.Close()
+ 		}
++		cancelHandshake()
+ 		log.Debug("fast relay admission unavailable; retrying legacy handshake")
+ 	}
+ 	c, banner, ipaddr, _, err = ConnectToTCPServerControlContext(ctx, address, password, room, timelimit...)
+diff --git a/src/tcp/tcp_test.go b/src/tcp/tcp_test.go
+index 68d2957..4d037f4 100644
+--- a/src/tcp/tcp_test.go
++++ b/src/tcp/tcp_test.go
+@@ -1028,3 +1028,21 @@ func TestDualStackRelayBridgesIPv4AndIPv6(t *testing.T) {
+ 	}
+ 	assert.Equal(t, want, got)
+ }
++
++func TestPendingRoomLookupDoesNotHoldRoomsLockAcrossSlowSend(t *testing.T) {
++	_, address, stopServer := startConfiguredTestServer(t)
++	defer stopServer()
++
++	// Join room-a without reading to verify room-b stays responsive.
++	c1, _, _, err := ConnectToTCPServer(address, "pass123", "room-a")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c1.Close()
++
++	c2, _, _, err := ConnectToTCPServer(address, "pass123", "room-b")
++	if err != nil {
++		t.Fatal(err)
++	}
++	c2.Close()
++}
 diff --git a/src/utils/ctx.go b/src/utils/ctx.go
 index 447167d..d1a9045 100644
 --- a/src/utils/ctx.go

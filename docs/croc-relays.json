@@ -1,12 +1,13 @@
 {
   "version": 1,
-  "revision": 1,
+  "revision": 2,
   "relays": [
     "1.getcroc.com:9009",
     "2.getcroc.com:9009",
     "3.getcroc.com:9009",
     "4.getcroc.com:9009",
-    "croc.fyrastack.com:9009"
+    "croc.fyrastack.com:9009",
+    "relay.crocapp.dev:9009"
   ],
-  "compat_pool_sizes": [4, 5]
+  "compat_pool_sizes": [4, 5, 6]
 }

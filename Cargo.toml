@@ -1,6 +1,6 @@
 [package]
 name = "databeam"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "A beautiful GUI wrapper for croc and sendme file transfer tools"
 authors = ["DataBeam <databeam@users.noreply.github.com>"]
@@ -30,6 +30,7 @@ base64 = "0.22.1"
 zeroize = "1.9.0"
 raw-window-handle = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+netdev = "0.48.1"
 sendme_native = { package = "sendme", path = "third_party/sendme", default-features = false }
 
 [features]

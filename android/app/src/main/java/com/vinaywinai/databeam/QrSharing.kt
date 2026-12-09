@@ -2,7 +2,7 @@ package com.vinaywinai.databeam
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
-import java.net.URI
+import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 
 object QrSharing {
@@ -15,19 +15,121 @@ object QrSharing {
             it.none{ch->ch.isWhitespace() || ch=='\u0000'}}
     }
     fun newEasySendMeCode(base:String):String =
-        base.trim().let{if(it.endsWith("-esm",ignoreCase=true))it else "${it}-esm"}
+        base.trim().let{if(it.endsWith("-esm",ignoreCase=true))it.dropLast(4)+"-esm" else "${it}-esm"}
+
+    fun encodeQueryComponent(value:String):String {
+        val sb=StringBuilder(value.length)
+        for(b in value.toByteArray(Charsets.UTF_8)) {
+            val u=b.toInt() and 0xff
+            val unreserved=(u in 'A'.code..'Z'.code) || (u in 'a'.code..'z'.code) ||
+                (u in '0'.code..'9'.code) || u=='-'.code || u=='_'.code || u=='.'.code || u=='~'.code
+            if(unreserved) sb.append(u.toChar()) else sb.append("%%%02X".format(u))
+        }
+        return sb.toString()
+    }
+
+    fun shareQrValue(value:String,mode:String,browserSend:Boolean,relay:String?=null):String {
+        if(mode!="Croc" || !browserSend)return value
+        val effectiveRelay=relay?.takeIf{it.isNotBlank()} ?: RelayRecovery.relay(value)
+        return "https://getcroc.com/?code=${encodeQueryComponent(value)}&relay=${encodeQueryComponent(effectiveRelay)}"
+    }
+
+    fun looksLikeLink(raw:String):Boolean {
+        val text=raw.trim()
+        if(text.contains("://"))return true
+        val lower=text.lowercase()
+        return lower.startsWith("getcroc.com/") || lower.startsWith("www.getcroc.com/") ||
+            lower.startsWith("crocapp.dev/") || lower.startsWith("www.crocapp.dev/") ||
+            lower.startsWith("app.dashbeam.net/")
+    }
+
+    private fun percentDecode(input:String):String {
+        if(!input.contains('%'))return input
+        val out=ByteArrayOutputStream(input.length)
+        var i=0
+        while(i<input.length) {
+            val ch=input[i]
+            if(ch=='%') {
+                require(i+2<input.length){"Invalid Croc sharing code"}
+                val hi=Character.digit(input[i+1],16)
+                val lo=Character.digit(input[i+2],16)
+                require(hi>=0 && lo>=0){"Invalid Croc sharing code"}
+                out.write((hi shl 4) or lo)
+                i+=3
+            }else {
+                for(b in ch.toString().toByteArray(Charsets.UTF_8)) out.write(b.toInt() and 0xff)
+                i++
+            }
+        }
+        return String(out.toByteArray(),Charsets.UTF_8)
+    }
+
+    private fun queryParam(rawQuery:String?,key:String,errorMessage:String="Invalid Croc sharing code"):String? {
+        if(rawQuery.isNullOrEmpty())return null
+        val encoded=rawQuery.split('&').map{it.split('=',limit=2)}
+            .firstOrNull{it[0].equals(key,ignoreCase=true) && it.size==2}?.get(1) ?: return null
+        return try { URLDecoder.decode(encoded,"UTF-8") } catch(_:IllegalArgumentException) { error(errorMessage) }
+    }
 
     fun matrix(value:String)=QRCodeWriter().encode(value,BarcodeFormat.QR_CODE,640,640,mapOf(EncodeHintType.CHARACTER_SET to "UTF-8"))
     fun parse(raw:String):Payload {
         val text=raw.trim()
         require(text.isNotEmpty() && text.length<=8192){"QR code is empty or too large"}
         easySendMeCode(text)?.let{return Payload(it,false,easySendMe=true)}
-        if(text.startsWith("https://") || text.startsWith("http://")) {
-            val uri=URI(text)
-            require(uri.host?.lowercase() in listOf("getcroc.com","www.getcroc.com")){"This QR contains an unsupported link. Scan a Croc code or Sendme ticket."}
-            val query=uri.rawQuery.orEmpty().split('&').map{it.split('=',limit=2)}
-            val value=query.firstOrNull{it[0]=="code" && it.size==2}?.get(1)?.let{URLDecoder.decode(it,"UTF-8")} ?: error("This Croc link has no sharing code")
-            require(value.length>=7 && !value.any{it=='\n' || it=='\r' || it=='\u0000'}){"Invalid Croc sharing code"}
+        if(looksLikeLink(text)) {
+            val link=if(text.contains("://")) text else "https://$text"
+            val schemeEnd=link.indexOf("://")
+            val scheme=link.substring(0,schemeEnd).lowercase()
+            val rest=link.substring(schemeEnd+3)
+            require(scheme in listOf("https","http","croc","crocapp")){"This QR contains an unsupported link. Scan a Croc code or Sendme ticket."}
+            val hashIdx=rest.indexOf('#')
+            val beforeFrag=if(hashIdx>=0) rest.substring(0,hashIdx) else rest
+            val rawFrag=if(hashIdx>=0) rest.substring(hashIdx+1) else null
+            val queryIdx=beforeFrag.indexOf('?')
+            val authorityAndPath=if(queryIdx>=0) beforeFrag.substring(0,queryIdx) else beforeFrag
+            val rawQuery=if(queryIdx>=0) beforeFrag.substring(queryIdx+1) else null
+            val slashIdx=authorityAndPath.indexOf('/')
+            val rawAuthority=if(slashIdx>=0) authorityAndPath.substring(0,slashIdx) else authorityAndPath
+            val rawPath=if(slashIdx>=0) authorityAndPath.substring(slashIdx+1) else ""
+            if((scheme=="https" || scheme=="http") && rawAuthority.substringBefore(':').lowercase()=="app.dashbeam.net") {
+                require(rawPath in listOf("receive","receive/")){"This DashBeam link has no Sendme ticket"}
+                val ticket=queryParam(rawQuery,"ticket","Invalid Sendme ticket")
+                    ?: error("This DashBeam link has no Sendme ticket")
+                require(ticket.startsWith("blob") && ticket.length>=7 && !ticket.any{it.isWhitespace() || it=='\u0000'}){"Invalid Sendme ticket"}
+                return Payload(ticket,sendme=true)
+            }
+            val value=when(scheme) {
+                "https","http" -> {
+                    val host=rawAuthority.substringBefore(':').lowercase()
+                    val webCrocHost=host in listOf("getcroc.com","www.getcroc.com","crocapp.dev","www.crocapp.dev")
+                    require(webCrocHost){"This QR contains an unsupported link. Scan a Croc code or Sendme ticket."}
+                    val validReceivePath=rawPath in listOf("","r","r/")
+                    queryParam(rawQuery,"code")
+                        ?: rawFrag?.takeIf{it.isNotEmpty() && validReceivePath}?.let{percentDecode(it)}
+                        ?: error("This Croc link has no sharing code")
+                }
+                "crocapp" -> {
+                    val target=rawAuthority.lowercase()
+                    val validHost=target in listOf("","receive","r")
+                    queryParam(rawQuery,"code")
+                        ?: rawFrag?.takeIf{it.isNotEmpty() && validHost && rawPath in listOf("","r","r/","receive","receive/")}?.let{percentDecode(it)}
+                        ?: rawAuthority.takeIf{it.isNotEmpty() && !validHost && rawPath.isEmpty()}?.let{percentDecode(it)}
+                        ?: error("This Croc link has no sharing code")
+                }
+                else -> {
+                    // Legacy croc://<code> (plus croc://receive?code=... / croc://#...).
+                    val target=rawAuthority.lowercase()
+                    queryParam(rawQuery,"code")
+                        ?: rawFrag?.takeIf{it.isNotEmpty()}?.let{percentDecode(it)}
+                        ?: rawAuthority.takeIf{it.isNotEmpty() && target!="receive" && rawPath.isEmpty()}?.let{percentDecode(it)}
+                        ?: error("This Croc link has no sharing code")
+                }
+            }
+            val pakeOption=queryParam(rawQuery,"pake")?.trim()?.lowercase()
+            if(!pakeOption.isNullOrEmpty() && pakeOption !in listOf("auto","spake2")) {
+                error("Croc transfer feature pake=$pakeOption is not yet supported.")
+            }
+            require(value.isNotBlank() && value.length>=7 && !value.any{it=='\n' || it=='\r' || it=='\u0000'}){"Invalid Croc sharing code"}
             return Payload(value,false,true)
         }
         require(!text.contains("://") && text.length>=7 && !text.any{it.isWhitespace() || it=='\u0000'}){"This QR is not a sharing code or Sendme ticket"}

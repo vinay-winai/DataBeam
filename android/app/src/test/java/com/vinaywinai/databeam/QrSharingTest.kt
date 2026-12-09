@@ -10,6 +10,7 @@ class QrSharingTest {
     @Test fun easySendMeWireCodeIsSharedAndParsedVerbatim() {
         val shared=QrSharing.newEasySendMeCode("oatmilk")
         assertEquals("oatmilk-esm",shared)
+        assertEquals("oatmilk-esm",QrSharing.newEasySendMeCode("oatmilk-ESM"))
         assertEquals(shared,QrSharing.newEasySendMeCode(shared))
         val parsed=QrSharing.parse(shared)
         assertTrue(parsed.easySendMe)
@@ -37,9 +38,97 @@ class QrSharingTest {
         assertEquals("custom+123",parsed.value)
         assertTrue(parsed.crocLink)
         assertFalse(parsed.sendme)
+
+        val pinned=QrSharing.parse("https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009")
+        assertEquals("goodboy",pinned.value)
+        assertTrue(pinned.crocLink)
+        assertFalse(pinned.sendme)
+
+        for(pqLink in listOf(
+            "https://getcroc.com/?code=goodboy&pake=pq",
+            "https://getcroc.com/?code=amber-river-cloud&relay=1.getcroc.com%3A9009&pake=pq",
+            "crocapp://receive?code=amber-river-cloud&pake=pq",
+        )) {
+            val err = runCatching { QrSharing.parse(pqLink) }.exceptionOrNull()?.message.orEmpty()
+            assertTrue(pqLink, err.contains("pake=pq") && err.contains("not yet supported"))
+        }
+    }
+    @Test fun dashBeamReceiveTicketLinkExtractsSendmeTicket() {
+        val ticket="blobacnapbsj2m6et54djhzluy76ucccswh"
+        for(link in listOf(
+            "https://app.dashbeam.net/receive?ticket=$ticket",
+            "https://app.dashbeam.net/receive/?ticket=$ticket",
+            "http://app.dashbeam.net/receive?ticket=$ticket",
+            "app.dashbeam.net/receive?ticket=$ticket",
+            "https://app.dashbeam.net/receive?ticket=$ticket&source=qr",
+        )) {
+            val parsed=QrSharing.parse(link)
+            assertEquals(link,ticket,parsed.value)
+            assertTrue(link,parsed.sendme)
+            assertFalse(link,parsed.crocLink)
+            assertFalse(link,parsed.easySendMe)
+            assertEquals(link,ticket,QrSharing.reconnectValue(link,"Sendme"){it.startsWith("blob")})
+        }
+        assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net/receive")}.isFailure)
+        assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net/receive?ticket=notaticket")}.isFailure)
+        assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net/?ticket=$ticket")}.isFailure)
+    }
+    @Test fun shareQrAppendsBrowserUrlOnlyForCrocBrowserSend() {
+        val expectedAmberRelay=QrSharing.encodeQueryComponent(RelayRecovery.relay("amber-river-cloud"))
+        assertEquals(
+            "https://getcroc.com/?code=amber-river-cloud&relay=$expectedAmberRelay",
+            QrSharing.shareQrValue("amber-river-cloud","Croc",true),
+        )
+        assertEquals(
+            "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009",
+            QrSharing.shareQrValue("goodboy","Croc",true),
+        )
+        val expectedCustomRelay=QrSharing.encodeQueryComponent(RelayRecovery.relay("custom+123"))
+        assertEquals(
+            "https://getcroc.com/?code=custom%2B123&relay=$expectedCustomRelay",
+            QrSharing.shareQrValue("custom+123","Croc",true),
+        )
+        assertEquals("amber-river-cloud",QrSharing.shareQrValue("amber-river-cloud","Croc",false))
+        assertEquals("blobticket123",QrSharing.shareQrValue("blobticket123","Sendme",true))
+        assertEquals("amber-river-cloud-esm",QrSharing.shareQrValue("amber-river-cloud-esm","EasySendMe",true))
+    }
+    @Test fun iosCrocAppAndCrocSchemeLinksExtractCrocCode() {
+        for(link in listOf(
+            "https://crocapp.dev/r/#amber-river-cloud",
+            "https://www.crocapp.dev/r/#amber-river-cloud",
+            "http://crocapp.dev/r#amber-river-cloud",
+            "crocapp.dev/r/#amber-river-cloud",
+            "https://crocapp.dev/r/?code=amber-river-cloud",
+            "crocapp://receive?code=amber-river-cloud",
+            "crocapp://receive#amber-river-cloud",
+            "crocapp://r/#amber-river-cloud",
+            "crocapp://amber-river-cloud",
+            "croc://amber-river-cloud",
+            "croc://receive?code=amber-river-cloud",
+        )) {
+            val parsed=QrSharing.parse(link)
+            assertEquals(link,"amber-river-cloud",parsed.value)
+            assertTrue(link,parsed.crocLink)
+            assertFalse(link,parsed.sendme)
+            assertFalse(link,parsed.easySendMe)
+            assertEquals(link,"amber-river-cloud",QrSharing.reconnectValue(link,"Croc"){false})
+        }
+        assertEquals("custom+123",QrSharing.parse("https://crocapp.dev/r/#custom+123").value)
+        assertEquals("custom+123",QrSharing.parse("croc://custom+123").value)
+        assertEquals("my_custom_code",QrSharing.parse("croc://my_custom_code").value)
     }
     @Test fun unrelatedLinksAndMalformedPayloadsAreRejected() {
-        for(value in listOf("https://example.com/?code=custom123","https://getcroc.com/","file:///private","abc", "abc1234\nnext")) {
+        for(value in listOf(
+            "https://example.com/?code=custom123",
+            "https://getcroc.com/",
+            "https://crocapp.dev/r/",
+            "https://crocapp.dev/faq#privacy",
+            "crocapp://receive",
+            "croc://",
+            "file:///private",
+            "abc",
+            "abc1234\nnext",
+        )) {
             assertTrue(value,runCatching{QrSharing.parse(value)}.isFailure)
         }
     }
