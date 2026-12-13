@@ -1,7 +1,6 @@
 //! Inspect existing receiver data without connecting to the sender or exporting files.
 use iroh_blobs::{
-    api::blobs::BlobStatus, format::collection::Collection, store::fs::FsStore, ticket::BlobTicket,
-    HashAndFormat,
+    api::blobs::BlobStatus, format::collection::Collection, ticket::BlobTicket, HashAndFormat,
 };
 use serde::Serialize;
 use std::{path::Path, str::FromStr};
@@ -20,7 +19,7 @@ pub async fn inspect(ticket: &str, base: &Path) -> anyhow::Result<Option<CachedR
     if !directory.is_dir() || directory.join(super::storage::EXPORT_MOVED_MARKER).exists() {
         return Ok(None);
     }
-    let db = FsStore::load(directory).await?;
+    let db = super::storage::load_store_with(&directory, |opts| opts).await?;
     let result = async {
         let local = db.remote().local(ticket.hash_and_format()).await?;
         let mut result = CachedReceive {
@@ -57,7 +56,7 @@ pub async fn inspect(ticket: &str, base: &Path) -> anyhow::Result<Option<CachedR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh_blobs::{BlobFormat, Hash};
+    use iroh_blobs::{store::fs::FsStore, BlobFormat, Hash};
 
     #[tokio::test]
     async fn inspection_distinguishes_partial_complete_and_absent_without_export(

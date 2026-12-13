@@ -38,7 +38,12 @@ class TransferLabelsTest {
         assertEquals("Sending",TransferLabels.title(state("send","running","Transferring")))
         assertTrue(TransferLabels.message(state("receive","paused")).contains("Resume"))
         assertTrue(TransferLabels.message(state("send","stopped")).contains("reselect the exact same files"))
-        assertTrue(TransferLabels.message(state("receive","interrupted").put("message","Network disconnected")).contains("New code"))
+        assertTrue(TransferLabels.message(state("receive","interrupted").put("message","Network disconnected")).contains("Sender restarted"))
+        val crocNetDrop=state("receive","interrupted").put("mode","Croc").put("message",CrocResumeTimeout.NETWORK_CHANGE_FAST_FAIL_MESSAGE).put("payloadNames",org.json.JSONArray().put("file.bin"))
+        assertEquals("Receive interrupted · Network changed",TransferLabels.title(crocNetDrop))
+        assertTrue(TransferLabels.message(crocNetDrop).contains("Continue") || TransferLabels.message(crocNetDrop).contains("Resume"))
+        val pausedNetDrop=state("receive","interrupted").put("mode","Croc").put("message",CrocResumeTimeout.PAUSED_NETWORK_LOST_MESSAGE)
+        assertEquals("Receive interrupted · Network changed",TransferLabels.title(pausedNetDrop))
     }
     @Test fun completeAndVerificationDoNotClaimTheSameThing(){
         assertEquals("Received",TransferLabels.title(state("receive","complete")))
@@ -63,6 +68,9 @@ class TransferLabelsTest {
     @Test fun invalidContentAndTicketErrorsOfferTheActionThatCanResolveThem(){
         val changed=state("receive","interrupted").put("message","This code points to different files. Clear the transfer card and start a new receive.")
         assertFalse(TransferLabels.message(changed).contains("Resume"))
+        val mismatch=state("receive","interrupted").put("message","This code didn’t provide a ticket for the saved files. Ask the sender to share the original files again, then enter their current EasySendMe code.")
+        assertEquals("Receive interrupted · Different files",TransferLabels.title(mismatch))
+        assertTrue(TransferLabels.message(mismatch).contains("Sender restarted"))
         val invalid=state("receive","interrupted").put("message","Sender did not supply a valid Sendme ticket")
         assertTrue(TransferLabels.message(invalid).contains("tap Receive"))
         assertFalse(TransferLabels.message(invalid).contains("tap Resume"))

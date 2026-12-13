@@ -16,6 +16,98 @@ use std::{
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
 static EVENTS: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
+static TRACING_INIT: std::sync::Once = std::sync::Once::new();
+
+struct NativeLogVisitor {
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for NativeLogVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            use std::fmt::Write;
+            let _ = write!(&mut self.fields, "{}={:?}", field.name(), value);
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_owned();
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            use std::fmt::Write;
+            let _ = write!(&mut self.fields, "{}={}", field.name(), value);
+        }
+    }
+}
+
+struct NativeLogSubscriber;
+
+impl tracing::Subscriber for NativeLogSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        let level = *metadata.level();
+        let target = metadata.target();
+        if target.starts_with("noq_proto") || target.starts_with("noq_udp") {
+            return level == tracing::Level::ERROR;
+        }
+        level <= tracing::Level::WARN
+            || (target.starts_with("sendme") && level <= tracing::Level::INFO)
+            || (target == "iroh::socket::transports::relay::actor"
+                && level <= tracing::Level::INFO)
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut visitor = NativeLogVisitor {
+            message: String::new(),
+            fields: String::new(),
+        };
+        event.record(&mut visitor);
+        let meta = event.metadata();
+        let mut line = format!("[{}] {}: {}", meta.level(), meta.target(), visitor.message);
+        if !visitor.fields.is_empty() {
+            line.push(' ');
+            line.push_str(&visitor.fields);
+        }
+        if line.len() > 400 {
+            let mut cut = 400;
+            while !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            line.truncate(cut);
+            line.push_str("...");
+        }
+        crate::event("log", &line);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn ensure_tracing_initialized() {
+    TRACING_INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(NativeLogSubscriber);
+    });
+}
 #[cfg(target_os = "android")]
 static ANDROID_DNS_CONTEXT: OnceLock<jni22::refs::Global<jni22::objects::JObject<'static>>> = OnceLock::new();
 #[cfg(target_os = "android")]
@@ -73,6 +165,20 @@ mod event_queue_tests {
         assert_eq!(routes, ["relay", "direct"]);
         assert!(q.iter().any(|e| e["kind"] == "transfer-completed"));
     }
+
+    #[test]
+    fn native_log_subscriber_captures_warnings_into_event_queue() {
+        super::EVENTS.get_or_init(Default::default).lock().unwrap().clear();
+        let dispatch = tracing::Dispatch::new(super::NativeLogSubscriber);
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::warn!(target: "iroh::endpoint", "relay probe stalled");
+        });
+        let q = super::EVENTS.get_or_init(Default::default).lock().unwrap().clone();
+        assert!(q.iter().any(|e| {
+            e["kind"] == "log"
+                && e["payload"].as_str().is_some_and(|s| s.contains("relay probe stalled"))
+        }));
+    }
 }
 static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
 
@@ -105,13 +211,19 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_inspectCache(
 }
 fn check_sendme_relay() -> anyhow::Result<Value> {
     shared_runtime()?.block_on(async {
-        let endpoint=iroh::Endpoint::builder(iroh::endpoint::presets::N0).bind().await?;
-        let online=tokio::time::timeout(Duration::from_secs(20),endpoint.online()).await;
-        let relays=endpoint.addr().relay_urls().map(ToString::to_string).collect::<Vec<_>>();
-        endpoint.close().await;
-        match online {
-            Ok(()) if !relays.is_empty()=>Ok(json!({"reachable":true,"relays":relays})),
-            _=>Ok(json!({"reachable":false,"message":"No Sendme public relay connection established within 20 seconds from this phone."})),
+        match sendme::check_public_relay().await {
+            Ok(relays) => Ok(json!({"reachable": true, "relays": relays})),
+            Err(error) => {
+                let text = format!("{error:#}");
+                if text.contains("No Sendme public relay connection established within 20 seconds") {
+                    Ok(json!({
+                        "reachable": false,
+                        "message": "No Sendme public relay connection established within 20 seconds from this phone."
+                    }))
+                } else {
+                    Err(error)
+                }
+            }
         }
     })
 }
@@ -164,12 +276,18 @@ struct Config {
     dest_direct_croc: bool,
     #[serde(default, rename = "downloadsDirectCroc")]
     downloads_direct_croc: bool,
+    #[serde(default, rename = "localVpn")]
+    local_vpn: bool,
     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
     #[serde(default, rename = "sourceRoot")]
     source_root: PathBuf,
     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
     #[serde(default, rename = "sourceDescriptors")]
     source_descriptors: std::collections::HashMap<PathBuf, i32>,
+}
+fn local_vpn_flag() -> Arc<AtomicBool> {
+    static FLAG: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+    FLAG.get_or_init(|| Arc::new(AtomicBool::new(false))).clone()
 }
 fn default_true() -> bool {
     true
@@ -338,6 +456,8 @@ fn run(c: Config) -> anyhow::Result<Value> {
     let _guard = Clear;
     let rt = shared_runtime()?;
     rt.block_on(async {
+        let local_vpn_state = local_vpn_flag();
+        local_vpn_state.store(c.local_vpn, Ordering::Relaxed);
         let app: sendme::AppHandle = Some(Arc::new(Emitter));
         if c.action == "send" {
             #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
@@ -349,6 +469,8 @@ fn run(c: Config) -> anyhow::Result<Value> {
                     blob_dir: Some(c.cache),
                     cancel: Some(cancel.clone()),
                     ticket_type: sendme::AddrInfoOptions::RelayAndAddresses,
+                    local_vpn: c.local_vpn,
+                    local_vpn_flag: Some(local_vpn_state),
                     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
                     source_files,
                     ..Default::default()
@@ -394,6 +516,7 @@ fn run(c: Config) -> anyhow::Result<Value> {
                     verification_deadline: c.ticket_timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
                     cancel: Some(cancel),
                     storage_check,
+                    local_vpn: c.local_vpn,
                     ..Default::default()
                 },
                 app,
@@ -421,6 +544,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_run(
     _: JClass,
     input: JString,
 ) -> jstring {
+    ensure_tracing_initialized();
     let result =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Value> {
             let text: String = env.get_string(&input)?.into();
@@ -491,6 +615,7 @@ pub fn initialize<'caller>(
         ANDROID_DNS_INIT.call_once(|| unsafe {
             iroh::dns::install_android_jni_context(vm.get_raw().cast(), held.as_obj().as_raw().cast());
         });
+        ensure_tracing_initialized();
         rustls_platform_verifier::android::init_with_env(env, context)
     })
         .resolve::<ThrowRuntimeExAndDefault>();
@@ -502,7 +627,17 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_networkChanged(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_setLocalVpn(
+    _: JNIEnv,
+    _: JClass,
+    active: jboolean,
+) {
+    local_vpn_flag().store(active != 0, Ordering::Relaxed);
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_prepare(_: JNIEnv, _: JClass) {
+    ensure_tracing_initialized();
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     EVENTS.get_or_init(Default::default).lock().unwrap().clear();
 }

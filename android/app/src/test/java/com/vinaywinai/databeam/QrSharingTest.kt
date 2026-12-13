@@ -83,14 +83,22 @@ class QrSharingTest {
             "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009",
             QrSharing.shareQrValue("goodboy","Croc",true),
         )
+        assertEquals(
+            "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009&vpn=1",
+            QrSharing.shareQrValue("goodboy","Croc",true,localVpn=true),
+        )
         val expectedCustomRelay=QrSharing.encodeQueryComponent(RelayRecovery.relay("custom+123"))
         assertEquals(
             "https://getcroc.com/?code=custom%2B123&relay=$expectedCustomRelay",
             QrSharing.shareQrValue("custom+123","Croc",true),
         )
-        assertEquals("amber-river-cloud",QrSharing.shareQrValue("amber-river-cloud","Croc",false))
-        assertEquals("blobticket123",QrSharing.shareQrValue("blobticket123","Sendme",true))
-        assertEquals("amber-river-cloud-esm",QrSharing.shareQrValue("amber-river-cloud-esm","EasySendMe",true))
+        assertEquals("amber-river-cloud",QrSharing.shareQrValue("amber-river-cloud","Croc",false,localVpn=true))
+        assertEquals("blobticket123",QrSharing.shareQrValue("blobticket123","Sendme",true,localVpn=true))
+        assertEquals("amber-river-cloud-esm",QrSharing.shareQrValue("amber-river-cloud-esm","EasySendMe",true,localVpn=true))
+        assertTrue(QrSharing.parse("https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009&vpn=1").peerVpn)
+        assertFalse(QrSharing.parse("https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009").peerVpn)
+        assertFalse(QrSharing.parse("amber-river-cloud-esm").peerVpn)
+        assertFalse(QrSharing.parse("blob"+"a".repeat(220)).peerVpn)
     }
     @Test fun iosCrocAppAndCrocSchemeLinksExtractCrocCode() {
         for(link in listOf(

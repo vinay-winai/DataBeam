@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::thread;
@@ -97,6 +97,10 @@ fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         std::sync::OnceLock::new();
     match RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            // Keep blocking threads (e.g. WMI/COM network probes) parked rather
+            // than churning OS threads every 10s inside an OpenGL GUI process.
+            .thread_keep_alive(Duration::from_secs(365 * 24 * 3600))
             .enable_all()
             .build()
             .map_err(|error| format!("Failed to create native sendme runtime: {error}"))
@@ -104,6 +108,108 @@ fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         Ok(rt) => Ok(rt),
         Err(err) => Err(err.clone()),
     }
+}
+
+struct WorkerPoolState {
+    queue: std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>,
+    idle_workers: usize,
+    total_workers: usize,
+}
+
+struct WorkerPool {
+    state: std::sync::Mutex<WorkerPoolState>,
+    cv: std::sync::Condvar,
+}
+
+impl WorkerPool {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(WorkerPoolState {
+                queue: std::collections::VecDeque::new(),
+                idle_workers: 0,
+                total_workers: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn global() -> &'static std::sync::Arc<Self> {
+        static POOL: std::sync::OnceLock<std::sync::Arc<WorkerPool>> = std::sync::OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn spawn(self: &std::sync::Arc<Self>, task: impl FnOnce() + Send + 'static) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queue.push_back(Box::new(task));
+        if guard.idle_workers > 0 {
+            self.cv.notify_one();
+            return;
+        }
+        guard.total_workers += 1;
+        drop(guard);
+        let pool_ref = std::sync::Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("databeam-worker".to_string())
+            .spawn(move || pool_ref.worker_loop());
+    }
+
+    #[cfg(test)]
+    fn total_workers(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).total_workers
+    }
+
+    #[cfg(test)]
+    fn idle_workers(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).idle_workers
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let task = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(task) = guard.queue.pop_front() {
+                        break task;
+                    }
+                    guard.idle_workers += 1;
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    guard.idle_workers = guard.idle_workers.saturating_sub(1);
+                }
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+        }
+    }
+}
+
+/// Runs a short-lived or blocking task on a persistent, non-exiting worker thread pool.
+/// Keeping OS threads alive across tasks avoids per-thread driver/TLS allocations
+/// inside Windows OpenGL drivers over long sessions.
+pub(crate) fn spawn_worker(task: impl FnOnce() + Send + 'static) {
+    WorkerPool::global().spawn(task);
+}
+
+pub(crate) struct WorkerJoinHandle<T> {
+    rx: mpsc::Receiver<std::thread::Result<T>>,
+}
+
+impl<T> WorkerJoinHandle<T> {
+    pub(crate) fn join(self) -> std::thread::Result<T> {
+        self.rx
+            .recv()
+            .unwrap_or_else(|_| Err(Box::new("worker channel disconnected")))
+    }
+}
+
+/// Runs a closure on the persistent worker pool and returns a joinable handle.
+pub(crate) fn spawn_worker_join<T: Send + 'static>(
+    task: impl FnOnce() -> T + Send + 'static,
+) -> WorkerJoinHandle<T> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    spawn_worker(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+        let _ = tx.send(outcome);
+    });
+    WorkerJoinHandle { rx }
 }
 
 pub(crate) const SENDME_METADATA_STATUS: &str = "Sender reached. Reading the file list";
@@ -800,12 +906,12 @@ fn run_croc_command(binary: &str, args: &[&str], stdin_input: Option<&[u8]>) -> 
     }
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || {
+    let out_reader = spawn_worker_join(move || {
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
         bytes
     });
-    let err_reader = std::thread::spawn(move || {
+    let err_reader = spawn_worker_join(move || {
         let mut bytes = Vec::new();
         let _ = stderr.read_to_end(&mut bytes);
         bytes
@@ -1075,6 +1181,7 @@ pub enum TransferMsg {
     ActiveTransfers(usize),
     SendmeRoute(Option<SendmeRoute>),
     CrocRoute(Option<CrocRoute>),
+    PeerVpn(bool),
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1150,6 +1257,204 @@ impl CrocRoutePreference {
     }
 }
 
+#[derive(Clone)]
+pub struct CrocNetworkWatch {
+    pub epoch: Arc<AtomicU64>,
+    pub probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub fast_fail_on_network_change: bool,
+}
+
+impl std::fmt::Debug for CrocNetworkWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrocNetworkWatch")
+            .field("epoch", &self.epoch.load(Ordering::Relaxed))
+            .field("has_probe", &self.probe.is_some())
+            .field("fast_fail_on_network_change", &self.fast_fail_on_network_change)
+            .finish()
+    }
+}
+
+pub const CROC_NETWORK_CHANGE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub fn croc_network_change_message(is_send: bool) -> &'static str {
+    if is_send {
+        "Network or VPN changed mid-transfer — the live Croc connection was interrupted. Click Retry (or New) to start a fresh transfer."
+    } else {
+        "Network or VPN changed mid-transfer — the live Croc connection was interrupted. Saved partial data (if any) is kept in Transfer history to Continue previous, or start a new transfer."
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CrocTransferWatch {
+    fast_fail_enabled: bool,
+    payload_started: bool,
+    is_receive: bool,
+    route: Option<CrocRoute>,
+    tailcat_active: bool,
+    verifying_or_saving: bool,
+    gate_depth: usize,
+    last_done: Option<u64>,
+    last_progress_at: Option<Instant>,
+    last_epoch: u64,
+    pending_change_at: Option<Instant>,
+    last_probe_at: Option<Instant>,
+}
+
+impl CrocTransferWatch {
+    fn new(fast_fail_enabled: bool, initial_epoch: u64) -> Self {
+        Self {
+            fast_fail_enabled,
+            payload_started: false,
+            is_receive: false,
+            route: None,
+            tailcat_active: false,
+            verifying_or_saving: false,
+            gate_depth: 0,
+            last_done: None,
+            last_progress_at: None,
+            last_epoch: initial_epoch,
+            pending_change_at: None,
+            last_probe_at: None,
+        }
+    }
+
+    fn observe_line(&mut self, line: &str, now: Instant) -> bool {
+        let cleaned = strip_ansi(line);
+        let trimmed = cleaned.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(route) = parse_croc_route_event(trimmed) {
+            self.route = Some(route);
+            if route == CrocRoute::Derp {
+                self.tailcat_active = true;
+            }
+        } else if let Some(route) = parse_croc_direction(trimmed) {
+            if !self.tailcat_active && self.route.is_none() {
+                self.route = Some(route);
+            }
+            if lower.contains("%tailscale") || lower.contains("tailcat") {
+                self.tailcat_active = true;
+            }
+            if lower.starts_with("receiving ") {
+                self.is_receive = true;
+            }
+            if !self.payload_started {
+                self.payload_started = true;
+                self.last_progress_at.get_or_insert(now);
+            }
+        } else if trimmed == "DATABEAM_VERIFY_V1"
+            || lower.contains("verifying files")
+            || lower.contains("saving files")
+        {
+            self.verifying_or_saving = true;
+        } else if let Some(json) = trimmed.strip_prefix("DATABEAM_TRANSFER_V1 ") {
+            if let Ok(progress) = serde_json::from_str::<CrocProgress>(json) {
+                if progress.done <= progress.total && progress.files_done <= progress.files_total {
+                    self.payload_started = true;
+                    let completed_receive = self.is_receive
+                        && progress.total > 0
+                        && progress.done == progress.total
+                        && progress.files_done >= progress.files_total;
+                    if self.last_done.is_none_or(|prev| progress.done > prev) {
+                        self.last_done = Some(progress.done);
+                        self.last_progress_at = Some(now);
+                        self.verifying_or_saving = completed_receive;
+                        // Ignore a brief buffered TCP write flush (<2s) right after a network/VPN change
+                        // so we do not erase the 5s stall watchdog; sustained progress >=2s later clears it.
+                        if self
+                            .pending_change_at
+                            .is_some_and(|changed_at| now.saturating_duration_since(changed_at) >= Duration::from_secs(2))
+                        {
+                            self.pending_change_at = None;
+                        }
+                    } else if completed_receive {
+                        self.verifying_or_saving = true;
+                    }
+                }
+            }
+        }
+        lower.contains("retrying securely") || lower.contains("transfer interruption")
+    }
+
+    fn enter_gate(&mut self) {
+        self.gate_depth = self.gate_depth.saturating_add(1);
+    }
+
+    fn exit_gate(&mut self) {
+        self.gate_depth = self.gate_depth.saturating_sub(1);
+    }
+
+    fn should_probe_now(&mut self, now: Instant, force: bool) -> bool {
+        if !self.fast_fail_enabled || !self.payload_started || self.tailcat_active {
+            return false;
+        }
+        if force {
+            self.last_probe_at = Some(now);
+            return true;
+        }
+        let stalled_at_least_1s = self
+            .last_progress_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+        let cooled_down = self
+            .last_probe_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1));
+        if stalled_at_least_1s && cooled_down {
+            self.last_probe_at = Some(now);
+            return true;
+        }
+        false
+    }
+
+    fn poll_epoch(&mut self, current_epoch: u64, now: Instant) -> bool {
+        if current_epoch != self.last_epoch {
+            self.last_epoch = current_epoch;
+            if self.payload_started && !self.tailcat_active && self.route != Some(CrocRoute::Derp) {
+                self.pending_change_at = Some(now);
+            }
+        } else if !self.payload_started {
+            self.pending_change_at = None;
+        }
+        should_fast_fail_croc_on_network_change(
+            self.fast_fail_enabled,
+            self.payload_started,
+            self.route,
+            self.tailcat_active,
+            self.verifying_or_saving,
+            self.gate_depth > 0,
+            self.pending_change_at,
+            self.last_progress_at,
+            now,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_fast_fail_croc_on_network_change(
+    enabled: bool,
+    payload_started: bool,
+    route: Option<CrocRoute>,
+    tailcat_active: bool,
+    verifying_or_saving: bool,
+    gate_active: bool,
+    pending_change_at: Option<Instant>,
+    last_progress_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !enabled
+        || !payload_started
+        || tailcat_active
+        || verifying_or_saving
+        || gate_active
+        || route == Some(CrocRoute::Derp)
+    {
+        return false;
+    }
+    let Some(changed_at) = pending_change_at else {
+        return false;
+    };
+    let anchor = last_progress_at.map_or(changed_at, |progress_at| progress_at.max(changed_at));
+    now.saturating_duration_since(anchor) >= CROC_NETWORK_CHANGE_STALL_TIMEOUT
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CrocSendOptions {
     pub paths: Vec<PathBuf>,
@@ -1159,6 +1464,8 @@ pub struct CrocSendOptions {
     pub route_preference: CrocRoutePreference,
     pub confirm_sas: bool,
     pub sas_resume_token: Option<String>,
+    pub local_vpn: bool,
+    pub allow_peer_vpn_wait: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1167,22 +1474,27 @@ pub struct CrocReceiveOptions {
     pub output_dir: Option<PathBuf>,
     pub confirm_sas: bool,
     pub sas_resume_token: Option<String>,
+    pub local_vpn: bool,
+    pub allow_peer_vpn_wait: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SendmeSendOptions {
     pub paths: Vec<PathBuf>,
     pub one_shot: bool,
     pub blob_dir: Option<PathBuf>,
+    pub local_vpn: bool,
+    pub local_vpn_flag: Option<Arc<AtomicBool>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SendmeReceiveOptions {
     pub ticket: String,
     pub output_dir: Option<PathBuf>,
     pub blob_dir: Option<PathBuf>,
     pub overwrite: bool,
     pub verification_deadline: Option<Instant>,
+    pub local_vpn: bool,
 }
 
 // Finishing a cancelled receive flushes its partial ranges. A retry can be
@@ -1302,6 +1614,7 @@ enum NativeSendmeEvent {
     },
     ReceiveCompleted,
     ReceiveOutput { path: PathBuf, wrapped: bool },
+    PeerVpn(bool),
 }
 
 #[derive(Clone)]
@@ -1340,6 +1653,11 @@ impl NativeSendmeEventEmitter for NativeSendmeEmitter {
                 let Ok(output) = serde_json::from_str::<Output>(payload) else { return Ok(()); };
                 NativeSendmeEvent::ReceiveOutput { path: output.path, wrapped: output.wrapped }
             }
+            "peer-vpn" => match payload {
+                "true" => NativeSendmeEvent::PeerVpn(true),
+                "false" => NativeSendmeEvent::PeerVpn(false),
+                _ => return Ok(()),
+            },
             "preparation-progress" => {
                 let Some((done, total, speed_bps)) = parse_native_progress_payload(payload) else {
                     return Ok(());
@@ -1867,6 +2185,7 @@ fn croc_line_means_peer_joined(line: &str) -> bool {
         || trimmed.starts_with("DATABEAM_OFFER_")
         || trimmed.starts_with("DATABEAM_REVIEW_")
         || trimmed.starts_with("DATABEAM_TRANSFER_")
+        || trimmed.starts_with("DATABEAM_PEER_VPN_")
         || trimmed == "DATABEAM_VERIFY_V1"
     {
         return true;
@@ -2079,7 +2398,7 @@ where
             let tx = tx.clone();
             let query = Arc::clone(&query);
             query_count += 1;
-            thread::spawn(move || {
+            spawn_worker(move || {
                 let ips = query(&url, record_type);
                 let _ = tx.send((record_type, ips));
             });
@@ -2156,7 +2475,7 @@ where
     let (tx, rx) = mpsc::channel();
     let sys_host = host.clone();
     let sys_tx = tx.clone();
-    thread::spawn(move || {
+    spawn_worker(move || {
         let _ = sys_tx.send(LookupOutcome::System(system_lookup(sys_host, port)));
     });
     let mut system_finished = false;
@@ -2178,7 +2497,7 @@ where
     }
     let doh_host = host.clone();
     let doh_tx = tx.clone();
-    thread::spawn(move || {
+    spawn_worker(move || {
         let _ = doh_tx.send(LookupOutcome::Doh(doh_lookup(doh_host)));
     });
     drop(tx);
@@ -2324,7 +2643,7 @@ fn croc_transfer_command_with_sas(
     confirm_sas: bool,
     sas_resume_token: Option<&str>,
 ) -> Command {
-    croc_transfer_command_with_options(binary, code, relay, confirm_sas, sas_resume_token, None)
+    croc_transfer_command_with_options(binary, code, relay, confirm_sas, sas_resume_token, None, false, false)
 }
 
 fn croc_transfer_command_with_options(
@@ -2334,6 +2653,8 @@ fn croc_transfer_command_with_options(
     confirm_sas: bool,
     sas_resume_token: Option<&str>,
     reconnect_timeout: Option<Duration>,
+    local_vpn: bool,
+    allow_peer_vpn_wait: bool,
 ) -> Command {
     let mut cmd = new_hidden_command(binary);
     // A GUI must not let croc treat an inherited pipe as the payload instead
@@ -2345,6 +2666,16 @@ fn croc_transfer_command_with_options(
     cmd.env("DATABEAM_CROC_PROGRESS", "1");
     cmd.env("DATABEAM_CROC_SAS_GATE", "1");
     cmd.env("CROC_NO_UPDATE_CHECK", "1");
+    if local_vpn {
+        cmd.env("DATABEAM_LOCAL_VPN", "1");
+    } else {
+        cmd.env_remove("DATABEAM_LOCAL_VPN");
+    }
+    if allow_peer_vpn_wait {
+        cmd.env("DATABEAM_ALLOW_PEER_VPN_WAIT", "1");
+    } else {
+        cmd.env_remove("DATABEAM_ALLOW_PEER_VPN_WAIT");
+    }
     if let Some(wait) = reconnect_timeout {
         let ms = wait.as_millis().max(1);
         cmd.env("DATABEAM_CROC_RECONNECT_TIMEOUT_MS", ms.to_string());
@@ -2427,8 +2758,9 @@ fn parse_croc_sas_resume_token(line: &str) -> Option<String> {
 fn public_relay_connection_error(error: &str) -> bool {
     let lower = error.to_lowercase();
     !lower.contains("lookup ") && !lower.contains("room ") &&
-    (lower.contains("could not connect to ") || lower.contains("relay connection failed")) &&
-    ["i/o timeout", "connection refused", "connection reset", "network is unreachable", "no route to host", "relay closed"].iter().any(|cause| lower.contains(cause))
+    (lower.contains("relay admission rejected")
+        || ((lower.contains("could not connect to ") || lower.contains("relay connection failed")) &&
+            ["i/o timeout", "connection refused", "connection reset", "network is unreachable", "no route to host", "relay closed"].iter().any(|cause| lower.contains(cause))))
 }
 
 // Bounded connectivity checks on worker threads; cancellation never waits for DNS.
@@ -2444,7 +2776,7 @@ pub struct PublicRelayStatus {
 
 pub fn check_public_croc_relays() -> mpsc::Receiver<Vec<PublicRelayStatus>> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    spawn_worker(move || {
         let relays = public_croc_relays();
         let healthy = probe_public_croc_relays(&Arc::new(AtomicBool::new(false)));
         let results = relays
@@ -2461,7 +2793,7 @@ pub fn check_public_croc_relays() -> mpsc::Receiver<Vec<PublicRelayStatus>> {
 
 pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    spawn_worker(move || {
         let started = Instant::now();
         let result = shared_tokio_runtime()
             .and_then(|runtime| runtime.block_on(sendme_native::check_public_relay()).map_err(|error| error.to_string()));
@@ -2492,7 +2824,7 @@ fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<String> {
     let (tx, rx) = mpsc::channel();
     for endpoint in relays {
         let tx = tx.clone(); let cancel = cancel.clone();
-        thread::spawn(move || {
+        spawn_worker(move || {
             let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, Duration::from_secs(3));
             let _ = tx.send((endpoint, reachable, elapsed));
         });
@@ -2530,7 +2862,7 @@ fn fastest_public_compat_relay(cancel: &Arc<AtomicBool>) -> Option<String> {
     let (tx, rx) = mpsc::channel();
     for endpoint in candidates {
         let tx = tx.clone(); let cancel = cancel.clone();
-        thread::spawn(move || {
+        spawn_worker(move || {
             let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, Duration::from_secs(3));
             let _ = tx.send((endpoint, reachable, elapsed));
         });
@@ -2679,11 +3011,41 @@ where
         resolve_relay,
         probe_relays,
         alternate_relay_wait,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_prepared_croc_transfer_with_network_wait<Build>(
+    initial_code: Option<String>, announce_code: bool,
+    configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
+    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
+    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+    alternate_relay_wait: Duration,
+    network_watch: Option<CrocNetworkWatch>,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
+where
+    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
+{
+    spawn_prepared_croc_transfer_inner(
+        initial_code,
+        announce_code,
+        configured_relay,
+        offer_gate,
+        None,
+        prepare,
+        resolve_relay,
+        probe_relays,
+        alternate_relay_wait,
+        network_watch,
     )
 }
 
 type CodePicker = Box<dyn FnOnce(&mpsc::Sender<TransferMsg>, &Arc<AtomicBool>) -> Option<String> + Send>;
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_prepared_croc_transfer_inner<Build>(
     initial_code: Option<String>, announce_code: bool,
     configured_relay: Option<String>,
@@ -2693,6 +3055,7 @@ fn spawn_prepared_croc_transfer_inner<Build>(
     resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
     probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
     alternate_relay_wait: Duration,
+    network_watch: Option<CrocNetworkWatch>,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
 where
     Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
@@ -2703,7 +3066,7 @@ where
     let child_pid = Arc::new(std::sync::Mutex::new(None));
     let pid_handle = child_pid.clone();
 
-    thread::spawn(move || {
+    spawn_worker(move || {
         let mut code = initial_code;
         let mut relay_override = configured_relay;
         let mut rotation_relay: Option<String> = None;
@@ -2785,6 +3148,15 @@ where
             let waiting_for_sender = Arc::new(AtomicBool::new(false));
             let peer_joined = Arc::new(AtomicBool::new(false));
             let gate_abort = Arc::new(std::sync::Mutex::new(None));
+            let initial_epoch = network_watch
+                .as_ref()
+                .map_or(0, |watch| watch.epoch.load(Ordering::Acquire));
+            let transfer_watch = Arc::new(std::sync::Mutex::new(CrocTransferWatch::new(
+                network_watch
+                    .as_ref()
+                    .is_some_and(|watch| watch.fast_fail_on_network_change),
+                initial_epoch,
+            )));
             let child_stdin = Arc::new(std::sync::Mutex::new(child.stdin.take()));
             let output = Arc::new(std::sync::Mutex::new(CrocAttemptOutput::default()));
             let received_stdout = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2814,7 +3186,9 @@ where
                 let received_stdout = received_stdout.clone();
                 let sender_code = code.clone();
                 let code_announced = code_announced.clone();
-                thread::spawn(move || {
+                let transfer_watch = transfer_watch.clone();
+                let network_watch = network_watch.clone();
+                spawn_worker_join(move || {
                     if is_stdout && !announce_code {
                         // Croc writes the exact text payload to stdout, while
                         // transfer status/prompts use stderr. Do not split,
@@ -2846,6 +3220,7 @@ where
                                     return;
                                 }
                                 if let Some((words, session)) = parse_croc_sas_event(line) {
+                                    transfer_watch.lock().unwrap_or_else(|e| e.into_inner()).enter_gate();
                                     let (resp_tx, resp_rx) = mpsc::channel();
                                     let _ = tx.send(TransferMsg::CrocSasPrompt {
                                         words,
@@ -2862,6 +3237,7 @@ where
                                             Err(mpsc::RecvTimeoutError::Disconnected) => break false,
                                         }
                                     };
+                                    transfer_watch.lock().unwrap_or_else(|e| e.into_inner()).exit_gate();
                                     if !approved {
                                         sas_rejected.store(true, Ordering::Relaxed);
                                     }
@@ -2881,6 +3257,7 @@ where
                                 }
                                 if let Some(offer_arg) = line.trim().strip_prefix("DATABEAM_OFFER_V1 ") {
                                     if let Some(gate) = offer_gate.as_ref() {
+                                        transfer_watch.lock().unwrap_or_else(|e| e.into_inner()).enter_gate();
                                         let reply = match gate(Path::new(offer_arg.trim()), cancel, &child_exited) {
                                             Ok(CrocOfferAction::Ready) => Ok(Some("ready\n".to_owned())),
                                             Ok(CrocOfferAction::Switch(target)) => {
@@ -2889,6 +3266,7 @@ where
                                             Ok(CrocOfferAction::AbortSilent) => Ok(None),
                                             Err(message) => Err(message),
                                         };
+                                        transfer_watch.lock().unwrap_or_else(|e| e.into_inner()).exit_gate();
                                         if child_exited.load(Ordering::Relaxed) && matches!(&reply, Ok(Some(_))) {
                                             return;
                                         }
@@ -2931,6 +3309,19 @@ where
                                     let _ = tx.send(TransferMsg::Code(code));
                                 }
                             }
+                            if !is_stdout {
+                                let should_probe = {
+                                    let now = Instant::now();
+                                    let mut watch = transfer_watch.lock().unwrap_or_else(|e| e.into_inner());
+                                    let interrupted = watch.observe_line(line, now);
+                                    interrupted && watch.should_probe_now(now, true)
+                                };
+                                if should_probe {
+                                    if let Some(probe) = network_watch.as_ref().and_then(|w| w.probe.as_ref()) {
+                                        probe();
+                                    }
+                                }
+                            }
                             parse_croc_output(line, tx, cancel, !announce_code);
                         },
                         cancel,
@@ -2941,10 +3332,14 @@ where
             let mut rotated_this_attempt = false;
             let mut pending_next_rotation: Option<(usize, String)> = None;
             let mut checked_no_distinct_relay = false;
-            let status = if receive_candidates.len() > 1
+            let mut fast_failed_reason: Option<&'static str> = None;
+            let should_rotate_candidates = receive_candidates.len() > 1
                 && rotation_hops < MAX_ROTATION_HOPS
-                && relay_override.is_none()
-            {
+                && relay_override.is_none();
+            let watch_fast_fail = network_watch
+                .as_ref()
+                .is_some_and(|watch| watch.fast_fail_on_network_change);
+            let status = if should_rotate_candidates || watch_fast_fail {
                 let mut waiting_since: Option<Instant> = None;
                 loop {
                     if cancel2.load(Ordering::Relaxed) {
@@ -2954,34 +3349,59 @@ where
                     match child.try_wait() {
                         Ok(Some(status)) => break Ok(status),
                         Ok(None) => {
-                            if peer_joined.load(Ordering::Acquire) {
-                                waiting_since = None;
-                            } else if !checked_no_distinct_relay && waiting_for_sender.load(Ordering::Acquire) {
-                                let start = waiting_since.get_or_insert_with(Instant::now);
-                                if start.elapsed() >= alternate_relay_wait
-                                    && !peer_joined.load(Ordering::Acquire)
-                                {
-                                    if last_resolved_relay.is_none() {
-                                        let current = &receive_candidates[candidate_index];
-                                        let current_resolved = resolve_relay(current)
-                                            .filter(|v| !v.trim().is_empty())
-                                            .unwrap_or_else(|| current.clone());
-                                        tried_resolved_relays.insert(current_resolved.clone());
-                                        last_resolved_relay = Some(current_resolved);
+                            if let Some(watch_cfg) = &network_watch {
+                                let now = Instant::now();
+                                let should_probe = transfer_watch
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .should_probe_now(now, false);
+                                if should_probe {
+                                    if let Some(probe) = &watch_cfg.probe {
+                                        probe();
                                     }
-                                    if let Some(target) = next_distinct_relay_candidate(
-                                        &receive_candidates,
-                                        candidate_index,
-                                        &tried_resolved_relays,
-                                        last_resolved_relay.as_deref(),
-                                        &resolve_relay,
-                                    ) {
-                                        pending_next_rotation = Some(target);
-                                        rotated_this_attempt = true;
-                                        let _ = child.kill();
-                                        break child.wait();
-                                    } else {
-                                        checked_no_distinct_relay = true;
+                                }
+                                let epoch_now = watch_cfg.epoch.load(Ordering::Acquire);
+                                let fast_fail = transfer_watch
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .poll_epoch(epoch_now, now);
+                                if fast_fail {
+                                    fast_failed_reason =
+                                        Some(croc_network_change_message(announce_code));
+                                    let _ = child.kill();
+                                    break child.wait();
+                                }
+                            }
+                            if should_rotate_candidates {
+                                if peer_joined.load(Ordering::Acquire) {
+                                    waiting_since = None;
+                                } else if !checked_no_distinct_relay && waiting_for_sender.load(Ordering::Acquire) {
+                                    let start = waiting_since.get_or_insert_with(Instant::now);
+                                    if start.elapsed() >= alternate_relay_wait
+                                        && !peer_joined.load(Ordering::Acquire)
+                                    {
+                                        if last_resolved_relay.is_none() {
+                                            let current = &receive_candidates[candidate_index];
+                                            let current_resolved = resolve_relay(current)
+                                                .filter(|v| !v.trim().is_empty())
+                                                .unwrap_or_else(|| current.clone());
+                                            tried_resolved_relays.insert(current_resolved.clone());
+                                            last_resolved_relay = Some(current_resolved);
+                                        }
+                                        if let Some(target) = next_distinct_relay_candidate(
+                                            &receive_candidates,
+                                            candidate_index,
+                                            &tried_resolved_relays,
+                                            last_resolved_relay.as_deref(),
+                                            &resolve_relay,
+                                        ) {
+                                            pending_next_rotation = Some(target);
+                                            rotated_this_attempt = true;
+                                            let _ = child.kill();
+                                            break child.wait();
+                                        } else {
+                                            checked_no_distinct_relay = true;
+                                        }
                                     }
                                 }
                             }
@@ -3009,6 +3429,10 @@ where
             }
             if cancel2.load(Ordering::Relaxed) {
                 break;
+            }
+            if let Some(reason) = fast_failed_reason {
+                let _ = tx.send(TransferMsg::Error(reason.to_owned()));
+                return;
             }
             let status = match status {
                 Ok(status) => status,
@@ -3163,11 +3587,28 @@ where
                 }
                 if let Some(old) = code.as_deref() {
                     let primary = croc_relay_for_code(old);
-                    let relay = healthy
+                    let alternate = healthy
                         .iter()
                         .map(|item| item.as_ref())
-                        .find(|relay| *relay != primary)
-                        .unwrap_or_else(|| healthy[0].as_ref());
+                        .find(|relay| *relay != primary);
+                    if alternate.is_none()
+                        && output
+                            .error
+                            .as_deref()
+                            .is_some_and(|err| err.to_lowercase().contains("relay admission rejected"))
+                    {
+                        let message = format!(
+                            "Croc public relay {primary} rejected new connections (relay admission rejected), and no alternate public relay responded. Retry shortly or use Sendme."
+                        );
+                        let _ = tx.send(TransferMsg::CrocRelayStatus {
+                            message: message.clone(),
+                            replacement: None,
+                            suggest_sendme: true,
+                        });
+                        let _ = tx.send(TransferMsg::Error(message));
+                        return;
+                    }
+                    let relay = alternate.unwrap_or_else(|| healthy[0].as_ref());
                     if let Some(new_code) = replacement_croc_code(old, relay) {
                         let message = format!("Earlier code {old} is temporarily failing due to a Croc public relay connection problem. Generated a replacement for {relay}. Share the new code with the receiver.");
                         let _ = tx.send(TransferMsg::CrocRelayStatus { message, replacement: Some(new_code.clone()), suggest_sendme: false });
@@ -3239,7 +3680,25 @@ pub fn croc_send_with_mode_and_wait(
     opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
     relay: Option<String>, browser_send: bool, reconnect_timeout: Option<Duration>,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
+    croc_send_with_mode_and_network_wait(
+        opts,
+        binary_path,
+        skip_duplicates,
+        relay,
+        browser_send,
+        reconnect_timeout,
+        None,
+    )
+}
+
+pub fn croc_send_with_mode_and_network_wait(
+    opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
+    relay: Option<String>, browser_send: bool, reconnect_timeout: Option<Duration>,
+    network_watch: Option<CrocNetworkWatch>,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     let binary = binary_path.to_owned();
+    let local_vpn = opts.local_vpn;
+    let allow_peer_vpn_wait = opts.allow_peer_vpn_wait;
     let (initial_code, pick_code, configured_relay): (Option<String>, Option<CodePicker>, Option<String>) =
         if browser_send {
             let picker: CodePicker = Box::new(|tx, cancel| {
@@ -3282,6 +3741,8 @@ pub fn croc_send_with_mode_and_wait(
                     opts.confirm_sas,
                     opts.sas_resume_token.as_deref(),
                     reconnect_timeout,
+                    local_vpn,
+                    allow_peer_vpn_wait,
                 );
                 cmd.arg("send");
                 if opts.text_mode {
@@ -3301,6 +3762,7 @@ pub fn croc_send_with_mode_and_wait(
         resolve_croc_relay,
         probe_public_croc_relays,
         Duration::from_secs(6),
+        network_watch,
     )
 }
 
@@ -3428,6 +3890,33 @@ pub(crate) fn croc_receive_working_with_timeouts(
     alternate_relay_wait: Duration,
     reconnect_timeout: Option<Duration>,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
+    croc_receive_working_with_network_timeouts(
+        opts,
+        binary_path,
+        offer,
+        replacement_code,
+        review_changes,
+        relay,
+        offer_gate,
+        alternate_relay_wait,
+        reconnect_timeout,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn croc_receive_working_with_network_timeouts(
+    opts: CrocReceiveOptions,
+    binary_path: &str,
+    offer: PathBuf,
+    replacement_code: bool,
+    review_changes: bool,
+    relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    alternate_relay_wait: Duration,
+    reconnect_timeout: Option<Duration>,
+    network_watch: Option<CrocNetworkWatch>,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     spawn_croc_receive_with_timeouts(
         opts,
         binary_path,
@@ -3437,6 +3926,7 @@ pub(crate) fn croc_receive_working_with_timeouts(
         offer_gate,
         alternate_relay_wait,
         reconnect_timeout,
+        network_watch,
     )
 }
 
@@ -3470,6 +3960,29 @@ pub fn croc_receive_ticket_with_timeouts(
     alternate_relay_wait: Duration,
     reconnect_timeout: Option<Duration>,
 ) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
+    croc_receive_ticket_with_vpn_timeouts(
+        code,
+        binary_path,
+        relay,
+        confirm_sas,
+        alternate_relay_wait,
+        reconnect_timeout,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn croc_receive_ticket_with_vpn_timeouts(
+    code: String,
+    binary_path: &str,
+    relay: Option<String>,
+    confirm_sas: bool,
+    alternate_relay_wait: Duration,
+    reconnect_timeout: Option<Duration>,
+    local_vpn: bool,
+    allow_peer_vpn_wait: bool,
+) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
     let parent = dirs::cache_dir().unwrap_or_else(std::env::temp_dir)
         .join("databeam").join("ticket-receive");
     fs::create_dir_all(&parent)
@@ -3484,6 +3997,8 @@ pub fn croc_receive_ticket_with_timeouts(
             output_dir: None,
             confirm_sas,
             sas_resume_token: None,
+            local_vpn,
+            allow_peer_vpn_wait,
         },
         binary_path,
         Some(directory),
@@ -3492,6 +4007,7 @@ pub fn croc_receive_ticket_with_timeouts(
         None,
         alternate_relay_wait,
         reconnect_timeout,
+        None,
     ))
 }
 
@@ -3532,6 +4048,7 @@ fn spawn_croc_receive_with_wait(
         offer_gate,
         alternate_relay_wait,
         None,
+        None,
     )
 }
 
@@ -3545,11 +4062,12 @@ fn spawn_croc_receive_with_timeouts(
     offer_gate: CrocOfferGate,
     alternate_relay_wait: Duration,
     reconnect_timeout: Option<Duration>,
+    network_watch: Option<CrocNetworkWatch>,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     let binary = binary_path.to_owned();
     let app_directory = std::env::current_dir().ok();
     let has_gate = offer_gate.is_some();
-    spawn_prepared_croc_transfer_with_wait(
+    spawn_prepared_croc_transfer_with_network_wait(
         Some(opts.code),
         false,
         configured_relay,
@@ -3562,6 +4080,8 @@ fn spawn_croc_receive_with_timeouts(
                 opts.confirm_sas,
                 opts.sas_resume_token.as_deref(),
                 reconnect_timeout,
+                opts.local_vpn,
+                opts.allow_peer_vpn_wait,
             );
             if let Some(directory) = ticket_directory.as_ref() {
                 cmd.current_dir(directory.path());
@@ -3591,6 +4111,7 @@ fn spawn_croc_receive_with_timeouts(
         resolve_croc_relay,
         probe_public_croc_relays,
         alternate_relay_wait,
+        network_watch,
     )
 }
 
@@ -3619,7 +4140,7 @@ fn spawn_sendme_sender(
     let cancel2 = cancel.clone();
     let child_pid = Arc::new(std::sync::Mutex::new(None));
 
-    let _worker = thread::spawn(move || {
+    spawn_worker(move || {
         let _ = tx.send(TransferMsg::Started);
         let paths = if skip_duplicates {
             match without_duplicate_send_files(opts.paths, &tx, &cancel2) {
@@ -3668,6 +4189,8 @@ fn spawn_sendme_sender(
                 jobs: None,
                 cancel: Some(cancel2.clone()),
                 complete_on_first_receiver: opts.one_shot,
+                local_vpn: opts.local_vpn,
+                local_vpn_flag: opts.local_vpn_flag,
             },
             app_handle,
         ));
@@ -3754,6 +4277,9 @@ fn spawn_sendme_sender(
                     if let Some(route) = route_tracker.update(route_evt) {
                         let _ = tx.send(TransferMsg::SendmeRoute(Some(route)));
                     }
+                }
+                Ok(NativeSendmeEvent::PeerVpn(vpn)) => {
+                    let _ = tx.send(TransferMsg::PeerVpn(vpn));
                 }
                 Ok(NativeSendmeEvent::TransferStarted) => {
                     if !opts.one_shot && waiting_for_new_connection {
@@ -4095,7 +4621,7 @@ fn spawn_sendme_receiver(
     let child_pid = Arc::new(std::sync::Mutex::new(None));
     let (shutdown, receive_shutdown) = mpsc::channel();
 
-    let _worker = thread::spawn(move || {
+    spawn_worker(move || {
         // Keep this alive until the runtime and store have shut down.
         let _shutdown = shutdown;
         let tx = tx;
@@ -4132,6 +4658,7 @@ fn spawn_sendme_receiver(
                 verification_deadline,
                 cancel: Some(cancel2.clone()),
                 storage_check,
+                local_vpn: opts.local_vpn,
             },
             app_handle,
         ));
@@ -4154,6 +4681,9 @@ fn spawn_sendme_receiver(
                 }
                 Ok(NativeSendmeEvent::ReceiveRoute(route)) => {
                     let _ = tx.send(TransferMsg::SendmeRoute(route));
+                }
+                Ok(NativeSendmeEvent::PeerVpn(vpn)) => {
+                    let _ = tx.send(TransferMsg::PeerVpn(vpn));
                 }
                 Ok(NativeSendmeEvent::ReceiveProgress {
                     done,
@@ -4244,6 +4774,9 @@ fn spawn_sendme_receiver(
                 NativeSendmeEvent::ReceiveRoute(route) => {
                     let _ = tx.send(TransferMsg::SendmeRoute(route));
                 }
+                NativeSendmeEvent::PeerVpn(vpn) => {
+                    let _ = tx.send(TransferMsg::PeerVpn(vpn));
+                }
                 _ => {}
             }
         }
@@ -4306,7 +4839,7 @@ pub fn sendme_check_local(
     let cancel2 = cancel.clone();
     let child_pid = Arc::new(std::sync::Mutex::new(None));
 
-    let _worker = thread::spawn(move || {
+    spawn_worker(move || {
         let _cache = SENDME_RECEIVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         if cancel2.load(Ordering::Relaxed) {
             let _ = tx.send(TransferMsg::Error("Transfer cancelled".to_string()));
@@ -4476,6 +5009,18 @@ fn parse_croc_output(
         return;
     }
     if trimmed == "DATABEAM_PREPARED_V1" { return; }
+    if let Some(flag) = trimmed.strip_prefix("DATABEAM_PEER_VPN_V1 ") {
+        match flag.trim() {
+            "1" => {
+                let _ = tx.send(TransferMsg::PeerVpn(true));
+            }
+            "0" => {
+                let _ = tx.send(TransferMsg::PeerVpn(false));
+            }
+            _ => {}
+        }
+        return;
+    }
     if trimmed == "DATABEAM_VERIFY_V1" { let _ = tx.send(TransferMsg::CrocVerifying); return; }
     if let Some(json) = trimmed.strip_prefix("DATABEAM_TRANSFER_V1 ") {
         if let Ok(progress) = serde_json::from_str::<CrocProgress>(json) {
@@ -5531,6 +6076,86 @@ mod tests {
     }
 
     #[test]
+    fn croc_relay_admission_rejected_triggers_esm_replacement_and_avoids_retrying_same_relay() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        let initial_code = "custom-failed-code-esm".to_string();
+        let primary = super::croc_relay_for_code(&initial_code);
+        let alternate = super::public_croc_relays()
+            .into_iter()
+            .find(|relay| *relay != primary)
+            .unwrap();
+        let alt_for_probe = alternate.clone();
+        let alt_for_assert = alternate.clone();
+        let (rx, _) = super::spawn_croc_transfer_with_probe(
+            Some(initial_code.clone()),
+            true,
+            move |code, _| {
+                let mut calls = observed.lock().unwrap();
+                calls.push(code.unwrap().to_string());
+                if calls.len() == 1 {
+                    fake_croc(
+                        &["relay connection failed: could not connect to relay.crocapp.dev:9009: relay admission rejected"],
+                        1,
+                    )
+                } else {
+                    assert!(code.unwrap().ends_with("-esm"));
+                    assert_eq!(super::croc_relay_for_code(code.unwrap()), alt_for_assert);
+                    fake_croc(&["DATABEAM_PREPARED_V1"], 0)
+                }
+            },
+            |_| None,
+            move |_| vec![primary.clone(), alt_for_probe.clone()],
+        );
+        let mut replacement = None;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+                super::TransferMsg::CrocRelayStatus { replacement: next, .. } if next.is_some() => {
+                    replacement = next;
+                }
+                super::TransferMsg::Completed => break,
+                super::TransferMsg::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert!(replacement.is_some());
+        assert_eq!(calls.lock().unwrap().len(), 2);
+
+        // If only the rejecting relay responds to TCP probes, do not loop back to the same rejecting relay.
+        let single_code = "failed-code".to_string();
+        let only_primary = super::croc_relay_for_code(&single_code);
+        let only_primary_probe = only_primary.clone();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let (rx, _) = super::spawn_croc_transfer_with_probe(
+            Some(single_code),
+            true,
+            move |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                fake_croc(&["relay connection failed: could not connect to 3.getcroc.com:9009: relay admission rejected"], 1)
+            },
+            |_| None,
+            move |_| vec![only_primary_probe.clone()],
+        );
+        let mut suggested = false;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+                super::TransferMsg::CrocRelayStatus { suggest_sendme, replacement, .. } => {
+                    suggested |= suggest_sendme;
+                    assert!(replacement.is_none());
+                }
+                super::TransferMsg::Error(error) => {
+                    assert!(error.contains("relay admission rejected"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(suggested);
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn croc_cancel_during_relay_checks_never_starts_a_new_attempt() {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0)); let count = attempts.clone();
         let (rx, _) = super::spawn_croc_transfer_with_probe(Some("original-code".into()), true,
@@ -5853,6 +6478,7 @@ mod tests {
             paths: vec![source],
             one_shot: true,
             blob_dir: Some(temp.path().join("sender-cache")),
+            ..Default::default()
         }, "");
         let _share_guard = CancelOnDrop(share_handle);
         let mut prepared_bytes = None;
@@ -5922,6 +6548,7 @@ mod tests {
         let (payload_rx, payload_handle) = sendme_receive(SendmeReceiveOptions {
             ticket: received_ticket.unwrap(), output_dir: Some(output.clone()),
             blob_dir: Some(temp.path().join("receiver-cache")), overwrite: false, verification_deadline: None,
+            ..Default::default()
         }, "");
         let _payload_guard = CancelOnDrop(payload_handle);
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -5975,6 +6602,7 @@ mod tests {
             paths: vec![source],
             one_shot: false,
             blob_dir: Some(temp.path().join("broadcast-sender")),
+            ..Default::default()
         }, false, NativeRelayModeOption::Disabled);
         let _sender = StopSendmeOnDrop(sender);
         let ticket = loop {
@@ -5993,6 +6621,7 @@ mod tests {
                 blob_dir: Some(temp.path().join(format!("receive-cache-{cycle}"))),
                 overwrite: true,
                 verification_deadline: None,
+                ..Default::default()
             }, NativeRelayModeOption::Disabled);
             let _receiver = StopSendmeOnDrop(receiver);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -6032,10 +6661,12 @@ mod tests {
         let sender_options = || SendmeSendOptions {
             paths: vec![source.clone()], one_shot: true,
             blob_dir: Some(temp.path().join("sender-cache")),
+            ..Default::default()
         };
         let receive_options = |ticket| SendmeReceiveOptions {
             ticket, output_dir: Some(temp.path().join("received")),
             blob_dir: Some(temp.path().join("receiver-cache")), overwrite: true, verification_deadline: None,
+            ..Default::default()
         };
         let next_ticket = |rx: &mpsc::Receiver<TransferMsg>| loop {
             match rx.recv_timeout(Duration::from_secs(45)).expect("sender startup") {
@@ -6170,6 +6801,7 @@ mod tests {
                 paths: vec![source.clone()],
                 one_shot: true,
                 blob_dir: Some(sender_cache.clone()),
+                ..Default::default()
             },
             false,
             NativeRelayModeOption::Disabled,
@@ -6184,6 +6816,7 @@ mod tests {
                 blob_dir: Some(receiver_cache.clone()),
                 overwrite: true,
                 verification_deadline: None,
+                ..Default::default()
             },
             NativeRelayModeOption::Disabled,
         );
@@ -6242,6 +6875,7 @@ mod tests {
                 blob_dir: Some(receiver_cache.clone()),
                 overwrite: true,
                 verification_deadline: Some(Instant::now() + Duration::from_millis(600)),
+                ..Default::default()
             },
             NativeRelayModeOption::Disabled,
         );
@@ -6273,6 +6907,7 @@ mod tests {
                 paths: vec![source],
                 one_shot: true,
                 blob_dir: Some(sender_cache),
+                ..Default::default()
             },
             false,
             NativeRelayModeOption::Disabled,
@@ -6286,6 +6921,7 @@ mod tests {
                 blob_dir: Some(receiver_cache),
                 overwrite: true,
                 verification_deadline: Some(Instant::now() + Duration::from_secs(20)),
+                ..Default::default()
             },
             NativeRelayModeOption::Disabled,
         );
@@ -6573,6 +7209,7 @@ mod tests {
                 paths: vec![source],
                 one_shot: true,
                 blob_dir: Some(cache.clone()),
+                ..Default::default()
             },
             "",
         );
@@ -6838,6 +7475,79 @@ mod tests {
     }
 
     #[test]
+    fn croc_network_change_watch_fast_fails_only_stalled_relay_or_direct_payloads() {
+        use super::{CrocRoute, CrocTransferWatch};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut watch = CrocTransferWatch::new(true, 10);
+        watch.observe_line("Sending (->1.getcroc.com:9009)", start);
+        watch.observe_line("DATABEAM_ROUTE_V1 relay", start);
+        watch.observe_line(
+            r#"DATABEAM_TRANSFER_V1 {"done":1024,"total":10240,"speed_bps":1024.0,"files_done":0,"files_total":1}"#,
+            start,
+        );
+        // No network change: slow transfer must never fast-fail even after 30s.
+        assert!(!watch.poll_epoch(10, start + Duration::from_secs(30)));
+
+        // Network changes at t=31s while progress is stalled.
+        let changed = start + Duration::from_secs(31);
+        assert!(!watch.poll_epoch(11, changed));
+        // A buffered flush 150ms after the network change must NOT clear pending_change_at.
+        watch.observe_line(
+            r#"DATABEAM_TRANSFER_V1 {"done":1536,"total":10240,"speed_bps":1024.0,"files_done":0,"files_total":1}"#,
+            changed + Duration::from_millis(150),
+        );
+        assert!(!watch.poll_epoch(11, changed + Duration::from_secs(4)));
+        assert!(!watch.poll_epoch(11, changed + Duration::from_millis(5149)));
+        assert!(watch.poll_epoch(11, changed + Duration::from_millis(5150)));
+
+        // Sustained progress resuming >=2s after change clears the pending fast-fail.
+        watch.observe_line(
+            r#"DATABEAM_TRANSFER_V1 {"done":2048,"total":10240,"speed_bps":1024.0,"files_done":0,"files_total":1}"#,
+            changed + Duration::from_secs(3),
+        );
+        assert!(!watch.poll_epoch(11, changed + Duration::from_secs(10)));
+
+        // Receiver at 100% (all files done) enters verifying_or_saving protection before explicit SAVING line.
+        let mut completed_rx = CrocTransferWatch::new(true, 1);
+        completed_rx.observe_line("Receiving (<-1.getcroc.com:9009)", start);
+        completed_rx.observe_line(
+            r#"DATABEAM_TRANSFER_V1 {"done":10240,"total":10240,"speed_bps":1024.0,"files_done":1,"files_total":1}"#,
+            start + Duration::from_secs(1),
+        );
+        assert!(!completed_rx.poll_epoch(2, start + Duration::from_secs(2)));
+        assert!(!completed_rx.poll_epoch(2, start + Duration::from_secs(15)));
+
+        // Active SAS/offer gate or verify phase suppresses fast-fail.
+        assert!(!watch.poll_epoch(12, changed + Duration::from_secs(11)));
+        watch.enter_gate();
+        assert!(!watch.poll_epoch(12, changed + Duration::from_secs(20)));
+        watch.exit_gate();
+        watch.observe_line("DATABEAM_VERIFY_V1", changed + Duration::from_secs(21));
+        assert!(!watch.poll_epoch(12, changed + Duration::from_secs(30)));
+
+        // Direct LAN route is fast-failed too, whereas Tailcat (derp or %Tailscale direct) is excluded.
+        let mut direct_lan = CrocTransferWatch::new(true, 1);
+        direct_lan.observe_line("Receiving (192.168.1.50:9009<-192.168.1.10)", start);
+        assert_eq!(direct_lan.route, Some(CrocRoute::Direct));
+        assert!(!direct_lan.tailcat_active);
+        assert!(!direct_lan.poll_epoch(2, start + Duration::from_secs(1)));
+        assert!(direct_lan.poll_epoch(2, start + Duration::from_secs(6)));
+
+        let mut tailcat_derp = CrocTransferWatch::new(true, 1);
+        tailcat_derp.observe_line("DATABEAM_ROUTE_V1 derp", start);
+        tailcat_derp.observe_line("Receiving (->10.0.0.1)", start);
+        assert!(!tailcat_derp.poll_epoch(2, start + Duration::from_secs(1)));
+        assert!(!tailcat_derp.poll_epoch(2, start + Duration::from_secs(20)));
+
+        let mut tailcat_direct = CrocTransferWatch::new(true, 1);
+        tailcat_direct.observe_line("Sending (10.0.0.2->169.254.83.107%Tailscale)", start);
+        assert!(!tailcat_direct.poll_epoch(2, start + Duration::from_secs(1)));
+        assert!(!tailcat_direct.poll_epoch(2, start + Duration::from_secs(20)));
+    }
+
+    #[test]
     fn croc_route_preference_file_arguments_cover_all_four_modes() {
         use super::CrocRoutePreference;
         assert_eq!(CrocRoutePreference::Auto.file_arguments(), &[] as &[&str]);
@@ -7031,6 +7741,7 @@ mod tests {
                 paths: vec![source],
                 one_shot: true,
                 blob_dir: Some(temp.path().join("sender-cache")),
+                ..Default::default()
             },
             false,
             NativeRelayModeOption::Disabled,
@@ -7055,6 +7766,7 @@ mod tests {
                 blob_dir: Some(temp.path().join("receiver-cache")),
                 overwrite: true,
                 verification_deadline: None,
+                ..Default::default()
             },
             NativeRelayModeOption::Disabled,
         );
@@ -7247,5 +7959,177 @@ mod tests {
         assert!(super::is_slow_network_link_recent());
         super::clear_slow_network_link();
         assert!(!super::is_slow_network_link_recent());
+    }
+
+    #[test]
+    fn croc_peer_vpn_output_parses_and_suppresses_control_line() {
+        use std::sync::atomic::AtomicBool;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        super::parse_croc_output("DATABEAM_PEER_VPN_V1 1", &tx, &cancel, false);
+        super::parse_croc_output("DATABEAM_PEER_VPN_V1 0", &tx, &cancel, false);
+        super::parse_croc_output("DATABEAM_PEER_VPN_V1 invalid", &tx, &cancel, false);
+
+        assert!(matches!(rx.try_recv(), Ok(super::TransferMsg::PeerVpn(true))));
+        assert!(matches!(rx.try_recv(), Ok(super::TransferMsg::PeerVpn(false))));
+        assert!(rx.try_recv().is_err(), "control lines must not leak as output");
+        assert!(super::croc_line_means_peer_joined("DATABEAM_PEER_VPN_V1 1"));
+
+        let cmd_on = super::croc_transfer_command_with_options(
+            "croc",
+            Some("1234-test-vpn"),
+            None,
+            false,
+            None,
+            Some(Duration::from_secs(7)),
+            true,
+            true,
+        );
+        let envs_on: Vec<_> = cmd_on
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.and_then(|s| s.to_str()).map(str::to_owned))))
+            .collect();
+        assert!(envs_on.iter().any(|(k, v)| k == "DATABEAM_LOCAL_VPN" && v.as_deref() == Some("1")));
+        assert!(envs_on.iter().any(|(k, v)| k == "DATABEAM_ALLOW_PEER_VPN_WAIT" && v.as_deref() == Some("1")));
+
+        let cmd_off = super::croc_transfer_command_with_options(
+            "croc",
+            Some("1234-test-vpn"),
+            None,
+            false,
+            None,
+            Some(Duration::from_secs(7)),
+            false,
+            false,
+        );
+        let envs_off: Vec<_> = cmd_off
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.and_then(|s| s.to_str()).map(str::to_owned))))
+            .collect();
+        assert!(envs_off.iter().any(|(k, v)| k == "DATABEAM_LOCAL_VPN" && v.is_none()));
+        assert!(envs_off.iter().any(|(k, v)| k == "DATABEAM_ALLOW_PEER_VPN_WAIT" && v.is_none()));
+    }
+
+    #[test]
+    fn sendme_loopback_exchanges_peer_vpn_status() {
+        use std::time::Instant;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("vpn-exchange.bin");
+        let bytes = vec![0x3c; 128 * 1024];
+        fs::write(&source, &bytes).unwrap();
+        let (sender_rx, sender) = super::spawn_sendme_sender(
+            super::SendmeSendOptions {
+                paths: vec![source],
+                one_shot: true,
+                blob_dir: Some(temp.path().join("sender-cache")),
+                local_vpn: true,
+                local_vpn_flag: None,
+            },
+            false,
+            super::NativeRelayModeOption::Disabled,
+        );
+        let _sender = StopSendmeOnDrop(sender);
+        let ticket = loop {
+            match sender_rx.recv_timeout(Duration::from_secs(10)).expect("sender ticket") {
+                super::TransferMsg::Code(ticket) => break ticket,
+                super::TransferMsg::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        };
+
+        let output = temp.path().join("received");
+        let (receiver_rx, receiver) = super::spawn_sendme_receiver(
+            super::SendmeReceiveOptions {
+                ticket,
+                output_dir: Some(output.clone()),
+                blob_dir: Some(temp.path().join("receiver-cache")),
+                overwrite: true,
+                verification_deadline: None,
+                local_vpn: false,
+            },
+            super::NativeRelayModeOption::Disabled,
+        );
+        let _receiver = StopSendmeOnDrop(receiver);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut recv_saw_peer_vpn = None;
+        loop {
+            match receiver_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("receiver complete")
+            {
+                super::TransferMsg::PeerVpn(v) => recv_saw_peer_vpn = Some(v),
+                super::TransferMsg::Completed => break,
+                super::TransferMsg::Error(error) | super::TransferMsg::SendmeSenderUnavailable(error) => {
+                    panic!("{error}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(recv_saw_peer_vpn, Some(true));
+
+        let mut sender_saw_peer_vpn = None;
+        loop {
+            match sender_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("sender finish")
+            {
+                super::TransferMsg::PeerVpn(v) => sender_saw_peer_vpn = Some(v),
+                super::TransferMsg::PeerDisconnected => break,
+                super::TransferMsg::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(sender_saw_peer_vpn, Some(false));
+    }
+
+    #[test]
+    fn worker_pool_reuses_threads_and_supports_nested_subtasks() {
+        use std::{sync::mpsc, time::Instant};
+        let pool = super::WorkerPool::new();
+        let spawn_join = |pool: &Arc<super::WorkerPool>, f: Box<dyn FnOnce() -> usize + Send>| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            pool.spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx
+        };
+
+        // 16 nested tasks that wait inside the outer task must not deadlock.
+        let pool_inner = Arc::clone(&pool);
+        let outer = spawn_join(
+            &pool,
+            Box::new(move || {
+                let children: Vec<_> = (0..16)
+                    .map(|i| {
+                        spawn_join(
+                            &pool_inner,
+                            Box::new(move || {
+                                std::thread::sleep(Duration::from_millis(5));
+                                i * 2
+                            }),
+                        )
+                    })
+                    .collect();
+                children.into_iter().map(|rx| rx.recv().unwrap()).sum::<usize>()
+            }),
+        );
+        assert_eq!(outer.recv().unwrap(), 240);
+
+        let before = pool.total_workers();
+        assert!(before >= 1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.idle_workers() < before {
+            assert!(Instant::now() < deadline, "workers failed to return to idle state");
+            std::thread::yield_now();
+        }
+
+        // Subsequent bursts within that capacity must reuse existing threads (0 new OS threads).
+        let burst: Vec<_> = (0..before)
+            .map(|i| spawn_join(&pool, Box::new(move || i + 1)))
+            .collect();
+        let sum: usize = burst.into_iter().map(|rx| rx.recv().unwrap()).sum();
+        assert_eq!(sum, before * (before + 1) / 2);
+        assert_eq!(pool.total_workers(), before, "worker pool spawned extra threads instead of reusing parked workers");
     }
 }

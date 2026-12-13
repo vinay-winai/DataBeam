@@ -86,13 +86,63 @@ object NetworkStatus {
         return isVpnTransport(caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
     }
 
-    fun vpnBadgeText(vpnDetected: Boolean, delayMode: ConnectionDelayMode): String? {
-        if (!vpnDetected) return null
-        return if (delayMode.waitSeconds(true) >= 30) {
-            "VPN detected · 30s wait"
-        } else {
-            "VPN detected · 7s wait"
+    fun vpnBadgeText(vpnDetected: Boolean, delayMode: ConnectionDelayMode): String? =
+        vpnBadgeText(localVpnDetected = vpnDetected, delayMode = delayMode, peerVpnDetected = false)
+
+    fun vpnBadgeText(
+        localVpnDetected: Boolean,
+        delayMode: ConnectionDelayMode,
+        peerVpnDetected: Boolean = false,
+        effectiveWaitSeconds: Int = delayMode.waitSeconds(
+            localVpnDetected || (peerVpnDetected && delayMode != ConnectionDelayMode.SEVEN_SEC),
+        ),
+        extendedActive: Boolean = false,
+        extendedRemainingCount: Int = 0,
+    ): String? {
+        val waitTag = if (effectiveWaitSeconds >= 30) "30s wait" else "7s wait"
+        return when {
+            localVpnDetected && peerVpnDetected -> "Local & Peer VPN · $waitTag"
+            localVpnDetected -> "VPN detected · $waitTag"
+            peerVpnDetected -> "Peer VPN detected · $waitTag"
+            delayMode == ConnectionDelayMode.THIRTY_SEC -> null
+            extendedActive -> "30s timeout active (auto-extended)"
+            extendedRemainingCount > 0 -> {
+                val unit = if (extendedRemainingCount == 1) "transfer" else "transfers"
+                "30s timeout active ($extendedRemainingCount $unit left)"
+            }
+            else -> null
         }
+    }
+
+    fun isSevenSecTimeoutFailure(
+        message: String?,
+        waitMsUsed: Long,
+        delayMode: ConnectionDelayMode,
+    ): Boolean {
+        if (delayMode == ConnectionDelayMode.THIRTY_SEC || waitMsUsed >= 30_000L) return false
+        val lower = message.orEmpty().lowercase()
+        if (lower.isBlank()) return false
+        if (lower.contains("within 30s") || lower.contains("after 30s")) return false
+        if (lower.contains("network or vpn changed") || lower.contains("paused connection lost")) {
+            return false
+        }
+        if (lower.contains("sas ") || lower.contains("code word") || lower.contains("2fa") ||
+            lower.contains("stopped by the other device") || lower.contains("cancelled") ||
+            lower.contains("room not found") || lower.contains("another receiver") ||
+            lower.contains("different files")
+        ) {
+            return false
+        }
+        return lower.contains("could not verify the ticket") ||
+            lower.contains("did not reach the sender") ||
+            lower.contains("croc could not reconnect") ||
+            lower.contains("paused connection expired") ||
+            lower.contains("waiting for peer to rejoin") ||
+            lower.contains("did not rejoin") ||
+            lower.contains("timed out") ||
+            lower.contains("i/o timeout") ||
+            lower.contains("deadline exceeded") ||
+            lower.contains("within 7s")
     }
 
     fun allowsOfflineLanCroc(mode: String, browserSend: Boolean, customRelay: String): Boolean =

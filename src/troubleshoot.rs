@@ -65,6 +65,11 @@ pub struct GuideMonitor {
 }
 
 impl GuideMonitor {
+    #[cfg(test)]
+    pub fn defer_check_for_test(&mut self) {
+        self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+    }
+
     /// Runs on the UI thread; all network work happens on one bounded worker.
     /// Returns true only when the persisted news state changed.
     pub fn poll(&mut self, ctx: &egui::Context, news: &mut GuideNews) -> bool {
@@ -92,7 +97,7 @@ impl GuideMonitor {
                 let (tx, rx) = mpsc::channel();
                 self.pending = Some(rx);
                 let wake = ctx.clone();
-                std::thread::spawn(move || {
+                crate::backend::spawn_worker(move || {
                     let result = fetch_revision();
                     let _ = tx.send(result);
                     wake.request_repaint();

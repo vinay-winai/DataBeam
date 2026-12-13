@@ -3,8 +3,10 @@ use iroh_blobs::store::fs::FsStore;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
+use iroh_blobs::store::fs::options::Options as FsStoreOptions;
 
 pub const EXPORT_MOVED_MARKER: &str = ".exporting-moved";
 const STORE_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -98,8 +100,44 @@ pub fn probe_store_dir(dir: &Path) -> anyhow::Result<()> {
     result
 }
 
+/// Returns a shared dedicated multi-thread runtime for `FsStore` instances.
+///
+/// Keeping synchronous file and `redb` I/O on one persistent runtime isolates
+/// store work from network tasks while avoiding per-transfer runtime thread
+/// churn across repeated transfers.
+pub fn shared_store_runtime() -> &'static tokio::runtime::Handle {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_name("sendme-blob-store")
+                .thread_keep_alive(Duration::from_secs(365 * 24 * 3600))
+                .enable_all()
+                .build()
+                .expect("create shared sendme blob-store runtime")
+        })
+        .handle()
+}
+
+/// Build `FsStore` options for `dir` backed by [`shared_store_runtime`].
+pub fn store_options(dir: &Path) -> FsStoreOptions {
+    FsStoreOptions::new(dir).with_runtime(shared_store_runtime().clone())
+}
+
+/// Load a `FsStore` under `dir` using the shared blob-store runtime.
+pub async fn load_store_with<F>(dir: &Path, configure: F) -> anyhow::Result<FsStore>
+where
+    F: FnOnce(FsStoreOptions) -> FsStoreOptions,
+{
+    let options = configure(store_options(dir));
+    FsStore::load_with_opts(dir.join("blobs.db"), options)
+        .await
+        .map_err(anyhow::Error::from)
+}
+
 pub async fn open_store_checked(dir: &Path) -> anyhow::Result<FsStore> {
-    open_store_with(dir, |path| FsStore::load(path)).await
+    open_store_with(dir, |path| async move { load_store_with(&path, |opts| opts).await }).await
 }
 
 pub async fn open_store_with<F, Fut, E>(dir: &Path, loader: F) -> anyhow::Result<FsStore>
@@ -363,6 +401,33 @@ mod tests {
             "expected FILE_ATTRIBUTE_HIDDEN on {}, got attrs={attrs:#x}",
             staged.display()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shared_runtime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn load_store_with_reuses_shared_runtime_and_unlocks_on_shutdown() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_dir = dir.path().join("store");
+
+        let mut last_hash = None;
+        for byte in 0..4u8 {
+            let store = load_store_with(&db_dir, |opts| opts).await?;
+            let tag = store.add_bytes(vec![byte; 256]).await?;
+            last_hash = Some(tag.hash);
+            drop(tag);
+            store.shutdown().await?;
+            drop(store);
+        }
+
+        let reopened = load_store_with(&db_dir, |opts| opts).await?;
+        let data = reopened.get_bytes(last_hash.unwrap()).await?;
+        assert_eq!(data.as_ref(), &[3u8; 256]);
+        reopened.shutdown().await?;
         Ok(())
     }
 }

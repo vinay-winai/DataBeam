@@ -1,7 +1,10 @@
 use crate::core::types::{
     apply_options, get_or_create_secret, AddrInfoOptions, AppHandle, SendOptions, SendResult,
 };
-use super::sender_protocol::{AcknowledgedBlobs, PeerInterruptions};
+use super::{
+    peer_status::{PeerStatusHandler, PEER_STATUS_ALPN},
+    sender_protocol::{AcknowledgedBlobs, PeerInterruptions},
+};
 use anyhow::Context;
 use data_encoding::HEXLOWER;
 use iroh::{address_lookup::pkarr::PkarrPublisher, endpoint::presets, Endpoint, RelayMode};
@@ -12,7 +15,6 @@ use iroh_blobs::{
     },
     format::collection::Collection,
     provider::events::{ConnectMode, EventMask, EventSender, RequestMode},
-    store::fs::FsStore,
     ticket::BlobTicket,
     BlobFormat,
 };
@@ -124,7 +126,8 @@ pub async fn start_share(
     let relay_mode: RelayMode = options.relay_mode.clone().into();
 
     let mut builder = Endpoint::builder(presets::N0)
-        .alpns(vec![iroh_blobs::protocol::ALPN.to_vec()])
+        .dns_resolver(super::network::build_resilient_dns_resolver())
+        .alpns(vec![iroh_blobs::protocol::ALPN.to_vec(), PEER_STATUS_ALPN.to_vec()])
         .secret_key(secret_key)
         .relay_mode(relay_mode.clone());
 
@@ -175,9 +178,11 @@ pub async fn start_share(
         let (store, blobs_data_dir2) = {
             let sources = Arc::clone(&options.source_files);
             super::storage::open_send_store(&dir_name, requested_blob_dir.as_deref(), move |dir| {
-                let store_options = iroh_blobs::store::fs::options::Options::new(&dir)
-                    .with_source_files(Arc::clone(&sources));
-                FsStore::load_with_opts(dir.join("blobs.db"), store_options)
+                let sources = Arc::clone(&sources);
+                async move {
+                    super::storage::load_store_with(&dir, |opts| opts.with_source_files(sources))
+                        .await
+                }
             })
             .await?
         };
@@ -185,7 +190,7 @@ pub async fn start_share(
         let (store, blobs_data_dir2) = super::storage::open_send_store(
             &dir_name,
             requested_blob_dir.as_deref(),
-            |dir| FsStore::load(dir),
+            |dir| async move { super::storage::load_store_with(&dir, |opts| opts).await },
         )
         .await?;
         setup_blobs_dir = Some(blobs_data_dir2.clone());
@@ -229,8 +234,14 @@ pub async fn start_share(
                     options.complete_on_first_receiver,
                 )));
 
+            let peer_status = PeerStatusHandler::new(
+                options.local_vpn,
+                options.local_vpn_flag.clone(),
+                app_handle.clone(),
+            );
             let router = iroh::protocol::Router::builder(endpoint)
                 .accept(iroh_blobs::ALPN, blobs.clone())
+                .accept(PEER_STATUS_ALPN, peer_status)
                 .spawn();
             setup_router = Some(router.clone());
 
@@ -773,7 +784,7 @@ mod tests {
     #[cfg(feature = "descriptor-sources")]
     #[tokio::test]
     async fn registered_files_stay_external_and_reopen_without_a_path() -> anyhow::Result<()> {
-        use iroh_blobs::store::fs::options::Options;
+        use iroh_blobs::store::fs::FsStore;
         use std::io::{Seek, SeekFrom};
 
         let directory = tempfile::tempdir()?;
@@ -797,7 +808,8 @@ mod tests {
         let store_root = root.join("store");
         std::fs::create_dir(&store_root)?;
         let db = store_root.join("blobs.db");
-        let options = Options::new(&store_root).with_source_files(Arc::clone(&files));
+        let options =
+            crate::core::storage::store_options(&store_root).with_source_files(Arc::clone(&files));
         let store = FsStore::load_with_opts(db.clone(), options.clone()).await?;
         let (tag, size, collection, _) = import(
             vec![selected.clone(), folder],

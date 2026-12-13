@@ -70,4 +70,26 @@ class DesktopQrInteropTest {
         assertEquals(url,decoded)
         assertEquals("amber-river-cloud",QrSharing.parse(decoded!!).value)
     }
+
+    @Test fun darkAndFlatFramesAreSkippedWithoutRejectingDimValidQr() {
+        val w=160;val h=120
+        val pitchBlack=ByteArray(w*h){5.toByte()}
+        assertTrue(QrScannerActivity.isLikelyDarkOrFlatFrame(pitchBlack,w,h))
+
+        val uniformGray=ByteArray(w*h){120.toByte()}
+        assertTrue(QrScannerActivity.isLikelyDarkOrFlatFrame(uniformGray,w,h))
+
+        val image=ImageIO.read(javaClass.getResourceAsStream("/desktop-qr/croc.png"))
+        val expected=javaClass.getResourceAsStream("/desktop-qr/croc.txt")!!.bufferedReader().use{it.readText()}
+        val luma=toLuma(image)
+        assertFalse(QrScannerActivity.isLikelyDarkOrFlatFrame(luma,image.width,image.height))
+        for(frame in 0..3) {
+            assertEquals("frame=$frame",expected,QrScannerActivity.decodeYuv(luma,image.width,image.height,frameIndex=frame))
+        }
+
+        // Dim inverted frame (maxLuma=75, dark=10 -> contrast 65 >= 12): still scanned and decoded.
+        val dimInverted=ByteArray(luma.size){i->if((luma[i].toInt() and 0xff)<128) 75.toByte() else 10.toByte()}
+        assertFalse(QrScannerActivity.isLikelyDarkOrFlatFrame(dimInverted,image.width,image.height))
+        assertEquals(expected,QrScannerActivity.decodeYuv(dimInverted,image.width,image.height,frameIndex=3))
+    }
 }

@@ -1,7 +1,6 @@
 """Build the arm64 Android engines from pinned dependencies and patches."""
 import argparse, hashlib, json, os, shutil, subprocess, urllib.request, zipfile
-import tarfile, tempfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 ANDROID=Path(__file__).resolve().parents[1]
 ROOT=ANDROID.parent
 
@@ -19,48 +18,6 @@ def apply_croc_patch(source, stamp_name, patch_file, stale_message):
         stamp.write_text(digest)
     elif stamp.read_text() != digest:
         raise SystemExit(stale_message)
-
-
-def prepare_iroh_blobs():
-    # Match android/native/Cargo.lock. The path override preserves the locked
-    # dependency graph and applies only to this Android engine build.
-    version = '0.105.0'
-    crate = f'iroh-blobs-{version}'
-    sha256 = 'b9ef502f80b48a0d87bc6b4212a9140ecc2915e2683cb3f2606b9241fec4349a'
-    patch = ROOT / 'patches' / f'iroh-blobs-v{version}-android-sources.patch'
-    patch_hash = hashlib.sha256(patch.read_bytes()).hexdigest()
-    work = ANDROID / '.tools/iroh-blobs'
-    source = work / patch_hash / crate
-    if source.is_dir():
-        return source
-
-    source.parent.mkdir(parents=True, exist_ok=True)
-    cargo_home = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo'))
-    cached = next((cargo_home / 'registry/cache').glob(f'*/{crate}.crate'), None)
-    with tempfile.TemporaryDirectory(prefix='source-', dir=work) as temp:
-        destination = Path(temp)
-        archive = cached or destination / f'{crate}.crate'
-        if cached is None:
-            url = f'https://static.crates.io/crates/iroh-blobs/{crate}.crate'
-            urllib.request.urlretrieve(url, archive)
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != sha256:
-            raise SystemExit('Iroh blobs source checksum mismatch')
-        with tarfile.open(archive, 'r:gz') as package:
-            for item in package.getmembers():
-                parts = PurePosixPath(item.name).parts
-                if (not parts or parts[0] != crate or '..' in parts or '\\' in item.name or ':' in item.name
-                        or not (item.isdir() or item.isfile())):
-                    raise SystemExit('Unsafe Iroh blobs archive entry')
-            package.extractall(destination)
-        extracted = destination / crate
-        run(['git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
-             '--directory=' + extracted.relative_to(ROOT).as_posix(), patch], cwd=ROOT)
-        try:
-            extracted.rename(source)
-        except OSError:
-            if not source.is_dir():
-                raise
-    return source
 
 def main():
     parser=argparse.ArgumentParser()
@@ -85,10 +42,8 @@ def main():
         env['CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER']=str(clang)
         env['CC_aarch64_linux_android']=str(clang)
         env['AR_aarch64_linux_android']=str(prebuilt/'bin'/('llvm-ar.exe' if os.name=='nt' else 'llvm-ar'))
-        iroh_blobs = prepare_iroh_blobs()
-        override = 'paths=' + json.dumps([iroh_blobs.as_posix()])
         run(['cargo','build','--manifest-path',ANDROID/'native/Cargo.toml','--locked',
-             '--config',override,'--features','descriptor-sources','--target','aarch64-linux-android','--release'],env=env,cwd=ROOT)
+             '--features','descriptor-sources','--target','aarch64-linux-android','--release'],env=env,cwd=ROOT)
         shutil.copy2(ANDROID/'native/target/aarch64-linux-android/release/libdatabeam_android.so',output)
     recipe=json.loads((ANDROID/'croc-engine.json').read_text())
     work=ANDROID/'.tools/croc';work.mkdir(parents=True,exist_ok=True)

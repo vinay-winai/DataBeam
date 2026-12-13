@@ -11,7 +11,7 @@ use std::{path::PathBuf, time::Duration};
 fn main() {
     let args:Vec<_>=std::env::args().collect();
     let (events,handle)=sendme_send(SendmeSendOptions{
-        paths:vec![PathBuf::from(&args[2])],one_shot:true,blob_dir:Some(PathBuf::from(&args[3])),
+        paths:vec![PathBuf::from(&args[2])],one_shot:true,blob_dir:Some(PathBuf::from(&args[3])),..Default::default()
     },"");
     let result=loop {
         match events.recv_timeout(Duration::from_secs(150)) {

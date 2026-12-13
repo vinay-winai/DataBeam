@@ -293,6 +293,7 @@ impl ConnectionDelayMode {
         }
     }
 
+    #[cfg(test)]
     fn wait_secs(self, vpn_detected: bool) -> u64 {
         self.wait_secs_for(vpn_detected, false)
     }
@@ -312,6 +313,7 @@ impl ConnectionDelayMode {
     }
 }
 
+const NORMAL_CONNECTION_TIMEOUT_SECS: u64 = 7;
 const VPN_CONNECTION_TIMEOUT_SECS: u64 = 30;
 const VPN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -383,6 +385,10 @@ struct UserSettings {
     theme_mode: ThemeMode,
     #[serde(default)]
     connection_delay_mode: ConnectionDelayMode,
+    #[serde(default)]
+    receive_thirty_sec_transfers_remaining: u8,
+    #[serde(default)]
+    send_thirty_sec_transfers_remaining: u8,
 }
 
 const CURRENT_STORAGE_COMPAT_EPOCH: u32 = 2;
@@ -632,10 +638,19 @@ struct DataBeamApp {
     theme_watcher: theme::SystemThemeWatcher,
     online_check: fn() -> bool,
     connection_delay_mode: ConnectionDelayMode,
+    receive_thirty_sec_transfers_remaining: u8,
+    send_thirty_sec_transfers_remaining: u8,
     vpn_detected: bool,
+    peer_vpn_detected: bool,
+    local_vpn_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    network_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    net_snapshot_state: std::sync::Arc<std::sync::Mutex<Option<(bool, u64)>>>,
+    active_transfer_wait_secs: u64,
+    active_transfer_extended_timeout: bool,
     vpn_checked_at: Option<Instant>,
-    vpn_check_rx: Option<mpsc::Receiver<bool>>,
+    vpn_monitor: VpnMonitor,
     vpn_check: fn() -> bool,
+    net_snapshot_check: fn() -> vpn::NetworkSnapshot,
     slow_link_check: fn() -> bool,
     history_cache_dirty: bool,
     history_cache_dir: Option<PathBuf>,
@@ -646,6 +661,251 @@ struct DataBeamApp {
     cached_blob_dir_size: Option<(String, Option<PathBuf>, u64, Instant)>,
     settings_dirty_at: Option<Instant>,
     updater_manual_click: bool,
+}
+
+struct VpnMonitorControl {
+    active_polling: bool,
+    force_refresh: bool,
+    stopped: bool,
+    check_fn: fn() -> bool,
+    snapshot_fn: fn() -> vpn::NetworkSnapshot,
+    wake: Option<egui::Context>,
+    local_vpn_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    network_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    net_snapshot_state: std::sync::Arc<std::sync::Mutex<Option<(bool, u64)>>>,
+    tx: Option<mpsc::Sender<bool>>,
+    last_reported: Option<bool>,
+}
+
+struct VpnMonitorShared {
+    state: std::sync::Mutex<VpnMonitorControl>,
+    cv: std::sync::Condvar,
+}
+
+struct VpnMonitor {
+    shared: std::sync::Arc<VpnMonitorShared>,
+    rx: Option<mpsc::Receiver<bool>>,
+    started: bool,
+}
+
+fn empty_network_snapshot() -> vpn::NetworkSnapshot {
+    vpn::NetworkSnapshot::default()
+}
+
+fn probe_network_state(
+    check_fn: fn() -> bool,
+    snapshot_fn: fn() -> vpn::NetworkSnapshot,
+) -> (bool, u64) {
+    if std::ptr::fn_addr_eq(check_fn, vpn::is_vpn_active as fn() -> bool)
+        && std::ptr::fn_addr_eq(snapshot_fn, vpn::network_snapshot as fn() -> vpn::NetworkSnapshot)
+    {
+        let snap = snapshot_fn();
+        return (snap.vpn_active, snap.interface_signature);
+    }
+    (check_fn(), snapshot_fn().interface_signature)
+}
+
+fn record_network_probe_state(
+    active: bool,
+    interface_signature: u64,
+    local_vpn_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    network_epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    snapshot_state: &std::sync::Arc<std::sync::Mutex<Option<(bool, u64)>>>,
+) -> bool {
+    local_vpn_flag.store(active, std::sync::atomic::Ordering::Relaxed);
+    let mut changed = false;
+    {
+        let mut guard = snapshot_state.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some((prev_vpn, prev_sig)) => {
+                if prev_vpn != active || (prev_sig != 0 && interface_signature != 0 && prev_sig != interface_signature) {
+                    changed = true;
+                }
+            }
+            None => {}
+        }
+        *guard = Some((active, interface_signature));
+    }
+    if changed {
+        clear_slow_network_link();
+        sendme_native::notify_network_change();
+        network_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    changed
+}
+
+impl VpnMonitor {
+    fn new(
+        local_vpn_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        check_fn: fn() -> bool,
+    ) -> Self {
+        Self::with_network_state(
+            local_vpn_flag,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+            check_fn,
+            empty_network_snapshot,
+        )
+    }
+
+    fn with_network_state(
+        local_vpn_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        network_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        net_snapshot_state: std::sync::Arc<std::sync::Mutex<Option<(bool, u64)>>>,
+        check_fn: fn() -> bool,
+        snapshot_fn: fn() -> vpn::NetworkSnapshot,
+    ) -> Self {
+        Self {
+            shared: std::sync::Arc::new(VpnMonitorShared {
+                state: std::sync::Mutex::new(VpnMonitorControl {
+                    active_polling: false,
+                    force_refresh: false,
+                    stopped: false,
+                    check_fn,
+                    snapshot_fn,
+                    wake: None,
+                    local_vpn_flag,
+                    network_epoch,
+                    net_snapshot_state,
+                    tx: None,
+                    last_reported: None,
+                }),
+                cv: std::sync::Condvar::new(),
+            }),
+            rx: None,
+            started: false,
+        }
+    }
+
+    fn ensure_started(
+        &mut self,
+        ctx: &egui::Context,
+        local_vpn_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        network_epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+        net_snapshot_state: &std::sync::Arc<std::sync::Mutex<Option<(bool, u64)>>>,
+        check_fn: fn() -> bool,
+        snapshot_fn: fn() -> vpn::NetworkSnapshot,
+        active_polling: bool,
+        force_refresh: bool,
+    ) {
+        let mut wake_worker = false;
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.local_vpn_flag = std::sync::Arc::clone(local_vpn_flag);
+        guard.network_epoch = std::sync::Arc::clone(network_epoch);
+        guard.net_snapshot_state = std::sync::Arc::clone(net_snapshot_state);
+        guard.check_fn = check_fn;
+        guard.snapshot_fn = snapshot_fn;
+        guard.wake = Some(ctx.clone());
+        if active_polling && !guard.active_polling {
+            wake_worker = true;
+            guard.force_refresh = true;
+        }
+        guard.active_polling = active_polling;
+        if force_refresh {
+            guard.force_refresh = true;
+            wake_worker = true;
+        }
+        if !self.started {
+            let (tx, rx) = mpsc::channel();
+            self.rx = Some(rx);
+            guard.tx = Some(tx);
+            self.started = true;
+            let shared = std::sync::Arc::clone(&self.shared);
+            drop(guard);
+            let _ = thread::Builder::new()
+                .name("databeam-vpn-monitor".to_string())
+                .spawn(move || Self::worker_loop(shared));
+            self.shared.cv.notify_one();
+            return;
+        }
+        drop(guard);
+        if wake_worker {
+            self.shared.cv.notify_one();
+        }
+    }
+
+    fn record_status(&self, active: bool) {
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_reported = Some(active);
+    }
+
+    fn worker_loop(shared: std::sync::Arc<VpnMonitorShared>) {
+        loop {
+            let (check_fn, snapshot_fn, force) = {
+                let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if guard.stopped {
+                        return;
+                    }
+                    if guard.force_refresh {
+                        guard.force_refresh = false;
+                        break (guard.check_fn, guard.snapshot_fn, true);
+                    }
+                    if !guard.active_polling {
+                        // Hidden & idle in tray or minimized: park completely with zero polling/repaints.
+                        guard = shared.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let (next, wait_res) = shared
+                        .cv
+                        .wait_timeout(guard, VPN_POLL_INTERVAL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                    if guard.stopped {
+                        return;
+                    }
+                    if guard.force_refresh {
+                        guard.force_refresh = false;
+                        break (guard.check_fn, guard.snapshot_fn, true);
+                    }
+                    if wait_res.timed_out() && guard.active_polling {
+                        break (guard.check_fn, guard.snapshot_fn, false);
+                    }
+                }
+            };
+            let (active, interface_signature) = probe_network_state(check_fn, snapshot_fn);
+            let (flag, epoch, snap_state) = {
+                let guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.stopped {
+                    return;
+                }
+                (
+                    std::sync::Arc::clone(&guard.local_vpn_flag),
+                    std::sync::Arc::clone(&guard.network_epoch),
+                    std::sync::Arc::clone(&guard.net_snapshot_state),
+                )
+            };
+            let _ = record_network_probe_state(active, interface_signature, &flag, &epoch, &snap_state);
+            let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stopped {
+                return;
+            }
+            let is_first = guard.last_reported.is_none();
+            let changed = guard.last_reported.is_some_and(|prev| prev != active);
+            guard.last_reported = Some(active);
+            if is_first || changed || force {
+                if let Some(tx) = &guard.tx {
+                    let _ = tx.send(active);
+                }
+                if is_first || changed {
+                    if let Some(wake) = &guard.wake {
+                        wake.request_repaint();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for VpnMonitor {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.stopped = true;
+            guard.tx = None;
+            guard.wake = None;
+        }
+        self.shared.cv.notify_all();
+    }
 }
 
 const OFFLINE_TRANSFER_TOAST: &str =
@@ -707,6 +967,24 @@ fn default_startup_tool(statuses: &[ToolStatus]) -> SelectedTool {
 
 impl Default for DataBeamApp {
     fn default() -> Self {
+        let local_vpn_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let network_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let net_snapshot_state = std::sync::Arc::new(std::sync::Mutex::new(None));
+        #[cfg(test)]
+        let vpn_check: fn() -> bool = || false;
+        #[cfg(not(test))]
+        let vpn_check: fn() -> bool = vpn::is_vpn_active;
+        #[cfg(test)]
+        let net_snapshot_check: fn() -> vpn::NetworkSnapshot = empty_network_snapshot;
+        #[cfg(not(test))]
+        let net_snapshot_check: fn() -> vpn::NetworkSnapshot = vpn::network_snapshot;
+        let vpn_monitor = VpnMonitor::with_network_state(
+            std::sync::Arc::clone(&local_vpn_flag),
+            std::sync::Arc::clone(&network_epoch),
+            std::sync::Arc::clone(&net_snapshot_state),
+            vpn_check,
+            net_snapshot_check,
+        );
         Self {
             view: AppView::Home,
             selected_tool: SelectedTool::EazySendme,
@@ -892,13 +1170,19 @@ impl Default for DataBeamApp {
             #[cfg(not(test))]
             online_check: app_update::has_internet_route,
             connection_delay_mode: ConnectionDelayMode::Auto,
+            receive_thirty_sec_transfers_remaining: 0,
+            send_thirty_sec_transfers_remaining: 0,
             vpn_detected: false,
+            peer_vpn_detected: false,
+            local_vpn_flag,
+            network_epoch,
+            net_snapshot_state,
+            active_transfer_wait_secs: NORMAL_CONNECTION_TIMEOUT_SECS,
+            active_transfer_extended_timeout: false,
             vpn_checked_at: None,
-            vpn_check_rx: None,
-            #[cfg(test)]
-            vpn_check: || false,
-            #[cfg(not(test))]
-            vpn_check: vpn::is_vpn_active,
+            vpn_monitor,
+            vpn_check,
+            net_snapshot_check,
             #[cfg(test)]
             slow_link_check: || false,
             #[cfg(not(test))]
@@ -976,7 +1260,7 @@ impl DataBeamApp {
             let wake = cc.egui_ctx.clone();
             app.transfer_log
                 .push("Preparing the patched Croc engine…".to_string());
-            thread::spawn(move || {
+            backend::spawn_worker(move || {
                 let path = install_managed_binary(&Tool::Croc);
                 let _ = tx.send(path);
                 wake.request_repaint();
@@ -1034,20 +1318,20 @@ impl DataBeamApp {
     }
 
     fn settings_file_path() -> Option<PathBuf> {
-        // Overridable for tests (so they never touch real user data) and
-        // portable installs.
-        if let Some(custom) = std::env::var_os("DATABEAM_SETTINGS_FILE") {
-            let custom = PathBuf::from(custom);
-            if !custom.as_os_str().is_empty() {
-                return Some(custom);
-            }
-        }
+        // Overridable for tests (per-thread so parallel tests never clobber
+        // each other's settings file) and portable installs.
         #[cfg(test)]
         {
-            None
+            return parse_tests::thread_settings_file_override();
         }
         #[cfg(not(test))]
         {
+            if let Some(custom) = std::env::var_os("DATABEAM_SETTINGS_FILE") {
+                let custom = PathBuf::from(custom);
+                if !custom.as_os_str().is_empty() {
+                    return Some(custom);
+                }
+            }
             static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
             CACHED
                 .get_or_init(|| {
@@ -1620,6 +1904,8 @@ impl DataBeamApp {
         self.troubleshoot_news = settings.troubleshoot_news;
         self.theme_mode = settings.theme_mode;
         self.connection_delay_mode = settings.connection_delay_mode;
+        self.receive_thirty_sec_transfers_remaining = settings.receive_thirty_sec_transfers_remaining.min(3);
+        self.send_thirty_sec_transfers_remaining = settings.send_thirty_sec_transfers_remaining.min(3);
     }
 
     fn trim_eazy_ticket_map(map: &mut HashMap<String, EazyCacheEntry>) {
@@ -1681,6 +1967,8 @@ impl DataBeamApp {
             troubleshoot_news: self.troubleshoot_news.clone(),
             theme_mode: self.theme_mode,
             connection_delay_mode: self.connection_delay_mode,
+            receive_thirty_sec_transfers_remaining: self.receive_thirty_sec_transfers_remaining.min(3),
+            send_thirty_sec_transfers_remaining: self.send_thirty_sec_transfers_remaining.min(3),
         };
         if let Some(parent) = path.parent() {
             let _ = secure_storage::write_encrypted_json_atomic(
@@ -1798,7 +2086,7 @@ impl DataBeamApp {
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.cleanup_scan_rx = Some(rx);
-        thread::spawn(move || {
+        backend::spawn_worker(move || {
             let _ = tx.send(blob_cleanup::scan(roots, show_prompt));
             ctx.request_repaint();
         });
@@ -2238,7 +2526,7 @@ impl DataBeamApp {
         self.picker_in_flight = true;
         self.picker_rx = Some(rx);
         self.picker_block_until = self.animation_time + 0.15;
-        thread::spawn(move || {
+        backend::spawn_worker(move || {
             let result = match request {
                 PickerRequest::SendFolder => {
                     PickerResult::SendFolder(rfd::FileDialog::new().pick_folder())
@@ -2329,7 +2617,7 @@ impl DataBeamApp {
                 self.send_items.push(item);
                 if needs_dir_size {
                     if let Some(tx) = self.size_update_tx.clone() {
-                        thread::spawn(move || {
+                        backend::spawn_worker(move || {
                             let size = dir_size_capped(&path, 0, 64);
                             let _ = tx.send((path, size));
                         });
@@ -2373,6 +2661,9 @@ impl DataBeamApp {
         self.native_receive_entry = None;
         self.recorded_send_active = false;
         self.transfer_is_send = None;
+        self.peer_vpn_detected = false;
+        self.active_transfer_wait_secs = NORMAL_CONNECTION_TIMEOUT_SECS;
+        self.active_transfer_extended_timeout = false;
         self.history_review_entry = None;
         self.cached_blob_dir_size = None;
         self.cached_resume_can_change_code = None;
@@ -2778,9 +3069,12 @@ impl DataBeamApp {
                 .split_once("after ")
                 .and_then(|(_, rest)| rest.split_once(" waiting for peer to rejoin"))
                 .map(|(w, _)| w.trim())
-                .filter(|w| !w.is_empty())
-                .unwrap_or("7s");
-            Some(format!("The other device did not rejoin within {wait} after the transfer was interrupted."))
+                .filter(|w| !w.is_empty());
+            if let Some(wait) = wait {
+                Some(format!("The other device did not rejoin within {wait} after the transfer was interrupted."))
+            } else {
+                Some("The other device did not rejoin before the reconnect timeout expired (the connection or network may have changed).".to_string())
+            }
         } else if lower == "eof" || lower.ends_with(": eof") || lower.contains("unexpected eof") {
             Some("Connection was closed unexpectedly by the peer or relay (EOF).".to_string())
         } else if lower.contains("room not found") {
@@ -2796,6 +3090,8 @@ impl DataBeamApp {
             Some("Connection timed out waiting for the relay or peer to respond.".to_string())
         } else if lower.contains("network is unreachable") || lower.contains("no route to host") {
             Some("Network is unreachable. Check your Wi-Fi or internet connection.".to_string())
+        } else if lower.contains("relay admission rejected") {
+            Some("Public Croc relay is busy or rate-limiting connections (relay admission rejected). Retry shortly, pick a custom relay, or use Sendme.".to_string())
         } else if lower.contains("connection refused") {
             Some("Connection was refused by the relay or peer.".to_string())
         } else if lower.contains("peer error:") && lower.contains("refusing files") {
@@ -2868,11 +3164,77 @@ impl DataBeamApp {
         }
     }
 
+    fn is_seven_sec_timeout_failure(
+        raw_error: &str,
+        explained_error: &str,
+        ticket_expired: bool,
+        active_wait_secs: u64,
+    ) -> bool {
+        if active_wait_secs >= VPN_CONNECTION_TIMEOUT_SECS {
+            return false;
+        }
+        if ticket_expired {
+            return true;
+        }
+        if raw_error.starts_with("Network or VPN changed mid-transfer")
+            || explained_error.starts_with("Network or VPN changed mid-transfer")
+        {
+            return false;
+        }
+        if raw_error.starts_with(TICKET_VERIFICATION_GUIDANCE)
+            || explained_error.starts_with(TICKET_VERIFICATION_GUIDANCE)
+            || raw_error.starts_with("Croc could not reconnect.")
+            || explained_error.starts_with("Croc could not reconnect.")
+        {
+            return true;
+        }
+        let lower_raw = raw_error.to_ascii_lowercase();
+        let lower_exp = explained_error.to_ascii_lowercase();
+        if Self::is_sas_error_message(&lower_raw)
+            || Self::is_sas_error_message(&lower_exp)
+            || lower_raw.contains("within 30s")
+            || lower_exp.contains("within 30s")
+            || lower_raw.contains("after 30s")
+        {
+            return false;
+        }
+        lower_raw.contains("waiting for peer to rejoin")
+            || lower_exp.contains("did not rejoin")
+            || lower_raw.contains("i/o timeout")
+            || lower_raw.contains("timed out")
+            || lower_exp.contains("timed out")
+            || lower_raw.contains("deadline exceeded")
+    }
+
+    fn maybe_escalate_thirty_sec_timeout(
+        &mut self,
+        raw_error: &str,
+        explained_error: &str,
+        ticket_expired: bool,
+    ) {
+        if self.connection_delay_mode == ConnectionDelayMode::ThirtySec {
+            return;
+        }
+        if Self::is_seven_sec_timeout_failure(
+            raw_error,
+            explained_error,
+            ticket_expired,
+            self.active_transfer_wait_secs,
+        ) {
+            let is_send = self.active_transfer_is_send();
+            if self.direction_thirty_sec_remaining(is_send) < 3 {
+                self.set_direction_thirty_sec_remaining(is_send, 3);
+                self.persist_user_settings();
+            }
+        }
+    }
+
     fn fail_transfer(&mut self, e: String) {
         let ticket_deadline = self.ticket_verification_deadline.take();
         let ticket_expired = ticket_deadline.is_some_and(|deadline| Instant::now() >= deadline)
             || e == TICKET_VERIFICATION_GUIDANCE
             || e.starts_with(TICKET_VERIFICATION_GUIDANCE);
+        let raw_error = e.clone();
         self.sas_reject_deadline = None;
         self.invalidate_history_cache();
         self.respond_croc_sas_prompt(false);
@@ -2947,6 +3309,9 @@ impl DataBeamApp {
             e
         };
         let sas_failure = sas_failure || Self::is_sas_error_message(&e);
+        if !sas_failure && e != "Transfer cancelled" {
+            self.maybe_escalate_thirty_sec_timeout(&raw_error, &e, ticket_expired);
+        }
 
         let non_retryable_easy_error = e.starts_with("Transfer code was not found")
             || e.starts_with("Another receiver is already using")
@@ -3033,6 +3398,12 @@ impl DataBeamApp {
     }
 
     fn require_fresh_easy_ticket(&mut self, expected_hash: String, message: &str) {
+        let ticket_expired = self
+            .ticket_verification_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            || message == TICKET_VERIFICATION_GUIDANCE
+            || message.starts_with(TICKET_VERIFICATION_GUIDANCE);
+        self.maybe_escalate_thirty_sec_timeout(message, message, ticket_expired);
         self.ticket_verification_deadline = None;
         self.sas_reject_deadline = None;
         self.easy_receive_attempt = EasyReceiveAttempt::NeedsFreshTicket(expected_hash);
@@ -3114,7 +3485,14 @@ impl DataBeamApp {
             }
         }
         let verification_deadline = self.ticket_verification_deadline;
-        SendmeReceiveOptions { ticket, output_dir: destination, blob_dir: Some(root), overwrite: true, verification_deadline }
+        SendmeReceiveOptions {
+            ticket,
+            output_dir: destination,
+            blob_dir: Some(root),
+            overwrite: true,
+            verification_deadline,
+            local_vpn: self.vpn_detected,
+        }
     }
 
     fn update_native_receive_entry(&mut self, output: Option<(PathBuf, bool)>) {
@@ -3550,7 +3928,7 @@ impl DataBeamApp {
         let croc = self.bundled_croc.clone();
         let sendme = self.bundled_sendme.clone();
         let wake = ctx.clone();
-        thread::spawn(move || {
+        backend::spawn_worker(move || {
             let statuses = detect_all_tools(croc.as_ref(), sendme.as_ref());
             let _ = tx.send(statuses);
             wake.request_repaint();
@@ -3609,7 +3987,7 @@ impl DataBeamApp {
         self.croc_update_check_rx = Some(rx);
         self.croc_update_phase = CrocUpdatePhase::Checking;
         let wake = ctx.clone();
-        thread::spawn(move || {
+        backend::spawn_worker(move || {
             if let Some(check_online) = online_gate {
                 if !check_online() {
                     drop(tx);
@@ -3634,7 +4012,7 @@ impl DataBeamApp {
         self.croc_update_apply_rx = Some(rx);
         self.croc_update_phase = CrocUpdatePhase::Updating;
         let wake = ctx.clone();
-        thread::spawn(move || {
+        backend::spawn_worker(move || {
             let outcome = croc_update_apply(&binary);
             let _ = tx.send(CrocUpdateApplyResult {
                 outcome,
@@ -3666,7 +4044,7 @@ impl DataBeamApp {
         self.croc_update_phase = CrocUpdatePhase::Updating;
         self.croc_legacy_migration_rx = Some(rx);
         let wake = ctx.clone();
-        thread::spawn(move || {
+        backend::spawn_worker(move || {
             let path = refresh_managed_croc_to_latest();
             let _ = tx.send(path);
             wake.request_repaint();
@@ -4031,6 +4409,22 @@ impl DataBeamApp {
                                     }
                                 }
                             }
+                            TransferMsg::PeerVpn(active) => {
+                                self.peer_vpn_detected = active;
+                                if active && self.connection_delay_mode != ConnectionDelayMode::SevenSec {
+                                    if self.active_transfer_wait_secs < VPN_CONNECTION_TIMEOUT_SECS {
+                                        self.active_transfer_wait_secs = VPN_CONNECTION_TIMEOUT_SECS;
+                                    }
+                                    if let Some(deadline) = &mut self.ticket_verification_deadline {
+                                        *deadline = (*deadline).max(
+                                            Instant::now()
+                                                + std::time::Duration::from_secs(
+                                                    VPN_CONNECTION_TIMEOUT_SECS,
+                                                ),
+                                        );
+                                    }
+                                }
+                            }
                             TransferMsg::Output(line) => {
                                 let lower = line.to_lowercase();
                                 if matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme) {
@@ -4391,6 +4785,7 @@ impl DataBeamApp {
                                             // Start croc_send
                                             if let Some(binary) = self.get_tool_binary(&Tool::Croc)
                                             {
+                                                self.refresh_vpn_status();
                                                 let confirm_sas = std::mem::take(&mut self.eazysendme_confirm_sas);
                                                 let opts = CrocSendOptions {
                                                     paths: Vec::new(),
@@ -4404,6 +4799,9 @@ impl DataBeamApp {
                                                     route_preference: CrocRoutePreference::Auto,
                                                     confirm_sas,
                                                     sas_resume_token: None,
+                                                    local_vpn: self.vpn_detected,
+                                                    allow_peer_vpn_wait: self.connection_delay_mode
+                                                        != ConnectionDelayMode::SevenSec,
                                                 };
                                                 let (croc_rx, croc_handle) =
                                                     backend::croc_send_with_mode_and_wait(
@@ -5102,6 +5500,7 @@ impl DataBeamApp {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
         }
+        self.refresh_vpn_status();
         let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
         if !online_verified && !allow_lan_croc && !(self.online_check)() {
             if is_auto && self.selected_tool == SelectedTool::EazySendme {
@@ -5131,7 +5530,6 @@ impl DataBeamApp {
             }
             return;
         }
-        self.refresh_vpn_status();
         if !is_auto {
             self.eazy_retry_count = 0;
             self.eazy_next_retry_time = None;
@@ -5231,8 +5629,14 @@ impl DataBeamApp {
             self.croc_verify_sas_send
         };
         let croc_confirm_sas = !self.croc_browser_send && verify_sas;
+        let prev_auto_extended = is_auto && self.active_transfer_extended_timeout;
         self.reset_transfer();
         self.transfer_is_send = Some(true);
+        self.active_transfer_extended_timeout = prev_auto_extended;
+        let wait_duration = self.begin_transfer_wait_budget(true, !is_auto);
+        self.local_vpn_flag
+            .store(self.vpn_detected, std::sync::atomic::Ordering::Relaxed);
+        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
         let known_total = self.known_total_size().filter(|_| !self.skip_duplicate_files);
 
         match self.selected_tool {
@@ -5256,6 +5660,8 @@ impl DataBeamApp {
                     sas_resume_token: croc_confirm_sas
                         .then(|| self.active_send_sas_resume_token.as_deref().and_then(backend::normalize_sas_resume_token))
                         .flatten(),
+                    local_vpn: self.vpn_detected,
+                    allow_peer_vpn_wait,
                 };
                 let relay = if self.croc_browser_send { None } else { self.custom_croc_relay() };
                 self.record_send_draft(opts.text_value.clone(), opts.custom_code.clone());
@@ -5265,13 +5671,14 @@ impl DataBeamApp {
                     known_total.unwrap_or(0),
                     is_auto,
                 );
-                let (rx, handle) = backend::croc_send_with_mode_and_wait(
+                let (rx, handle) = backend::croc_send_with_mode_and_network_wait(
                     opts,
                     &binary,
                     self.skip_duplicate_files,
                     relay,
                     self.croc_browser_send,
-                    Some(self.connection_wait_duration()),
+                    Some(wait_duration),
+                    Some(self.croc_network_watch(true)),
                 );
                 self.transfer_rx = Some(rx);
                 self.transfer_handle = Some(handle);
@@ -5281,6 +5688,8 @@ impl DataBeamApp {
                     paths: self.send_paths(),
                     one_shot: self.sendme_one_shot,
                     blob_dir: self.effective_sendme_send_blob_dir(),
+                    local_vpn: self.vpn_detected,
+                    local_vpn_flag: Some(std::sync::Arc::clone(&self.local_vpn_flag)),
                 };
                 self.record_send_draft(None, None);
                 self.begin_send_history(None, None, known_total.unwrap_or(0), is_auto);
@@ -5299,6 +5708,8 @@ impl DataBeamApp {
                     paths: self.send_paths(),
                     one_shot: true,
                     blob_dir: self.effective_sendme_send_blob_dir(),
+                    local_vpn: self.vpn_detected,
+                    local_vpn_flag: Some(std::sync::Arc::clone(&self.local_vpn_flag)),
                 };
                 let code = (!self.eazysendme_random_code).then(|| self.eazysendme_custom_code.trim().to_owned());
                 if !self.eazysendme_random_code {
@@ -5329,6 +5740,7 @@ impl DataBeamApp {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
         }
+        self.refresh_vpn_status();
         let easy_code = easy_sendme_code(&self.receive_code).map(str::to_owned);
         let effective_tool = if easy_code.is_some() { SelectedTool::EazySendme } else { self.selected_tool };
         let allow_lan_croc = self.allows_offline_lan_croc(effective_tool, false);
@@ -5377,7 +5789,6 @@ impl DataBeamApp {
             }
             return;
         }
-        self.refresh_vpn_status();
         if !is_auto {
             self.eazy_retry_count = 0;
             self.eazy_next_retry_time = None;
@@ -5407,9 +5818,6 @@ impl DataBeamApp {
             String::new()
         };
 
-        if !is_auto {
-            self.refresh_vpn_status();
-        }
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
             self.remember_sendme_blob_dir();
         }
@@ -5420,9 +5828,19 @@ impl DataBeamApp {
                 self.croc_verify_sas_receive && self.selected_tool == SelectedTool::EazySendme;
             self.croc_verify_sas_receive
         };
-        let wait_duration = self.connection_wait_duration();
+        let croc_input = (self.selected_tool == SelectedTool::Croc)
+            .then(|| parse_croc_receive_input(&self.receive_code));
+        let prev_auto_extended = is_auto && self.active_transfer_extended_timeout;
         self.reset_transfer();
         self.transfer_is_send = Some(false);
+        self.active_transfer_extended_timeout = prev_auto_extended;
+        if croc_input.as_ref().is_some_and(|parsed| parsed.peer_vpn) {
+            self.peer_vpn_detected = true;
+        }
+        let wait_duration = self.begin_transfer_wait_budget(false, !is_auto);
+        self.local_vpn_flag
+            .store(self.vpn_detected, std::sync::atomic::Ordering::Relaxed);
+        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
             self.ticket_verification_deadline = Some(Instant::now() + wait_duration);
             self.ticket_verification_status = if cached_ticket.is_some() {
@@ -5437,13 +5855,22 @@ impl DataBeamApp {
             self.easy_receive_attempt = EasyReceiveAttempt::RefreshingTicket(hash);
         }
         let raw_code = self.receive_code.trim().to_owned();
-        self.transfer_code = Some(raw_code.clone());
+        self.transfer_code = Some(
+            croc_input
+                .as_ref()
+                .map(|parsed| parsed.code.clone())
+                .unwrap_or_else(|| raw_code.clone()),
+        );
 
         // Persist custom receive codes into engine-specific recent history.
         let receive_recorded = match self.selected_tool {
-            SelectedTool::Croc => {
-                Self::record_recent_custom_code(&mut self.croc_receive_recent_codes, &self.receive_code)
-            }
+            SelectedTool::Croc => Self::record_recent_custom_code(
+                &mut self.croc_receive_recent_codes,
+                croc_input
+                    .as_ref()
+                    .map(|parsed| parsed.code.as_str())
+                    .unwrap_or(&self.receive_code),
+            ),
             SelectedTool::EazySendme => {
                 Self::record_recent_custom_code(&mut self.eazysendme_receive_recent_codes, &self.receive_code)
             }
@@ -5455,23 +5882,27 @@ impl DataBeamApp {
 
         match self.selected_tool {
             SelectedTool::Croc => {
-                let code = self.receive_code.trim().to_string();
+                let parsed = croc_input.unwrap_or_else(|| parse_croc_receive_input(&self.receive_code));
+                let relay = self.custom_croc_relay().or(parsed.relay);
                 let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                 let result = Self::croc_history_path()
                     .zip(self.effective_receive_folder())
                     .ok_or_else(|| std::io::Error::other("Choose a receive destination"))
                     .and_then(|(history, destination)| {
-                        croc_history::start_with_sas_and_timeouts(
+                        croc_history::start_with_sas_vpn_and_network_timeouts(
                             history,
                             destination,
-                            code,
+                            parsed.code,
                             &binary,
                             None,
                             self.always_unwrap,
-                            self.custom_croc_relay(),
+                            relay,
                             verify_sas,
                             alternate_wait,
                             wait_duration,
+                            self.vpn_detected,
+                            allow_peer_vpn_wait,
+                            Some(self.croc_network_watch(true)),
                         )
                     });
                 match result {
@@ -5523,13 +5954,15 @@ impl DataBeamApp {
 
                 // Fall back to Phase 1 (Croc)
                 let alternate_wait = backend::croc_alternate_relay_wait(true, wait_duration);
-                let (rx, handle) = match crate::backend::croc_receive_ticket_with_timeouts(
+                let (rx, handle) = match crate::backend::croc_receive_ticket_with_vpn_timeouts(
                     code_key,
                     &binary,
                     self.custom_croc_relay(),
                     verify_sas,
                     alternate_wait,
                     Some(wait_duration),
+                    self.vpn_detected,
+                    allow_peer_vpn_wait,
                 ) {
                     Ok(transfer) => transfer,
                     Err(error) => {
@@ -5729,6 +6162,7 @@ impl DataBeamApp {
                             })
                             .response.on_hover_text("How long Receive and relay reconnects wait before timing out. Auto uses 7s normally and 30s on VPN or slow paths; choose 30s if the other device is on a slow or VPN connection.");
                         if previous_delay != self.connection_delay_mode {
+                            self.clear_thirty_sec_escalations();
                             self.persist_user_settings();
                         }
                         if ui.checkbox(&mut self.skip_duplicate_files, "Skip identical files when sending")
@@ -5775,6 +6209,11 @@ impl DataBeamApp {
                         }
                         ui.label(RichText::new("Keeps the 20 most recent send and 20 most recent receive entries.").size(11.0).color(p.text_muted));
                     });
+                    ui.add_space(6.0);
+                    self.show_sendme_blob_dir_setup(
+                        ui,
+                        self.transfer_state == TransferState::Running,
+                    );
                 });
                 egui::CollapsingHeader::new("Window and tray").show(ui, |ui| {
                     // NOTE: checkbox edits a LOCAL copy on purpose. Binding `&mut
@@ -6015,7 +6454,7 @@ impl DataBeamApp {
                         let ctx = ctx.clone();
                         let (tx, rx) = mpsc::channel();
                         self.cleanup_scan_rx = Some(rx);
-                        std::thread::spawn(move || {
+                        backend::spawn_worker(move || {
                             for path in targets {
                                 let _ = std::fs::remove_dir_all(&path);
                             }
@@ -6061,68 +6500,182 @@ impl DataBeamApp {
         }
     }
 
+    fn croc_network_watch(&self, fast_fail_on_network_change: bool) -> backend::CrocNetworkWatch {
+        let epoch = std::sync::Arc::clone(&self.network_epoch);
+        let vpn_flag = std::sync::Arc::clone(&self.local_vpn_flag);
+        let snap_state = std::sync::Arc::clone(&self.net_snapshot_state);
+        let check_fn = self.vpn_check;
+        let snapshot_fn = self.net_snapshot_check;
+        let probe_epoch = std::sync::Arc::clone(&epoch);
+        backend::CrocNetworkWatch {
+            epoch,
+            probe: Some(std::sync::Arc::new(move || {
+                let (active, interface_signature) = probe_network_state(check_fn, snapshot_fn);
+                let _ = record_network_probe_state(
+                    active,
+                    interface_signature,
+                    &vpn_flag,
+                    &probe_epoch,
+                    &snap_state,
+                );
+            })),
+            fast_fail_on_network_change,
+        }
+    }
+
+    fn active_ui_repaint_delay(
+        ui_hidden: bool,
+        transfer_running: bool,
+        waiting_for_peer: bool,
+        has_retry_timer: bool,
+    ) -> Option<std::time::Duration> {
+        if ui_hidden {
+            if transfer_running {
+                Some(std::time::Duration::from_millis(500))
+            } else {
+                None
+            }
+        } else if transfer_running || has_retry_timer {
+            let interval_ms = if waiting_for_peer || !transfer_running {
+                500
+            } else {
+                100
+            };
+            Some(std::time::Duration::from_millis(interval_ms))
+        } else {
+            None
+        }
+    }
+
     fn refresh_vpn_status(&mut self) {
         let prev = self.vpn_detected;
-        self.vpn_detected = (self.vpn_check)();
+        let (active, interface_signature) =
+            probe_network_state(self.vpn_check, self.net_snapshot_check);
+        let changed = record_network_probe_state(
+            active,
+            interface_signature,
+            &self.local_vpn_flag,
+            &self.network_epoch,
+            &self.net_snapshot_state,
+        );
+        self.vpn_detected = active;
         self.vpn_checked_at = Some(Instant::now());
-        if self.vpn_detected != prev {
+        self.vpn_monitor.record_status(self.vpn_detected);
+        if self.vpn_detected != prev && !changed {
             clear_slow_network_link();
             sendme_native::notify_network_change();
+            self.network_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
     }
 
     fn start_vpn_check(&mut self, ctx: &egui::Context) {
-        if self.vpn_check_rx.is_some() {
-            return;
-        }
-        let check = self.vpn_check;
-        let (tx, rx) = mpsc::channel();
-        self.vpn_check_rx = Some(rx);
         self.vpn_checked_at = Some(Instant::now());
-        let wake = ctx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(check());
-            wake.request_repaint();
-        });
+        self.vpn_monitor.ensure_started(
+            ctx,
+            &self.local_vpn_flag,
+            &self.network_epoch,
+            &self.net_snapshot_state,
+            self.vpn_check,
+            self.net_snapshot_check,
+            true,
+            true,
+        );
     }
 
-    fn poll_vpn_check(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.vpn_check_rx {
-            match rx.try_recv() {
-                Ok(active) => {
-                    if active != self.vpn_detected {
-                        clear_slow_network_link();
-                        sendme_native::notify_network_change();
-                    }
-                    self.vpn_detected = active;
-                    self.vpn_checked_at = Some(Instant::now());
-                    self.vpn_check_rx = None;
+    fn poll_vpn_check(&mut self, ctx: &egui::Context, active_polling: bool) {
+        if let Some(rx) = &self.vpn_monitor.rx {
+            let mut latest = None;
+            while let Ok(active) = rx.try_recv() {
+                latest = Some(active);
+            }
+            if let Some(active) = latest {
+                if active != self.vpn_detected {
+                    clear_slow_network_link();
+                    sendme_native::notify_network_change();
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.vpn_check_rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
+                self.vpn_detected = active;
+                self.local_vpn_flag
+                    .store(active, std::sync::atomic::Ordering::Relaxed);
+                self.vpn_checked_at = Some(Instant::now());
             }
         }
-        if self.vpn_check_rx.is_none()
-            && self
-                .vpn_checked_at
-                .is_none_or(|at| at.elapsed() >= VPN_POLL_INTERVAL)
-        {
-            self.start_vpn_check(ctx);
-        }
-        let repaint_in = self
-            .vpn_checked_at
-            .map_or(VPN_POLL_INTERVAL, |at| VPN_POLL_INTERVAL.saturating_sub(at.elapsed()))
-            .max(std::time::Duration::from_millis(250));
-        ctx.request_repaint_after(repaint_in);
+        self.vpn_monitor.ensure_started(
+            ctx,
+            &self.local_vpn_flag,
+            &self.network_epoch,
+            &self.net_snapshot_state,
+            self.vpn_check,
+            self.net_snapshot_check,
+            active_polling,
+            false,
+        );
     }
 
-    fn connection_wait_duration(&self) -> std::time::Duration {
+    fn direction_thirty_sec_remaining(&self, is_send: bool) -> u8 {
+        if is_send {
+            self.send_thirty_sec_transfers_remaining
+        } else {
+            self.receive_thirty_sec_transfers_remaining
+        }
+    }
+
+    fn set_direction_thirty_sec_remaining(&mut self, is_send: bool, count: u8) {
+        let clamped = count.min(3);
+        if is_send {
+            self.send_thirty_sec_transfers_remaining = clamped;
+        } else {
+            self.receive_thirty_sec_transfers_remaining = clamped;
+        }
+    }
+
+    fn clear_thirty_sec_escalations(&mut self) {
+        self.receive_thirty_sec_transfers_remaining = 0;
+        self.send_thirty_sec_transfers_remaining = 0;
+        self.active_transfer_extended_timeout = false;
+    }
+
+    fn effective_wait_for_direction(
+        &self,
+        is_send: bool,
+        user_initiated_pending: bool,
+    ) -> (u64, bool) {
         let slow_path = !self.vpn_detected && (self.slow_link_check)();
-        let secs = self
+        let mut secs = self
             .connection_delay_mode
             .wait_secs_for(self.vpn_detected, slow_path);
+        if self.connection_delay_mode != ConnectionDelayMode::SevenSec && self.peer_vpn_detected {
+            secs = secs.max(VPN_CONNECTION_TIMEOUT_SECS);
+        }
+        let escalated = self.connection_delay_mode != ConnectionDelayMode::ThirtySec
+            && (self.direction_thirty_sec_remaining(is_send) > 0
+                || (!user_initiated_pending && self.active_transfer_extended_timeout));
+        let used_extension = escalated && secs < VPN_CONNECTION_TIMEOUT_SECS;
+        if escalated {
+            secs = secs.max(VPN_CONNECTION_TIMEOUT_SECS);
+        }
+        (secs, used_extension)
+    }
+
+    fn begin_transfer_wait_budget(
+        &mut self,
+        is_send: bool,
+        user_initiated: bool,
+    ) -> std::time::Duration {
+        let remaining = self.direction_thirty_sec_remaining(is_send);
+        let (secs, used_extension) = self.effective_wait_for_direction(is_send, user_initiated);
+        if user_initiated
+            && self.connection_delay_mode != ConnectionDelayMode::ThirtySec
+            && remaining > 0
+        {
+            self.set_direction_thirty_sec_remaining(is_send, remaining - 1);
+            self.persist_user_settings();
+        }
+        self.active_transfer_wait_secs = secs;
+        self.active_transfer_extended_timeout = used_extension
+            || (!user_initiated
+                && self.connection_delay_mode != ConnectionDelayMode::ThirtySec
+                && remaining > 0
+                && secs >= VPN_CONNECTION_TIMEOUT_SECS);
         if secs == TICKET_VERIFICATION_TIMEOUT.as_secs() {
             TICKET_VERIFICATION_TIMEOUT
         } else {
@@ -6130,15 +6683,60 @@ impl DataBeamApp {
         }
     }
 
-    fn vpn_status_badge(&self) -> Option<&'static str> {
-        if !self.vpn_detected {
-            return None;
-        }
-        Some(if self.connection_delay_mode.wait_secs(true) >= VPN_CONNECTION_TIMEOUT_SECS {
-            "VPN detected · 30s wait"
+    fn connection_wait_duration(&self) -> std::time::Duration {
+        let is_send = if self.transfer_state == TransferState::Running {
+            self.active_transfer_is_send()
         } else {
-            "VPN detected · 7s wait"
-        })
+            self.view == AppView::Send
+        };
+        let (secs, _) = self.effective_wait_for_direction(
+            is_send,
+            self.transfer_state != TransferState::Running,
+        );
+        if secs == TICKET_VERIFICATION_TIMEOUT.as_secs() {
+            TICKET_VERIFICATION_TIMEOUT
+        } else {
+            std::time::Duration::from_secs(secs)
+        }
+    }
+
+    fn vpn_status_badge(&self) -> Option<String> {
+        let running = self.transfer_state == TransferState::Running;
+        let is_send = if running {
+            self.active_transfer_is_send()
+        } else {
+            self.view == AppView::Send
+        };
+        let wait_secs = if running {
+            self.active_transfer_wait_secs
+                .max(self.connection_wait_duration().as_secs())
+        } else {
+            self.connection_wait_duration().as_secs()
+        };
+        let wait_tag = if wait_secs >= VPN_CONNECTION_TIMEOUT_SECS {
+            "30s wait"
+        } else {
+            "7s wait"
+        };
+        match (self.vpn_detected, self.peer_vpn_detected) {
+            (true, true) => Some(format!("Local & Peer VPN · {wait_tag}")),
+            (true, false) => Some(format!("VPN detected · {wait_tag}")),
+            (false, true) => Some(format!("Peer VPN detected · {wait_tag}")),
+            (false, false) => {
+                if self.connection_delay_mode == ConnectionDelayMode::ThirtySec {
+                    return None;
+                }
+                if running && self.active_transfer_extended_timeout {
+                    Some("30s timeout active (auto-extended)".to_string())
+                } else {
+                    let remaining = self.direction_thirty_sec_remaining(is_send);
+                    (remaining > 0).then(|| {
+                        let unit = if remaining == 1 { "transfer" } else { "transfers" };
+                        format!("30s timeout active ({remaining} {unit} left)")
+                    })
+                }
+            }
+        }
     }
 
     fn custom_croc_relay(&self) -> Option<String> {
@@ -6197,7 +6795,12 @@ impl DataBeamApp {
                     return;
                 };
                 let p = Palette::for_ui(ui);
-                let qr_payload = qr_payload_for_transfer(self.selected_tool, browser_send, code);
+                let qr_payload = qr_payload_for_transfer(
+                    self.selected_tool,
+                    browser_send,
+                    code,
+                    self.vpn_detected,
+                );
                 ui.label(RichText::new(share_label).color(p.text_secondary));
                 ui.horizontal(|ui| {
                     if accent_button_sized(ui, "📋 Copy Code", accent, Vec2::new(100.0, 24.0)).clicked()
@@ -6302,6 +6905,12 @@ impl DataBeamApp {
 
 impl eframe::App for DataBeamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.run_frame(ctx);
+    }
+}
+
+impl DataBeamApp {
+    fn run_frame(&mut self, ctx: &egui::Context) {
         self.animation_time = ctx.input(|i| i.time);
         self.theme_watcher.poll(ctx, self.theme_mode);
         if self.settings_dirty_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(400)) {
@@ -6429,19 +7038,21 @@ impl eframe::App for DataBeamApp {
         }
         if self.updater_manual_click && !self.app_updater.busy() && !self.app_updater.installing {
             self.updater_manual_click = false;
-            if self.app_updater.status.as_deref() == Some(app_update::OFFLINE_CHECK_MESSAGE) {
-                self.show_toast(app_update::OFFLINE_CHECK_MESSAGE.to_owned(), WARNING);
+            if let Some(status) = self.app_updater.status.as_deref() {
+                if app_update::is_offline_message(status) {
+                    self.show_toast(status.to_owned(), WARNING);
+                }
             }
         }
         // Automatic checks are Windows-only; macOS/Linux remain manual-only.
         self.poll_tool_detection();
-        self.poll_vpn_check(ctx);
         self.poll_managed_install(ctx);
         self.poll_croc_update(ctx);
         self.maybe_trigger_croc_update_check(ctx);
         self.expire_ticket_verification(Instant::now());
         self.expire_sas_reject(Instant::now());
 
+        let mut window_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         if let TransferState::Failed(_) = self.transfer_state {
             if let Some(retry_time) = self.eazy_next_retry_time {
                 if self.animation_time >= retry_time {
@@ -6453,7 +7064,11 @@ impl eframe::App for DataBeamApp {
                     }
                 } else {
                     let remaining = (retry_time - self.animation_time).max(0.0);
-                    let delay = if self.window_in_tray { remaining } else { remaining.min(0.1) };
+                    let delay = if self.window_in_tray || window_minimized {
+                        remaining
+                    } else {
+                        remaining.min(0.5)
+                    };
                     ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
                 }
             }
@@ -6469,12 +7084,13 @@ impl eframe::App for DataBeamApp {
                 Self::croc_history_path()
                     .is_some_and(|dir| croc_history::pending_review(&dir, id).is_some())
             });
-        if tray_ui_hidden
+        if (tray_ui_hidden || window_minimized)
             && (self.croc_sas_prompt.is_some()
                 || self.croc_partial_prompt.is_some()
                 || has_pending_review)
         {
             self.show_main_window(ctx);
+            window_minimized = false;
             #[cfg(not(target_os = "macos"))]
             {
                 tray_ui_hidden = self.window_in_tray;
@@ -6484,14 +7100,27 @@ impl eframe::App for DataBeamApp {
                 tray_ui_hidden = self.macos_tray_is_hidden();
             }
         }
+        let ui_hidden = tray_ui_hidden || window_minimized;
+        let active_vpn_polling = !ui_hidden || self.transfer_state == TransferState::Running;
+        self.poll_vpn_check(ctx, active_vpn_polling);
 
-        if !tray_ui_hidden && (self.transfer_state == TransferState::Running || self.eazy_next_retry_time.is_some()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        } else if tray_ui_hidden && self.transfer_state == TransferState::Running {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        let waiting_for_peer = self.transfer_state == TransferState::Running
+            && matches!(
+                self.transfer_phase,
+                TransferPhase::WaitingForReceiver | TransferPhase::EazyWaitingForPeer
+            )
+            && self.ticket_verification_deadline.is_none()
+            && self.sas_reject_deadline.is_none();
+        if let Some(delay) = Self::active_ui_repaint_delay(
+            ui_hidden,
+            self.transfer_state == TransferState::Running,
+            waiting_for_peer,
+            self.eazy_next_retry_time.is_some(),
+        ) {
+            ctx.request_repaint_after(delay);
         }
-        if tray_ui_hidden {
-            // Poll background work above; hidden UI widgets must not animate.
+        if ui_hidden {
+            // Poll background work above; hidden or minimized UI widgets must not animate.
             return;
         }
         self.show_croc_history(ctx);
@@ -6529,12 +7158,13 @@ impl eframe::App for DataBeamApp {
                             .on_hover_text(tooltip).clicked() {
                             self.updater_manual_click = true;
                             self.app_updater.install(ctx);
-                            if !self.app_updater.busy()
-                                && !self.app_updater.installing
-                                && self.app_updater.status.as_deref() == Some(app_update::OFFLINE_CHECK_MESSAGE)
-                            {
-                                self.updater_manual_click = false;
-                                self.show_toast(app_update::OFFLINE_CHECK_MESSAGE.to_owned(), WARNING);
+                            if !self.app_updater.busy() && !self.app_updater.installing {
+                                if let Some(status) = self.app_updater.status.as_deref() {
+                                    if app_update::is_offline_message(status) {
+                                        self.updater_manual_click = false;
+                                        self.show_toast(status.to_owned(), WARNING);
+                                    }
+                                }
                             }
                         }
                         if let Some(status) = &self.app_updater.status {
@@ -6812,7 +7442,7 @@ impl DataBeamApp {
                 }
                 if let Some(badge) = self.vpn_status_badge() {
                     ui.add_space(2.0);
-                    status_badge(ui, badge, WARNING);
+                    status_badge(ui, &badge, WARNING);
                 }
             });
     }
@@ -7501,17 +8131,21 @@ impl DataBeamApp {
                         let review_entry = entry.id.clone();
                         self.refresh_vpn_status();
                         let verify_sas = self.croc_verify_sas_receive;
-                        let wait_duration = self.connection_wait_duration();
+                        let (wait_secs, _) = self.effective_wait_for_direction(false, true);
+                        let wait_duration = std::time::Duration::from_secs(wait_secs);
                         let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
-                        match croc_history::start_with_sas_and_timeouts(
+                        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
+                        match croc_history::start_with_sas_vpn_and_network_timeouts(
                             directory.clone(), entry.destination.clone(), code.clone(), &binary,
                             Some(entry), self.always_unwrap, self.custom_croc_relay(), verify_sas,
-                            alternate_wait, wait_duration,
+                            alternate_wait, wait_duration, self.vpn_detected, allow_peer_vpn_wait,
+                            Some(self.croc_network_watch(true)),
                         ) {
                             Ok((rx, handle)) => {
                                 self.switch_tool(SelectedTool::Croc);
                                 self.reset_transfer();
                                 self.transfer_is_send = Some(false);
+                                self.begin_transfer_wait_budget(false, true);
                                 self.view = AppView::Receive;
                                 self.receive_code = code.clone();
                                 self.transfer_code = Some(code);
@@ -7932,15 +8566,9 @@ impl DataBeamApp {
     }
 
     fn show_sendme_blob_dir_setup(&mut self, ui: &mut egui::Ui, locked: bool) {
-        if self.selected_tool != SelectedTool::Sendme
-            && self.selected_tool != SelectedTool::EazySendme
-        {
-            return;
-        }
-
         let p = Palette::for_ui(ui);
         card_frame(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Blob Cache")
                         .color(p.text_primary)
@@ -7980,7 +8608,7 @@ impl DataBeamApp {
 
                 if self.sendme_blob_dir_mode == SendmeBlobDirMode::Custom {
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let custom_text = self
                             .sendme_blob_custom_dir
                             .as_ref()
@@ -8700,15 +9328,6 @@ impl DataBeamApp {
                 });
             });
         });
-        self.show_sendme_blob_dir_setup(
-            ui,
-            self.transfer_state == TransferState::Running,
-        );
-        if self.selected_tool == SelectedTool::Sendme
-            || self.selected_tool == SelectedTool::EazySendme
-        {
-            ui.add_space(6.0);
-        }
         if self.selected_tool == SelectedTool::Croc && self.croc_received_text.is_some() {
             ui.add_space(6.0);
             let copied = self.croc_text_copied_until.is_some_and(|until| self.animation_time < until);
@@ -8910,7 +9529,7 @@ impl DataBeamApp {
                     if connecting {
                         if let Some(badge) = self.vpn_status_badge() {
                             ui.add_space(2.0);
-                            status_badge(ui, badge, WARNING);
+                            status_badge(ui, &badge, WARNING);
                         }
                     }
                     ui.add_space(4.0);
@@ -9363,14 +9982,128 @@ fn unsupported_croc_link_feature(raw: &str) -> Option<String> {
     None
 }
 
-fn qr_payload_for_transfer(tool: SelectedTool, croc_browser_send: bool, code: &str) -> String {
+fn decode_uri_query_component(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCrocReceiveInput {
+    code: String,
+    relay: Option<String>,
+    peer_vpn: bool,
+}
+
+fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
+    let trimmed = raw.trim();
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| {
+            trimmed
+                .to_ascii_lowercase()
+                .starts_with("getcroc.com/")
+                .then_some(trimmed)
+        })
+        .or_else(|| {
+            trimmed
+                .to_ascii_lowercase()
+                .starts_with("getcroc.com?")
+                .then_some(trimmed)
+        });
+    let Some(rest) = after_scheme else {
+        return ParsedCrocReceiveInput {
+            code: trimmed.to_string(),
+            relay: None,
+            peer_vpn: false,
+        };
+    };
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let Some((authority_and_path, query)) = no_frag.split_once('?') else {
+        return ParsedCrocReceiveInput {
+            code: trimmed.to_string(),
+            relay: None,
+            peer_vpn: false,
+        };
+    };
+    let host = authority_and_path
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if !host.eq_ignore_ascii_case("getcroc.com") {
+        return ParsedCrocReceiveInput {
+            code: trimmed.to_string(),
+            relay: None,
+            peer_vpn: false,
+        };
+    }
+    let mut code = None;
+    let mut relay = None;
+    let mut peer_vpn = false;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = decode_uri_query_component(v.trim());
+        if key.eq_ignore_ascii_case("code") && !val.trim().is_empty() {
+            code = Some(val.trim().to_string());
+        } else if key.eq_ignore_ascii_case("relay") && !val.trim().is_empty() {
+            relay = Some(val.trim().to_string());
+        } else if key.eq_ignore_ascii_case("vpn") {
+            let vlower = val.trim().to_ascii_lowercase();
+            peer_vpn = vlower == "1" || vlower == "true";
+        }
+    }
+    if let Some(code) = code {
+        ParsedCrocReceiveInput {
+            code,
+            relay,
+            peer_vpn,
+        }
+    } else {
+        ParsedCrocReceiveInput {
+            code: trimmed.to_string(),
+            relay: None,
+            peer_vpn: false,
+        }
+    }
+}
+
+fn qr_payload_for_transfer(
+    tool: SelectedTool,
+    croc_browser_send: bool,
+    code: &str,
+    local_vpn: bool,
+) -> String {
     if tool == SelectedTool::Croc && croc_browser_send {
         let pool = crate::croc_relays::current_pool();
         let relay = pool.primary_relay(code);
+        let vpn_suffix = if local_vpn { "&vpn=1" } else { "" };
         format!(
-            "https://getcroc.com/?code={}&relay={}",
+            "https://getcroc.com/?code={}&relay={}{}",
             encode_uri_query_component(code),
             encode_uri_query_component(relay),
+            vpn_suffix,
         )
     } else {
         code.to_string()
@@ -10544,11 +11277,11 @@ mod parse_tests {
 
         app.vpn_detected = true;
         assert_eq!(app.connection_wait_duration().as_secs(), 30);
-        assert_eq!(app.vpn_status_badge(), Some("VPN detected · 30s wait"));
+        assert_eq!(app.vpn_status_badge().as_deref(), Some("VPN detected · 30s wait"));
 
         app.connection_delay_mode = ConnectionDelayMode::SevenSec;
         assert_eq!(app.connection_wait_duration().as_secs(), 7);
-        assert_eq!(app.vpn_status_badge(), Some("VPN detected · 7s wait"));
+        assert_eq!(app.vpn_status_badge().as_deref(), Some("VPN detected · 7s wait"));
 
         app.vpn_detected = false;
         assert_eq!(app.connection_wait_duration().as_secs(), 7);
@@ -10657,31 +11390,35 @@ mod parse_tests {
             super::encode_uri_query_component(pool.primary_relay("1234-amber-river-cloud"))
         );
         assert_eq!(
-            super::qr_payload_for_transfer(SelectedTool::Croc, true, "1234-amber-river-cloud"),
+            super::qr_payload_for_transfer(SelectedTool::Croc, true, "1234-amber-river-cloud", false),
             expected_amber
         );
         assert_eq!(
-            super::qr_payload_for_transfer(SelectedTool::Croc, true, "goodboy"),
+            super::qr_payload_for_transfer(SelectedTool::Croc, true, "goodboy", false),
             "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009"
+        );
+        assert_eq!(
+            super::qr_payload_for_transfer(SelectedTool::Croc, true, "goodboy", true),
+            "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009&vpn=1"
         );
         let expected_custom = format!(
             "https://getcroc.com/?code=custom%2B123&relay={}",
             super::encode_uri_query_component(pool.primary_relay("custom+123"))
         );
         assert_eq!(
-            super::qr_payload_for_transfer(SelectedTool::Croc, true, "custom+123"),
+            super::qr_payload_for_transfer(SelectedTool::Croc, true, "custom+123", false),
             expected_custom
         );
         assert_eq!(
-            super::qr_payload_for_transfer(SelectedTool::Croc, false, "1234-amber-river-cloud"),
+            super::qr_payload_for_transfer(SelectedTool::Croc, false, "1234-amber-river-cloud", true),
             "1234-amber-river-cloud"
         );
         assert_eq!(
-            super::qr_payload_for_transfer(SelectedTool::EazySendme, true, "1234-amber-river-cloud-esm"),
+            super::qr_payload_for_transfer(SelectedTool::EazySendme, true, "1234-amber-river-cloud-esm", true),
             "1234-amber-river-cloud-esm"
         );
         assert_eq!(
-            super::qr_payload_for_transfer(SelectedTool::Sendme, true, "blobticket123"),
+            super::qr_payload_for_transfer(SelectedTool::Sendme, true, "blobticket123", true),
             "blobticket123"
         );
         assert!(super::desktop_qr_image(&expected_amber, 5).is_ok());
@@ -12491,22 +13228,34 @@ mod parse_tests {
     }
 
     static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    thread_local! {
+        static THREAD_SETTINGS_FILE: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
-    /// Guards `DATABEAM_SETTINGS_FILE` so parallel tests serialize access to
-    /// the process-wide override and a panic cannot leak it.
+    pub(super) fn thread_settings_file_override() -> Option<std::path::PathBuf> {
+        THREAD_SETTINGS_FILE.with(|slot| slot.borrow().clone())
+    }
+
+    /// Guards test settings overrides so each test thread stays isolated from
+    /// unrelated parallel tests while serializing key-cache resets.
     struct SettingsFileGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
     impl SettingsFileGuard {
         fn set(path: &std::path::Path) -> Self {
             let lock = SETTINGS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            std::env::set_var("DATABEAM_SETTINGS_FILE", path);
+            THREAD_SETTINGS_FILE.with(|slot| {
+                *slot.borrow_mut() = Some(path.to_path_buf());
+            });
             SettingsFileGuard(lock)
         }
     }
     impl Drop for SettingsFileGuard {
         fn drop(&mut self) {
-            std::env::remove_var("DATABEAM_SETTINGS_FILE");
+            THREAD_SETTINGS_FILE.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
         }
     }
 
@@ -14501,6 +15250,11 @@ mod parse_tests {
         assert!(DataBeamApp::explain_croc_failure("timed out after 30s waiting for peer to rejoin")
             .unwrap()
             .contains("within 30s"));
+        assert!(DataBeamApp::explain_croc_failure(
+            "relay connection failed: could not connect to relay.crocapp.dev:9009: relay admission rejected"
+        )
+        .unwrap()
+        .contains("rate-limiting"));
     }
 
     #[test]
@@ -14531,5 +15285,446 @@ mod parse_tests {
         let loaded = super::croc_history::send_entries(&send_dir);
         assert_eq!(loaded.len(), 1);
         assert!(loaded[0].browser);
+    }
+
+    #[test]
+    fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
+        use super::{ConnectionDelayMode, NORMAL_CONNECTION_TIMEOUT_SECS};
+        let mut app = DataBeamApp::default();
+        app.transfer_state = TransferState::Running;
+        app.transfer_is_send = Some(false);
+        app.active_transfer_wait_secs = NORMAL_CONNECTION_TIMEOUT_SECS;
+        app.ticket_verification_deadline = Some(Instant::now() + std::time::Duration::from_secs(7));
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+
+        tx.send(TransferMsg::PeerVpn(true)).unwrap();
+        app.poll_transfer();
+        assert!(app.peer_vpn_detected);
+        assert_eq!(app.connection_wait_duration().as_secs(), 30);
+        assert_eq!(app.vpn_status_badge().as_deref(), Some("Peer VPN detected · 30s wait"));
+        assert!(
+            app.ticket_verification_deadline
+                .unwrap()
+                .saturating_duration_since(Instant::now())
+                >= std::time::Duration::from_secs(28)
+        );
+
+        app.vpn_detected = true;
+        assert_eq!(app.vpn_status_badge().as_deref(), Some("Local & Peer VPN · 30s wait"));
+
+        app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+        app.active_transfer_wait_secs = NORMAL_CONNECTION_TIMEOUT_SECS;
+        assert_eq!(app.connection_wait_duration().as_secs(), 7);
+        assert_eq!(app.vpn_status_badge().as_deref(), Some("Local & Peer VPN · 7s wait"));
+
+        let parsed = super::parse_croc_receive_input(
+            "https://getcroc.com/?code=custom%2B123&relay=3.getcroc.com%3A9009&vpn=1",
+        );
+        assert_eq!(
+            parsed,
+            super::ParsedCrocReceiveInput {
+                code: "custom+123".into(),
+                relay: Some("3.getcroc.com:9009".into()),
+                peer_vpn: true,
+            }
+        );
+        let plain = super::parse_croc_receive_input("1234-amber-river-cloud-esm");
+        assert_eq!(
+            plain,
+            super::ParsedCrocReceiveInput {
+                code: "1234-amber-river-cloud-esm".into(),
+                relay: None,
+                peer_vpn: false,
+            }
+        );
+        let blob = super::parse_croc_receive_input("blobafake1234");
+        assert!(!blob.peer_vpn);
+        assert_eq!(blob.code, "blobafake1234");
+    }
+
+    #[test]
+    fn direction_aware_seven_sec_timeout_escalates_next_three_transfers_and_persists() {
+        use super::ConnectionDelayMode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let _guard = SettingsFileGuard::set(&path);
+
+        let mut app = DataBeamApp::default();
+        app.view = AppView::Receive;
+        app.connection_delay_mode = ConnectionDelayMode::Auto;
+
+        // 1. Non-timeout errors must never trigger escalation.
+        app.transfer_state = TransferState::Running;
+        app.transfer_is_send = Some(false);
+        app.active_transfer_wait_secs = 7;
+        app.fail_transfer("Room not found".into());
+        assert_eq!(app.receive_thirty_sec_transfers_remaining, 0);
+
+        app.transfer_state = TransferState::Running;
+        app.transfer_is_send = Some(false);
+        app.active_transfer_wait_secs = 7;
+        app.fail_transfer("SAS verification refused".into());
+        assert_eq!(app.receive_thirty_sec_transfers_remaining, 0);
+
+        // 2. Receive 7s timeout -> next 3 Receives use 30s; Sends remain at 7s.
+        app.transfer_state = TransferState::Running;
+        app.transfer_is_send = Some(false);
+        app.active_transfer_wait_secs = 7;
+        app.fail_transfer(TICKET_VERIFICATION_GUIDANCE.into());
+        assert_eq!(app.receive_thirty_sec_transfers_remaining, 3);
+        assert_eq!(app.send_thirty_sec_transfers_remaining, 0);
+        assert_eq!(app.effective_wait_for_direction(false, true).0, 30);
+        assert_eq!(app.effective_wait_for_direction(true, true).0, 7);
+        assert_eq!(
+            app.vpn_status_badge().as_deref(),
+            Some("30s timeout active (3 transfers left)")
+        );
+
+        // Persists across restart.
+        let mut reloaded = DataBeamApp::default();
+        reloaded.load_user_settings();
+        assert_eq!(reloaded.receive_thirty_sec_transfers_remaining, 3);
+        assert_eq!(reloaded.send_thirty_sec_transfers_remaining, 0);
+
+        // Consumes exactly 3 user-initiated receives, then returns to 7s.
+        // Auto-retry during transfer #3 must NOT drop back to 7s or consume extra slots.
+        for expected_remaining_after in [2u8, 1u8, 0u8] {
+            app.reset_transfer();
+            app.transfer_is_send = Some(false);
+            let wait = app.begin_transfer_wait_budget(false, true);
+            assert_eq!(wait.as_secs(), 30);
+            assert!(app.active_transfer_extended_timeout);
+            assert_eq!(app.receive_thirty_sec_transfers_remaining, expected_remaining_after);
+            // Simulated internal retry (`user_initiated = false`) keeps 30s without decrementing.
+            let prev = app.active_transfer_extended_timeout;
+            app.reset_transfer();
+            app.transfer_is_send = Some(false);
+            app.active_transfer_extended_timeout = prev;
+            let retry_wait = app.begin_transfer_wait_budget(false, false);
+            assert_eq!(retry_wait.as_secs(), 30);
+            assert_eq!(app.receive_thirty_sec_transfers_remaining, expected_remaining_after);
+        }
+        // 4th Receive reverts to 7s.
+        app.reset_transfer();
+        app.transfer_is_send = Some(false);
+        assert_eq!(app.begin_transfer_wait_budget(false, true).as_secs(), 7);
+        assert!(!app.active_transfer_extended_timeout);
+
+        // 3. Also works when user selected manual 7s mode AND for Send mid-transfer rejoin timeouts.
+        app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+        app.transfer_state = TransferState::Running;
+        app.transfer_is_send = Some(true);
+        app.active_transfer_wait_secs = 7;
+        app.fail_transfer("timed out after 7s waiting for peer to rejoin".into());
+        assert_eq!(app.send_thirty_sec_transfers_remaining, 3);
+        assert_eq!(app.effective_wait_for_direction(true, true).0, 30);
+        assert_eq!(app.effective_wait_for_direction(false, true).0, 7);
+
+        // 30s timeout itself never re-escalates, and changing delay mode clears counters.
+        app.clear_thirty_sec_escalations();
+        assert_eq!(app.send_thirty_sec_transfers_remaining, 0);
+        app.transfer_state = TransferState::Running;
+        app.transfer_is_send = Some(true);
+        app.active_transfer_wait_secs = 30;
+        app.fail_transfer("timed out after 30s waiting for peer to rejoin".into());
+        assert_eq!(app.send_thirty_sec_transfers_remaining, 0);
+    }
+
+    #[test]
+    fn blob_cache_controls_moved_to_settings_files_and_storage() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 900.0));
+        // Open "Files and storage" header in Settings even while Croc is selected.
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.job.text.clone(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Settings;
+        let prime_out = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
+            },
+        );
+        let mut prime_texts = Vec::new();
+        prime_out.shapes.iter().for_each(|s| collect_texts(&s.shape, &mut prime_texts));
+        let header_pos = prime_texts
+            .iter()
+            .find(|(text, _)| text == "Files and storage")
+            .expect("Files and storage header rendered")
+            .1
+            .center();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(header_pos),
+                    egui::Event::PointerButton {
+                        pos: header_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: header_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
+            },
+        );
+        // Advance past egui collapsing animation and inspect Settings with "Files and storage" open.
+        let mut settings_texts = Vec::new();
+        let settings_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
+            },
+        );
+        settings_out.shapes.iter().for_each(|s| collect_texts(&s.shape, &mut settings_texts));
+        assert!(
+            settings_texts.iter().any(|(t, _)| t == "Blob Cache"),
+            "Settings -> Files and storage must contain Blob Cache; got {:?}",
+            settings_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+        );
+
+        app.selected_tool = SelectedTool::Sendme;
+        app.view = AppView::Receive;
+        let receive_out = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| app.show_receive(ui));
+            },
+        );
+        let mut receive_texts = Vec::new();
+        receive_out.shapes.iter().for_each(|s| collect_texts(&s.shape, &mut receive_texts));
+        assert!(
+            !receive_texts.iter().any(|(t, _)| t == "Blob Cache"),
+            "Receive view must no longer render Blob Cache"
+        );
+    }
+
+    #[test]
+    fn vpn_monitor_uses_single_thread_and_skips_idle_repaints() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Mutex, OnceLock,
+        };
+        static STATE: AtomicBool = AtomicBool::new(false);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static THREADS: OnceLock<Mutex<Vec<std::thread::ThreadId>>> = OnceLock::new();
+        fn probe() -> bool {
+            THREADS
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            STATE.load(Ordering::SeqCst)
+        }
+
+        STATE.store(false, Ordering::SeqCst);
+        CALLS.store(0, Ordering::SeqCst);
+        let mut app = DataBeamApp::default();
+        app.vpn_check = probe;
+        let ctx = egui::Context::default();
+        app.start_vpn_check(&ctx);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while CALLS.load(Ordering::SeqCst) < 1 {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for initial VPN probe");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.poll_vpn_check(&ctx, true);
+        assert!(!app.vpn_detected);
+        assert!(!app.local_vpn_flag.load(Ordering::Relaxed));
+
+        STATE.store(true, Ordering::SeqCst);
+        app.start_vpn_check(&ctx);
+        while CALLS.load(Ordering::SeqCst) < 2 {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for refreshed VPN probe");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Wait briefly for the worker to publish the transition on its channel.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = ctx.run(egui::RawInput::default(), |ui_ctx| {
+            app.poll_vpn_check(ui_ctx, false);
+        });
+        assert!(app.vpn_detected);
+        assert!(app.local_vpn_flag.load(Ordering::Relaxed));
+        let idle_out = ctx.run(egui::RawInput::default(), |ui_ctx| {
+            app.poll_vpn_check(ui_ctx, false);
+        });
+        assert_eq!(
+            idle_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX,
+            "poll_vpn_check must not schedule periodic idle repaints"
+        );
+
+        let seen = THREADS.get().unwrap().lock().unwrap();
+        assert!(seen.len() >= 2);
+        assert!(seen.iter().all(|id| *id == seen[0]), "VPN monitor must reuse one OS thread, saw {seen:?}");
+    }
+
+    #[test]
+    fn reconnect_handshake_timeout_and_network_change_errors_are_classified_accurately() {
+        use crate::backend;
+        let msg = DataBeamApp::explain_croc_failure(
+            "transfer disconnected: wsarecv: connection aborted (reconnect attempt 1 failed: could not reconnect to any relay (waiting for peer to rejoin): 1.getcroc.com:9009: timed out waiting for reconnect handshake)",
+        )
+        .unwrap();
+        assert!(msg.contains("did not rejoin"), "{msg}");
+        assert!(!msg.contains("within 7s"), "{msg}");
+
+        assert!(!DataBeamApp::is_seven_sec_timeout_failure(
+            backend::croc_network_change_message(false),
+            backend::croc_network_change_message(false),
+            false,
+            7,
+        ));
+        assert!(DataBeamApp::is_seven_sec_timeout_failure(
+            "could not reconnect to any relay (waiting for peer to rejoin)",
+            &msg,
+            false,
+            7,
+        ));
+        assert!(!DataBeamApp::is_seven_sec_timeout_failure(
+            "could not reconnect to any relay (waiting for peer to rejoin)",
+            &msg,
+            false,
+            30,
+        ));
+    }
+
+    #[test]
+    fn refresh_vpn_status_and_minimized_idle_window_update_monitor_cleanly() {
+        use std::sync::atomic::Ordering;
+        static VPN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn fake_vpn() -> bool {
+            VPN.load(Ordering::SeqCst)
+        }
+        VPN.store(false, Ordering::SeqCst);
+        let mut app = DataBeamApp::default();
+        app.vpn_check = fake_vpn;
+        app.refresh_vpn_status();
+        let initial_epoch = app.network_epoch.load(Ordering::SeqCst);
+
+        VPN.store(true, Ordering::SeqCst);
+        app.refresh_vpn_status();
+        assert!(app.vpn_detected);
+        assert!(app.network_epoch.load(Ordering::SeqCst) > initial_epoch);
+
+        // Idle minimized viewport parks VpnMonitor polling until restored.
+        let ctx = egui::Context::default();
+        let mut min_input = egui::RawInput::default();
+        min_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+        let _ = ctx.run(min_input, |ui_ctx| {
+            let minimized = ui_ctx.input(|i| i.viewport().minimized == Some(true));
+            app.poll_vpn_check(ui_ctx, !minimized);
+        });
+        assert!(!app.vpn_monitor.shared.state.lock().unwrap().active_polling);
+
+        let mut restore_input = egui::RawInput::default();
+        restore_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(false);
+        let _ = ctx.run(restore_input, |ui_ctx| {
+            let minimized = ui_ctx.input(|i| i.viewport().minimized == Some(true));
+            app.poll_vpn_check(ui_ctx, !minimized);
+        });
+        assert!(app.vpn_monitor.shared.state.lock().unwrap().active_polling);
+    }
+
+    #[test]
+    fn active_minimized_and_waiting_for_peer_throttle_repaints_and_skip_hidden_ui() {
+        assert_eq!(
+            DataBeamApp::active_ui_repaint_delay(true, true, false, false),
+            Some(std::time::Duration::from_millis(500))
+        );
+        assert_eq!(
+            DataBeamApp::active_ui_repaint_delay(false, true, true, false),
+            Some(std::time::Duration::from_millis(500))
+        );
+        assert_eq!(
+            DataBeamApp::active_ui_repaint_delay(false, true, false, false),
+            Some(std::time::Duration::from_millis(100))
+        );
+        assert_eq!(DataBeamApp::active_ui_repaint_delay(true, false, false, true), None);
+
+        let mut app = DataBeamApp::default();
+        app.launch_size_fixed = true;
+        app.initialized_once = true;
+        app.croc_update_startup_check_done = true;
+        app.troubleshoot_monitor.defer_check_for_test();
+        app.app_updater.defer_check_for_test();
+        app.vpn_monitor.record_status(false);
+        app.transfer_state = TransferState::Running;
+        app.transfer_phase = TransferPhase::EazyWaitingForPeer;
+        let ctx = egui::Context::default();
+        let mut min_input = egui::RawInput::default();
+        min_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+        // Prime one initial frame so first-time egui/watcher setup finishes before checking steady state.
+        let _ = ctx.run(min_input.clone(), |ui_ctx| {
+            app.run_frame(ui_ctx);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let min_out = ctx.run(min_input, |ui_ctx| {
+            app.run_frame(ui_ctx);
+        });
+        let min_delay = min_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            min_delay >= std::time::Duration::from_millis(450)
+                && min_delay <= std::time::Duration::from_millis(500),
+            "unexpected minimized repaint delay: {min_delay:?}"
+        );
+        assert!(
+            min_out.shapes.is_empty(),
+            "minimized active transfer must skip widget rendering, saw {} shapes",
+            min_out.shapes.len()
+        );
+
+        let mut vis_input = egui::RawInput::default();
+        vis_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(false);
+        let _ = ctx.run(vis_input.clone(), |ui_ctx| {
+            app.run_frame(ui_ctx);
+        });
+        let wait_out = ctx.run(vis_input.clone(), |ui_ctx| {
+            app.run_frame(ui_ctx);
+        });
+        let wait_delay = wait_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            wait_delay >= std::time::Duration::from_millis(450)
+                && wait_delay <= std::time::Duration::from_millis(500),
+            "unexpected waiting-for-peer repaint delay: {wait_delay:?}"
+        );
+        assert!(!wait_out.shapes.is_empty());
+
+        app.transfer_phase = TransferPhase::Transferring;
+        let xfer_out = ctx.run(vis_input, |ui_ctx| {
+            app.run_frame(ui_ctx);
+        });
+        let xfer_delay = xfer_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            xfer_delay >= std::time::Duration::from_millis(50)
+                && xfer_delay <= std::time::Duration::from_millis(120),
+            "unexpected transferring repaint delay: {xfer_delay:?}"
+        );
     }
 }

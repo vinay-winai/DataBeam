@@ -36,6 +36,7 @@ object TransferLabels {
         val lower=raw.lowercase()
         return when {
             lower.isBlank() || lower.startsWith("app closed") || lower.startsWith("app restarted") || lower.contains("stopped by android")->"App closed"
+            lower.contains("network or vpn changed") || lower.contains("network changed")->"Network changed"
             lower.contains("paused connection")->"Paused connection expired"
             lower.contains("stopped by the other device") || lower.contains("ended by the other device")->"Stopped by peer"
             lower.contains("dns") || lower.contains("lookup ")->"Relay DNS failed"
@@ -43,7 +44,7 @@ object TransferLabels {
             lower.contains("secure channel") || lower.contains("code mismatch") || lower.contains("wrong password") || lower.contains("incorrect password") || lower.contains("pake")->"Code or handshake failed"
             lower.contains("background transfer time limit") || lower.contains("background execution time limit")->"Background limit"
             lower.contains("not enough") && lower.contains("space")->"Not enough storage"
-            lower.contains("different files")->"Different files"
+            lower.contains("different files") || lower.contains("for the saved files") || lower.contains("saved files")->"Different files"
             lower.contains("verification failed")->"File verification failed"
             lower.contains("timed out") || lower.contains("timeout")->"Connection timed out"
             lower.contains("eof") || lower.contains("connection dropped") || lower.contains("closed unexpectedly") || lower.contains("connection reset") || lower.contains("relay closed")->"Connection dropped"
@@ -80,6 +81,7 @@ object TransferLabels {
                 raw.startsWith("App restarted") || raw.startsWith("App closed") || raw.contains("stopped by Android",ignoreCase=true) || raw.isBlank()->interruptedMessage(s)
                 raw.startsWith("Sharing stopped when the app closed.")->interruptedMessage(s)
                 raw.contains("Clear the transfer card",ignoreCase=true) || raw.startsWith("Not enough ",ignoreCase=true)->raw
+                raw.contains("didn’t provide a ticket for the saved files",ignoreCase=true)->"$raw\nTap Resume → Sender restarted once they share the original files again."
                 receiving && (raw.contains("invalid ticket",ignoreCase=true) || raw.contains("did not supply",ignoreCase=true))->"$raw\nConfirm both devices use ${s.optString("mode")}. Paste the correct code or ticket, then tap Receive."
                 receiving->"$raw\n${receiveRetry(s)}"
                 else->"$raw\n${senderRetry(s,selectionRetained)}"
@@ -102,7 +104,7 @@ object TransferLabels {
                 s.optString("phase")=="Opening transfer channels"->"Code verified; testing direct LAN/P2P and relay channels."
                 s.optString("phase")=="Reading file list"->"Connected to sender; reading file list and checking saved data."
                 s.optString("phase")=="Getting sender ticket"->"Getting the file ticket through Croc. Keep the sender sharing this code."
-                s.optString("phase")=="Reconnecting to sender"->"Continuing with the saved ticket and data. If sharing ended or the sender restarted, tap Pause, then Resume → New code."
+                s.optString("phase")=="Reconnecting to sender"->"Continuing with the saved ticket and data. If sharing ended or the sender restarted, tap Pause, then Resume → Sender restarted."
                 s.optString("phase") in listOf("Verifying files","Verifying and saving","Saving files")->"Finishing file checks and saving. Wait for the saved location before opening the files."
                 raw in listOf("Preparing…","Complete")->""
                 else->raw
@@ -112,11 +114,11 @@ object TransferLabels {
         }
     }
     private fun receiveRetry(s:JSONObject)=if(s.optString("mode")=="EasySendMe")
-        "Saved data is kept. Tap Resume. Use the current session if the sender is still sharing, or New code if they shared the same files again."
-        else if(s.optString("mode")=="Sendme")"Saved data is kept. Tap Resume. Use the current session while it is still sharing, or New ticket after the sender shares the same files again."
+        "Saved data is kept. Tap Resume. Choose Resume session if the sender didn’t restart, or Sender restarted if they shared the same files again."
+        else if(s.optString("mode")=="Sendme")"Saved data is kept. Tap Resume. Choose Resume session while it is still sharing, or Sender restarted after they share the same files again."
         else if(s.optBoolean("connectionRetained"))"Tap Resume to continue the current connection."
         else if(s.optJSONArray("payloadNames")?.length()?.let{it>0}==true)
-            "Open Receive history and tap Resume. Ask the sender to share the same files again."
+            "Saved partial data is kept. Open Receive history and tap Resume, or ask the sender to share the same files again."
         else "Confirm the Croc code and ask the sender to keep sharing, then try Receive again."
 
     fun receiveTimeoutReason(

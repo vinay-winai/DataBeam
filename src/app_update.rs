@@ -15,6 +15,20 @@ const DOWNLOAD_ROOT: &str = "https://github.com/vinay-winai/DataBeam/releases/do
 const CHECK_INTERVAL: Duration = Duration::from_secs(3 * 60 * 60);
 const MAX_PACKAGE_SIZE: u64 = 512 * 1024 * 1024;
 pub const OFFLINE_CHECK_MESSAGE: &str = "Device is offline, please check your internet connection.";
+pub const VPN_OFFLINE_CHECK_MESSAGE: &str = "Please check your internet connection / turn off VPN.";
+const DOH_FALLBACK_URL: &str = "https://1.1.1.1/dns-query";
+
+pub fn is_offline_message(status: &str) -> bool {
+    matches!(status, OFFLINE_CHECK_MESSAGE | VPN_OFFLINE_CHECK_MESSAGE)
+}
+
+fn offline_error_message(vpn_active: bool) -> String {
+    if vpn_active {
+        VPN_OFFLINE_CHECK_MESSAGE.into()
+    } else {
+        OFFLINE_CHECK_MESSAGE.into()
+    }
+}
 
 /// Synchronous kernel route check (zero packets sent, < 1 ms).
 /// Returns `false` when no non-loopback route to the public internet exists.
@@ -42,7 +56,7 @@ fn any_tcp_reachable(endpoints: &[std::net::SocketAddr], timeout: Duration) -> b
     let (tx, rx) = mpsc::channel();
     for &addr in endpoints {
         let tx = tx.clone();
-        std::thread::spawn(move || {
+        crate::backend::spawn_worker(move || {
             let ok = std::net::TcpStream::connect_timeout(&addr, timeout).is_ok();
             let _ = tx.send(ok);
         });
@@ -202,7 +216,7 @@ fn select_update(
     }))
 }
 
-fn curl(url: &str, max_bytes: u64, timeout_secs: u64) -> std::process::Command {
+fn curl(url: &str, max_bytes: u64, timeout_secs: u64, doh_url: Option<&str>) -> std::process::Command {
     let mut command = crate::backend::new_hidden_command("curl");
     command.args([
         "--fail",
@@ -223,10 +237,13 @@ fn curl(url: &str, max_bytes: u64, timeout_secs: u64) -> std::process::Command {
         &max_bytes.to_string(),
         "--max-time",
         &timeout_secs.to_string(),
-        url,
     ]);
+    if let Some(doh_url) = doh_url {
+        command.args(["--doh-url", doh_url]);
+    }
     #[cfg(windows)]
     command.arg("--ssl-revoke-best-effort");
+    command.arg(url);
     command
 }
 
@@ -241,20 +258,56 @@ fn is_offline_curl_output(output: &std::process::Output) -> bool {
         || stderr.contains("no route to host")
 }
 
-fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let output = curl(url, 1024 * 1024, 20)
-        .output()
-        .map_err(|error| curl_start_error("Update check", error))?;
-    if !output.status.success() {
-        if is_offline_curl_output(&output) {
-            return Err(OFFLINE_CHECK_MESSAGE.into());
+fn run_curl_with(
+    action: &str,
+    mut exec: impl FnMut(Option<&str>) -> std::io::Result<std::process::Output>,
+) -> Result<std::process::Output, String> {
+    let first = exec(None).map_err(|error| curl_start_error(action, error))?;
+    if first.status.success() {
+        return Ok(first);
+    }
+    if is_offline_curl_output(&first) {
+        let retry =
+            exec(Some(DOH_FALLBACK_URL)).map_err(|error| curl_start_error(action, error))?;
+        if retry.status.success() {
+            return Ok(retry);
+        }
+        // Keep the offline hint even when an older curl rejects --doh-url with exit code 2.
+        if is_offline_curl_output(&retry) || retry.status.code() == Some(2) {
+            return Err(offline_error_message(crate::vpn::is_vpn_active()));
         }
         return Err(format!(
-            "Update check failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "{action} failed: {}",
+            String::from_utf8_lossy(&retry.stderr).trim()
         ));
     }
-    Ok(output.stdout)
+    Err(format!(
+        "{action} failed: {}",
+        String::from_utf8_lossy(&first.stderr).trim()
+    ))
+}
+
+fn run_curl_checked(
+    action: &str,
+    url: &str,
+    max_bytes: u64,
+    timeout_secs: u64,
+    output_path: Option<&Path>,
+) -> Result<std::process::Output, String> {
+    run_curl_with(action, |doh_url| {
+        if let (Some(_), Some(path)) = (doh_url, output_path) {
+            let _ = fs::remove_file(path);
+        }
+        let mut command = curl(url, max_bytes, timeout_secs, doh_url);
+        if let Some(path) = output_path {
+            command.arg("--output").arg(path);
+        }
+        command.output()
+    })
+}
+
+fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    Ok(run_curl_checked("Update check", url, 1024 * 1024, 20, None)?.stdout)
 }
 
 fn curl_start_error(action: &str, error: std::io::Error) -> String {
@@ -327,24 +380,13 @@ fn download_verified(update: &AvailableUpdate, directory: &Path) -> Result<(Path
         &update.package,
     )?;
     let path = directory.join(&update.package.name);
-    let output = curl(
+    run_curl_checked(
+        "Update download",
         &update.package.browser_download_url,
         update.package.size,
         600,
-    )
-    .arg("--output")
-    .arg(&path)
-    .output()
-    .map_err(|error| curl_start_error("Update download", error))?;
-    if !output.status.success() {
-        if is_offline_curl_output(&output) {
-            return Err(OFFLINE_CHECK_MESSAGE.into());
-        }
-        return Err(format!(
-            "Update download failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
+        Some(&path),
+    )?;
     if fs::metadata(&path)
         .map_err(|error| error.to_string())?
         .len()
@@ -379,6 +421,11 @@ impl AppUpdater {
     }
 
     #[cfg(test)]
+    pub fn defer_check_for_test(&mut self) {
+        self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+    }
+
+    #[cfg(test)]
     pub fn set_online_probe(&mut self, probe: fn() -> bool) {
         self.online_probe = Some(probe);
     }
@@ -401,9 +448,9 @@ impl AppUpdater {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let wake = ctx.clone();
-        std::thread::spawn(move || {
+        crate::backend::spawn_worker(move || {
             let result = if check_live_route && !has_internet_route() {
-                Err(OFFLINE_CHECK_MESSAGE.into())
+                Err(offline_error_message(crate::vpn::is_vpn_active()))
             } else {
                 fetch_update()
             };
@@ -435,9 +482,9 @@ impl AppUpdater {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let wake = ctx.clone();
-        std::thread::spawn(move || {
+        crate::backend::spawn_worker(move || {
             let result = if check_live_route && !has_internet_route() {
-                Err(OFFLINE_CHECK_MESSAGE.into())
+                Err(offline_error_message(crate::vpn::is_vpn_active()))
             } else {
                 install::prepare(&update).and_then(|prepared| prepared.launch())
             };
@@ -467,7 +514,7 @@ impl AppUpdater {
                 Ok(Event::Checked(Err(error))) => self.status = Some(error),
                 Ok(Event::Prepared(Ok(()))) => return true,
                 Ok(Event::Prepared(Err(error))) => {
-                    self.status = Some(if error == OFFLINE_CHECK_MESSAGE {
+                    self.status = Some(if is_offline_message(&error) {
                         self.next_check = Some(Instant::now() + CHECK_INTERVAL);
                         error
                     } else {
@@ -787,6 +834,80 @@ mod tests {
         assert!(!resolve_internet_route(false, || panic!("must not probe WAN without socket route")));
         assert!(resolve_internet_route(true, || true));
         assert!(!resolve_internet_route(true, || false));
+    }
+
+    #[test]
+    fn offline_error_message_uses_vpn_hint_only_when_vpn_active() {
+        assert_eq!(offline_error_message(false), OFFLINE_CHECK_MESSAGE);
+        assert_eq!(offline_error_message(true), VPN_OFFLINE_CHECK_MESSAGE);
+        assert!(is_offline_message(OFFLINE_CHECK_MESSAGE));
+        assert!(is_offline_message(VPN_OFFLINE_CHECK_MESSAGE));
+        assert!(!is_offline_message("Update failed: HTTP 404"));
+    }
+
+    #[test]
+    fn curl_command_adds_doh_url_only_when_requested() {
+        let plain: Vec<String> = curl(API_URL, 1024, 20, None)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!plain.iter().any(|arg| arg == "--doh-url"));
+        assert_eq!(plain.last().map(String::as_str), Some(API_URL));
+
+        let with_doh: Vec<String> = curl(API_URL, 1024, 20, Some(DOH_FALLBACK_URL))
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let idx = with_doh
+            .iter()
+            .position(|arg| arg == "--doh-url")
+            .expect("missing --doh-url flag");
+        assert_eq!(with_doh.get(idx + 1).map(String::as_str), Some(DOH_FALLBACK_URL));
+        assert_eq!(with_doh.last().map(String::as_str), Some(API_URL));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn doh_fallback_retries_offline_errors_and_skips_http_errors() {
+        use std::os::windows::process::ExitStatusExt;
+        let output = |code: u32, stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+
+        let mut seen_doh = Vec::new();
+        let recovered = run_curl_with("Update check", |doh_url| {
+            seen_doh.push(doh_url.map(str::to_owned));
+            if doh_url.is_none() {
+                Ok(output(28, b"", b"curl: (28) Resolving timed out"))
+            } else {
+                Ok(output(0, b"{}", b""))
+            }
+        })
+        .expect("DoH retry should recover after DNS timeout");
+        assert_eq!(recovered.stdout, b"{}");
+        assert_eq!(seen_doh, vec![None, Some(DOH_FALLBACK_URL.to_owned())]);
+
+        let mut http_calls = 0usize;
+        let http_err = run_curl_with("Update check", |doh_url| {
+            http_calls += 1;
+            assert_eq!(doh_url, None);
+            Ok(output(22, b"", b"HTTP 404"))
+        })
+        .unwrap_err();
+        assert_eq!(http_calls, 1);
+        assert_eq!(http_err, "Update check failed: HTTP 404");
+
+        let both_failed = run_curl_with("Update check", |doh_url| {
+            if doh_url.is_none() {
+                Ok(output(6, b"", b"Could not resolve host"))
+            } else {
+                Ok(output(2, b"", b"option --doh-url: is unknown"))
+            }
+        })
+        .unwrap_err();
+        assert!(is_offline_message(&both_failed));
     }
 
     #[test]

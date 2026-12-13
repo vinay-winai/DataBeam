@@ -501,11 +501,16 @@ object RelayRecovery {
             "--confirm requires sas support",
         ).any{text.contains(it)}
     }
+    fun isDnsFailure(error:String):Boolean {
+        val lower=error.lowercase()
+        return lower.contains("lookup ") && listOf("i/o timeout","no such host","server misbehaving","temporary failure in name resolution").any{lower.contains(it)}
+    }
     fun transportError(error:String):Boolean {
         val text=error.lowercase()
         if(localChannelFailure(text) || isSasFailure(text))return false
         if(listOf("password","passphrase","pake","room ","lookup ","permission denied","decompress","corrupt input","sas ").any{text.contains(it)})return false
-        return text.contains("relay connection failed") ||
+        return text.contains("relay admission rejected") ||
+            text.contains("relay connection failed") ||
             (text.contains("could not connect to ") &&
             listOf("i/o timeout","timed out","connection refused","connection reset","network is unreachable","no route to host","relay closed","lookup ").any{text.contains(it)})
     }
@@ -523,12 +528,16 @@ object RelayRecovery {
             val host=Regex("lookup\\s+([^:\\s]+)",RegexOption.IGNORE_CASE).find(clean)?.groupValues?.get(1).orEmpty()
             return "Relay DNS lookup failed${if(host.isNotEmpty())" for $host" else ""} — your network or hotspot DNS did not respond."
         }
+        if(lower.contains("relay admission rejected")){
+            return "Public Croc relay is busy or rate-limiting connections (relay admission rejected). Retry shortly, set a custom relay, or use Sendme."
+        }
         if(lower.contains("could not secure channel")){
             return "Could not establish a secure channel with the sender (wrong code, or the connection dropped during security handshake)."
         }
         if(lower.contains("waiting for peer to rejoin")){
-            val wait=Regex("after\\s+(\\S+)\\s+waiting for peer to rejoin").find(lower)?.groupValues?.get(1) ?: "7s"
-            return "Other device did not rejoin within $wait after the transfer was interrupted."
+            val wait=Regex("after\\s+(\\S+)\\s+waiting for peer to rejoin").find(lower)?.groupValues?.get(1)
+            return if(wait!=null)"Other device did not rejoin within $wait after the transfer was interrupted."
+            else "Other device did not rejoin before the reconnect timeout expired (the connection or network may have changed)."
         }
         if(lower=="eof" || lower.endsWith(": eof") || lower.contains("unexpected eof")){
             return "Connection was closed unexpectedly by the sender or relay (EOF)."

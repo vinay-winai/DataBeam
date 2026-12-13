@@ -4,6 +4,12 @@ use netdev::{
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkSnapshot {
+    pub vpn_active: bool,
+    pub interface_signature: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct VpnInterfaceCandidate {
     pub name: String,
@@ -18,6 +24,7 @@ pub struct VpnInterfaceCandidate {
     pub has_routable_ipv4: bool,
     pub has_routable_ipv6: bool,
     pub has_global_ipv6: bool,
+    pub routable_ips: Vec<String>,
 }
 
 impl VpnInterfaceCandidate {
@@ -52,8 +59,61 @@ impl VpnInterfaceCandidate {
                 .ipv6
                 .iter()
                 .any(|net| is_global_ipv6(net.addr())),
+            routable_ips: {
+                let mut ips: Vec<String> = iface
+                    .ipv4
+                    .iter()
+                    .map(|net| net.addr())
+                    .filter(|ip| is_routable_ipv4(*ip))
+                    .map(|ip| ip.to_string())
+                    .chain(
+                        iface
+                            .ipv6
+                            .iter()
+                            .map(|net| net.addr())
+                            .filter(|ip| is_routable_ipv6(*ip) || is_global_ipv6(*ip))
+                            .map(|ip| ip.to_string()),
+                    )
+                    .collect();
+                ips.sort();
+                ips.dedup();
+                ips
+            },
         }
     }
+}
+
+fn fnv1a_extend(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn is_explicit_vpn_adapter(combined_lower: &str) -> bool {
+    contains_any(
+        combined_lower,
+        &[
+            "proton",
+            "wireguard",
+            "wintun",
+            "openvpn",
+            "tap-windows",
+            "nordlynx",
+            "nordvpn",
+            "mullvad",
+            "tailscale",
+            "surfshark",
+            "expressvpn",
+            "windscribe",
+            "cyberghost",
+            "softether",
+            "anyconnect",
+            "globalprotect",
+            "fortinet",
+            "juniper",
+        ],
+    )
 }
 
 fn is_routable_ipv4(ip: Ipv4Addr) -> bool {
@@ -132,29 +192,7 @@ pub fn is_vpn_candidate(c: &VpnInterfaceCandidate) -> bool {
 
     // Explicit VPN client / tunnel driver names take precedence over virtual switch wrappers
     // (e.g. "vEthernet (ProtonVPN)"), while non-VPN VM/Docker bridges stay excluded below.
-    if contains_any(
-        &combined,
-        &[
-            "proton",
-            "wireguard",
-            "wintun",
-            "openvpn",
-            "tap-windows",
-            "nordlynx",
-            "nordvpn",
-            "mullvad",
-            "tailscale",
-            "surfshark",
-            "expressvpn",
-            "windscribe",
-            "cyberghost",
-            "softether",
-            "anyconnect",
-            "globalprotect",
-            "fortinet",
-            "juniper",
-        ],
-    ) {
+    if is_explicit_vpn_adapter(&combined) {
         return true;
     }
 
@@ -186,13 +224,69 @@ pub fn detect_active_vpn(candidates: &[VpnInterfaceCandidate]) -> bool {
     candidates.iter().any(is_vpn_candidate)
 }
 
-/// Checks live OS network interfaces to determine whether a VPN tunnel appears active.
-pub fn is_vpn_active() -> bool {
+pub fn detect_network_snapshot(candidates: &[VpnInterfaceCandidate]) -> NetworkSnapshot {
+    let vpn_active = detect_active_vpn(candidates);
+    let mut entries: Vec<(String, bool, &[String])> = candidates
+        .iter()
+        .filter(|c| {
+            if !c.is_up
+                || c.is_loopback
+                || matches!(
+                    c.oper_state,
+                    OperState::NotPresent | OperState::Down | OperState::LowerLayerDown
+                )
+            {
+                return false;
+            }
+            if !(c.has_routable_ipv4 || c.has_routable_ipv6 || c.has_global_ipv6) {
+                return false;
+            }
+            let combined = format!(
+                "{} {} {}",
+                c.name.to_ascii_lowercase(),
+                c.friendly_name.to_ascii_lowercase(),
+                c.description.to_ascii_lowercase()
+            );
+            is_explicit_vpn_adapter(&combined) || !is_excluded_virtual_adapter(&combined)
+        })
+        .map(|c| {
+            (
+                format!("{}|{}", c.name.to_ascii_lowercase(), c.friendly_name.to_ascii_lowercase()),
+                c.is_default,
+                c.routable_ips.as_slice(),
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut hash: u64 = 0xcbf29ce484222325;
+    fnv1a_extend(&mut hash, &[u8::from(vpn_active)]);
+    for (id, is_default, ips) in entries {
+        fnv1a_extend(&mut hash, id.as_bytes());
+        fnv1a_extend(&mut hash, &[u8::from(is_default)]);
+        for ip in ips {
+            fnv1a_extend(&mut hash, b"|");
+            fnv1a_extend(&mut hash, ip.as_bytes());
+        }
+        fnv1a_extend(&mut hash, b"\n");
+    }
+    NetworkSnapshot {
+        vpn_active,
+        interface_signature: hash,
+    }
+}
+
+/// Checks live OS network interfaces for VPN activity and an active-interface signature.
+pub fn network_snapshot() -> NetworkSnapshot {
     let candidates: Vec<_> = netdev::get_interfaces()
         .iter()
         .map(VpnInterfaceCandidate::from_netdev)
         .collect();
-    detect_active_vpn(&candidates)
+    detect_network_snapshot(&candidates)
+}
+
+/// Checks live OS network interfaces to determine whether a VPN tunnel appears active.
+pub fn is_vpn_active() -> bool {
+    network_snapshot().vpn_active
 }
 
 #[cfg(test)]
@@ -213,6 +307,7 @@ mod tests {
             has_routable_ipv4: false,
             has_routable_ipv6: false,
             has_global_ipv6: false,
+            routable_ips: Vec::new(),
         }
     }
 
@@ -318,6 +413,41 @@ mod tests {
         };
         assert!(detect_active_vpn(&[vethernet_proton]));
         assert!(detect_active_vpn(&[ipv6_split_utun]));
+    }
+
+    #[test]
+    fn network_snapshot_changes_when_vpn_or_active_ip_changes() {
+        let wifi = VpnInterfaceCandidate {
+            name: "wlan0".into(),
+            friendly_name: "Wi-Fi".into(),
+            if_type: InterfaceType::Wireless80211,
+            is_default: true,
+            has_routable_ipv4: true,
+            routable_ips: vec!["192.168.1.20".into()],
+            ..base_candidate()
+        };
+        let hotspot = VpnInterfaceCandidate {
+            routable_ips: vec!["172.20.10.2".into()],
+            ..wifi.clone()
+        };
+        let wg = VpnInterfaceCandidate {
+            name: "wg0".into(),
+            friendly_name: "WireGuard".into(),
+            description: "WireGuard Tunnel".into(),
+            if_type: InterfaceType::Tunnel,
+            is_tun_flags: true,
+            has_routable_ipv4: true,
+            routable_ips: vec!["10.2.0.2".into()],
+            ..base_candidate()
+        };
+        let snap_wifi = detect_network_snapshot(std::slice::from_ref(&wifi));
+        let snap_hotspot = detect_network_snapshot(&[hotspot]);
+        let snap_vpn = detect_network_snapshot(&[wifi, wg]);
+        assert!(!snap_wifi.vpn_active);
+        assert!(!snap_hotspot.vpn_active);
+        assert!(snap_vpn.vpn_active);
+        assert_ne!(snap_wifi.interface_signature, snap_hotspot.interface_signature);
+        assert_ne!(snap_wifi.interface_signature, snap_vpn.interface_signature);
     }
 
     #[test]

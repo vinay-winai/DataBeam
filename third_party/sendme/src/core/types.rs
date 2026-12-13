@@ -50,6 +50,10 @@ pub struct SendOptions {
     /// Session-local read-only source handles, keyed by their staged filenames.
     #[cfg(feature = "descriptor-sources")]
     pub source_files: Arc<std::collections::HashMap<PathBuf, Arc<std::fs::File>>>,
+    /// Local VPN status at transfer start (fallback when `local_vpn_flag` is absent).
+    pub local_vpn: bool,
+    /// Optional live-updated local VPN flag read on each incoming peer status query.
+    pub local_vpn_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Error returned when available disk space is insufficient for a receive operation.
@@ -103,6 +107,8 @@ pub struct ReceiveOptions {
     pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Free-space verification invoked after metadata resolves and before payload transfer/export.
     pub storage_check: StorageCheck,
+    /// Whether this device currently has a VPN active (advertised to DataBeam peers).
+    pub local_vpn: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -38,7 +38,7 @@ object EasyReceive {
         val next=hash(ticket)
         require(next.isNotEmpty()){"Sender did not supply a valid Sendme ticket"}
         val previous=config.optString("ticket")
-        require(previous.isEmpty() || hash(previous)==next){"This code now refers to different files. Clear the transfer card and start a new receive."}
+        require(previous.isEmpty() || hash(previous)==next){"This code didn’t provide a ticket for the saved files. Ask the sender to share the original files again, then enter their current EasySendMe code."}
         config.put("ticket",ticket).put("ticketCode",config.optString("code"))
         config.remove("refresh") // A refresh is one lookup, never a persistent resume mode.
     }

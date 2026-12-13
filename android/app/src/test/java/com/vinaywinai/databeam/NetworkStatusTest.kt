@@ -38,6 +38,40 @@ class NetworkStatusTest {
         assertNull(NetworkStatus.vpnBadgeText(vpnDetected = false, ConnectionDelayMode.AUTO))
         assertEquals("VPN detected · 30s wait", NetworkStatus.vpnBadgeText(vpnDetected = true, ConnectionDelayMode.AUTO))
         assertEquals("VPN detected · 7s wait", NetworkStatus.vpnBadgeText(vpnDetected = true, ConnectionDelayMode.SEVEN_SEC))
+
+        assertEquals(
+            "Peer VPN detected · 30s wait",
+            NetworkStatus.vpnBadgeText(localVpnDetected = false, delayMode = ConnectionDelayMode.AUTO, peerVpnDetected = true),
+        )
+        assertEquals(
+            "Local & Peer VPN · 30s wait",
+            NetworkStatus.vpnBadgeText(localVpnDetected = true, delayMode = ConnectionDelayMode.AUTO, peerVpnDetected = true),
+        )
+        assertEquals(
+            "Peer VPN detected · 7s wait",
+            NetworkStatus.vpnBadgeText(localVpnDetected = false, delayMode = ConnectionDelayMode.SEVEN_SEC, peerVpnDetected = true),
+        )
+        assertEquals(
+            "30s timeout active (2 transfers left)",
+            NetworkStatus.vpnBadgeText(localVpnDetected = false, delayMode = ConnectionDelayMode.AUTO, extendedRemainingCount = 2),
+        )
+        assertEquals(
+            "30s timeout active (auto-extended)",
+            NetworkStatus.vpnBadgeText(localVpnDetected = false, delayMode = ConnectionDelayMode.SEVEN_SEC, extendedActive = true),
+        )
+        assertNull(
+            NetworkStatus.vpnBadgeText(localVpnDetected = false, delayMode = ConnectionDelayMode.THIRTY_SEC, extendedActive = true, extendedRemainingCount = 3),
+        )
+
+        assertTrue(NetworkStatus.isSevenSecTimeoutFailure("Did not reach the sender via Croc relay within 7s", 7_000L, ConnectionDelayMode.AUTO))
+        assertTrue(NetworkStatus.isSevenSecTimeoutFailure("Other device did not rejoin within 7s after the transfer was interrupted.", 7_000L, ConnectionDelayMode.SEVEN_SEC))
+        assertTrue(NetworkStatus.isSevenSecTimeoutFailure("context deadline exceeded", 7_000L, ConnectionDelayMode.AUTO))
+        assertTrue(NetworkStatus.isSevenSecTimeoutFailure("Other device did not rejoin before the reconnect timeout expired", 7_000L, ConnectionDelayMode.AUTO))
+        assertFalse(NetworkStatus.isSevenSecTimeoutFailure(CrocResumeTimeout.NETWORK_CHANGE_FAST_FAIL_MESSAGE, 7_000L, ConnectionDelayMode.AUTO))
+        assertFalse(NetworkStatus.isSevenSecTimeoutFailure(CrocResumeTimeout.PAUSED_NETWORK_LOST_MESSAGE, 7_000L, ConnectionDelayMode.AUTO))
+        assertFalse(NetworkStatus.isSevenSecTimeoutFailure("Did not reach the sender within 30s", 30_000L, ConnectionDelayMode.AUTO))
+        assertFalse(NetworkStatus.isSevenSecTimeoutFailure("SAS verification refused", 7_000L, ConnectionDelayMode.AUTO))
+        assertFalse(NetworkStatus.isSevenSecTimeoutFailure("Room not found", 7_000L, ConnectionDelayMode.AUTO))
     }
 
     @Test

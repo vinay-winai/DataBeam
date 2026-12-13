@@ -1,5 +1,6 @@
 use crate::core::types::{
-    get_or_create_secret, AppHandle, ReceiveOptions, ReceiveResult, StorageCheck, StorageCheckInfo,
+    get_or_create_secret, AppHandle, ReceiveOptions, ReceiveResult, RelayModeOption, StorageCheck,
+    StorageCheckInfo,
 };
 use iroh::{
     address_lookup::dns::DnsAddressLookup,
@@ -7,7 +8,7 @@ use iroh::{
         presets, ConnectError, ConnectWithOptsError, ConnectingError, ConnectionError, ReadError,
         WriteError,
     },
-    Endpoint,
+    Endpoint, EndpointAddr, SecretKey,
 };
 use iroh_blobs::{
     api::{
@@ -195,6 +196,207 @@ fn emit_event_with_payload(app_handle: &AppHandle, event_name: &str, payload: &s
     }
 }
 
+const DIRECT_HANDSHAKE_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+struct EndpointBindConfig {
+    relay_mode: RelayModeOption,
+    magic_ipv4_addr: Option<std::net::SocketAddrV4>,
+    magic_ipv6_addr: Option<std::net::SocketAddrV6>,
+}
+
+fn relay_only_addr(addr: &EndpointAddr) -> Option<EndpointAddr> {
+    if addr.ip_addrs().next().is_none() || addr.relay_urls().next().is_none() {
+        return None;
+    }
+    let mut relay_addr = EndpointAddr::new(addr.id);
+    for url in addr.relay_urls() {
+        relay_addr = relay_addr.with_relay_url(url.clone());
+    }
+    Some(relay_addr)
+}
+
+fn relay_fallback_grace(
+    addr: &EndpointAddr,
+    relay_mode: &RelayModeOption,
+    verification_idle: Option<Duration>,
+) -> Option<(EndpointAddr, Duration)> {
+    if matches!(relay_mode, RelayModeOption::Disabled) {
+        return None;
+    }
+    let relay_addr = relay_only_addr(addr)?;
+    let grace = match verification_idle {
+        None => DIRECT_HANDSHAKE_GRACE,
+        Some(idle) if idle <= Duration::from_millis(800) => return None,
+        Some(idle) => DIRECT_HANDSHAKE_GRACE.min((idle * 2) / 5),
+    };
+    Some((relay_addr, grace))
+}
+
+fn format_connect_error(addr: &EndpointAddr, e: ConnectError) -> anyhow::Error {
+    tracing::error!("Connection failed: {}", e);
+    tracing::error!("Error details: {:?}", e);
+    tracing::error!("Tried to connect to node: {}", addr.id);
+    tracing::error!("With relay: {:?}", addr.relay_urls().collect::<Vec<_>>());
+    tracing::error!(
+        "With direct addrs: {:?}",
+        addr.ip_addrs().collect::<Vec<_>>()
+    );
+    let unavailable = sender_unavailable(&e);
+    let error = anyhow::Error::new(e).context("Connect to Sendme sender");
+    if unavailable {
+        error.context(SenderUnavailable)
+    } else {
+        error
+    }
+}
+
+async fn close_endpoint_bounded(endpoint: Endpoint, timeout: Duration) {
+    let _ = tokio::time::timeout(timeout, endpoint.close()).await;
+}
+
+async fn bind_receive_endpoint(
+    cfg: &EndpointBindConfig,
+    use_n0_dns: bool,
+    secret_key: SecretKey,
+    allow_explicit_ports: bool,
+) -> anyhow::Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::N0)
+        .dns_resolver(super::network::build_resilient_dns_resolver())
+        .alpns(vec![])
+        .secret_key(secret_key)
+        .relay_mode(cfg.relay_mode.clone().into());
+    if use_n0_dns {
+        builder = builder.address_lookup(DnsAddressLookup::n0_dns());
+    }
+    if let Some(addr) = cfg.magic_ipv4_addr {
+        if allow_explicit_ports || addr.port() == 0 {
+            builder = builder.bind_addr(addr)?;
+        }
+    }
+    if let Some(addr) = cfg.magic_ipv6_addr {
+        if allow_explicit_ports || addr.port() == 0 {
+            builder = builder.bind_addr(addr)?;
+        }
+    }
+    Ok(builder.bind().await?)
+}
+
+/// Races direct+relay handshake against a fresh relay-only endpoint when asymmetric
+/// direct paths stall the shared initial QUIC handshake on a relay-capable ticket.
+async fn connect_with_relay_fallback(
+    primary_endpoint: Endpoint,
+    addr: EndpointAddr,
+    bind_cfg: &EndpointBindConfig,
+    fallback_spec: Option<(EndpointAddr, Duration)>,
+    backup_endpoint: std::sync::Arc<std::sync::Mutex<Option<Endpoint>>>,
+) -> anyhow::Result<(iroh::endpoint::Connection, Endpoint, bool)> {
+    let Some((relay_addr, grace)) = fallback_spec else {
+        let conn = primary_endpoint
+            .connect(addr.clone(), iroh_blobs::protocol::ALPN)
+            .await
+            .map_err(|e| format_connect_error(&addr, e))?;
+        return Ok((conn, primary_endpoint, false));
+    };
+
+    let addr_for_ep1 = addr.clone();
+    let ep1_connect = primary_endpoint.clone();
+    let mut fut1 = Box::pin(async move {
+        ep1_connect
+            .connect(addr_for_ep1, iroh_blobs::protocol::ALPN)
+            .await
+    });
+    let mut fut1_done = false;
+    let mut fut1_err: Option<ConnectError> = None;
+
+    tokio::select! {
+        res1 = &mut fut1 => match res1 {
+            Ok(conn) => return Ok((conn, primary_endpoint, false)),
+            Err(e1) => {
+                fut1_done = true;
+                fut1_err = Some(e1);
+            }
+        },
+        _ = tokio::time::sleep(grace) => {}
+    }
+
+    // Use a distinct identity for the fallback endpoint so its relay socket does
+    // not evict primary_endpoint's connection on the same relay server.
+    let ep2 = match bind_receive_endpoint(bind_cfg, false, SecretKey::generate(), false).await {
+        Ok(ep) => ep,
+        Err(bind_err) => {
+            tracing::warn!("Relay-only fallback endpoint bind failed: {bind_err}");
+            return if let Some(e1) = fut1_err {
+                Err(format_connect_error(&addr, e1))
+            } else {
+                match fut1.await {
+                    Ok(conn) => Ok((conn, primary_endpoint, false)),
+                    Err(e1) => Err(format_connect_error(&addr, e1)),
+                }
+            };
+        }
+    };
+    *backup_endpoint.lock().unwrap() = Some(ep2.clone());
+    tracing::info!(
+        "Direct+relay handshake pending after {:?}; starting relay-only fallback to {:?}",
+        grace,
+        relay_addr.relay_urls().collect::<Vec<_>>()
+    );
+
+    let relay_addr_for_ep2 = relay_addr.clone();
+    let ep2_connect = ep2.clone();
+    let mut fut2 = Box::pin(async move {
+        ep2_connect
+            .connect(relay_addr_for_ep2, iroh_blobs::protocol::ALPN)
+            .await
+    });
+    let mut fut2_done = false;
+    let mut fut2_err: Option<ConnectError> = None;
+
+    loop {
+        tokio::select! {
+            res1 = &mut fut1, if !fut1_done => match res1 {
+                Ok(conn) => {
+                    if let Some(ep) = backup_endpoint.lock().unwrap().take() {
+                        tokio::spawn(close_endpoint_bounded(ep, Duration::from_millis(450)));
+                    }
+                    return Ok((conn, primary_endpoint, false));
+                }
+                Err(e1) => {
+                    fut1_done = true;
+                    fut1_err = Some(e1);
+                    if fut2_done {
+                        let err = fut2_err
+                            .map(|e2| format_connect_error(&relay_addr, e2))
+                            .unwrap_or_else(|| anyhow::anyhow!("Connect failed"));
+                        return Err(err);
+                    }
+                }
+            },
+            res2 = &mut fut2, if !fut2_done => match res2 {
+                Ok(conn) => {
+                    *backup_endpoint.lock().unwrap() = None;
+                    return Ok((conn, ep2, true));
+                }
+                Err(e2) => {
+                    tracing::warn!("Relay-only fallback connect failed: {e2}");
+                    fut2_done = true;
+                    fut2_err = Some(e2);
+                    if let Some(ep) = backup_endpoint.lock().unwrap().take() {
+                        tokio::spawn(close_endpoint_bounded(ep, Duration::from_millis(450)));
+                    }
+                    if fut1_done {
+                        return Err(format_connect_error(
+                            &addr,
+                            fut1_err.expect("fut1_done implies fut1_err"),
+                        ));
+                    }
+                }
+            },
+        }
+    }
+}
+
 pub async fn download(
     ticket_str: String,
     options: ReceiveOptions,
@@ -210,27 +412,28 @@ pub async fn download(
     let addr = ticket.addr().clone();
 
     let secret_key = get_or_create_secret()?;
-
-    let mut builder = Endpoint::builder(presets::N0)
-        .alpns(vec![])
-        .secret_key(secret_key)
-        .relay_mode(options.relay_mode.clone().into());
-
-    if ticket.addr().relay_urls().count() == 0 && ticket.addr().ip_addrs().count() == 0 {
-        builder = builder.address_lookup(DnsAddressLookup::n0_dns());
-    }
-    if let Some(addr) = options.magic_ipv4_addr {
-        builder = builder.bind_addr(addr)?;
-    }
-    if let Some(addr) = options.magic_ipv6_addr {
-        builder = builder.bind_addr(addr)?;
-    }
+    let bind_cfg = EndpointBindConfig {
+        relay_mode: options.relay_mode.clone(),
+        magic_ipv4_addr: options.magic_ipv4_addr,
+        magic_ipv6_addr: options.magic_ipv6_addr,
+    };
+    let use_n0_dns = ticket.addr().relay_urls().count() == 0 && ticket.addr().ip_addrs().count() == 0;
 
     let verification_deadline = options.verification_deadline;
     let verification_idle =
         verification_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-    let endpoint = before_verification_idle(verification_idle, builder.bind()).await??;
-    let _network_handle = super::network::watch_endpoint(endpoint.clone());
+    let endpoint = before_verification_idle(
+        verification_idle,
+        bind_receive_endpoint(&bind_cfg, use_n0_dns, secret_key, true),
+    )
+    .await??;
+    let active_endpoint = std::sync::Arc::new(std::sync::Mutex::new(Some((
+        endpoint.clone(),
+        super::network::watch_endpoint(endpoint.clone()),
+    ))));
+    let active_endpoint_fut = std::sync::Arc::clone(&active_endpoint);
+    let backup_endpoint = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let backup_endpoint_fut = std::sync::Arc::clone(&backup_endpoint);
 
     // Open or fall back to OS temp on Desktop if the chosen folder cannot host the store.
     let output_dir_base = options.output_dir.clone().unwrap_or_else(|| {
@@ -243,7 +446,6 @@ pub async fn download(
     let zero_copy_move = super::storage::same_storage_volume(&blob_base, &output_dir_base);
     let db = opened.store;
     let db2 = db.clone();
-    let endpoint_close = endpoint.clone();
     let moved_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved_out_inner = moved_out.clone();
     let iroh_data_dir_inner = iroh_data_dir.clone();
@@ -262,38 +464,63 @@ pub async fn download(
     let storage_check = options.storage_check.clone();
 
     let (outcome, moved) = {
-        let fut = async move {
+        let outcome: anyhow::Result<(u64, u64, Stats, PathBuf, bool)> = {
+            let fut = async move {
             let hash_and_format = ticket.hash_and_format();
             let local = db.remote().local(hash_and_format).await?;
 
         let (stats, total_files, payload_size, checked_storage) = if !local.is_complete() {
             // Emit receive-started event
             emit_event(&app_handle, "receive-started");
+            tracing::info!(
+                "Sendme receive connecting to {} relays={:?} direct={:?}",
+                addr.id,
+                addr.relay_urls().collect::<Vec<_>>(),
+                addr.ip_addrs().collect::<Vec<_>>()
+            );
 
-            let connection = match before_verification_idle(
+            let mut peer_status_task = n0_future::task::AbortOnDropHandle::new(tokio::spawn(
+                super::peer_status::exchange_peer_vpn(
+                    endpoint.clone(),
+                    addr.clone(),
+                    options.local_vpn,
+                    app_handle.clone(),
+                ),
+            ));
+
+            let fallback_spec = relay_fallback_grace(&addr, &bind_cfg.relay_mode, verification_idle);
+            let (connection, active_ep, used_relay_fallback) = before_verification_idle(
                 verification_idle,
-                endpoint.connect(addr.clone(), iroh_blobs::protocol::ALPN),
-            ).await?
-            {
-                Ok(conn) => conn,
-                Err(e) => {
-                    tracing::error!("Connection failed: {}", e);
-                    tracing::error!("Error details: {:?}", e);
-                    tracing::error!("Tried to connect to node: {}", addr.id);
-                    tracing::error!("With relay: {:?}", addr.relay_urls().collect::<Vec<_>>());
-                    tracing::error!(
-                        "With direct addrs: {:?}",
-                        addr.ip_addrs().collect::<Vec<_>>()
-                    );
-                    let unavailable = sender_unavailable(&e);
-                    let error = anyhow::Error::new(e).context("Connect to Sendme sender");
-                    return Err(if unavailable {
-                        error.context(SenderUnavailable)
-                    } else {
-                        error
-                    });
+                connect_with_relay_fallback(
+                    endpoint.clone(),
+                    addr.clone(),
+                    &bind_cfg,
+                    fallback_spec.clone(),
+                    backup_endpoint_fut,
+                ),
+            )
+            .await??;
+            if used_relay_fallback {
+                if let Some((relay_addr, _)) = fallback_spec {
+                    let prev = {
+                        let mut guard = active_endpoint_fut.lock().unwrap();
+                        let net = super::network::watch_endpoint(active_ep.clone());
+                        guard.replace((active_ep.clone(), net))
+                    };
+                    if let Some((prev_ep, prev_net)) = prev {
+                        drop(prev_net);
+                        tokio::spawn(close_endpoint_bounded(prev_ep, Duration::from_millis(450)));
+                    }
+                    peer_status_task = n0_future::task::AbortOnDropHandle::new(tokio::spawn(
+                        super::peer_status::exchange_peer_vpn(
+                            active_ep,
+                            relay_addr,
+                            options.local_vpn,
+                            app_handle.clone(),
+                        ),
+                    ));
                 }
-            };
+            }
 
             emit_event(&app_handle, "receive-reading-metadata");
 
@@ -416,6 +643,7 @@ pub async fn download(
             // A successful, verified GET may close before the sender sees
             // the final transport ACK. Confirm that the payload arrived.
             connection.close(super::sender_protocol::PAYLOAD_RECEIVED, b"payload received");
+            let _ = tokio::time::timeout(Duration::from_millis(150), peer_status_task).await;
             (stats, total_files, payload_size, true)
         } else {
             let total_files = local.children().unwrap() - 1;
@@ -536,36 +764,44 @@ pub async fn download(
         emit_receive_output(&app_handle, &final_output_dir, wrapped);
         emit_event(&app_handle, "receive-completed");
 
-        anyhow::Ok((total_files, payload_size, stats, final_output_dir, wrapped))
-        };
+            anyhow::Ok((total_files, payload_size, stats, final_output_dir, wrapped))
+            };
 
-        let outcome: anyhow::Result<(u64, u64, Stats, PathBuf, bool)> = select! {
-            biased;
-            _ = cancelled => {
-                endpoint_close.close().await;
-                Err(anyhow::anyhow!("Operation cancelled"))
-            }
-            x = fut => match x {
-                Ok(x) => {
-                    let _ = endpoint_close.close().await;
-                    Ok(x)
-                }
-                Err(e) => {
-                    let _ = endpoint_close.close().await;
-                    tracing::error!("Download operation failed: {}", e);
-                    if verification_deadline.is_some() && e.is::<SenderUnavailable>() {
-                        Err(anyhow::Error::msg(TICKET_VERIFICATION_GUIDANCE).context(SenderUnavailable))
-                    } else {
-                        Err(e.context("Sendme receive failed"))
+            select! {
+                biased;
+                _ = cancelled => Err(anyhow::anyhow!("Operation cancelled")),
+                x = fut => match x {
+                    Ok(x) => Ok(x),
+                    Err(e) => {
+                        tracing::error!("Download operation failed: {}", e);
+                        if verification_deadline.is_some() && e.is::<SenderUnavailable>() {
+                            Err(anyhow::Error::msg(TICKET_VERIFICATION_GUIDANCE).context(SenderUnavailable))
+                        } else {
+                            Err(e.context("Sendme receive failed"))
+                        }
                     }
+                },
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::warn!("Operation cancelled by user");
+                    Err(anyhow::anyhow!("Operation cancelled"))
                 }
-            },
-            _ = tokio::signal::ctrl_c() => {
-                let _ = endpoint_close.close().await;
-                tracing::warn!("Operation cancelled by user");
-                Err(anyhow::anyhow!("Operation cancelled"))
             }
         };
+        let active = active_endpoint.lock().unwrap().take();
+        let backup = backup_endpoint.lock().unwrap().take();
+        if let Some((endpoint_close, network_handle)) = active {
+            drop(network_handle);
+            if outcome.is_ok() {
+                endpoint_close.close().await;
+            } else {
+                // Drop active transfer futures before draining, and bound cancel/error
+                // close so Pause does not stall 5-11s waiting for QUIC close ACKs over relay.
+                close_endpoint_bounded(endpoint_close, Duration::from_millis(450)).await;
+            }
+        }
+        if let Some(ep) = backup {
+            close_endpoint_bounded(ep, Duration::from_millis(450)).await;
+        }
         (outcome, moved_out.load(std::sync::atomic::Ordering::SeqCst))
     };
 
@@ -1245,6 +1481,114 @@ mod tests {
     fn get_export_path_allows_normal() {
         let p = get_export_path(Path::new("/tmp/test"), "subdir/file.txt").unwrap();
         assert_eq!(p, PathBuf::from("/tmp/test/subdir/file.txt"));
+    }
+
+    #[test]
+    fn relay_only_addr_strips_direct_ips_and_requires_both() {
+        let id = iroh::SecretKey::generate().public();
+        let relay: iroh::RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse().unwrap();
+        let ip: std::net::SocketAddr = "192.168.1.64:55931".parse().unwrap();
+
+        let both = iroh::EndpointAddr::new(id)
+            .with_relay_url(relay.clone())
+            .with_ip_addr(ip);
+        let stripped = super::relay_only_addr(&both).expect("both relay and ip present");
+        assert_eq!(stripped.id, id);
+        assert_eq!(stripped.ip_addrs().count(), 0);
+        assert_eq!(stripped.relay_urls().collect::<Vec<_>>(), vec![&relay]);
+
+        assert!(super::relay_only_addr(&stripped).is_none());
+        let direct_only = iroh::EndpointAddr::new(id).with_ip_addr(ip);
+        assert!(super::relay_only_addr(&direct_only).is_none());
+
+        assert!(super::relay_fallback_grace(&both, &super::RelayModeOption::Disabled, Some(Duration::from_secs(30))).is_none());
+        assert!(super::relay_fallback_grace(&both, &super::RelayModeOption::Default, Some(Duration::from_millis(500))).is_none());
+        let (_, grace_vpn) = super::relay_fallback_grace(&both, &super::RelayModeOption::Default, Some(Duration::from_secs(30))).unwrap();
+        assert_eq!(grace_vpn, Duration::from_secs(2));
+        let (_, grace_short) = super::relay_fallback_grace(&both, &super::RelayModeOption::Default, Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(grace_short, Duration::from_millis(1200));
+    }
+
+    #[tokio::test]
+    async fn connect_with_relay_fallback_direct_fast_path_skips_backup_endpoint() {
+        let server_ep = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let store = iroh_blobs::store::mem::MemStore::new();
+        let blobs = iroh_blobs::BlobsProtocol::new(&store, None);
+        let router = iroh::protocol::Router::builder(server_ep)
+            .accept(iroh_blobs::ALPN, blobs)
+            .spawn();
+        let server_addr = router.endpoint().addr();
+
+        let cfg = super::EndpointBindConfig {
+            relay_mode: super::RelayModeOption::Disabled,
+            magic_ipv4_addr: None,
+            magic_ipv6_addr: None,
+        };
+        let ep1 = super::bind_receive_endpoint(&cfg, false, iroh::SecretKey::generate(), true)
+            .await
+            .unwrap();
+        let backup = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (conn, winner, used_fallback) = super::connect_with_relay_fallback(
+            ep1,
+            server_addr,
+            &cfg,
+            None,
+            std::sync::Arc::clone(&backup),
+        )
+        .await
+        .unwrap();
+        assert!(!used_fallback);
+        assert!(backup.lock().unwrap().is_none());
+        conn.close(0u32.into(), b"done");
+        winner.close().await;
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet relays"]
+    async fn connect_with_relay_fallback_recovers_when_direct_ip_stalls() {
+        let server_ep = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+            .bind()
+            .await
+            .unwrap();
+        let _ = server_ep.online().await;
+        let store = iroh_blobs::store::mem::MemStore::new();
+        let blobs = iroh_blobs::BlobsProtocol::new(&store, None);
+        let router = iroh::protocol::Router::builder(server_ep)
+            .accept(iroh_blobs::ALPN, blobs)
+            .spawn();
+        let mut poison_addr = iroh::EndpointAddr::new(router.endpoint().id());
+        for r in router.endpoint().addr().relay_urls() {
+            poison_addr = poison_addr.with_relay_url(r.clone());
+        }
+        poison_addr = poison_addr.with_ip_addr("192.0.2.1:55555".parse().unwrap());
+        let cfg = super::EndpointBindConfig {
+            relay_mode: super::RelayModeOption::Default,
+            magic_ipv4_addr: None,
+            magic_ipv6_addr: None,
+        };
+        let fallback_spec = super::relay_fallback_grace(&poison_addr, &cfg.relay_mode, Some(Duration::from_secs(15)));
+        let ep1 = super::bind_receive_endpoint(&cfg, false, iroh::SecretKey::generate(), true)
+            .await
+            .unwrap();
+        let backup = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (conn, winner, _used_fallback) = super::connect_with_relay_fallback(
+            ep1,
+            poison_addr,
+            &cfg,
+            fallback_spec,
+            std::sync::Arc::clone(&backup),
+        )
+        .await
+        .unwrap();
+        assert!(backup.lock().unwrap().is_none());
+        conn.close(0u32.into(), b"done");
+        winner.close().await;
+        router.shutdown().await.unwrap();
     }
 }
 

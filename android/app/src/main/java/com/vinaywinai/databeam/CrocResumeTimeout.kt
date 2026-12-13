@@ -4,6 +4,11 @@ internal object CrocResumeTimeout {
     const val TIMEOUT_MS = 7_000L
     const val RECONNECT_TIMEOUT_MS = 7_000L
     const val VPN_TIMEOUT_MS = 30_000L
+    const val NETWORK_CHANGE_STALL_MS = 5_000L
+    const val NETWORK_CHANGE_FAST_FAIL_MESSAGE =
+        "Network or VPN changed mid-transfer — the live Croc connection was interrupted."
+    const val PAUSED_NETWORK_LOST_MESSAGE =
+        "Paused connection lost when network or VPN changed."
     const val RELAY_SWITCH_DELAY_MS = 6_000L
     const val VPN_RELAY_SWITCH_DELAY_MS = 10_000L
     const val MAX_RELAY_ROTATION_HOPS = 12
@@ -85,6 +90,7 @@ internal object CrocResumeTimeout {
             line.startsWith("DATABEAM_OFFER_") ||
             line.startsWith("DATABEAM_REVIEW_") ||
             line.startsWith("DATABEAM_TRANSFER_") ||
+            line.startsWith("DATABEAM_PEER_VPN_") ||
             line == "DATABEAM_VERIFY_V1" ||
             line.startsWith("Receiving (") ||
             line.startsWith("Sending (") ||
@@ -124,5 +130,27 @@ internal object CrocResumeTimeout {
             return Action.RESET_AND_WAIT
         }
         return if (waitingDurationMs >= timeoutMs) Action.TIMED_OUT else Action.CONTINUE_WAITING
+    }
+
+    fun shouldFastFailCrocOnNetworkChange(
+        mode: String,
+        payloadStarted: Boolean,
+        route: String?,
+        terminalPhase: Boolean,
+        hasActivePrompt: Boolean,
+        connectionRetained: Boolean,
+        networkChangedAtMs: Long?,
+        lastProgressAtMs: Long,
+        nowMs: Long,
+    ): Boolean {
+        if (mode != "Croc" || !payloadStarted || terminalPhase || hasActivePrompt || connectionRetained) {
+            return false
+        }
+        if (route == "tailcat") {
+            return false
+        }
+        val changedAt = networkChangedAtMs ?: return false
+        val anchor = maxOf(changedAt, lastProgressAtMs)
+        return nowMs - anchor >= NETWORK_CHANGE_STALL_MS
     }
 }

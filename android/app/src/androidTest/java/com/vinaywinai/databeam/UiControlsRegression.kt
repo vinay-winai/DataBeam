@@ -439,6 +439,17 @@ object UiControlsRegression {
                 check(MainActivity.shouldConfirmSas("receive",selectedMode.invoke(activity) as String,false,false,(field("verifySasReceiveChoice") as CheckBox).isChecked)){"Normalized Croc link bypassed Receive 2FA"}
                 (field("code") as EditText).setText("")
                 (field("verifySasReceiveChoice") as CheckBox).isChecked=false
+                AppSettings.setConnectionDelayMode(c,ConnectionDelayMode.AUTO)
+                AppSettings.setAutoThirtySecRemaining(c,"receive",3)
+                check(AppSettings.autoThirtySecRemaining(c,"receive")==3 && AppSettings.autoThirtySecRemaining(c,"send")==0){"Escalation leaked across transfer directions"}
+                check(AppSettings.consumeAutoThirtySecSlot(c,"receive") && AppSettings.autoThirtySecRemaining(c,"receive")==2)
+                check(AppSettings.consumeAutoThirtySecSlot(c,"receive") && AppSettings.autoThirtySecRemaining(c,"receive")==1)
+                check(AppSettings.consumeAutoThirtySecSlot(c,"receive") && AppSettings.autoThirtySecRemaining(c,"receive")==0)
+                check(!AppSettings.consumeAutoThirtySecSlot(c,"receive")){"Escalation allowed a 4th 30s transfer"}
+                AppSettings.setAutoThirtySecRemaining(c,"send",3)
+                AppSettings.setConnectionDelayMode(c,ConnectionDelayMode.SEVEN_SEC)
+                check(AppSettings.autoThirtySecRemaining(c,"send")==0){"Changing ConnectionDelayMode did not clear auto-30s escalation"}
+                AppSettings.setConnectionDelayMode(c,ConnectionDelayMode.AUTO)
             }
             result.putString("result","PASS selection controls, engine accents, Settings section memory and bottom scroll, immediate file and text resend, missing-file guard, transfer lock and ongoing notification progress")
         }catch(error:Throwable){code=1;result.putString("error",error.stackTraceToString())}

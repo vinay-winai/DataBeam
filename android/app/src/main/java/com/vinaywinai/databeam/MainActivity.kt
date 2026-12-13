@@ -80,6 +80,8 @@ class MainActivity:ComponentActivity() {
     private lateinit var headerVpnBadge:TextView
     private var vpnCallbackRegistered=false
     private var lastKnownVpnActive:Boolean?=null
+    private var scannedPeerVpnCode=""
+    private var lastScanLaunchAtMs=0L
     private val vpnNetworkCallback=object:ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network:Network) { NetworkStatus.clearSlowPath(); runOnUiThread { if(!isDestroyed) updateVpnBadges() } }
         override fun onLost(network:Network) { NetworkStatus.clearSlowPath(); runOnUiThread { if(!isDestroyed) updateVpnBadges() } }
@@ -213,6 +215,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var detail:TextView
     private lateinit var transferPanel:LinearLayout
     private lateinit var route:TextView
+    private lateinit var transferVpnBadge:TextView
     private lateinit var transferDirection:TextView
     private lateinit var newTransfer:Button
     private lateinit var clearTransferNote:TextView
@@ -623,6 +626,13 @@ class MainActivity:ComponentActivity() {
         transferDirection=label(transfer,"",12f).apply{setTextColor(Color.LTGRAY)}
         status=label(transfer,"",20f).apply{setTextIsSelectable(true)}
         route=label(transfer,"",12f).apply{setTextColor(accent)}
+        transferVpnBadge=TextView(this).apply{
+            textSize=11.5f;setTextColor(Color.BLACK);setTypeface(typeface,android.graphics.Typeface.BOLD)
+            background=rounded(Color.rgb(255,193,7)).apply{cornerRadius=dp(12).toFloat()}
+            setPadding(dp(10),dp(3),dp(10),dp(3))
+            visibility=View.GONE
+            transfer.addView(this,LinearLayout.LayoutParams(-2,-2).apply{topMargin=dp(4)})
+        }
         detail=label(transfer,"").apply{setTextColor(Color.LTGRAY)}
         bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
@@ -773,10 +783,14 @@ class MainActivity:ComponentActivity() {
         refreshSelection()
         if(tab=="settings")showSettings() else selectTab(tab)
         lockConfiguration(configurationLocked())
+        savedInstanceState?.getString("scannedPeerVpnCode")?.let{scannedPeerVpnCode=it}
         savedInstanceState?.getString("crocHistoryId")?.let{id->
             if(!TransferService.isBusy())TransferCleanup.crocReceiveHistory(this).firstOrNull{it.optString("id")==id}?.let{
                 showCrocResume(it,savedInstanceState.getString("crocHistoryCode"))
             }
+        }
+        if(savedInstanceState?.getBoolean("reconnectDialogOpen")==true && !TransferService.isBusy()){
+            runCatching{resume(true,savedInstanceState.getString("reconnectInputText"))}
         }
         // Mark before launching so rotation or denial cannot produce a prompt loop.
         val permissions=getSharedPreferences("permissions",0)
@@ -1338,6 +1352,7 @@ class MainActivity:ComponentActivity() {
         if(tab=="settings" && value!="settings")AppSettings.collapseSettingsSections(this)
         tab=value
         updatePanels()
+        updateVpnBadges()
     }
     private fun selectedMode():String=mode.selectedItem?.toString().orEmpty()
     private fun selectMode(value:String){
@@ -1364,9 +1379,11 @@ class MainActivity:ComponentActivity() {
     private fun acceptScannedCode(raw:String){
         val value=raw.trim()
         if(NativeBridge.hash(value).isNotEmpty()){
+            scannedPeerVpnCode=""
             selectMode("Sendme");selectTab("receive");code.setText(value);return
         }
         val parsed=QrSharing.parse(raw)
+        scannedPeerVpnCode=if(parsed.crocLink && parsed.peerVpn) parsed.value else ""
         selectMode(when {
             parsed.easySendMe->"EasySendMe"
             parsed.sendme || NativeBridge.hash(parsed.value).isNotEmpty()->"Sendme"
@@ -1602,15 +1619,26 @@ class MainActivity:ComponentActivity() {
         troubleshootBadge.visibility=if(unread)View.VISIBLE else View.GONE
         troubleshootButton.contentDescription=if(unread)"Troubleshoot: new guide or release news" else "Troubleshoot"
     }
+    private fun launchQrScanner(launcher:androidx.activity.result.ActivityResultLauncher<Intent>){
+        val now=android.os.SystemClock.elapsedRealtime()
+        if(now-lastScanLaunchAtMs<500L)return
+        lastScanLaunchAtMs=now
+        launcher.launch(Intent(this,QrScannerActivity::class.java))
+    }
     private fun scan(){
         require(TransferService.state(this).optString("status") !in listOf("running","stopping")){"Pause the current transfer before scanning"}
-        scanner.launch(Intent(this,QrScannerActivity::class.java))
+        launchQrScanner(scanner)
     }
     private fun normalizeInput(){
         val value=code.text.toString().trim()
-        if(NativeBridge.hash(value).isNotEmpty()){selectMode("Sendme");code.setText(value);return}
-        QrSharing.easySendMeCode(value)?.let{wireCode->selectMode("EasySendMe");code.setText(wireCode);return}
-        if(QrSharing.looksLikeLink(value)){val parsed=QrSharing.parse(value);when{parsed.sendme->selectMode("Sendme");parsed.crocLink->selectMode("Croc")};code.setText(parsed.value)}
+        if(NativeBridge.hash(value).isNotEmpty()){scannedPeerVpnCode="";selectMode("Sendme");code.setText(value);return}
+        QrSharing.easySendMeCode(value)?.let{wireCode->scannedPeerVpnCode="";selectMode("EasySendMe");code.setText(wireCode);return}
+        if(QrSharing.looksLikeLink(value)){
+            val parsed=QrSharing.parse(value)
+            scannedPeerVpnCode=if(parsed.crocLink && parsed.peerVpn) parsed.value else ""
+            when{parsed.sendme->selectMode("Sendme");parsed.crocLink->selectMode("Croc")}
+            code.setText(parsed.value)
+        }
     }
     private fun receivedCodeText(state:JSONObject):String {
         val mode=state.optString("mode")
@@ -1627,7 +1655,8 @@ class MainActivity:ComponentActivity() {
         val saved=TransferService.state(this)
         val rawValue=shareValue(saved)
         val publicRelay=saved.optString("relay").takeIf{it in RelayRecovery.relays}
-        val value=QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay)
+        val localVpn=saved.optBoolean("vpnDetected") || NetworkStatus.isVpnActive(this)
+        val value=QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay,localVpn)
         val bitmap=if(value==cachedQrValue && cachedQrBitmap!=null) cachedQrBitmap!! else {
             val matrix=QrSharing.matrix(value)
             val pixels=IntArray(matrix.width*matrix.height){i->if(matrix[i%matrix.width,i/matrix.width])Color.BLACK else Color.WHITE}
@@ -1636,7 +1665,7 @@ class MainActivity:ComponentActivity() {
         val image=ImageView(this).apply{setImageBitmap(bitmap);adjustViewBounds=true;setPadding(dp(12),dp(12),dp(12),dp(12));setBackgroundColor(Color.WHITE)}
         qrDialog?.dismiss();qrDialog=AlertDialog.Builder(this).setTitle("${TransferService.state(this).optString("mode")} sharing QR").setView(image).setPositiveButton("Close",null).show()
     }
-    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
     private fun launch(action:String) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
@@ -1691,6 +1720,10 @@ class MainActivity:ComponentActivity() {
         val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",selectedMode()).put("action",action).put("code",if(selectedMode()=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(selectedMode()=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(sendingText)emptyList<String>() else sources.map{it.toString()})).put("payloadNames",JSONArray(if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("broadcast",action=="send" && selectedMode()=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
         if(action=="send" && selectedMode()=="Croc" && !browserSend && confirmSas && activeSendSasToken.isNotEmpty()){
             c.put("crocSasResumeToken",activeSendSasToken)
+        }
+        if(action=="receive" && selectedMode()=="Croc" && scannedPeerVpnCode.isNotEmpty() && scannedPeerVpnCode==entered){
+            c.put("peerVpnDetected",true)
+            scannedPeerVpnCode=""
         }
         if(action=="receive") require(code.text.isNotBlank()){"Enter a code or ticket"}
         if(action=="receive")c.remove("payloadNames")
@@ -1779,16 +1812,16 @@ class MainActivity:ComponentActivity() {
         val ticketMode=saved.optString("mode")=="Sendme"
         val canReconnect=ticketMode || EasyReceive.hasSavedTicket(saved,NativeBridge::hash)
         val resumeMessage=if(ticketMode)
-            "If the sender is still sharing, choose Sender still sharing. If sharing ended, ask them to share the same files again and choose New ticket. Matching saved data continues automatically."
+            "Choose Resume session to reconnect with the saved ticket if the sender is still sharing without restarting. Choose Sender restarted if sharing stopped and they started again. Matching saved data continues automatically."
         else if(canReconnect)
-            "Choose Sender still sharing to reconnect with the saved ticket. If sharing ended or the ticket fails, ask the sender to share the same files again and choose New code. Matching saved data continues automatically."
+            "Choose Resume session to reconnect with the saved ticket if the sender never stopped sharing. Choose Sender restarted if they stopped and restarted (even with the same code). Matching saved data continues automatically."
         else
             "This receive stopped before it got a Sendme ticket. Enter the sender’s current EasySendMe code to get one."
         val dialog=AlertDialog.Builder(this).setTitle("Resume ${saved.optString("mode")}")
             .setMessage(resumeMessage)
-            .setPositiveButton(if(ticketMode)"New ticket" else if(canReconnect)"New code" else "Enter code"){_,_->resume(true)}
+            .setPositiveButton(if(canReconnect)"Sender restarted" else "Enter code"){_,_->resume(true)}
             .setNegativeButton("Cancel",null)
-        if(canReconnect)dialog.setNeutralButton("Sender still sharing"){_,_->resume(false)}
+        if(canReconnect)dialog.setNeutralButton("Resume session"){_,_->resume(false)}
         resumeDialog=dialog.create().also{it.setOnDismissListener{resumeDialog=null};it.show()}
     }
     private fun openTransferHistory(direction:String="receive"){
@@ -2124,7 +2157,7 @@ class MainActivity:ComponentActivity() {
         if(canChange)Button(this).apply{
             text="Scan QR";isAllCaps=false
             panel.addView(this)
-            setOnClickListener{crocHistoryScanner.launch(Intent(this@MainActivity,QrScannerActivity::class.java))}
+            setOnClickListener{launchQrScanner(crocHistoryScanner)}
         }
         var updatingDialogSas=false
         val sasCheckbox=CheckBox(this).apply{
@@ -2269,7 +2302,7 @@ class MainActivity:ComponentActivity() {
             .setOnCancelListener{answer(false)}
             .show()
     }
-    private fun resume(replace:Boolean) {
+    private fun resume(replace:Boolean,draftText:String?=null) {
         val c=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
         val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(c.optString("mode"),false,c.optString("relay").ifBlank{AppSettings.relay(this)})
         if(!ensureOnlineForTransfer(allowLanCroc))return
@@ -2278,11 +2311,11 @@ class MainActivity:ComponentActivity() {
         if(replace) {
             val ticketMode=c.optString("mode")=="Sendme"
             val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),0,dp(20),0)}
-            val entry=EditText(this).apply{setSingleLine();hint=if(ticketMode)"Paste the sender’s new ticket" else "Sender’s current EasySendMe code";if(!ticketMode)setText(c.optString("code"));panel.addView(this)}
+            val entry=EditText(this).apply{setSingleLine();hint=if(ticketMode)"Paste the sender’s new ticket" else "Sender’s current EasySendMe code";if(draftText!=null)setText(draftText) else if(!ticketMode)setText(c.optString("code"));panel.addView(this)}
             Button(this).apply{
                 text="Scan QR";isAllCaps=false
                 panel.addView(this)
-                setOnClickListener{reconnectScanner.launch(Intent(this@MainActivity,QrScannerActivity::class.java))}
+                setOnClickListener{launchQrScanner(reconnectScanner)}
             }
             val guidance=if(!ticketMode && !EasyReceive.hasSavedTicket(c,NativeBridge::hash))
                 "Enter the code shown by the sender. Keep the sender sharing until the ticket is received."
@@ -2294,7 +2327,7 @@ class MainActivity:ComponentActivity() {
                 if(entry.text.isNotBlank()) {
                     val next=entry.text.toString().trim()
                     if(ticketMode){
-                        if(NativeBridge.hash(next).isEmpty() || NativeBridge.hash(next)!=NativeBridge.hash(c.optString("ticket"))){alert("This ticket is invalid or belongs to different files. Start a new receive for different files.");return@setPositiveButton}
+                        if(NativeBridge.hash(next).isEmpty() || NativeBridge.hash(next)!=NativeBridge.hash(c.optString("ticket"))){alert("This ticket didn’t match the saved files. Ask the sender to share the original files again, then paste their new ticket.");return@setPositiveButton}
                         c.put("ticket",next)
                     }else {
                         val wireCode=QrSharing.newEasySendMeCode(next)
@@ -2547,9 +2580,36 @@ class MainActivity:ComponentActivity() {
         if(lastKnownVpnActive!=null && lastKnownVpnActive!=liveVpn) NetworkStatus.clearSlowPath()
         lastKnownVpnActive=liveVpn
         val delayMode=AppSettings.connectionDelayMode(this)
-        val headerBadge=NetworkStatus.vpnBadgeText(liveVpn,delayMode)
+        val s=TransferService.state(this)
+        val hasCard=s.optString("id").isNotEmpty()
+        val running=s.optString("status") in listOf("running","stopping")
+        val peerVpn=hasCard && s.optBoolean("peerVpnDetected")
+        val isSend=if(running) s.optString("action")=="send" else tab=="send"
+        val actionName=if(isSend)"send" else "receive"
+        val extendedActive=running && s.optBoolean("extendedThirtySecActive")
+        val remaining=AppSettings.autoThirtySecRemaining(this,actionName)
+        val baseWaitSeconds=delayMode.waitSeconds(
+            vpnDetected=liveVpn || (peerVpn && delayMode!=ConnectionDelayMode.SEVEN_SEC),
+            slowPath=!liveVpn && NetworkStatus.isSlowPathRecent(),
+        )
+        val effectiveWaitSeconds=when {
+            running -> maxOf(baseWaitSeconds,(s.optLong("connectionWaitMs",7_000L)/1_000L).toInt())
+            remaining>0 && delayMode!=ConnectionDelayMode.THIRTY_SEC -> maxOf(baseWaitSeconds,30)
+            else -> baseWaitSeconds
+        }
+        val headerBadge=NetworkStatus.vpnBadgeText(
+            localVpnDetected=liveVpn,
+            delayMode=delayMode,
+            peerVpnDetected=peerVpn,
+            effectiveWaitSeconds=effectiveWaitSeconds,
+            extendedActive=extendedActive,
+            extendedRemainingCount=remaining,
+        )
         headerVpnBadge.text=headerBadge.orEmpty()
         headerVpnRow.visibility=if(headerBadge!=null)View.VISIBLE else View.GONE
+        val showTransferBadge=headerBadge!=null && hasCard && (running || peerVpn || extendedActive)
+        transferVpnBadge.text=headerBadge.orEmpty()
+        transferVpnBadge.visibility=if(showTransferBadge)View.VISIBLE else View.GONE
     }
     override fun onStart(){
         super.onStart()

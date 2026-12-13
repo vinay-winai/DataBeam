@@ -3,6 +3,7 @@ pub mod cache;
 pub mod diagnostics;
 mod directories;
 pub mod network;
+pub mod peer_status;
 pub mod live_rate;
 pub mod send;
 mod sender_protocol;

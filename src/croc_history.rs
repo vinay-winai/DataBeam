@@ -1,7 +1,7 @@
 use crate::backend::{
-    available_disk_space, croc_receive_working_with_timeouts, format_size_unit, parse_croc_direction,
-    CrocOfferAction, CrocPartialDecision, CrocReceiveOptions, CrocRoute, ProcessHandle,
-    TransferMsg,
+    available_disk_space, croc_receive_working_with_network_timeouts, format_size_unit,
+    parse_croc_direction, CrocNetworkWatch, CrocOfferAction, CrocPartialDecision,
+    CrocReceiveOptions, CrocRoute, ProcessHandle, TransferMsg,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +13,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, OnceLock,
     },
-    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -1292,6 +1291,70 @@ pub fn start_with_sas_and_timeouts(
     alternate_relay_wait: std::time::Duration,
     connection_wait: std::time::Duration,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
+    start_with_sas_and_vpn_timeouts(
+        history,
+        destination,
+        code,
+        binary,
+        previous,
+        unwrap_on_save,
+        relay,
+        confirm_sas,
+        alternate_relay_wait,
+        connection_wait,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_sas_and_vpn_timeouts(
+    history: PathBuf,
+    destination: PathBuf,
+    code: String,
+    binary: &str,
+    previous: Option<ReceiveEntry>,
+    unwrap_on_save: bool,
+    relay: Option<String>,
+    confirm_sas: bool,
+    alternate_relay_wait: std::time::Duration,
+    connection_wait: std::time::Duration,
+    local_vpn: bool,
+    allow_peer_vpn_wait: bool,
+) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
+    start_with_sas_vpn_and_network_timeouts(
+        history,
+        destination,
+        code,
+        binary,
+        previous,
+        unwrap_on_save,
+        relay,
+        confirm_sas,
+        alternate_relay_wait,
+        connection_wait,
+        local_vpn,
+        allow_peer_vpn_wait,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_sas_vpn_and_network_timeouts(
+    history: PathBuf,
+    destination: PathBuf,
+    code: String,
+    binary: &str,
+    previous: Option<ReceiveEntry>,
+    unwrap_on_save: bool,
+    relay: Option<String>,
+    confirm_sas: bool,
+    alternate_relay_wait: std::time::Duration,
+    connection_wait: std::time::Duration,
+    local_vpn: bool,
+    allow_peer_vpn_wait: bool,
+    network_watch: Option<CrocNetworkWatch>,
+) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
     fs::create_dir_all(&history)?;
     let is_fresh = previous.is_none();
     let review_changes = previous.as_ref().is_some_and(|entry| entry.can_change_code(&history));
@@ -1412,7 +1475,7 @@ pub fn start_with_sas_and_timeouts(
             check_croc_offer_storage(&gate_destination, &gate_work, &offer)
                 .map(|()| CrocOfferAction::Ready)
         });
-        croc_receive_working_with_timeouts(
+        croc_receive_working_with_network_timeouts(
             CrocReceiveOptions {
                 code: code.clone(),
                 output_dir: Some(work),
@@ -1421,6 +1484,8 @@ pub fn start_with_sas_and_timeouts(
                     confirm_sas,
                     &entry.sas_resume_token,
                 ),
+                local_vpn,
+                allow_peer_vpn_wait,
             },
             binary,
             entry.offer(&history),
@@ -1430,6 +1495,7 @@ pub fn start_with_sas_and_timeouts(
             Some(offer_gate),
             alternate_relay_wait,
             Some(connection_wait),
+            network_watch,
         )
     };
     let connect_handle = ProcessHandle {
@@ -1437,7 +1503,7 @@ pub fn start_with_sas_and_timeouts(
         child_pid: handle.child_pid.clone(),
         receive_shutdown: None,
     };
-    thread::spawn(move || {
+    crate::backend::spawn_worker(move || {
         let probe = entry.clone();
         let result = (|| -> io::Result<()> {
             if !entry.ready_to_save {
@@ -1537,6 +1603,16 @@ pub fn start_with_sas_and_timeouts(
                         TransferMsg::CrocRoute(route) => {
                             if let Some(route) = route {
                                 entry.route = Some(route);
+                            }
+                            let _ = tx.send(event);
+                        }
+                        TransferMsg::PeerVpn(active) => {
+                            if active && allow_peer_vpn_wait {
+                                if let Some(deadline) = &mut connect_deadline {
+                                    *deadline = (*deadline).max(
+                                        Instant::now() + std::time::Duration::from_secs(30),
+                                    );
+                                }
                             }
                             let _ = tx.send(event);
                         }

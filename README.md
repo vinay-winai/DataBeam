@@ -68,7 +68,7 @@ DataBeam connects peers directly or over public Croc / Iroh relays with end-to-e
 
 ## VirusTotal Report (Windows EXE)
 
-- **Windows EXE scan (`v0.9.10`, historical capture):** [View VirusTotal Report](https://www.virustotal.com/gui/file/a51afef87b657046ed4d5f9f767ec36b3144b864f8f7631b13c01c05f232e873) (`2026-12-03`, `SHA-256: a51afef87b657046ed4d5f9f767ec36b3144b864f8f7631b13c01c05f232e873`). Newer releases attach per-file `SHA256SUMS.txt` checksums directly on [GitHub Releases](https://github.com/vinay-winai/DataBeam/releases/latest).
+- **Windows EXE scan (`v1.0.3`):** [View VirusTotal Report](https://www.virustotal.com/gui/file/d35ea7bf6316a0b85ebae131e7fef7d57e3426af9f00d6039da7207631df68f2) (`SHA-256: d35ea7bf6316a0b85ebae131e7fef7d57e3426af9f00d6039da7207631df68f2`). All release binaries also include per-file `SHA256SUMS.txt` checksums directly on [GitHub Releases](https://github.com/vinay-winai/DataBeam/releases/latest).
 
 ## Screenshot Gallery
 

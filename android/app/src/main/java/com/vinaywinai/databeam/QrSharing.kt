@@ -6,7 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 
 object QrSharing {
-    data class Payload(val value:String,val sendme:Boolean,val crocLink:Boolean=false,val easySendMe:Boolean=false)
+    data class Payload(val value:String,val sendme:Boolean,val crocLink:Boolean=false,val easySendMe:Boolean=false,val peerVpn:Boolean=false)
     fun easySendMeCode(text:String):String? {
         val value=text.trim()
         if(!value.endsWith("-esm",ignoreCase=true))return null
@@ -28,10 +28,11 @@ object QrSharing {
         return sb.toString()
     }
 
-    fun shareQrValue(value:String,mode:String,browserSend:Boolean,relay:String?=null):String {
+    fun shareQrValue(value:String,mode:String,browserSend:Boolean,relay:String?=null,localVpn:Boolean=false):String {
         if(mode!="Croc" || !browserSend)return value
         val effectiveRelay=relay?.takeIf{it.isNotBlank()} ?: RelayRecovery.relay(value)
-        return "https://getcroc.com/?code=${encodeQueryComponent(value)}&relay=${encodeQueryComponent(effectiveRelay)}"
+        val vpnSuffix=if(localVpn) "&vpn=1" else ""
+        return "https://getcroc.com/?code=${encodeQueryComponent(value)}&relay=${encodeQueryComponent(effectiveRelay)}$vpnSuffix"
     }
 
     fun looksLikeLink(raw:String):Boolean {
@@ -129,8 +130,9 @@ object QrSharing {
             if(!pakeOption.isNullOrEmpty() && pakeOption !in listOf("auto","spake2")) {
                 error("Croc transfer feature pake=$pakeOption is not yet supported.")
             }
+            val peerVpn=queryParam(rawQuery,"vpn")?.trim()?.lowercase() in listOf("1","true")
             require(value.isNotBlank() && value.length>=7 && !value.any{it=='\n' || it=='\r' || it=='\u0000'}){"Invalid Croc sharing code"}
-            return Payload(value,false,true)
+            return Payload(value,false,true,peerVpn=peerVpn)
         }
         require(!text.contains("://") && text.length>=7 && !text.any{it.isWhitespace() || it=='\u0000'}){"This QR is not a sharing code or Sendme ticket"}
         return Payload(text,text.startsWith("blob"))

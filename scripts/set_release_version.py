@@ -1,4 +1,4 @@
-"""Sync the root DataBeam package version in Cargo.toml and Cargo.lock to RELEASE_TAG."""
+"""Sync DataBeam package versions in Cargo.toml, Cargo.lock, and Android versionName to RELEASE_TAG."""
 
 from __future__ import annotations
 
@@ -16,6 +16,10 @@ TARGETS = (
     (
         "Cargo.lock",
         re.compile(r'(?ms)(\[\[package\]\]\s+name\s*=\s*"databeam"\s+version\s*=\s*")[^"]+(")'),
+    ),
+    (
+        "android/app/build.gradle.kts",
+        re.compile(r'(?ms)(versionCode\s*=\s*\d+\s+versionName\s*=\s*")[^"]+(")'),
     ),
 )
 
@@ -42,7 +46,9 @@ def main() -> int:
         raise RuntimeError("Missing release version argument or RELEASE_TAG environment variable")
     root = pathlib.Path(__file__).resolve().parent.parent
     apply_version(root, tag)
-    print(f"Updated Cargo.toml and Cargo.lock databeam version to {tag.strip().removeprefix('v')}")
+    print(
+        f"Updated Cargo.toml, Cargo.lock, and android/app/build.gradle.kts versionName to {tag.strip().removeprefix('v')}"
+    )
     return 0
 
 

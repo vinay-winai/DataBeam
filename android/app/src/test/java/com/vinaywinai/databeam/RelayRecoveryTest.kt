@@ -21,6 +21,9 @@ class RelayRecoveryTest {
     @Test fun bareRelayConnectionFailureTriggersTroubleshooting(){
         assertTrue(RelayRecovery.transportError("relay connection failed"))
         assertTrue(RelayRecovery.transportError("relay connection failed: 3.getcroc.com:9009"))
+        assertTrue(RelayRecovery.transportError("relay admission rejected"))
+        assertTrue(RelayRecovery.transportError("relay connection failed: could not connect to relay.crocapp.dev:9009: relay admission rejected"))
+        assertTrue(RelayRecovery.failureMessage("relay connection failed: could not connect to relay.crocapp.dev:9009: relay admission rejected",1).contains("rate-limiting"))
         assertFalse(RelayRecovery.transportError("relay connection failed: incorrect password"))
         assertFalse(RelayRecovery.transportError("room not found"))
     }
@@ -183,6 +186,9 @@ class RelayRecoveryTest {
         assertFalse(RelayRecovery.shouldFetchManifestWall(nowWall - 1_000_000L, nowWall + 60_000L, nowWall))
         assertTrue(RelayRecovery.shouldFetchManifestWall(nowWall - RelayRecovery.CHECK_INTERVAL_MS, nowWall + 999_999_999L, nowWall))
         assertTrue(RelayRecovery.explainFailure("timed out after 30s waiting for peer to rejoin").contains("within 30s"))
+        val reconnectNoDuration=RelayRecovery.explainFailure("reconnect attempt 2 failed: could not reconnect to any relay (waiting for peer to rejoin): 1.getcroc.com:9009: timed out waiting for reconnect handshake")
+        assertTrue(reconnectNoDuration.contains("did not rejoin"))
+        assertFalse(reconnectNoDuration.contains("within 7s"))
     }
 
     @Test fun slowPathCallbackRequiresReachableSlowProbesAndSkipsOffline() {
@@ -238,5 +244,7 @@ class RelayRecoveryTest {
         }
         assertEquals("2.getcroc.com:9009", pickedSlow)
         assertEquals(1, fastestSlow)
+        assertTrue(RelayRecovery.isDnsFailure("could not connect to 1.getcroc.com:9009: dial tcp: lookup 1.getcroc.com: i/o timeout"))
+        assertFalse(RelayRecovery.isDnsFailure("relay admission rejected"))
     }
 }

@@ -11,4 +11,5 @@ object NativeBridge {
     @JvmStatic external fun cancel()
     @JvmStatic external fun checkSendmeRelay():String
     @JvmStatic external fun networkChanged()
+    @JvmStatic external fun setLocalVpn(active: Boolean)
 }

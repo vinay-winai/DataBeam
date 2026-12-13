@@ -31,7 +31,20 @@ The license notices below are provided to satisfy attribution requirements.
   - [LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt)
   - [LICENSE](LICENSE)
 
-## 4) Google English No-Swears Wordlist
+## 4) iroh-blobs (vendored & patched)
+
+- Project: [n0-computer/iroh-blobs](https://github.com/n0-computer/iroh-blobs)
+- Version: `0.105.0`
+- Path in this repo: `third_party/iroh-blobs`
+- Patches: [patches/iroh-blobs-v0.105.0-android-sources.patch](patches/iroh-blobs-v0.105.0-android-sources.patch), [patches/iroh-blobs-v0.105.0-shared-runtime.patch](patches/iroh-blobs-v0.105.0-shared-runtime.patch)
+- License: MIT OR Apache-2.0
+- License texts:
+  - [third_party/iroh-blobs/LICENSE-APACHE](third_party/iroh-blobs/LICENSE-APACHE)
+  - [third_party/iroh-blobs/LICENSE-MIT](third_party/iroh-blobs/LICENSE-MIT)
+  - [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+  - [LICENSES/MIT.txt](LICENSES/MIT.txt)
+
+## 5) Google English No-Swears Wordlist
 
 - Source: Derived from the Google Web Trillion Word Corpus (Thorsten Brants and Alex Franz), distributed by the Linguistic Data Consortium (`LDC2006T13`), with subsets distributed by Peter Norvig and cleaned by Josh Kaufman; bundled to stay compatible with [croc v11.6.8 wordlists](https://github.com/schollz/croc/tree/v11.6.8/src/codephrase/wordlists).
 - Paths in this repo: `assets/wordlists/google-english-no-swears.txt` and `assets/wordlists/google-LICENSE.md`

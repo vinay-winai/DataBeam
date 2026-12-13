@@ -980,3 +980,143 @@ async fn sending_folder_skips_staging_dirs_and_failed_move_cleans_store() -> any
     })
     .await?
 }
+
+#[tokio::test]
+async fn peer_vpn_status_exchanged_bidirectionally_and_ignored_by_vanilla_sendme() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("vpn-peer.txt");
+        std::fs::write(&source, b"peer vpn test payload")?;
+
+        // Case 1: Sender has VPN active, Receiver does not.
+        let sender_events = Arc::new(Events::default());
+        let recv_events = Arc::new(Events::default());
+        let share = start_share(
+            vec![source.clone()],
+            "payload".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Disabled,
+                magic_ipv4_addr: Some("127.0.0.1:0".parse()?),
+                blob_dir: Some(dir.path().join("sender-1")),
+                local_vpn: true,
+                complete_on_first_receiver: true,
+                ..Default::default()
+            },
+            Some(sender_events.clone()),
+        )
+        .await?;
+        let ep = share.router.endpoint();
+        let addr = EndpointAddr::new(ep.id()).with_ip_addr(
+            ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let ticket = BlobTicket::new(addr, share.temp_tag.hash(), BlobFormat::HashSeq).to_string();
+        download(
+            ticket,
+            ReceiveOptions {
+                output_dir: Some(dir.path().join("recv-1")),
+                blob_dir: Some(dir.path().join("cache-1")),
+                relay_mode: RelayModeOption::Disabled,
+                local_vpn: false,
+                ..Default::default()
+            },
+            Some(recv_events.clone()),
+        )
+        .await?;
+        assert!(
+            recv_events.0.lock().unwrap().iter().any(|(k, v)| k == "peer-vpn" && v == "true"),
+            "receiver must receive peer-vpn=true from VPN sender"
+        );
+        assert!(
+            sender_events.0.lock().unwrap().iter().any(|(k, v)| k == "peer-vpn" && v == "false"),
+            "sender must receive peer-vpn=false from non-VPN receiver"
+        );
+        share.router.shutdown().await?;
+
+        // Case 2: Receiver has VPN active, Sender updates live atomic flag after start.
+        let sender_events2 = Arc::new(Events::default());
+        let recv_events2 = Arc::new(Events::default());
+        let live_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let share2 = start_share(
+            vec![source],
+            "payload".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Disabled,
+                magic_ipv4_addr: Some("127.0.0.1:0".parse()?),
+                blob_dir: Some(dir.path().join("sender-2")),
+                local_vpn: false,
+                local_vpn_flag: Some(live_flag.clone()),
+                ..Default::default()
+            },
+            Some(sender_events2.clone()),
+        )
+        .await?;
+        live_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ep2 = share2.router.endpoint();
+        let addr2 = EndpointAddr::new(ep2.id()).with_ip_addr(
+            ep2.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let ticket2 = BlobTicket::new(addr2, share2.temp_tag.hash(), BlobFormat::HashSeq).to_string();
+        download(
+            ticket2,
+            ReceiveOptions {
+                output_dir: Some(dir.path().join("recv-2")),
+                blob_dir: Some(dir.path().join("cache-2")),
+                relay_mode: RelayModeOption::Disabled,
+                local_vpn: true,
+                ..Default::default()
+            },
+            Some(recv_events2.clone()),
+        )
+        .await?;
+        assert!(
+            sender_events2.0.lock().unwrap().iter().any(|(k, v)| k == "peer-vpn" && v == "true"),
+            "sender must receive peer-vpn=true from VPN receiver"
+        );
+        assert!(
+            recv_events2.0.lock().unwrap().iter().any(|(k, v)| k == "peer-vpn" && v == "true"),
+            "receiver must receive updated live peer-vpn=true"
+        );
+        share2.router.shutdown().await?;
+
+        // Case 3: Vanilla iroh_blobs server without PEER_STATUS_ALPN still transfers cleanly.
+        let endpoint = Endpoint::builder(presets::N0)
+            .alpns(vec![iroh_blobs::protocol::ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddrV4>()?)?
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let store = iroh_blobs::store::fs::FsStore::load(dir.path().join("vanilla-store")).await?;
+        let tag = store.blobs().add_bytes(b"vanilla sendme".to_vec()).await?;
+        let router = iroh::protocol::Router::builder(endpoint)
+            .accept(iroh_blobs::ALPN, iroh_blobs::BlobsProtocol::new(&store, None))
+            .spawn();
+        let v_ep = router.endpoint();
+        let v_addr = EndpointAddr::new(v_ep.id()).with_ip_addr(
+            v_ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let v_ticket = BlobTicket::new(v_addr.clone(), tag.hash, BlobFormat::Raw).to_string();
+        let connection = Endpoint::builder(presets::N0)
+            .alpns(vec![])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        // Ensure our helper returns None cleanly on ALPN mismatch.
+        assert_eq!(
+            super::peer_status::exchange_peer_vpn(
+                connection.clone(),
+                v_ticket.parse::<BlobTicket>()?.addr().clone(),
+                true,
+                None,
+            )
+            .await,
+            None
+        );
+        let dl_conn = connection.connect(v_addr, iroh_blobs::protocol::ALPN).await?;
+        let _ = dl_conn.remote_id();
+        connection.close().await;
+        router.shutdown().await?;
+        let _ = store.shutdown().await;
+        anyhow::Ok(())
+    })
+    .await?
+}

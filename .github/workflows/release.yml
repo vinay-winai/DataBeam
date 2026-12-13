@@ -18,6 +18,7 @@ on:
           - windows-x64
           - linux-x64
           - linux-arm64
+          - android-arm64
           - macos-linux
           - all
       tag:
@@ -291,6 +292,170 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-android:
+    name: Build Assets (android-arm64)
+    if: github.event_name == 'push' || github.event.inputs.target == 'all' || github.event.inputs.target == 'android-arm64'
+    runs-on: ubuntu-24.04
+    environment: android-release
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.2'
+          cache: false
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "android/native -> android/native/target"
+
+      - name: Configure JDK 17 and Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${JAVA_HOME_17_X64:-}" ] || [ ! -x "${JAVA_HOME_17_X64}/bin/java" ]; then
+            sudo apt-get update
+            sudo apt-get install -y openjdk-17-jdk-headless
+            JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
+          else
+            JAVA_HOME="${JAVA_HOME_17_X64}"
+          fi
+          echo "JAVA_HOME=${JAVA_HOME}" >> "${GITHUB_ENV}"
+          echo "${JAVA_HOME}/bin" >> "${GITHUB_PATH}"
+
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "${SDKMANAGER}" ]; then
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f -executable 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "${SDKMANAGER}" ]; then
+            echo "Android cmdline-tools sdkmanager not found under ${SDK_ROOT}" >&2
+            exit 1
+          fi
+
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358"
+
+          test -x "${SDK_ROOT}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          test -x "${SDK_ROOT}/build-tools/36.0.0/apksigner"
+
+      - name: Update release version
+        run: python scripts/set_release_version.py
+
+      - name: Build native Android engines
+        run: python android/scripts/build.py --sdk "${ANDROID_HOME}"
+
+      - name: Run Android unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          ./android/gradlew -p android testDebugUnitTest --no-daemon --console=plain
+
+      - name: Stage Android release signing configuration
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing required Android release signing secret: ${name}" >&2
+              exit 1
+            fi
+          done
+          python3 - <<'PY'
+          import base64, os, pathlib
+
+          def escape_prop(value: str) -> str:
+              return (
+                  value.replace("\\", "\\\\")
+                  .replace("\r", "\\r")
+                  .replace("\n", "\\n")
+                  .replace("=", "\\=")
+                  .replace(":", "\\:")
+              )
+
+          signing_dir = pathlib.Path("android/.tools/signing")
+          signing_dir.mkdir(parents=True, exist_ok=True)
+          keystore_path = signing_dir / "databeam-release.jks"
+          keystore_bytes = base64.b64decode(os.environ["ANDROID_KEYSTORE_BASE64"], validate=False)
+          if not keystore_bytes:
+              raise SystemExit("Decoded ANDROID_KEYSTORE_BASE64 is empty")
+          keystore_path.write_bytes(keystore_bytes)
+          keystore_path.chmod(0o600)
+
+          props_path = signing_dir / "release.properties"
+          props_path.write_text(
+              "\n".join([
+                  f"storePassword={escape_prop(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
+                  f"keyAlias={escape_prop(os.environ['ANDROID_KEY_ALIAS'])}",
+                  f"keyPassword={escape_prop(os.environ['ANDROID_KEY_PASSWORD'])}",
+                  "",
+              ]),
+              encoding="utf-8",
+          )
+          props_path.chmod(0o600)
+          PY
+
+      - name: Build signed release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./android/gradlew -p android assembleRelease --no-daemon --console=plain
+
+      - name: Verify signed APK and stage artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk_path="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "${apk_path}" ]; then
+            echo "Expected signed release APK at ${apk_path}" >&2
+            find android/app/build/outputs -maxdepth 5 -type f | sort >&2 || true
+            exit 1
+          fi
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose "${apk_path}"
+          mkdir -p dist
+          cp "${apk_path}" "dist/DataBeam_android-arm64.apk"
+          test -s "dist/DataBeam_android-arm64.apk"
+
+      - name: Scrub signing materials
+        if: always()
+        shell: bash
+        run: rm -rf android/.tools/signing
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-android-arm64
+          path: dist/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-22.04
@@ -298,6 +463,7 @@ jobs:
       - build-windows-x64
       - build-macos-universal
       - build-linux
+      - build-android
     if: |
       always() &&
       !contains(needs.*.result, 'failure') &&

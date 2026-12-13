@@ -115,8 +115,9 @@ object SettingsFlowRegression {
                     navigationButton(activity,"transfer").performClick()
                     (field("resumeButton") as Button).performClick()
                     val dialog=field("resumeDialog") as AlertDialog
-                    check(dialog.findViewById<TextView>(android.R.id.message).text.contains("Sender still sharing"))
-                    check(dialog.getButton(DialogInterface.BUTTON_POSITIVE).text.toString()==if(mode=="Sendme")"New ticket" else "New code")
+                    check(dialog.findViewById<TextView>(android.R.id.message).text.contains("Resume session"))
+                    check(dialog.getButton(DialogInterface.BUTTON_POSITIVE).text.toString()=="Sender restarted")
+                    check(dialog.getButton(DialogInterface.BUTTON_NEUTRAL).text.toString()=="Resume session")
                 }
                 if(mode=="EasySendMe")screenshot("easy-resume-prompt-test.png")
                 main{

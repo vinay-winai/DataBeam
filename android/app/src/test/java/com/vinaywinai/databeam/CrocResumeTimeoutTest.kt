@@ -255,5 +255,128 @@ class CrocResumeTimeoutTest {
                 resolve = { ep -> if (ep.startsWith("1.")) "142.132.189.179:9009" else "144.225.80.238:9009" },
             ),
         )
+        assertTrue(CrocResumeTimeout.isPeerJoinedSignal("DATABEAM_PEER_VPN_V1 1", null))
+        assertTrue(CrocResumeTimeout.isPeerJoinedSignal("DATABEAM_PEER_VPN_V1 0", null))
+    }
+
+    @Test fun networkChangeFastFailsOnlyStalledCrocRelayOrDirectPayloads() {
+        assertFalse(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "Croc",
+                payloadStarted = true,
+                route = "relay",
+                terminalPhase = false,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = null,
+                lastProgressAtMs = 1_000L,
+                nowMs = 60_000L,
+            ),
+        )
+        assertFalse(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "Croc",
+                payloadStarted = true,
+                route = "relay",
+                terminalPhase = false,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = 10_000L,
+                lastProgressAtMs = 12_000L,
+                nowMs = 16_999L,
+            ),
+        )
+        assertTrue(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "Croc",
+                payloadStarted = true,
+                route = "relay",
+                terminalPhase = false,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = 10_000L,
+                lastProgressAtMs = 12_000L,
+                nowMs = 17_000L,
+            ),
+        )
+        assertTrue(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "Croc",
+                payloadStarted = true,
+                route = "direct",
+                terminalPhase = false,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = 10_000L,
+                lastProgressAtMs = 10_000L,
+                nowMs = 15_000L,
+            ),
+        )
+        assertFalse(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "Croc",
+                payloadStarted = true,
+                route = "tailcat",
+                terminalPhase = false,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = 10_000L,
+                lastProgressAtMs = 10_000L,
+                nowMs = 30_000L,
+            ),
+        )
+        assertFalse(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "EasySendMe",
+                payloadStarted = true,
+                route = "relay",
+                terminalPhase = false,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = 10_000L,
+                lastProgressAtMs = 10_000L,
+                nowMs = 30_000L,
+            ),
+        )
+        assertFalse(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "Croc",
+                payloadStarted = true,
+                route = "relay",
+                terminalPhase = true,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = 10_000L,
+                lastProgressAtMs = 10_000L,
+                nowMs = 30_000L,
+            ),
+        )
+        // Buffered progress 112ms after network change anchors the 5s fast-fail to 10_112 + 5_000 = 15_112ms.
+        assertFalse(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "Croc",
+                payloadStarted = true,
+                route = "relay",
+                terminalPhase = false,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = 10_000L,
+                lastProgressAtMs = 10_112L,
+                nowMs = 15_111L,
+            ),
+        )
+        assertTrue(
+            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+                mode = "Croc",
+                payloadStarted = true,
+                route = "relay",
+                terminalPhase = false,
+                hasActivePrompt = false,
+                connectionRetained = false,
+                networkChangedAtMs = 10_000L,
+                lastProgressAtMs = 10_112L,
+                nowMs = 15_112L,
+            ),
+        )
     }
 }

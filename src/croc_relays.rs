@@ -465,7 +465,7 @@ impl CrocRelayMonitor {
                 let min_revision = current_pool().revision.max(DEFAULT_MANIFEST_REVISION);
                 let (tx, rx) = mpsc::channel();
                 self.pending = Some(rx);
-                std::thread::spawn(move || {
+                crate::backend::spawn_worker(move || {
                     let result = fetch_pool_primary_dns_with_backup(min_revision);
                     let _ = tx.send(result);
                     wake();
@@ -519,7 +519,7 @@ fn fetch_dns_txt_pool(min_revision: u64) -> Result<CrocRelayPool, String> {
     let (tx, rx) = mpsc::channel();
     for url in DOH_TXT_URLS {
         let tx = tx.clone();
-        std::thread::spawn(move || {
+        crate::backend::spawn_worker(move || {
             let res = curl_https_get(url, Some("application/dns-json"))
                 .and_then(|body| parse_doh_txt_response(&body, min_revision));
             let _ = tx.send(res);

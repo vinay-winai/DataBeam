@@ -159,7 +159,8 @@ object AppSettings {
 
     private val transferDefaultKeys=listOf(
         "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","crocRoutePreference",
-        "connectionDelayMode","sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme",
+        "connectionDelayMode","autoThirtySecReceives","autoThirtySecSends",
+        "sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme",
         "transferCleanupDays","transferHistoryCap"
     )
     @Synchronized fun resetDefaults(c:Context) {
@@ -236,7 +237,38 @@ object AppSettings {
     fun crocRoutePreference(c:Context)=CrocRoutePreference.fromStored(optStringOrNull(readStore(c),"crocRoutePreference"))
     fun setCrocRoutePreference(c:Context,value:CrocRoutePreference){updateStore(c,sync=false){it.put("crocRoutePreference",value.name)}}
     fun connectionDelayMode(c:Context)=ConnectionDelayMode.fromStored(optStringOrNull(readStore(c),"connectionDelayMode"))
-    fun setConnectionDelayMode(c:Context,value:ConnectionDelayMode){updateStore(c,sync=false){it.put("connectionDelayMode",value.name)}}
+    fun setConnectionDelayMode(c:Context,value:ConnectionDelayMode){
+        updateStore(c,sync=false){
+            it.put("connectionDelayMode",value.name)
+            it.remove("autoThirtySecReceives")
+            it.remove("autoThirtySecSends")
+        }
+    }
+    fun autoThirtySecReceives(c:Context):Int=optInt(readStore(c),"autoThirtySecReceives",0).coerceIn(0,3)
+    fun setAutoThirtySecReceives(c:Context,count:Int){
+        updateStore(c,sync=true){it.put("autoThirtySecReceives",count.coerceIn(0,3))}
+    }
+    fun autoThirtySecSends(c:Context):Int=optInt(readStore(c),"autoThirtySecSends",0).coerceIn(0,3)
+    fun setAutoThirtySecSends(c:Context,count:Int){
+        updateStore(c,sync=true){it.put("autoThirtySecSends",count.coerceIn(0,3))}
+    }
+    fun autoThirtySecRemaining(c:Context,action:String):Int=
+        if(action=="send") autoThirtySecSends(c) else autoThirtySecReceives(c)
+    fun setAutoThirtySecRemaining(c:Context,action:String,count:Int){
+        if(action=="send") setAutoThirtySecSends(c,count) else setAutoThirtySecReceives(c,count)
+    }
+    @Synchronized fun consumeAutoThirtySecSlot(c:Context,action:String):Boolean {
+        val key=if(action=="send") "autoThirtySecSends" else "autoThirtySecReceives"
+        var consumed=false
+        updateStore(c,sync=true){settings->
+            val cur=optInt(settings,key,0).coerceIn(0,3)
+            if(cur>0){
+                settings.put(key,cur-1)
+                consumed=true
+            }
+        }
+        return consumed
+    }
     fun broadcast(c:Context)=optBoolean(readStore(c),"sendmeBroadcast",false)
     fun setBroadcast(c:Context,value:Boolean){updateStore(c,sync=false){it.put("sendmeBroadcast",value)}}
     fun verifySas(c:Context,action:String)=optBoolean(readStore(c),if(action=="send")"verifySasSend" else "verifySasReceive",false)
