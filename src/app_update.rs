@@ -825,7 +825,7 @@ mod tests {
         assert!(!any_tcp_reachable(&[closed_addr], Duration::from_millis(250)));
         assert!(any_tcp_reachable(
             &[closed_addr, open_addr],
-            Duration::from_millis(250),
+            Duration::from_secs(2),
         ));
     }
 

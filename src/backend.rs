@@ -112,7 +112,8 @@ fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 
 struct WorkerPoolState {
     queue: std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>,
-    idle_workers: usize,
+    sleeping: usize,
+    notified: usize,
     total_workers: usize,
 }
 
@@ -126,7 +127,8 @@ impl WorkerPool {
         std::sync::Arc::new(Self {
             state: std::sync::Mutex::new(WorkerPoolState {
                 queue: std::collections::VecDeque::new(),
-                idle_workers: 0,
+                sleeping: 0,
+                notified: 0,
                 total_workers: 0,
             }),
             cv: std::sync::Condvar::new(),
@@ -141,7 +143,10 @@ impl WorkerPool {
     fn spawn(self: &std::sync::Arc<Self>, task: impl FnOnce() + Send + 'static) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.queue.push_back(Box::new(task));
-        if guard.idle_workers > 0 {
+        // Reserve one sleeping worker per notification so tight bursts spawn additional
+        // workers instead of piling multiple tasks behind a single waking thread.
+        if guard.sleeping > guard.notified {
+            guard.notified += 1;
             self.cv.notify_one();
             return;
         }
@@ -160,7 +165,8 @@ impl WorkerPool {
 
     #[cfg(test)]
     fn idle_workers(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).idle_workers
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sleeping.saturating_sub(guard.notified)
     }
 
     fn worker_loop(&self) {
@@ -171,9 +177,10 @@ impl WorkerPool {
                     if let Some(task) = guard.queue.pop_front() {
                         break task;
                     }
-                    guard.idle_workers += 1;
+                    guard.sleeping += 1;
                     guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                    guard.idle_workers = guard.idle_workers.saturating_sub(1);
+                    guard.sleeping = guard.sleeping.saturating_sub(1);
+                    guard.notified = guard.notified.saturating_sub(1);
                 }
             };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
@@ -8131,5 +8138,41 @@ mod tests {
         let sum: usize = burst.into_iter().map(|rx| rx.recv().unwrap()).sum();
         assert_eq!(sum, before * (before + 1) / 2);
         assert_eq!(pool.total_workers(), before, "worker pool spawned extra threads instead of reusing parked workers");
+    }
+
+    #[test]
+    fn worker_pool_spawns_parallel_workers_across_tight_burst_after_park() {
+        use std::{sync::{mpsc, Barrier}, time::Instant};
+        let pool = super::WorkerPool::new();
+        let (tx, rx) = mpsc::sync_channel(1);
+        pool.spawn(move || {
+            let _ = tx.send(());
+        });
+        rx.recv().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.idle_workers() < 1 {
+            assert!(Instant::now() < deadline, "initial worker failed to park");
+            std::thread::yield_now();
+        }
+
+        // Two tasks pushed back-to-back while 1 worker is sleeping must both run concurrently;
+        // if spawn() fails to reserve the waking worker, the barrier deadlocks on 1 thread.
+        let barrier = Arc::new(Barrier::new(2));
+        let (tx1, rx1) = mpsc::sync_channel(1);
+        let (tx2, rx2) = mpsc::sync_channel(1);
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        pool.spawn(move || {
+            b1.wait();
+            let _ = tx1.send(1);
+        });
+        pool.spawn(move || {
+            b2.wait();
+            let _ = tx2.send(2);
+        });
+
+        assert_eq!(rx1.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(rx2.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
     }
 }
