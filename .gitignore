@@ -9,7 +9,7 @@ dist/*.zip
 dist/*.tar.gz
 dist/*
 !dist/.gitkeep
-temp_*
+/temp_*
 _alt_sendme_inspect/
 _official_sendme_inspect/
 /third_party/sendme/target
