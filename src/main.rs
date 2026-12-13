@@ -6905,12 +6905,21 @@ impl DataBeamApp {
 
 impl eframe::App for DataBeamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.run_frame(ctx);
+        #[cfg(target_os = "macos")]
+        let native_minimized = macos_desktop::is_minimized(_frame);
+        #[cfg(not(target_os = "macos"))]
+        let native_minimized: Option<bool> = None;
+        self.run_frame_with_native_minimized(ctx, native_minimized);
     }
 }
 
 impl DataBeamApp {
+    #[cfg(test)]
     fn run_frame(&mut self, ctx: &egui::Context) {
+        self.run_frame_with_native_minimized(ctx, None);
+    }
+
+    fn run_frame_with_native_minimized(&mut self, ctx: &egui::Context, _native_minimized: Option<bool>) {
         self.animation_time = ctx.input(|i| i.time);
         self.theme_watcher.poll(ctx, self.theme_mode);
         if self.settings_dirty_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(400)) {
@@ -6945,8 +6954,7 @@ impl DataBeamApp {
         // ── System tray: close-to-tray + menu actions ──
         #[cfg(target_os = "macos")]
         {
-            let minimized = macos_desktop::is_minimized(_frame);
-            self.sync_native_minimized_state(ctx, minimized);
+            self.sync_native_minimized_state(ctx, _native_minimized);
         }
         self.poll_tray_startup(ctx);
         #[cfg(all(any(windows, target_os = "linux"), feature = "release-single-instance"))]
@@ -15675,6 +15683,7 @@ mod parse_tests {
         app.troubleshoot_monitor.defer_check_for_test();
         app.app_updater.defer_check_for_test();
         app.croc_relay_monitor.defer_check_for_test();
+        app.theme_watcher.defer_for_test();
         app.tray_startup_pending = false;
         app.vpn_check = || false;
         app.vpn_monitor.record_status(false);

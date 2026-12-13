@@ -481,6 +481,9 @@ impl SystemThemeWatcher {
     pub fn poll(&mut self, _ctx: &egui::Context, _mode: ThemeMode) -> bool {
         false
     }
+
+    #[cfg(test)]
+    pub fn defer_for_test(&mut self) {}
 }
 
 #[cfg(target_os = "linux")]
@@ -584,7 +587,15 @@ fn spawn_portal_theme_monitor(
 
 #[cfg(target_os = "linux")]
 impl SystemThemeWatcher {
+    #[cfg(test)]
+    pub fn defer_for_test(&mut self) {
+        self.started = true;
+        self.recheck_tx = None;
+    }
+
     pub fn ensure_started(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
         if self.started {
             return;
         }
@@ -592,18 +603,27 @@ impl SystemThemeWatcher {
 
         let (recheck_tx, recheck_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        // 0 = waiting on initial wait, 1 = probe finished in time, 2 = 80ms wait timed out.
+        let init_state = std::sync::Arc::new(AtomicU8::new(0));
         self.recheck_tx = Some(recheck_tx.clone());
         let monitor_child = self.monitor_child.clone();
         let worker_recheck_tx = recheck_tx;
+        let worker_init_state = std::sync::Arc::clone(&init_state);
         let wake_ctx = ctx.clone();
 
         if std::thread::Builder::new()
             .name("databeam-linux-theme".to_string())
             .spawn(move || {
                 let initial = probe_linux_system_theme();
-                LINUX_SYSTEM_THEME.store(encode_theme(initial), std::sync::atomic::Ordering::Relaxed);
+                LINUX_SYSTEM_THEME.store(encode_theme(initial), Ordering::Relaxed);
                 let _ = init_tx.try_send(());
-                wake_ctx.request_repaint();
+                if worker_init_state
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                    && initial.is_some()
+                {
+                    wake_ctx.request_repaint();
+                }
 
                 spawn_portal_theme_monitor(worker_recheck_tx, monitor_child);
 
@@ -612,8 +632,7 @@ impl SystemThemeWatcher {
                     while recheck_rx.try_recv().is_ok() {}
                     let updated = probe_linux_system_theme();
                     let encoded = encode_theme(updated);
-                    let previous = LINUX_SYSTEM_THEME
-                        .swap(encoded, std::sync::atomic::Ordering::Relaxed);
+                    let previous = LINUX_SYSTEM_THEME.swap(encoded, Ordering::Relaxed);
                     if previous != encoded {
                         wake_ctx.request_repaint();
                     }
@@ -622,7 +641,9 @@ impl SystemThemeWatcher {
             .is_ok()
         {
             // Give the first fast D-Bus/GSettings probe up to 80 ms so frame 1 opens in the right theme when responsive.
-            let _ = init_rx.recv_timeout(std::time::Duration::from_millis(80));
+            if init_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err() {
+                let _ = init_state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+            }
         }
         self.last_applied = cached_system_fallback();
     }
