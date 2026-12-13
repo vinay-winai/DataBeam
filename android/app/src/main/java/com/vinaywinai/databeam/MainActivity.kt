@@ -182,6 +182,7 @@ class MainActivity:ComponentActivity() {
     private var sendKind="files"
     private var pendingStartId=""
     private var pendingStartAtMs=0L
+    private var pendingCrocRestartId=""
     private val settingsConfiguration=mutableListOf<View>()
     private val sources=mutableListOf<Uri>()
     private val restartedNames=mutableMapOf<Uri,String>()
@@ -644,8 +645,8 @@ class MainActivity:ComponentActivity() {
         resumeButton=button(transfer,"Resume",true){showResume()}
         resend=button(transfer,"Resend",true){restoreSendPayload()}
         openReceived=button(transfer,"Open folder",true){openReceivedFolder()}
-        endPaused=button(transfer,"End transfer"){startService(Intent(this,TransferService::class.java).setAction("stop"))}
-        newTransfer=button(transfer,"Clear transfer card"){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};TransferService.clearState(this,sync=false);previous="";renderedSession="";code.setText("");render()}
+        endPaused=button(transfer,"End transfer"){pendingCrocRestartId="";startService(Intent(this,TransferService::class.java).setAction("stop"))}
+        newTransfer=button(transfer,"Clear transfer card"){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};pendingCrocRestartId="";TransferService.clearState(this,sync=false);previous="";renderedSession="";code.setText("");render()}
         clearTransferNote=label(transfer,"Clears this card. Saved files remain.",12f).apply{setTextColor(Color.LTGRAY)}
         sendmeFallback=button(transfer,"Use Sendme instead"){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and press Send.")}
         crocFallback=button(transfer,"Use Croc instead"){selectMode("Croc");code.setText("");alert("Croc selected. Ask the sender for a Croc code and enter it to receive.")}
@@ -784,6 +785,7 @@ class MainActivity:ComponentActivity() {
         if(tab=="settings")showSettings() else selectTab(tab)
         lockConfiguration(configurationLocked())
         savedInstanceState?.getString("scannedPeerVpnCode")?.let{scannedPeerVpnCode=it}
+        savedInstanceState?.getString("pendingCrocRestartId")?.let{pendingCrocRestartId=it}
         savedInstanceState?.getString("crocHistoryId")?.let{id->
             if(!TransferService.isBusy())TransferCleanup.crocReceiveHistory(this).firstOrNull{it.optString("id")==id}?.let{
                 showCrocResume(it,savedInstanceState.getString("crocHistoryCode"))
@@ -1665,7 +1667,7 @@ class MainActivity:ComponentActivity() {
         val image=ImageView(this).apply{setImageBitmap(bitmap);adjustViewBounds=true;setPadding(dp(12),dp(12),dp(12),dp(12));setBackgroundColor(Color.WHITE)}
         qrDialog?.dismiss();qrDialog=AlertDialog.Builder(this).setTitle("${TransferService.state(this).optString("mode")} sharing QR").setView(image).setPositiveButton("Close",null).show()
     }
-    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
     private fun launch(action:String) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
@@ -1806,7 +1808,25 @@ class MainActivity:ComponentActivity() {
         )
         if(!ensureOnlineForTransfer(allowLanCroc))return
         if(saved.optString("mode")=="Croc"){
-            if(saved.optBoolean("connectionRetained"))resume(false) else showCrocResume(saved)
+            if(!saved.optBoolean("connectionRetained")){showCrocResume(saved);return}
+            val dialog=AlertDialog.Builder(this).setTitle("Resume Croc")
+                .setMessage("Choose Resume session to continue the paused connection if the sender never stopped sharing. Choose Sender restarted to close this paused connection and resume with the sender’s current code or QR.")
+                .setPositiveButton("Sender restarted"){_,_->
+                    val id=saved.optString("id")
+                    if(!TransferService.isBusy()){
+                        val cleared=JSONObject(saved.toString()).put("connectionRetained",false)
+                        TransferService.saveState(this,cleared,sync=true)
+                        previous="";render()
+                        showCrocResume(cleared)
+                    } else {
+                        pendingCrocRestartId=id
+                        startService(Intent(this,TransferService::class.java).setAction("stop"))
+                        render()
+                    }
+                }
+                .setNegativeButton("Cancel",null)
+                .setNeutralButton("Resume session"){_,_->resume(false)}
+            resumeDialog=dialog.create().also{it.setOnDismissListener{resumeDialog=null};it.show()}
             return
         }
         val ticketMode=saved.optString("mode")=="Sendme"
@@ -2344,18 +2364,13 @@ class MainActivity:ComponentActivity() {
                 alert("This receive has no saved Sendme ticket. Enter the sender’s current EasySendMe code.")
                 return
             }
-            val entered=code.text.toString().trim()
-            if(c.optString("action")=="receive" && entered.isNotEmpty()){
-                if(c.optString("mode")=="Croc" && entered!=c.optString("code")){
-                        error("Use the original Croc code to resume. To use a different code, open the Receive tab and start a new download.")
-                }
-            }
             if(c.optString("mode")=="Croc")c.put("resumingCroc",true)
             if(c.optString("mode") in listOf("Croc","EasySendMe"))c.put("confirmSas",verifySasReceiveChoice.isChecked)
             start(c)
         }
     }
     private fun start(c:JSONObject){
+        pendingCrocRestartId=""
         require(c.optString("mode") in EngineOptions.all){"Unknown transfer engine"}
         if(c.optString("action")=="send" && c.optString("mode")=="Croc"){
             c.put("browserSend",browserSend)
@@ -2402,6 +2417,19 @@ class MainActivity:ComponentActivity() {
         val s=TransferService.state(this);renderCrocSasPrompt(s);renderCrocReview(s);renderCrocPartialPrompt(s);renderSlowRelayPrompt(s)
         if(TransferLabels.isPendingStartStale(pendingStartId,s,TransferService.isBusy(),android.os.SystemClock.elapsedRealtime()-pendingStartAtMs)){
             pendingStartId="";pendingStartAtMs=0L;previous=""
+        }
+        if(pendingCrocRestartId.isNotEmpty()){
+            when(TransferLabels.evaluatePendingCrocRestart(pendingCrocRestartId,s,TransferService.isBusy())){
+                TransferLabels.CrocRestartAction.CLEAR->{pendingCrocRestartId=""}
+                TransferLabels.CrocRestartAction.KEEP_WAITING->{}
+                TransferLabels.CrocRestartAction.OPEN_PROMPT->{
+                    pendingCrocRestartId=""
+                    if(!isFinishing && !isDestroyed && crocHistoryDialog==null){
+                        runCatching{showCrocResume(TransferCleanup.recoverEasyReceive(this,s))}
+                            .onFailure{alert(it.message ?: "Could not resume")}
+                    }
+                }
+            }
         }
         val value=s.toString()
         if(value==previous && showedRetainedSelection==sources.isNotEmpty())return

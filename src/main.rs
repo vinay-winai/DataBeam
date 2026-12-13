@@ -15674,6 +15674,9 @@ mod parse_tests {
         app.croc_update_startup_check_done = true;
         app.troubleshoot_monitor.defer_check_for_test();
         app.app_updater.defer_check_for_test();
+        app.croc_relay_monitor.defer_check_for_test();
+        app.tray_startup_pending = false;
+        app.vpn_check = || false;
         app.vpn_monitor.record_status(false);
         app.transfer_state = TransferState::Running;
         app.transfer_phase = TransferPhase::EazyWaitingForPeer;

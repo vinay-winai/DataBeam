@@ -116,7 +116,7 @@ object TransferLabels {
     private fun receiveRetry(s:JSONObject)=if(s.optString("mode")=="EasySendMe")
         "Saved data is kept. Tap Resume. Choose Resume session if the sender didn’t restart, or Sender restarted if they shared the same files again."
         else if(s.optString("mode")=="Sendme")"Saved data is kept. Tap Resume. Choose Resume session while it is still sharing, or Sender restarted after they share the same files again."
-        else if(s.optBoolean("connectionRetained"))"Tap Resume to continue the current connection."
+        else if(s.optBoolean("connectionRetained"))"Tap Resume to continue the current connection, or choose Sender restarted to enter a new code."
         else if(s.optJSONArray("payloadNames")?.length()?.let{it>0}==true)
             "Saved partial data is kept. Open Receive history and tap Resume, or ask the sender to share the same files again."
         else "Confirm the Croc code and ask the sender to keep sharing, then try Receive again."
@@ -189,4 +189,17 @@ object TransferLabels {
             !serviceBusy &&
             current.optString("status") !in listOf("running","stopping") &&
             elapsedMs>2_000L
+
+    enum class CrocRestartAction { CLEAR, KEEP_WAITING, OPEN_PROMPT }
+
+    fun evaluatePendingCrocRestart(pendingId:String,state:JSONObject,serviceBusy:Boolean):CrocRestartAction {
+        if(pendingId.isEmpty() || state.optString("id")!=pendingId)return CrocRestartAction.CLEAR
+        val status=state.optString("status")
+        if(status.isEmpty() || status=="complete")return CrocRestartAction.CLEAR
+        return if(!serviceBusy && !state.optBoolean("connectionRetained") && status in listOf("paused","interrupted")) {
+            CrocRestartAction.OPEN_PROMPT
+        } else {
+            CrocRestartAction.KEEP_WAITING
+        }
+    }
 }

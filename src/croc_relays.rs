@@ -440,6 +440,11 @@ impl Default for CrocRelayMonitor {
 }
 
 impl CrocRelayMonitor {
+    #[cfg(test)]
+    pub fn defer_check_for_test(&mut self) {
+        self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+    }
+
     /// Non-blocking poll; network check runs at most once per 6 hours on a worker thread.
     /// Returns `Some(delay)` when the UI should schedule a wake-up repaint after `delay`.
     pub fn poll_with_wake(&mut self, wake: impl FnOnce() + Send + 'static) -> Option<Duration> {

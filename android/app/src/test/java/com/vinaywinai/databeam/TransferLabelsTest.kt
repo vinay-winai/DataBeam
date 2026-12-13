@@ -132,4 +132,15 @@ class TransferLabelsTest {
         assertTrue(reason, reason.contains("within 30s"))
         assertFalse(reason, reason.contains("within 7s"))
     }
+    @Test fun pendingCrocRestartWaitsForTeardownBeforeOpeningResumePrompt() {
+        val stopping = state("receive", "stopping").put("mode", "Croc").put("id", "croc-1").put("connectionRetained", true)
+        assertEquals(TransferLabels.CrocRestartAction.KEEP_WAITING, TransferLabels.evaluatePendingCrocRestart("croc-1", stopping, serviceBusy = true))
+
+        val stoppedNotIdleYet = state("receive", "paused").put("mode", "Croc").put("id", "croc-1").put("connectionRetained", false)
+        assertEquals(TransferLabels.CrocRestartAction.KEEP_WAITING, TransferLabels.evaluatePendingCrocRestart("croc-1", stoppedNotIdleYet, serviceBusy = true))
+        assertEquals(TransferLabels.CrocRestartAction.OPEN_PROMPT, TransferLabels.evaluatePendingCrocRestart("croc-1", stoppedNotIdleYet, serviceBusy = false))
+
+        assertEquals(TransferLabels.CrocRestartAction.CLEAR, TransferLabels.evaluatePendingCrocRestart("croc-1", state("receive", "complete").put("id", "croc-1"), serviceBusy = false))
+        assertEquals(TransferLabels.CrocRestartAction.CLEAR, TransferLabels.evaluatePendingCrocRestart("croc-1", stoppedNotIdleYet.put("id", "other"), serviceBusy = false))
+    }
 }
