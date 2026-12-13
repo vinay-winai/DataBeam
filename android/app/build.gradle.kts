@@ -24,8 +24,8 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = "com.vinaywinai.databeam.SmokeInstrumentation"
-        versionCode = 820
-        versionName = "1.0.3"
+        versionCode = 821
+        versionName = "1.0.4"
         ndk { abiFilters += "arm64-v8a" }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
