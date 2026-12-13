@@ -3,6 +3,10 @@
 **Please join this group to participate in google play closed testing**
 https://groups.google.com/g/databeam-closed-test
 
+## DataBeam 1.0.4 released
+
+`v1.0.4` (Desktop & Android `versionCode` 821) hardens VPN/DNS resilience, Peer VPN badges, Android QR scanning & Croc resume choices, and desktop updater DoH fallback.
+
 ## DataBeam 1.0.3 released
 
 `v1.0.3` (Desktop and Android `versionCode` 820) expands the public Croc relay pool to **6 relays** (`relay.crocapp.dev:9009`, `compat_pool_sizes [4, 5, 6]`) with live `relays.getcroc.com` DoH TXT discovery and Cloudflare backup, fixes **VPN, high-latency, DNS, and IPv6 stalls** across Go `croc`, Sendme, Desktop, and Android (concurrent `2.5s`-grace DoH `A`/`AAAA` fallback, `45s` bounded Go writes, `25ms` header peeks, `1500ms` parallel local dials, `candidate-0` rotation, dynamic reconnect handshakes, `SENDME_RECEIVE_LOCK` wait exclusion, post-connect `>= 30s` Sendme metadata stage split, and adaptive `Auto` `7s → 30s` slow-path promotion), enables EasySendMe Phase 1 transient auto-retry, separates Croc/EasySendMe recent custom codes, blocks custom codes in **Send to browser**, warns on unsupported `&pake=pq` links, and adds Send-to-browser QR/link troubleshooting guidance.
