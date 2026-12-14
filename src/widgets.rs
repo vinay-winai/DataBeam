@@ -534,21 +534,30 @@ pub fn code_display_with_copy(
             });
             ui.add_space(2.0);
 
-            // Truncate code based on available width so small windows stay usable.
+            // Truncate code based on available width so small windows stay usable,
+            // except browser share URLs which wrap so both code and relay stay visible.
             let width = ui.available_width().max(120.0);
             let budget = ((width / 8.0) as usize).clamp(20, 72);
-            let display_code = truncate_middle(code, budget);
-            let base = if marked { display_code.strip_suffix("esm") } else { None };
-            if let Some(base) = base {
-                let font_id = egui::FontId::monospace(13.0);
-                let mut text = egui::text::LayoutJob::default();
-                text.append(base, 0.0, egui::TextFormat::simple(font_id.clone(), Color32::BLACK));
-                text.append("esm", 0.0, egui::TextFormat {
-                    font_id, color: Color32::BLACK, background: lighten(color, 38), ..Default::default()
-                });
-                ui.label(text);
+            let is_browser_url = !show_copy && (code.starts_with("https://") || code.starts_with("http://"));
+            if is_browser_url {
+                ui.add(
+                    egui::Label::new(RichText::new(code).monospace().size(12.0).color(Color32::BLACK))
+                        .wrap(),
+                );
             } else {
-                ui.label(RichText::new(&display_code).monospace().size(13.0).color(Color32::BLACK));
+                let display_code = truncate_middle(code, budget);
+                let base = if marked { display_code.strip_suffix("esm") } else { None };
+                if let Some(base) = base {
+                    let font_id = egui::FontId::monospace(13.0);
+                    let mut text = egui::text::LayoutJob::default();
+                    text.append(base, 0.0, egui::TextFormat::simple(font_id.clone(), Color32::BLACK));
+                    text.append("esm", 0.0, egui::TextFormat {
+                        font_id, color: Color32::BLACK, background: lighten(color, 38), ..Default::default()
+                    });
+                    ui.label(text);
+                } else {
+                    ui.label(RichText::new(&display_code).monospace().size(13.0).color(Color32::BLACK));
+                }
             }
         });
 

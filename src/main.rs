@@ -8531,9 +8531,9 @@ impl DataBeamApp {
             ui.add_space(4.0);
             ui.add_enabled_ui(!send_locked, |ui| {
                 if self.croc_browser_send {
-                    ui.label(RichText::new("Random code (fastest relay)").strong().size(11.5).color(p.text_primary));
+                    ui.label(RichText::new("Browser link (fastest relay)").strong().size(11.5).color(p.text_primary));
                     ui.label(
-                        RichText::new("Custom codes are disabled in Send to browser so the link and code use your fastest relay reliably.")
+                        RichText::new("Custom codes are disabled in Send to browser so the link uses your fastest relay reliably.")
                             .size(10.5)
                             .color(p.text_muted),
                     );
@@ -8748,13 +8748,12 @@ impl DataBeamApp {
         self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
         if self.selected_tool == SelectedTool::Croc && self.croc_browser_send {
             card_frame(ui, |ui| {
-                ui.label(RichText::new("On the receiving device, open:").strong().color(p.text_primary));
-                if ui.link("https://getcroc.com").clicked() && self.ensure_online_for_action() {
-                    if let Err(error) = open::that("https://getcroc.com") {
-                        self.show_toast(format!("Could not open https://getcroc.com: {error}"), ERROR);
-                    }
-                }
-                ui.label(RichText::new("Choose files below, send, and share the Croc code with the receiver.").size(12.0).color(p.text_secondary));
+                ui.label(RichText::new("Share with a browser").strong().color(p.text_primary));
+                ui.label(
+                    RichText::new("Choose files or text below, start sending, then share the browser link or let the receiver scan the QR code.")
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
             });
             ui.add_space(8.0);
         }
@@ -9952,10 +9951,23 @@ impl DataBeamApp {
                     let browser_send = self.selected_tool == SelectedTool::Croc
                         && self.croc_browser_send
                         && self.active_transfer_is_send();
+                    let browser_link = browser_send.then(|| {
+                        qr_payload_for_transfer(
+                            self.selected_tool,
+                            true,
+                            code,
+                            self.vpn_detected,
+                        )
+                    });
+                    let (display_label, display_value) = if let Some(link) = &browser_link {
+                        ("Share this link:", link.as_str())
+                    } else {
+                        (label, code.as_str())
+                    };
                     if widgets::code_display_with_copy(
                         ui,
-                        label,
-                        code,
+                        display_label,
+                        display_value,
                         color,
                         self.selected_tool == SelectedTool::EazySendme && self.view == AppView::Send,
                         !browser_send,
@@ -9969,14 +9981,8 @@ impl DataBeamApp {
                         {
                             wants_show_qr = true;
                         }
-                        if browser_send {
-                            let qr_payload = qr_payload_for_transfer(
-                                self.selected_tool,
-                                true,
-                                code,
-                                self.vpn_detected,
-                            );
-                            self.copy_browser_link_button(ui, &qr_payload, color);
+                        if let Some(link) = &browser_link {
+                            self.copy_browser_link_button(ui, link, color);
                         }
                     });
                 }
@@ -15860,8 +15866,16 @@ mod parse_tests {
             collect_test_labels(&shape.shape, &mut labels);
         }
         assert!(
-            labels.iter().any(|(text, _)| text.contains("amber-river-cloud")),
-            "expected readable Croc code in card: {labels:?}"
+            labels.iter().any(|(text, _)| text.contains("Share this link:")),
+            "expected browser link label in card: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|(text, _)| text.contains("https://getcroc.com/?code=amber-river-cloud&relay=")),
+            "expected full browser URL in card/QR popup: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|(text, _)| text == "amber-river-cloud" || text.contains("Share this code:")),
+            "browser Croc send card must hide standalone raw Croc code: {labels:?}"
         );
         assert!(
             labels.iter().any(|(text, _)| text.contains("Copy Link")),

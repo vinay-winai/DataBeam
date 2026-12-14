@@ -465,7 +465,7 @@ class MainActivity:ComponentActivity() {
             setOnClickListener{runCatching{returnFromQuickAction()}.onFailure{alert(it.message ?: "Cannot change the active transfer")}}
             quickBackSpacer.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)))
         }
-        browserGuidance=label(layout,"On the receiving device, open https://getcroc.com",14f).apply{
+        browserGuidance=label(layout,"Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR.",14f).apply{
             setTextColor(accent);setLinkTextColor(accent);visibility=View.GONE
             android.text.util.Linkify.addLinks(this,android.text.util.Linkify.WEB_URLS)
             movementMethod=android.text.method.LinkMovementMethod.getInstance()
@@ -505,7 +505,7 @@ class MainActivity:ComponentActivity() {
         sendPanel=card(layout)
         contentSwitch=row(sendPanel)
         filesChoice=button(contentSwitch,"Files"){if(sendKind!="files")clearSendSasToken();sendKind="files";updatePanels()}
-        textChoice=button(contentSwitch,"Text"){if(sendKind!="text")clearSendSasToken();sendKind="text";browserSend=false;updatePanels()}
+        textChoice=button(contentSwitch,"Text"){if(sendKind!="text")clearSendSasToken();sendKind="text";updatePanels()}
         fileSelectionPanel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;sendPanel.addView(this)}
         selection=label(fileSelectionPanel,"No files selected")
         clearFiles=button(fileSelectionPanel,"Clear all"){sources.clear();restartedNames.clear();clearSendSasToken();if(!TransferService.isBusy())setVerifySasChecked(true,false);refreshSelection()}.apply{
@@ -1444,7 +1444,7 @@ class MainActivity:ComponentActivity() {
         enginePanel.visibility=if(setupPage)View.VISIBLE else View.GONE
         showTransferPage()
         if(selected!="Croc"){browserSend=false;quickCrocRelayKeepLan=false}
-        browserGuidance.visibility=if(tab=="send" && selected=="Croc" && browserSend && sendKind=="files")View.VISIBLE else View.GONE
+        browserGuidance.visibility=if(tab=="send" && selected=="Croc" && browserSend)View.VISIBLE else View.GONE
         if(codeMode!=selected){
             codeMode=selected;setSendCodeQuietly(AppSettings.code(this,selected))
         }
@@ -2484,7 +2484,7 @@ class MainActivity:ComponentActivity() {
         if(!receiving && s.optString("status") in listOf("interrupted","stopped") && retainedCodeSession!=s.optString("id")){
             retainedCodeSession=s.optString("id")
             restartedNames.clear()
-            if(s.optString("mode")!="Sendme" && selectedMode()==s.optString("mode") && s.optString("code").isNotEmpty())setSendCodeQuietly(s.optString("code"))
+            if(!s.optBoolean("browserSend") && s.optString("mode")!="Sendme" && selectedMode()==s.optString("mode") && s.optString("code").isNotEmpty())setSendCodeQuietly(s.optString("code"))
         }
         showedRetainedSelection=sources.isNotEmpty()
         transferDirection.text="${s.optString("mode")} · ${if(receiving)"Receive on this phone" else "Send from this phone"}"
@@ -2526,9 +2526,11 @@ class MainActivity:ComponentActivity() {
         relayNotice.text=s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
         crocFallback.visibility=if(s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
-        val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();setSendCodeQuietly(replacement);lastReplacement=replacement}
-        ticket.text=if(running && !receiving && !s.optBoolean("troubleshooting"))
-            s.optString(if(s.optString("mode")=="Sendme")"ticket" else "code") else ""
+        val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();if(!s.optBoolean("browserSend"))setSendCodeQuietly(replacement);lastReplacement=replacement}
+        ticket.text=if(running && !receiving && !s.optBoolean("troubleshooting")) {
+            if(browserSendActive) s.optString("code").takeIf{it.isNotEmpty()}?.let{browserShareUrl(s)}.orEmpty()
+            else s.optString(if(s.optString("mode")=="Sendme")"ticket" else "code")
+        } else ""
         openReceived.visibility=if(receiving && s.optString("status")=="complete" && ((s.optJSONObject("published")?.length() ?: 0)>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0))View.VISIBLE else View.GONE
         receivedText.text=if(receiving)s.optString("text") else "";receivedText.visibility=if(receivedText.text.isEmpty())View.GONE else View.VISIBLE;receivedTextTitle.visibility=receivedText.visibility
         copyReceivedText.visibility=receivedText.visibility

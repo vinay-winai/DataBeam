@@ -11,7 +11,8 @@ object TransferLabels {
         val retry=if(hasSendPayload(s))"Tap Resend to share the same files again. Select any missing items if prompted."
             else if(selectionRetained)"To resume, send the same selected files or folder again."
             else "To resume, reselect the exact same files or folder and start a new transfer."
-        val receiver=if(s.optString("mode")=="Croc")"Share your current Croc code so the receiver can resume from Receive history."
+        val receiver=if(s.optString("mode")=="Croc" && s.optBoolean("browserSend"))"Share your new browser link or QR with the receiver."
+            else if(s.optString("mode")=="Croc")"Share your current Croc code so the receiver can resume from Receive history."
             else "Share the new code or ticket with the receiver so they can continue using saved data."
         return "$retry $receiver"
     }
@@ -91,7 +92,11 @@ object TransferLabels {
                 s.optBoolean("troubleshooting")->"Checking which public relays are reachable. Please wait for the result."
                 senderFinished(s)->if(broadcast(s))"Files sent successfully. Broadcast stays open for other receivers. Tap Stop sharing when finished."
                 else "Files sent successfully. Ending sharing automatically."
-                s.optString("phase")=="Waiting for receiver"->"On the receiving device, select ${s.optString("mode")}, choose Receive and enter this ${if(s.optString("mode")=="Sendme")"ticket" else "code"}."
+                s.optString("phase")=="Waiting for receiver"->
+                    if(s.optString("mode")=="Croc" && s.optBoolean("browserSend"))
+                        "Share the browser link below or tap Show QR for the receiving device."
+                    else
+                        "On the receiving device, select ${s.optString("mode")}, choose Receive and enter this ${if(s.optString("mode")=="Sendme")"ticket" else "code"}."
                 s.optString("phase") in listOf("Resolving relay DNS","Resolving relay DNS (DoH)")->
                     if(raw.isNotBlank()) raw else "Looking up Croc relay IP${if(relayHost.isNotEmpty())" ($relayHost)" else ""}…"
                 s.optString("phase") in listOf("Connecting","Connecting to relay")->

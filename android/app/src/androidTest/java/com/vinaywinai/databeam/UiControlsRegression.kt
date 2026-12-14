@@ -79,6 +79,11 @@ object UiControlsRegression {
                 quick(3)
                 check((field("mode") as Spinner).selectedItem=="Croc" && (field("browserGuidance") as View).visibility==View.VISIBLE)
                 check((field("browserGuidance") as TextView).text.contains("https://getcroc.com"))
+                check((field("sendCodeRow") as View).visibility==View.GONE && (field("sendCodeActions") as View).visibility==View.GONE)
+                (field("textChoice") as Button).performClick()
+                check((field("mode") as Spinner).selectedItem=="Croc" && (field("browserGuidance") as View).visibility==View.VISIBLE)
+                check((field("sendCodeRow") as View).visibility==View.GONE && (field("sendCodeActions") as View).visibility==View.GONE)
+                (field("filesChoice") as Button).performClick()
                 quick(4)
                 val selectedMode=MainActivity::class.java.getDeclaredMethod("selectedMode").apply{isAccessible=true}
                 check(selectedMode.invoke(activity)=="EasySendMe")
@@ -432,7 +437,8 @@ object UiControlsRegression {
                     transfer.edit().putString("state",JSONObject().put("id","browser-link-on-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",true).put("code","amber-river-cloud").toString()).commit()
                     invoke("render")
                     check(sharingRow.visibility==View.VISIBLE && copyCodeButton.visibility==View.GONE && copyLinkButton.visibility==View.VISIBLE){"Copy code/Copy link visibility wrong for Croc Send to browser"}
-                    check((field("ticket") as TextView).text.toString()=="amber-river-cloud"){"Croc code must remain readable for Send to browser"}
+                    val displayed=(field("ticket") as TextView).text.toString()
+                    check(displayed.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Expected browser link in place of raw code, got: $displayed"}
                     val browserUrl=MainActivity::class.java.getDeclaredMethod("browserShareUrl",JSONObject::class.java).apply{isAccessible=true}.invoke(activity,TransferService.state(c)) as String
                     check(browserUrl.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Unexpected Copy link URL: $browserUrl"}
                     transfer.edit().putString("state",JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud").toString()).commit()
