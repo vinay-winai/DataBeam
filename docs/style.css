@@ -112,9 +112,29 @@ body {
 }
 
 /* Hero Section */
+.top-notice {
+    text-align: center;
+    padding: 12px 18px;
+    margin: 8px auto 0;
+    max-width: 780px;
+    background: rgba(255, 69, 0, 0.08);
+    border: 1px solid rgba(255, 69, 0, 0.25);
+    border-radius: 12px;
+    font-size: 0.92rem;
+    color: var(--text-muted);
+    line-height: 1.5;
+}
+
+.top-notice a {
+    color: #ff8c00;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    word-break: break-all;
+}
+
 .hero {
     text-align: center;
-    padding: 80px 0 60px;
+    padding: 52px 0 60px;
     display: flex;
     flex-direction: column;
     align-items: center;
