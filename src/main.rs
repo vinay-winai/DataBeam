@@ -134,7 +134,7 @@ const ENGINE_INFO_SECTIONS: [EngineInfoSection; 3] = [
             "Fewest disk writes and lowest free space needed",
         ],
         cons: &[
-            "Weak custom codes without 2FA can be guessed (no 2FA on browser peer)",
+            "Weak custom codes without 2FA can be guessed (older Croc clients lack 2FA)",
             "Underperforms Sendme on direct connections",
             "Default relay/direct path is fixed at start (can't roam across network switches)",
             "Unstable/changing networks may drop transfer, requiring resume",
@@ -151,7 +151,7 @@ const ENGINE_INFO_SECTIONS: [EngineInfoSection; 3] = [
         cons: &[
             "Requires a long exchange ticket/code",
             "If sender modifies payload, resume restarts from 0%",
-            "More disk writes and up to ~2x temp space needed (Android / cross-drive)",
+            "More disk writes and up to ~2x temp space needed (Android / cross-drive blob cache)",
         ],
     },
     EngineInfoSection {
@@ -162,7 +162,7 @@ const ENGINE_INFO_SECTIONS: [EngineInfoSection; 3] = [
         ],
         cons: &[
             "Same weak-code security con as Croc if 2FA is off",
-            "Same fixed-payload resume and temp disk/write overhead as Sendme",
+            "Same fixed-payload resume and disk/temp-space overhead as Sendme",
         ],
     },
 ];
@@ -339,6 +339,8 @@ struct UserSettings {
     sendme_one_shot: bool,
     #[serde(default)]
     skip_duplicate_files: bool,
+    #[serde(default = "default_true")]
+    croc_copy_to_clipboard: bool,
     #[serde(default)]
     croc_route_preference: CrocRoutePreference,
     #[serde(default)]
@@ -465,6 +467,7 @@ struct DataBeamApp {
     croc_text_mode: bool,
     croc_text_value: String,
     skip_duplicate_files: bool,
+    croc_copy_to_clipboard: bool,
     croc_route_preference: CrocRoutePreference,
     croc_verify_sas_send: bool,
     croc_verify_sas_receive: bool,
@@ -1022,6 +1025,7 @@ impl Default for DataBeamApp {
             croc_text_mode: false,
             croc_text_value: String::new(),
             skip_duplicate_files: false,
+            croc_copy_to_clipboard: true,
             croc_route_preference: CrocRoutePreference::default(),
             croc_verify_sas_send: false,
             croc_verify_sas_receive: false,
@@ -1876,6 +1880,7 @@ impl DataBeamApp {
             .filter(|p| !p.as_os_str().is_empty());
         self.sendme_one_shot = settings.sendme_one_shot;
         self.skip_duplicate_files = settings.skip_duplicate_files;
+        self.croc_copy_to_clipboard = settings.croc_copy_to_clipboard;
         self.croc_route_preference = settings.croc_route_preference;
         self.always_unwrap = settings.always_unwrap_payload.unwrap_or_else(|| {
             match (settings.always_unwrap_croc, settings.always_unwrap_sendme) {
@@ -1946,6 +1951,7 @@ impl DataBeamApp {
                 .map(|p| p.to_string_lossy().to_string()),
             sendme_one_shot: self.sendme_one_shot,
             skip_duplicate_files: self.skip_duplicate_files,
+            croc_copy_to_clipboard: self.croc_copy_to_clipboard,
             croc_route_preference: self.croc_route_preference,
             always_unwrap_payload: Some(self.always_unwrap),
             always_unwrap_croc: Some(self.always_unwrap),
@@ -4802,6 +4808,7 @@ impl DataBeamApp {
                                                     local_vpn: self.vpn_detected,
                                                     allow_peer_vpn_wait: self.connection_delay_mode
                                                         != ConnectionDelayMode::SevenSec,
+                                                    disable_clipboard: !self.croc_copy_to_clipboard,
                                                 };
                                                 let (croc_rx, croc_handle) =
                                                     backend::croc_send_with_mode_and_wait(
@@ -5662,6 +5669,7 @@ impl DataBeamApp {
                         .flatten(),
                     local_vpn: self.vpn_detected,
                     allow_peer_vpn_wait,
+                    disable_clipboard: !self.croc_copy_to_clipboard,
                 };
                 let relay = if self.croc_browser_send { None } else { self.custom_croc_relay() };
                 self.record_send_draft(opts.text_value.clone(), opts.custom_code.clone());
@@ -6171,6 +6179,18 @@ impl DataBeamApp {
                         {
                             self.persist_user_settings();
                         }
+                        if ui
+                            .checkbox(
+                                &mut self.croc_copy_to_clipboard,
+                                "Auto-copy Croc code to clipboard",
+                            )
+                            .on_hover_text(
+                                "Automatically copies the sharing code on send (Croc and EasySendMe).",
+                            )
+                            .changed()
+                        {
+                            self.persist_user_settings();
+                        }
                     });
                 });
                 egui::CollapsingHeader::new("Files and storage").show(ui, |ui| {
@@ -6537,7 +6557,7 @@ impl DataBeamApp {
             }
         } else if transfer_running || has_retry_timer {
             let interval_ms = if waiting_for_peer || !transfer_running {
-                500
+                300
             } else {
                 100
             };
@@ -6772,12 +6792,27 @@ impl DataBeamApp {
         self.receive_code.trim()
     }
 
+    /// Render the Croc browser Copy Link button and copy `qr_payload` to clipboard.
+    fn copy_browser_link_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        qr_payload: &str,
+        accent: Color32,
+    ) {
+        if accent_button_sized(ui, "🔗 Copy Link", accent, Vec2::new(100.0, 24.0)).clicked() {
+            ui.ctx().copy_text(qr_payload.to_owned());
+            self.show_toast("Browser link copied".to_string(), SUCCESS);
+        }
+    }
+
     fn render_croc_qr_popup(&mut self, ctx: &egui::Context) {
         let mut open = self.croc_qr_popup_open;
         let code_opt = self.transfer_code.clone();
         let accent = self.engine_color();
         let qr_side: f32 = if self.selected_tool == SelectedTool::Sendme { 420.0 } else { 320.0 };
-        let browser_send = self.selected_tool == SelectedTool::Croc && self.croc_browser_send;
+        let browser_send = self.selected_tool == SelectedTool::Croc
+            && self.croc_browser_send
+            && self.active_transfer_is_send();
         let (title, share_label) = match self.selected_tool {
             SelectedTool::Croc if browser_send => ("Croc QR", "Scan in a browser or copy link"),
             SelectedTool::Croc => ("Croc QR", "Scan or copy this code"),
@@ -6808,11 +6843,8 @@ impl DataBeamApp {
                         ui.ctx().copy_text(code.clone());
                         self.show_toast("Code copied".to_string(), SUCCESS);
                     }
-                    if browser_send
-                        && accent_button_sized(ui, "🔗 Copy Link", accent, Vec2::new(100.0, 24.0)).clicked()
-                    {
-                        ui.ctx().copy_text(qr_payload.clone());
-                        self.show_toast("Browser link copied".to_string(), SUCCESS);
+                    if browser_send {
+                        self.copy_browser_link_button(ui, &qr_payload, accent);
                     }
                 });
                 ui.add_space(4.0);
@@ -7075,7 +7107,7 @@ impl DataBeamApp {
                     let delay = if self.window_in_tray || window_minimized {
                         remaining
                     } else {
-                        remaining.min(0.5)
+                        remaining.min(0.3)
                     };
                     ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
                 }
@@ -9906,11 +9938,25 @@ impl DataBeamApp {
                         self.show_toast("Code copied".to_string(), SUCCESS);
                     }
                     ui.add_space(4.0);
-                    if accent_button_sized(ui, "🔳 Show QR", color, Vec2::new(100.0, 24.0))
-                        .clicked()
-                    {
-                        wants_show_qr = true;
-                    }
+                    let browser_send = self.selected_tool == SelectedTool::Croc
+                        && self.croc_browser_send
+                        && self.active_transfer_is_send();
+                    ui.horizontal(|ui| {
+                        if accent_button_sized(ui, "🔳 Show QR", color, Vec2::new(100.0, 24.0))
+                            .clicked()
+                        {
+                            wants_show_qr = true;
+                        }
+                        if browser_send {
+                            let qr_payload = qr_payload_for_transfer(
+                                self.selected_tool,
+                                true,
+                                code,
+                                self.vpn_detected,
+                            );
+                            self.copy_browser_link_button(ui, &qr_payload, color);
+                        }
+                    });
                 }
             }
 
@@ -15668,7 +15714,7 @@ mod parse_tests {
         );
         assert_eq!(
             DataBeamApp::active_ui_repaint_delay(false, true, true, false),
-            Some(std::time::Duration::from_millis(500))
+            Some(std::time::Duration::from_millis(300))
         );
         assert_eq!(
             DataBeamApp::active_ui_repaint_delay(false, true, false, false),
@@ -15722,8 +15768,8 @@ mod parse_tests {
         });
         let wait_delay = wait_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(
-            wait_delay >= std::time::Duration::from_millis(450)
-                && wait_delay <= std::time::Duration::from_millis(500),
+            wait_delay >= std::time::Duration::from_millis(250)
+                && wait_delay <= std::time::Duration::from_millis(300),
             "unexpected waiting-for-peer repaint delay: {wait_delay:?}"
         );
         assert!(!wait_out.shapes.is_empty());
@@ -15737,6 +15783,82 @@ mod parse_tests {
             xfer_delay >= std::time::Duration::from_millis(50)
                 && xfer_delay <= std::time::Duration::from_millis(120),
             "unexpected transferring repaint delay: {xfer_delay:?}"
+        );
+    }
+
+    #[test]
+    fn croc_copy_to_clipboard_defaults_on_and_persists_when_toggled() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = SettingsFileGuard::set(&dir.path().join("settings.json"));
+
+        let app = DataBeamApp::default();
+        assert!(app.croc_copy_to_clipboard);
+
+        let settings: super::UserSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.croc_copy_to_clipboard);
+
+        let mut saved = DataBeamApp::default();
+        saved.croc_copy_to_clipboard = false;
+        saved.persist_user_settings();
+
+        let mut reloaded = DataBeamApp::default();
+        assert!(reloaded.croc_copy_to_clipboard);
+        reloaded.load_user_settings();
+        assert!(!reloaded.croc_copy_to_clipboard);
+    }
+
+    #[test]
+    fn croc_browser_send_renders_copy_link_outside_qr_modal_near_copy_button() {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Send;
+        app.transfer_state = TransferState::Running;
+        app.transfer_phase = TransferPhase::WaitingForReceiver;
+        app.transfer_code = Some("amber-river-cloud".to_string());
+        app.croc_browser_send = true;
+
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 560.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| {
+                    app.show_transfer_status(ui);
+                });
+            },
+        );
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            collect_test_labels(&shape.shape, &mut labels);
+        }
+        assert!(
+            labels.iter().any(|(text, _)| text.contains("Copy Link")),
+            "expected Copy Link button in Croc browser transfer card: {labels:?}"
+        );
+
+        app.croc_browser_send = false;
+        let regular_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| {
+                    app.show_transfer_status(ui);
+                });
+            },
+        );
+        let mut regular_labels = Vec::new();
+        for shape in &regular_out.shapes {
+            collect_test_labels(&shape.shape, &mut regular_labels);
+        }
+        assert!(
+            !regular_labels.iter().any(|(text, _)| text.contains("Copy Link")),
+            "non-browser Croc send must not show Copy Link: {regular_labels:?}"
         );
     }
 }

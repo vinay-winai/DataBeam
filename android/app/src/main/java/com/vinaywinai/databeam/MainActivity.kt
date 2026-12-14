@@ -212,6 +212,7 @@ class MainActivity:ComponentActivity() {
         if(notificationsAllowed() && !cleanupScanned)showStorageCleanup(false)
     }
     private lateinit var sharing:LinearLayout
+    private lateinit var copyBrowserLink:Button
     private lateinit var bar:ProgressBar
     private lateinit var detail:TextView
     private lateinit var transferPanel:LinearLayout
@@ -640,7 +641,11 @@ class MainActivity:ComponentActivity() {
         relayNotice=label(transfer,"").apply{setTextColor(Color.rgb(255,205,110))}
         sharing=row(transfer)
         button(sharing,"Copy code"){val value=shareValue();(getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("DataBeam",value));Toast.makeText(this,"Copied",Toast.LENGTH_SHORT).show()}
+            .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER}
+        copyBrowserLink=button(sharing,"Copy link"){val value=browserShareUrl();copyTextToClipboard("DataBeam link",value);Toast.makeText(this,"Browser link copied",Toast.LENGTH_SHORT).show()}
+            .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;visibility=View.GONE}
         button(sharing,"Show QR"){showQr()}
+            .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         pause=button(transfer,"Pause"){startService(Intent(this,TransferService::class.java).setAction(if(TransferService.state(this).optString("action")=="receive")"pause" else "stop"))}
         resumeButton=button(transfer,"Resume",true){showResume()}
         resend=button(transfer,"Resend",true){restoreSendPayload()}
@@ -1653,12 +1658,15 @@ class MainActivity:ComponentActivity() {
         require(value.isNotEmpty()){"Preparing sharing code…"}
         return value
     }
-    private fun showQr(){
-        val saved=TransferService.state(this)
+    private fun browserShareUrl(saved:JSONObject=TransferService.state(this)):String {
         val rawValue=shareValue(saved)
         val publicRelay=saved.optString("relay").takeIf{it in RelayRecovery.relays}
         val localVpn=saved.optBoolean("vpnDetected") || NetworkStatus.isVpnActive(this)
-        val value=QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay,localVpn)
+        return QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay,localVpn)
+    }
+    private fun showQr(){
+        val saved=TransferService.state(this)
+        val value=browserShareUrl(saved)
         val bitmap=if(value==cachedQrValue && cachedQrBitmap!=null) cachedQrBitmap!! else {
             val matrix=QrSharing.matrix(value)
             val pixels=IntArray(matrix.width*matrix.height){i->if(matrix[i%matrix.width,i/matrix.width])Color.BLACK else Color.WHITE}
@@ -2510,6 +2518,7 @@ class MainActivity:ComponentActivity() {
         clearTransferNote.visibility=newTransfer.visibility
         clearTransferNote.text="Clears this card. Saved files and history remain."
         sharing.visibility=if(running && !receiving)View.VISIBLE else View.GONE
+        copyBrowserLink.visibility=if(running && !receiving && !s.optBoolean("troubleshooting") && s.optString("mode")=="Croc" && s.optBoolean("browserSend"))View.VISIBLE else View.GONE
         if(s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
         relayNotice.text=s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked

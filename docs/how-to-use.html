@@ -132,7 +132,7 @@
 
             <h2>1. Quick Start</h2>
             <ol>
-                <li><strong>Pick an engine:</strong> EasySendMe is enabled by default for fast short-code transfers. On Android, turn on <strong>Settings &rarr; Pro</strong> (or use Quick actions) to switch directly between <strong>Croc</strong>, <strong>Sendme</strong>, and <strong>EasySendMe</strong>.</li>
+                <li><strong>Pick an engine:</strong> EasySendMe is enabled by default for fast short-code transfers. On Android, open <strong>Quick actions</strong>, toggle individual engines under <strong>Settings &rarr; Transfers</strong>, or switch <strong>Settings profile</strong> to <strong>Pro</strong> (which also sets Croc routing to <em>Prefer Direct</em>) to choose between <strong>Croc</strong>, <strong>Sendme</strong>, and <strong>EasySendMe</strong>.</li>
                 <li><strong>Send:</strong> Select files, a folder, or text (Croc only), optionally enable <strong>2FA</strong> (Verify 2 code words), and tap Send. Share the generated code/ticket or QR with the receiver.</li>
                 <li><strong>Receive:</strong> Enter the code/ticket or scan the QR, check <strong>2FA</strong> if desired, and start download. If 2FA is enabled on either side, confirm both devices show the same 2 code words.</li>
                 <li><strong>Resume if interrupted:</strong> Open <strong>History</strong> to resume incomplete transfers without losing already downloaded data.</li>
@@ -148,11 +148,11 @@
                         <li>Faster free public relays</li>
                         <li>Resumes even when files change (shows review prompt)</li>
                         <li>Supports text transfers &amp; browser peer (<code>getcroc.com</code>)</li>
-                        <li>Fewest disk writes &amp; lowest storage space needed</li>
+                        <li>Fewest disk writes &amp; lowest temp space needed (no Sendme blob cache)</li>
                     </ul>
                     <div class="tag-cons">Cons</div>
                     <ul>
-                        <li>Weak custom codes without 2FA can be guessed (browser peer has no 2FA)</li>
+                        <li>Weak custom codes without 2FA can be guessed (older Croc clients lack 2FA)</li>
                         <li>Underperforms Sendme on direct connections</li>
                         <li>Default relay/direct path is fixed at start (cannot roam mid-stream)</li>
                         <li>Unstable/changing networks may drop transfer, requiring resume</li>
@@ -171,9 +171,9 @@
                     </ul>
                     <div class="tag-cons">Cons</div>
                     <ul>
-                        <li>Requires sharing a long ticket or QR</li>
+                        <li>Requires a long exchange ticket/code</li>
                         <li>Modifying files restarts resume from 0%</li>
-                        <li>More disk writes &amp; up to ~2x temp space (Android / cross-drive)</li>
+                        <li>More disk writes; up to ~2x temp space on Android (or Desktop cross-drive blob cache; ~1x same-drive)</li>
                     </ul>
                 </div>
 
@@ -188,7 +188,7 @@
                     <div class="tag-cons">Cons</div>
                     <ul>
                         <li>Same weak-code security con as Croc if 2FA is off</li>
-                        <li>Same fixed-payload resume &amp; ~2x temp disk overhead as Sendme</li>
+                        <li>Same fixed-payload resume &amp; Sendme storage overhead (~2x temp space on Android or Desktop cross-drive blob cache)</li>
                     </ul>
                 </div>
             </div>
@@ -197,17 +197,17 @@
             <ul>
                 <li><strong>Everyday phone &harr; PC transfer:</strong> Use <strong>EasySendMe</strong> (turn on 2FA if you pick a custom code).</li>
                 <li><strong>Sending on Wi-Fi while moving to mobile data:</strong> Use <strong>EasySendMe</strong> or <strong>Sendme</strong>.</li>
-                <li><strong>Remote transfer stuck on a slow Sendme relay (&ge; 5 MiB/s connection):</strong> Switch to <strong>Croc</strong> (default <em>Prefer Relay (keep LAN)</em> uses Croc's faster public relays).</li>
-                <li><strong>Low storage space or minimal SSD/flash wear:</strong> Use <strong>Croc</strong>.</li>
-                <li><strong>Send then realize you forgot/removed a file:</strong> Use <strong>Croc</strong> — resume from History with the sender's new code and review the changes while keeping partial files.</li>
-                <li><strong>Quick text snippet or receiver has no app installed:</strong> Use <strong>Croc</strong> (Text mode or <code>getcroc.com</code>).</li>
+                <li><strong>Remote transfer stuck on a slow Sendme relay (&lt; 500 KiB/s on a faster connection):</strong> Switch to <strong>Croc</strong> &mdash; Desktop &amp; Android Casual default to <em>Prefer Relay (keep LAN)</em>, or tap <strong>Quick actions &rarr; Croc relay</strong> on Android to use Croc's faster public relays.</li>
+                <li><strong>Low storage space (especially on Android or cross-drive Desktop blob cache) or minimal disk writes:</strong> Use <strong>Croc</strong>.</li>
+                <li><strong>Send then realize you forgot/removed a file:</strong> Use <strong>Croc</strong> &mdash; resume from History with the sender's new code and review the changes while keeping partial files.</li>
+                <li><strong>Quick text snippet or receiver has no app installed:</strong> Use <strong>Croc</strong> (Text mode works app-to-app, CLI, or with <code>getcroc.com</code>; <em>Send to browser</em> creates a one-tap link/QR for files).</li>
                 <li><strong>Share one folder to multiple devices at once:</strong> Use <strong>Sendme</strong> with Broadcast enabled (or Android Quick actions &rarr; Broadcast).</li>
             </ul>
 
             <h2>4. Security, 2FA &amp; Routing Tips</h2>
             <ul>
-                <li><strong>Custom codes &amp; 2FA:</strong> Avoid easy-to-guess codes like <code>1234567</code>. When using <strong>Croc</strong> or <strong>EasySendMe</strong> with custom codes, enable <strong>Verify 2 code words before transfer (2FA)</strong> — checking it on one side prompts both devices to verify before files transfer.</li>
-                <li><strong>2FA stays checked on retries:</strong> Once enabled, the 2FA checkbox remains checked across stops, failures, and restarts until a transfer completes, you uncheck it manually, or you tap Clear all.</li>
+                <li><strong>Custom codes &amp; 2FA:</strong> Avoid easy-to-guess codes like <code>1234567</code>. When using <strong>Croc</strong> or <strong>EasySendMe</strong> with custom codes, enable <strong>Verify 2 code words before transfer (2FA)</strong> &mdash; checking it on either side prompts both devices to verify before files transfer with DataBeam peers, live <code>getcroc.com</code> sessions, and Croc CLI <code>v11.6+</code> (<em>Send to browser</em> leaves sender 2FA off unless enabled on the browser receiver; older Croc clients lack 2FA).</li>
+                <li><strong>2FA stays checked on retries:</strong> Once enabled for Send or Receive, that checkbox stays checked across stops, failures, and restarts until a transfer in that direction completes, you uncheck it manually, or (for Send) you tap Clear all / Clear All.</li>
                 <li><strong>Route labels:</strong> <code>Direct</code> means peer-to-peer / LAN; <code>DERP relay</code> means Croc Tailcat via Tailscale DERP relays; <code>Relay</code> means Croc or Iroh public relays.</li>
                 <li><strong>Storage cleanup:</strong> You can delete old incomplete transfer caches anytime in <strong>Settings &rarr; Files and storage</strong>.</li>
             </ul>

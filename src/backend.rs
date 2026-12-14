@@ -1473,6 +1473,7 @@ pub struct CrocSendOptions {
     pub sas_resume_token: Option<String>,
     pub local_vpn: bool,
     pub allow_peer_vpn_wait: bool,
+    pub disable_clipboard: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3698,14 +3699,49 @@ pub fn croc_send_with_mode_and_wait(
     )
 }
 
+fn croc_send_command(
+    binary: &str,
+    opts: &CrocSendOptions,
+    paths: &[PathBuf],
+    code: Option<&str>,
+    relay: Option<&str>,
+    reconnect_timeout: Option<Duration>,
+    text_file: Option<&Path>,
+) -> Command {
+    let mut cmd = croc_transfer_command_with_options(
+        binary,
+        code,
+        relay,
+        opts.confirm_sas,
+        opts.sas_resume_token.as_deref(),
+        reconnect_timeout,
+        opts.local_vpn,
+        opts.allow_peer_vpn_wait,
+    );
+    if opts.disable_clipboard {
+        cmd.arg("--disable-clipboard");
+    }
+    cmd.arg("send");
+    if opts.text_mode {
+        if let Some(path) = text_file {
+            cmd.arg("--text").arg("-");
+            cmd.env("DATABEAM_CROC_TEXT_FILE", path);
+        }
+    } else {
+        cmd.args(opts.route_preference.file_arguments());
+        cmd.env("DATABEAM_CROC_FILE_DIGEST", "1");
+        // Stop option parsing so a filename beginning with '-' is a path.
+        cmd.arg("--").args(paths);
+    }
+    cmd
+}
+
 pub fn croc_send_with_mode_and_network_wait(
-    opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
+    mut opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
     relay: Option<String>, browser_send: bool, reconnect_timeout: Option<Duration>,
     network_watch: Option<CrocNetworkWatch>,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
     let binary = binary_path.to_owned();
-    let local_vpn = opts.local_vpn;
-    let allow_peer_vpn_wait = opts.allow_peer_vpn_wait;
     let (initial_code, pick_code, configured_relay): (Option<String>, Option<CodePicker>, Option<String>) =
         if browser_send {
             let picker: CodePicker = Box::new(|tx, cancel| {
@@ -3723,10 +3759,11 @@ pub fn croc_send_with_mode_and_network_wait(
         None,
         pick_code,
         move |tx, cancel| {
+            let raw_paths = std::mem::take(&mut opts.paths);
             let paths = if skip_duplicates && !opts.text_mode {
-                without_duplicate_send_files(opts.paths, tx, cancel)?
+                without_duplicate_send_files(raw_paths, tx, cancel)?
             } else {
-                opts.paths
+                raw_paths
             };
             let text_file = if opts.text_mode {
                 if let Some(text) = &opts.text_value {
@@ -3741,29 +3778,15 @@ pub fn croc_send_with_mode_and_network_wait(
                 None
             };
             Ok(move |code: Option<&str>, relay: Option<&str>| {
-                let mut cmd = croc_transfer_command_with_options(
+                croc_send_command(
                     &binary,
+                    &opts,
+                    &paths,
                     code,
                     relay,
-                    opts.confirm_sas,
-                    opts.sas_resume_token.as_deref(),
                     reconnect_timeout,
-                    local_vpn,
-                    allow_peer_vpn_wait,
-                );
-                cmd.arg("send");
-                if opts.text_mode {
-                    if let Some(file) = &text_file {
-                        cmd.arg("--text").arg("-");
-                        cmd.env("DATABEAM_CROC_TEXT_FILE", file.path());
-                    }
-                } else {
-                    cmd.args(opts.route_preference.file_arguments());
-                    cmd.env("DATABEAM_CROC_FILE_DIGEST", "1");
-                    // Stop option parsing so a filename beginning with '-' is a path.
-                    cmd.arg("--").args(&paths);
-                }
-                cmd
+                    text_file.as_ref().map(|file| file.path()),
+                )
             })
         },
         resolve_croc_relay,
@@ -8174,5 +8197,53 @@ mod tests {
 
         assert_eq!(rx1.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         assert_eq!(rx2.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    }
+
+    #[test]
+    fn croc_send_command_passes_disable_clipboard_only_when_opted_out() {
+        let mut opts = super::CrocSendOptions::default();
+        let files = vec![std::path::PathBuf::from("sample.bin")];
+        let default_args: Vec<String> = super::croc_send_command(
+            "croc",
+            &opts,
+            &files,
+            Some("code-123"),
+            None,
+            None,
+            None,
+        )
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert!(
+            !default_args.iter().any(|arg| arg == "--disable-clipboard"),
+            "default send args should preserve Croc clipboard auto-copy: {default_args:?}"
+        );
+
+        opts.disable_clipboard = true;
+        let disabled_args: Vec<String> = super::croc_send_command(
+            "croc",
+            &opts,
+            &files,
+            Some("code-123"),
+            None,
+            None,
+            None,
+        )
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        let disable_pos = disabled_args
+            .iter()
+            .position(|arg| arg == "--disable-clipboard")
+            .expect("expected --disable-clipboard global flag");
+        let send_pos = disabled_args
+            .iter()
+            .position(|arg| arg == "send")
+            .expect("expected send subcommand");
+        assert!(
+            disable_pos < send_pos,
+            "--disable-clipboard must appear before `send`: {disabled_args:?}"
+        );
     }
 }

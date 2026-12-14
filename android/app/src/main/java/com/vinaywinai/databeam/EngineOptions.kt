@@ -18,7 +18,7 @@ object EngineOptions {
                 "Fewest disk writes and lowest free space needed",
             ),
             cons=listOf(
-                "Weak custom codes without 2FA can be guessed (no 2FA on browser peer)",
+                "Weak custom codes without 2FA can be guessed (older Croc clients lack 2FA)",
                 "Underperforms Sendme on direct connections",
                 "Default relay/direct path is fixed at start (can't roam across network switches)",
                 "Unstable/changing networks may drop transfer, requiring resume",
@@ -36,7 +36,7 @@ object EngineOptions {
             cons=listOf(
                 "Requires a long exchange ticket/code",
                 "If sender modifies payload, resume restarts from 0%",
-                "More disk writes and up to ~2x temp space needed (Android / cross-drive)",
+                "More disk writes and up to ~2x temp space needed (Android / cross-drive blob cache)",
             ),
         ),
         Info(
@@ -48,7 +48,7 @@ object EngineOptions {
             ),
             cons=listOf(
                 "Same weak-code security con as Croc if 2FA is off",
-                "Same fixed-payload resume and temp disk/write overhead as Sendme",
+                "Same fixed-payload resume and disk/temp-space overhead as Sendme",
             ),
         ),
     )
