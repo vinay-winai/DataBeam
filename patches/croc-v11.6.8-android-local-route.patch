@@ -26,7 +26,7 @@ new file mode 100644
 index 0000000..43f464a
 --- /dev/null
 +++ b/src/croc/databeam_android_local_route.go
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,110 @@
 +package croc
 +
 +import (
@@ -34,7 +34,6 @@ index 0000000..43f464a
 +	"crypto/rand"
 +	"fmt"
 +	"net"
-+	"runtime"
 +	"strings"
 +	"sync"
 +	"time"
@@ -111,7 +110,6 @@ index 0000000..43f464a
 +// Probe a separate disposable room before joining the sender's real local room.
 +// Closing a failed real-room attempt can otherwise terminate its sender.
 +func dataBeamLocalRouteUsable(ctx context.Context, address, password string) bool {
-+ if runtime.GOOS != "android" { return true }
 + host, _, err := net.SplitHostPort(address)
 + if err != nil { return true }
 + ip := net.ParseIP(strings.Split(host, "%")[0])
@@ -144,9 +142,9 @@ new file mode 100644
 index 0000000..115fdcb
 --- /dev/null
 +++ b/src/croc/databeam_android_local_route_test.go
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,117 @@
 +package croc
-+import("context";"errors";"testing";"time";"github.com/schollz/croc/v11/src/comm")
++import("context";"errors";"net";"testing";"time";"github.com/schollz/croc/v11/src/comm";"github.com/schollz/croc/v11/src/tcp";"github.com/schollz/peerdiscovery")
 +func TestDataBeamProbePortsRejectsPartialLocalConnectivity(t *testing.T){
 + if dataBeamProbePorts(context.Background(),"192.168.1.64",[]string{"9010","9011"},func(_ context.Context,a string)error{if a=="192.168.1.64:9011"{return errors.New("blocked")};return nil}){t.Fatal("accepted blocked data port")}
 + if !dataBeamProbePorts(context.Background(),"192.168.1.64",[]string{"9010","9011"},func(context.Context,string)error{return nil}){t.Fatal("rejected reachable data ports")}
@@ -219,18 +217,78 @@ index 0000000..115fdcb
 + )
 + if !ok { t.Fatal("expected local candidate connect to succeed") }
 +}
++func TestDataBeamLocalRouteUsableRejectsBlockedDataPorts(t *testing.T){
++ ctx, cancel := context.WithCancel(t.Context())
++ defer cancel()
++ ports := freeConsecutiveTestPorts(t, 2)
++ go tcp.RunCtx(ctx, "warn", "127.0.0.1", ports[0], "pass123", ports[1])
++ waitForRelayPorts(t, ports[:1])
++ if dataBeamLocalRouteUsable(context.Background(), net.JoinHostPort("127.0.0.1", ports[0]), "pass123") {
++  t.Fatal("accepted local control relay with blocked data port")
++ }
++ relay := startTestRelay(t, 1)
++ if !dataBeamLocalRouteUsable(context.Background(), relay.address, "pass123") {
++  t.Fatal("rejected reachable local control and data ports")
++ }
++}
++func TestDataBeamConnectReceiverRelayControlFallsBackWhenLocalDataPortsBlocked(t *testing.T){
++ publicRelay := startTestRelay(t, 1)
++ ctx, cancel := context.WithCancel(t.Context())
++ defer cancel()
++ brokenPorts := freeConsecutiveTestPorts(t, 2)
++ go tcp.RunCtx(ctx, "warn", "127.0.0.1", brokenPorts[0], "pass123", brokenPorts[1])
++ waitForRelayPorts(t, brokenPorts[:1])
++ origDiscover := peerDiscover
++ t.Cleanup(func() { peerDiscover = origDiscover })
++ peerDiscover = func(settings ...peerdiscovery.Settings) ([]peerdiscovery.Discovered, error) {
++  if len(settings) == 0 || settings[0].IPVersion == peerdiscovery.IPv6 {
++   return nil, nil
++  }
++  return []peerdiscovery.Discovered{{Address: "127.0.0.1", Payload: []byte("croc" + brokenPorts[0])}}, nil
++ }
++ client := &Client{
++  Options: Options{IsSender: false, RelayPassword: "pass123", RoomName: "probe-local-fallback"},
++  stop:    newStop(t.Context()),
++ }
++ defer client.stop.Cancel()
++ res, usingLocal, err := client.connectReceiverRelayControl(publicRelay.address)
++ if err != nil {
++  t.Fatalf("connectReceiverRelayControl failed: %v", err)
++ }
++ defer res.connection.Close()
++ if usingLocal || res.address != publicRelay.address {
++  t.Fatalf("expected fallback to public relay %q, got usingLocal=%v address=%q", publicRelay.address, usingLocal, res.address)
++ }
++}
 diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
 index 428ff6c..e789ffa 100644
 --- a/src/croc/relay_dial.go
 +++ b/src/croc/relay_dial.go
-@@ -118,6 +118,10 @@ func (c *Client) connectRelayControlContext(ctx context.Context, addresses ...st
+@@ -114,10 +114,18 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
+ }
+ 
+ func (c *Client) connectRelayControlContext(ctx context.Context, addresses ...string) (relayControlResult, error) {
++	return c.connectRelayControlContextWithLocalProbe(ctx, false, addresses...)
++}
++
++func (c *Client) connectRelayControlContextWithLocalProbe(ctx context.Context, verifyLocalPorts bool, addresses ...string) (relayControlResult, error) {
+ 	connection, address, err := raceRelayTCP(ctx, addresses, 12*time.Second, relayHappyEyeballsDelay)
  	if err != nil {
  		return relayControlResult{}, err
  	}
-+	if !c.Options.IsSender && !dataBeamLocalRouteUsable(ctx, address, c.Options.RelayPassword) {
++	if verifyLocalPorts && !c.Options.IsSender && !dataBeamLocalRouteUsable(ctx, address, c.Options.RelayPassword) {
 +		connection.Close()
 +		return relayControlResult{}, fmt.Errorf("local transfer ports unreachable on %s", address)
 +	}
  	stopClose := context.AfterFunc(ctx, connection.Close)
  	banner, externalIP, capability, err := tcp.HandshakeTCPServerCapability(connection, c.Options.RelayPassword, c.Options.RoomName)
  	closeStopped := stopClose()
+@@ -216,7 +224,7 @@ func (c *Client) connectReceiverRelayControl(publicAddresses ...string) (relayCo
+ 			localPending = true
+ 			go func() {
+-				result, err := c.connectRelayControlContext(routeCtx, addresses...)
++				result, err := c.connectRelayControlContextWithLocalProbe(routeCtx, true, addresses...)
+ 				attempt := receiverRelayAttempt{result: result, local: true, err: err}
+ 				select {
+ 				case attempts <- attempt:
+ 				case <-routeCtx.Done():

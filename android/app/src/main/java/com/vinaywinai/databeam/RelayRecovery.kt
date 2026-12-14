@@ -15,6 +15,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection
 
 /** A TCP probe reports local reachability, not a global relay outage. */
@@ -28,6 +29,7 @@ object RelayRecovery {
     private const val DEFAULT_REVISION = 2L
     internal const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
     private const val RETRY_INTERVAL_MS = 5L * 60L * 1000L
+    internal const val EARLY_REFRESH_COOLDOWN_MS = RETRY_INTERVAL_MS
     private const val MAX_RELAYS = 16
     private const val MAX_MANIFEST_BYTES = 16 * 1024
     private val DOH_TXT_URLS = listOf(
@@ -85,6 +87,8 @@ object RelayRecovery {
     @Volatile private var pendingLoad:CountDownLatch?=null
     @Volatile private var currentPool = RelayPool()
     private val refreshing = AtomicBoolean(false)
+    private val earlyRefreshLock = Any()
+    private val lastEarlyRefreshElapsedMs = AtomicLong(Long.MIN_VALUE)
     fun ensureInitializedAsync(context:Context) {
         val appContext=context.applicationContext ?: context
         loadCachedPool(appContext)
@@ -408,6 +412,41 @@ object RelayRecovery {
         }
     }
 
+    internal fun shouldRunEarlyRefresh(
+        lastAttemptElapsedMs: Long,
+        nowElapsedMs: Long,
+        cooldownMs: Long = EARLY_REFRESH_COOLDOWN_MS,
+    ): Boolean = lastAttemptElapsedMs == Long.MIN_VALUE || nowElapsedMs - lastAttemptElapsedMs >= cooldownMs
+
+    private fun fetchAndParsePool(minRevision: Long): Pair<RelayPool, String> =
+        runCatching {
+            val dnsPool = fetchDnsTxtPool(minRevision)
+            dnsPool to serializeManifest(dnsPool)
+        }.getOrElse {
+            val backupRaw = fetchManifestRaw()
+            parseManifest(backupRaw) to backupRaw
+        }
+
+    private fun applyAndPersistPool(
+        prefs: android.content.SharedPreferences,
+        pool: RelayPool,
+        rawToPersist: String,
+        nowWallMs: Long,
+    ): Boolean {
+        if (pool.revision < DEFAULT_REVISION || pool.revision < currentPool.revision) {
+            return false
+        }
+        val changed = currentPool != pool
+        currentPool = pool
+        prefs.edit()
+            .putString(KEY_MANIFEST, rawToPersist)
+            .putLong(KEY_CHECKED_AT_WALL_MS, nowWallMs)
+            .putLong(KEY_RETRY_AFTER_WALL_MS, 0L)
+            .putLong(KEY_RETRY_AFTER_MS, 0L)
+            .apply()
+        return changed
+    }
+
     fun refreshRelaysAsync(context: Context) {
         val appContext = context.applicationContext ?: context
         val prefs = appContext.getSharedPreferences(PREFS_NAME, 0)
@@ -419,22 +458,8 @@ object RelayRecovery {
         Thread {
             try {
                 val minRev = maxOf(currentPool.revision, DEFAULT_REVISION)
-                val (pool, rawToPersist) = runCatching {
-                    val dnsPool = fetchDnsTxtPool(minRev)
-                    dnsPool to serializeManifest(dnsPool)
-                }.getOrElse {
-                    val backupRaw = fetchManifestRaw()
-                    parseManifest(backupRaw) to backupRaw
-                }
-                if (pool.revision >= DEFAULT_REVISION && pool.revision >= currentPool.revision) {
-                    currentPool = pool
-                    prefs.edit()
-                        .putString(KEY_MANIFEST, rawToPersist)
-                        .putLong(KEY_CHECKED_AT_WALL_MS, System.currentTimeMillis())
-                        .putLong(KEY_RETRY_AFTER_WALL_MS, 0L)
-                        .putLong(KEY_RETRY_AFTER_MS, 0L)
-                        .apply()
-                }
+                val (pool, rawToPersist) = fetchAndParsePool(minRev)
+                applyAndPersistPool(prefs, pool, rawToPersist, System.currentTimeMillis())
             } catch (_: Exception) {
                 prefs.edit()
                     .putLong(KEY_RETRY_AFTER_WALL_MS, System.currentTimeMillis() + RETRY_INTERVAL_MS)
@@ -443,6 +468,54 @@ object RelayRecovery {
                 refreshing.set(false)
             }
         }.apply { isDaemon = true; name = "DataBeam-croc-relays"; start() }
+    }
+
+    /**
+     * Forces an early DoH/manifest relay-pool refresh when a public-relay receive hits a mismatch
+     * or not-found failure, subject to a 5-minute cooldown; returns true when the pool changed.
+     */
+    fun refreshRelaysOnReceiveFailure(context: Context): Boolean =
+        refreshRelaysOnReceiveFailureWith(
+            context = context,
+            elapsedNow = { SystemClock.elapsedRealtime() },
+            wallNow = { System.currentTimeMillis() },
+            fetcher = ::fetchAndParsePool,
+        )
+
+    fun refreshRelaysOnReceiveFailureAsync(context: Context) {
+        val appContext = context.applicationContext ?: context
+        Thread {
+            refreshRelaysOnReceiveFailure(appContext)
+        }.apply { isDaemon = true; name = "DataBeam-croc-relays-early"; start() }
+    }
+
+    internal fun refreshRelaysOnReceiveFailureWith(
+        context: Context,
+        elapsedNow: () -> Long,
+        wallNow: () -> Long,
+        fetcher: (Long) -> Pair<RelayPool, String>,
+    ): Boolean {
+        val appContext = context.applicationContext ?: context
+        synchronized(earlyRefreshLock) {
+            val nowElapsed = elapsedNow()
+            if (!shouldRunEarlyRefresh(lastEarlyRefreshElapsedMs.get(), nowElapsed)) {
+                return false
+            }
+            if (!refreshing.compareAndSet(false, true)) {
+                return false
+            }
+            lastEarlyRefreshElapsedMs.set(nowElapsed)
+        }
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, 0)
+        return try {
+            val minRev = maxOf(currentPool.revision, DEFAULT_REVISION)
+            val (pool, rawToPersist) = fetcher(minRev)
+            applyAndPersistPool(prefs, pool, rawToPersist, wallNow())
+        } catch (_: Exception) {
+            false
+        } finally {
+            refreshing.set(false)
+        }
     }
 
     private fun fetchDnsTxtPool(minRevision: Long): RelayPool {
@@ -504,6 +577,35 @@ object RelayRecovery {
     fun isDnsFailure(error:String):Boolean {
         val lower=error.lowercase()
         return lower.contains("lookup ") && listOf("i/o timeout","no such host","server misbehaving","temporary failure in name resolution").any{lower.contains(it)}
+    }
+    internal fun isReceiveMismatchOrNotFoundFailure(error: String): Boolean {
+        val lower = error.trim().lowercase()
+        if (lower.isEmpty() ||
+            isSasFailure(lower) ||
+            lower.contains("waiting for peer to rejoin") ||
+            lower.contains("did not rejoin")
+        ) {
+            return false
+        }
+        return listOf(
+            "room not found",
+            "not found on the relay",
+            "wrong password",
+            "incorrect password",
+            "wrong passphrase",
+            "incorrect passphrase",
+            "could not secure channel",
+            "pake",
+            "code mismatch",
+            "encryption check failed",
+            "encryption verification failed",
+            "sender did not join",
+            "did not reach the sender",
+            "sender was not found",
+            "no sender waiting",
+            "no sender found",
+            "context deadline exceeded",
+        ).any { lower.contains(it) }
     }
     fun transportError(error:String):Boolean {
         val text=error.lowercase()

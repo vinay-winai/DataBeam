@@ -23,6 +23,7 @@ fn prepare_croc_payload() {
     .expect("parse Croc engine recipe");
     let patches = [
         ("patch", "patch_sha256"),
+        ("route_patch", "route_patch_sha256"),
         ("receive_patch", "receive_patch_sha256"),
         ("downloads_patch", "downloads_patch_sha256"),
         ("revision_patch", "revision_patch_sha256"),

@@ -3315,6 +3315,22 @@ impl DataBeamApp {
             e
         };
         let sas_failure = sas_failure || Self::is_sas_error_message(&e);
+        let public_croc_receive = !self.active_transfer_is_send()
+            && (self.selected_tool == SelectedTool::Croc
+                || (self.selected_tool == SelectedTool::EazySendme
+                    && self.eazysendme_ticket.is_none()))
+            && self.custom_croc_relay().is_none()
+            && (self.selected_tool != SelectedTool::Croc
+                || parse_croc_receive_input(&self.receive_code).relay.is_none());
+        if public_croc_receive
+            && !sas_failure
+            && raw_error != "Transfer cancelled"
+            && (ticket_expired
+                || croc_relays::is_receive_mismatch_or_not_found_error(&raw_error)
+                || croc_relays::is_receive_mismatch_or_not_found_error(&e))
+        {
+            croc_relays::spawn_early_refresh_on_failure();
+        }
         if !sas_failure && e != "Transfer cancelled" {
             self.maybe_escalate_thirty_sec_timeout(&raw_error, &e, ticket_expired);
         }
@@ -6838,13 +6854,13 @@ impl DataBeamApp {
                 );
                 ui.label(RichText::new(share_label).color(p.text_secondary));
                 ui.horizontal(|ui| {
-                    if accent_button_sized(ui, "📋 Copy Code", accent, Vec2::new(100.0, 24.0)).clicked()
+                    if browser_send {
+                        self.copy_browser_link_button(ui, &qr_payload, accent);
+                    } else if accent_button_sized(ui, "📋 Copy Code", accent, Vec2::new(100.0, 24.0))
+                        .clicked()
                     {
                         ui.ctx().copy_text(code.clone());
                         self.show_toast("Code copied".to_string(), SUCCESS);
-                    }
-                    if browser_send {
-                        self.copy_browser_link_button(ui, &qr_payload, accent);
                     }
                 });
                 ui.add_space(4.0);
@@ -9933,14 +9949,20 @@ impl DataBeamApp {
                         SelectedTool::Sendme => ("Share this ticket:", SENDME_COLOR),
                         SelectedTool::EazySendme => ("EasySendMe code:", EAZYSENDME_COLOR),
                     };
-                    if code_display(ui, label, code, color,
-                        self.selected_tool == SelectedTool::EazySendme && self.view == AppView::Send) {
-                        self.show_toast("Code copied".to_string(), SUCCESS);
-                    }
-                    ui.add_space(4.0);
                     let browser_send = self.selected_tool == SelectedTool::Croc
                         && self.croc_browser_send
                         && self.active_transfer_is_send();
+                    if widgets::code_display_with_copy(
+                        ui,
+                        label,
+                        code,
+                        color,
+                        self.selected_tool == SelectedTool::EazySendme && self.view == AppView::Send,
+                        !browser_send,
+                    ) {
+                        self.show_toast("Code copied".to_string(), SUCCESS);
+                    }
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if accent_button_sized(ui, "🔳 Show QR", color, Vec2::new(100.0, 24.0))
                             .clicked()
@@ -15808,7 +15830,7 @@ mod parse_tests {
     }
 
     #[test]
-    fn croc_browser_send_renders_copy_link_outside_qr_modal_near_copy_button() {
+    fn croc_browser_send_shows_only_copy_link_without_copy_code() {
         let mut app = DataBeamApp::default();
         app.selected_tool = SelectedTool::Croc;
         app.view = AppView::Send;
@@ -15816,6 +15838,7 @@ mod parse_tests {
         app.transfer_phase = TransferPhase::WaitingForReceiver;
         app.transfer_code = Some("amber-river-cloud".to_string());
         app.croc_browser_send = true;
+        app.croc_qr_popup_open = true;
 
         let ctx = egui::Context::default();
         crate::theme::apply_theme(&ctx);
@@ -15829,6 +15852,7 @@ mod parse_tests {
                 egui::CentralPanel::default().show(ui_ctx, |ui| {
                     app.show_transfer_status(ui);
                 });
+                app.render_croc_qr_popup(ui_ctx);
             },
         );
         let mut labels = Vec::new();
@@ -15836,8 +15860,20 @@ mod parse_tests {
             collect_test_labels(&shape.shape, &mut labels);
         }
         assert!(
+            labels.iter().any(|(text, _)| text.contains("amber-river-cloud")),
+            "expected readable Croc code in card: {labels:?}"
+        );
+        assert!(
             labels.iter().any(|(text, _)| text.contains("Copy Link")),
             "expected Copy Link button in Croc browser transfer card: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|(text, _)| text.contains("Show QR")),
+            "expected Show QR button in Croc browser transfer card: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|(text, _)| text.contains("Copy Code") || text.contains("📋 Copy")),
+            "browser Croc send must not show Copy Code button: {labels:?}"
         );
 
         app.croc_browser_send = false;
@@ -15850,6 +15886,7 @@ mod parse_tests {
                 egui::CentralPanel::default().show(ui_ctx, |ui| {
                     app.show_transfer_status(ui);
                 });
+                app.render_croc_qr_popup(ui_ctx);
             },
         );
         let mut regular_labels = Vec::new();
@@ -15859,6 +15896,14 @@ mod parse_tests {
         assert!(
             !regular_labels.iter().any(|(text, _)| text.contains("Copy Link")),
             "non-browser Croc send must not show Copy Link: {regular_labels:?}"
+        );
+        assert!(
+            regular_labels.iter().any(|(text, _)| text.contains("Copy Code")),
+            "non-browser Croc send QR popup must keep Copy Code: {regular_labels:?}"
+        );
+        assert!(
+            regular_labels.iter().any(|(text, _)| text.contains("📋 Copy")),
+            "non-browser Croc send card must keep Copy button: {regular_labels:?}"
         );
     }
 }

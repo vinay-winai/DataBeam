@@ -424,16 +424,23 @@ object UiControlsRegression {
                 check(!(field("verifySasReceiveChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"receive")){"Completed receive did not uncheck Receive 2FA"}
                 (field("verifySasSendChoice") as CheckBox).isChecked=true
                 check(AppSettings.verifySas(c,"send"))
+                val copyCodeButton=field("copyCode") as Button
                 val copyLinkButton=field("copyBrowserLink") as Button
                 val sharingRow=field("sharing") as LinearLayout
-                transfer.edit().putString("state",JSONObject().put("id","browser-link-on-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",true).put("code","amber-river-cloud").toString()).commit()
-                invoke("render")
-                check(sharingRow.visibility==View.VISIBLE && copyLinkButton.visibility==View.VISIBLE){"Copy link button did not appear outside QR modal for Croc Send to browser"}
-                val browserUrl=MainActivity::class.java.getDeclaredMethod("browserShareUrl",JSONObject::class.java).apply{isAccessible=true}.invoke(activity,TransferService.state(c)) as String
-                check(browserUrl.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Unexpected Copy link URL: $browserUrl"}
-                transfer.edit().putString("state",JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud").toString()).commit()
-                invoke("render")
-                check(sharingRow.visibility==View.VISIBLE && copyLinkButton.visibility==View.GONE){"Copy link button stayed visible for regular Croc send"}
+                TransferService.setBusyForTests(true)
+                try {
+                    transfer.edit().putString("state",JSONObject().put("id","browser-link-on-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",true).put("code","amber-river-cloud").toString()).commit()
+                    invoke("render")
+                    check(sharingRow.visibility==View.VISIBLE && copyCodeButton.visibility==View.GONE && copyLinkButton.visibility==View.VISIBLE){"Copy code/Copy link visibility wrong for Croc Send to browser"}
+                    check((field("ticket") as TextView).text.toString()=="amber-river-cloud"){"Croc code must remain readable for Send to browser"}
+                    val browserUrl=MainActivity::class.java.getDeclaredMethod("browserShareUrl",JSONObject::class.java).apply{isAccessible=true}.invoke(activity,TransferService.state(c)) as String
+                    check(browserUrl.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Unexpected Copy link URL: $browserUrl"}
+                    transfer.edit().putString("state",JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud").toString()).commit()
+                    invoke("render")
+                    check(sharingRow.visibility==View.VISIBLE && copyCodeButton.visibility==View.VISIBLE && copyLinkButton.visibility==View.GONE){"Copy code/Copy link visibility wrong for regular Croc send"}
+                } finally {
+                    TransferService.setBusyForTests(false)
+                }
                 transfer.edit().putString("state",JSONObject().put("id","sas-send-complete-$nonce").put("action","send").put("mode","Croc").put("status","complete").toString()).commit()
                 invoke("render")
                 check(!(field("verifySasSendChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"send")){"Completed send did not uncheck Send 2FA"}

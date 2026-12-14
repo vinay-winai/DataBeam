@@ -678,10 +678,20 @@ class TransferService : Service() {
                 }
                 terminal=if(backgroundTimedOut)"interrupted" else if(stopping.get()) if(curAction=="send")"stopped" else "paused" else "interrupted"
                 terminalMessage=if(backgroundTimedOut)"Android reached its background transfer time limit." else if(stopping.get()) if(curAction=="send")"Sharing ended" else "Paused · received data retained" else (e.message ?: e.javaClass.simpleName)
-                if(!stopping.get() && !backgroundTimedOut &&
-                    NetworkStatus.isSevenSecTimeoutFailure(terminalMessage,curWaitMs,AppSettings.connectionDelayMode(this))
-                ){
-                    AppSettings.setAutoThirtySecRemaining(this,curAction,3)
+                if(!stopping.get() && !backgroundTimedOut) {
+                    if(NetworkStatus.isSevenSecTimeoutFailure(terminalMessage,curWaitMs,AppSettings.connectionDelayMode(this))) {
+                        AppSettings.setAutoThirtySecRemaining(this,curAction,3)
+                    }
+                    val (curMode,curTicket,curRelay)=synchronized(this){
+                        Triple(state.optString("mode"),state.optString("ticket"),state.optString("relay"))
+                    }
+                    if(curAction=="receive" &&
+                        curRelay.isEmpty() &&
+                        (curMode=="Croc" || (curMode=="EasySendMe" && curTicket.isEmpty())) &&
+                        RelayRecovery.isReceiveMismatchOrNotFoundFailure(terminalMessage)
+                    ) {
+                        RelayRecovery.refreshRelaysOnReceiveFailureAsync(applicationContext)
+                    }
                 }
                 if(terminal=="stopped" && senderDone){
                     terminal="complete";terminalMessage="Files sent successfully. Sharing has ended. Tap Share again to start a new session."
@@ -880,6 +890,22 @@ class TransferService : Service() {
         val effectiveVpn=vpnActive || (peerVpn && delayMode!=ConnectionDelayMode.SEVEN_SEC)
         val base=delayMode.waitMillis(effectiveVpn,slowPath)
         return if(extended && delayMode!=ConnectionDelayMode.THIRTY_SEC) maxOf(base,CrocResumeTimeout.VPN_TIMEOUT_MS) else base
+    }
+
+    private fun tryRefreshPublicRelaysAndPickNewCandidate(
+        code:String,
+        triedCandidates:List<String>,
+        triedResolved:Set<String>,
+        lastResolved:String?,
+    ):Pair<Int,String>? {
+        if(!RelayRecovery.refreshRelaysOnReceiveFailure(this) || stopping.get()) return null
+        val updated=RelayRecovery.receiveCandidates(code)
+        val triedSet=triedCandidates.toHashSet()
+        val newIdx=updated.indexOfFirst{it !in triedSet}
+        if(newIdx<0) return null
+        val resolved=RelayDns.resolveEndpoint(updated[newIdx],stopped={stopping.get()}).trim().ifEmpty{updated[newIdx]}
+        if(resolved==lastResolved || resolved in triedResolved) return null
+        return newIdx to resolved
     }
 
     private fun timeoutReason(mode:String,phase:String,stageDetail:String,retained:Boolean,relayHost:String="",crocLookup:Boolean=false):String {
@@ -1517,6 +1543,26 @@ class TransferService : Service() {
             resumeTimedOut.set(true)
         }
         if(resumeTimedOut.get() || retainedCrocResumeTimedOut){
+            if(allowRecovery &&
+                !retainedCrocResumeTimedOut &&
+                action!="send" &&
+                customRelayInput.isEmpty() &&
+                !peerJoined.get() &&
+                !payloadStarted.get() &&
+                !stopping.get()
+            ) {
+                tryRefreshPublicRelaysAndPickNewCandidate(code,receiveCandidates,triedResolved,resolvedRelay)?.let{(newIdx,newResolved)->
+                    val nextRelay=RelayRecovery.receiveCandidates(code)[newIdx]
+                    log("Updated public relay directory; checking compatible relay $nextRelay…")
+                    return crocAttempt(
+                        c,action,text,allowRecovery=false,
+                        deadline=SystemClock.elapsedRealtime()+connectionTimeoutMs(),
+                        candidateIndex=newIdx,rotationHops=rotationHops+1,
+                        preResolvedRelay=newResolved,triedResolved=triedResolved,
+                        lastResolved=resolvedRelay,candidatesFailed=0,
+                    )
+                }
+            }
             val reason=timeoutMessage.get() ?: synchronized(this){
                 timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),retainedCrocResumeTimedOut,relayHint,isEasyCrocLookup)
             }
@@ -1557,6 +1603,27 @@ class TransferService : Service() {
                     return crocAttempt(
                         c,action,text,allowRecovery,effectiveDeadlineRef.get(),
                         target.first,rotationHops+1,target.second,triedResolved,resolvedRelay,candidatesFailed+1
+                    )
+                }
+            }
+            if(allowRecovery &&
+                action!="send" &&
+                customRelayInput.isEmpty() &&
+                !payloadStarted.get() &&
+                !peerJoined.get() &&
+                !stopping.get() &&
+                !resumeTimedOut.get() &&
+                RelayRecovery.isReceiveMismatchOrNotFoundFailure(rawErrors)
+            ) {
+                tryRefreshPublicRelaysAndPickNewCandidate(code,receiveCandidates,triedResolved,resolvedRelay)?.let{(newIdx,newResolved)->
+                    val nextRelay=RelayRecovery.receiveCandidates(code)[newIdx]
+                    log("Updated public relay directory; checking compatible relay $nextRelay…")
+                    return crocAttempt(
+                        c,action,text,allowRecovery=false,
+                        deadline=SystemClock.elapsedRealtime()+connectionTimeoutMs(),
+                        candidateIndex=newIdx,rotationHops=rotationHops+1,
+                        preResolvedRelay=newResolved,triedResolved=triedResolved,
+                        lastResolved=resolvedRelay,candidatesFailed=0,
                     )
                 }
             }

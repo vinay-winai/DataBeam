@@ -247,4 +247,29 @@ class RelayRecoveryTest {
         assertTrue(RelayRecovery.isDnsFailure("could not connect to 1.getcroc.com:9009: dial tcp: lookup 1.getcroc.com: i/o timeout"))
         assertFalse(RelayRecovery.isDnsFailure("relay admission rejected"))
     }
+
+    @Test fun receiveMismatchClassifierAndEarlyRefreshCooldownWork() {
+        for (failure in listOf(
+            "error: room not found",
+            "Transfer code was not found on the relay",
+            "wrong password",
+            "could not secure channel",
+            "Connected to relay (1.getcroc.com:9009), but the sender did not join or respond on this code within 7s",
+        )) {
+            assertTrue(failure, RelayRecovery.isReceiveMismatchOrNotFoundFailure(failure))
+        }
+        for (nonMatch in listOf(
+            "SAS verification refused",
+            "SAS commitment mismatch",
+            "Other device did not rejoin within 30s",
+            "timed out after 7s waiting for peer to rejoin",
+            "relay admission rejected",
+        )) {
+            assertFalse(nonMatch, RelayRecovery.isReceiveMismatchOrNotFoundFailure(nonMatch))
+        }
+
+        assertTrue(RelayRecovery.shouldRunEarlyRefresh(Long.MIN_VALUE, 1_000L))
+        assertFalse(RelayRecovery.shouldRunEarlyRefresh(10_000L, 10_000L + RelayRecovery.EARLY_REFRESH_COOLDOWN_MS - 1L))
+        assertTrue(RelayRecovery.shouldRunEarlyRefresh(10_000L, 10_000L + RelayRecovery.EARLY_REFRESH_COOLDOWN_MS))
+    }
 }

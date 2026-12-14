@@ -489,15 +489,24 @@ pub fn log_area(ui: &mut egui::Ui, lines: &[String], max_height: f32, stick_bott
 
 // ── Code/Ticket Display ────────────────────────────────────────────
 
-/// Display a code/ticket with a copy button. Long tickets are truncated.
-pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, marked: bool) -> bool {
+/// Display a code/ticket with an optional copy button. Long tickets are truncated.
+pub fn code_display_with_copy(
+    ui: &mut egui::Ui,
+    label: &str,
+    code: &str,
+    color: Color32,
+    marked: bool,
+    show_copy: bool,
+) -> bool {
     let p = Palette::for_ui(ui);
     let mut copied = false;
     let id = ui.id().with(code);
     let mut btn_text = "📋 Copy";
-    if let Some(time) = ui.data(|d| d.get_temp::<f64>(id)) {
-        if ui.input(|i| i.time) - time < 2.0 {
-            btn_text = "✅ Copied";
+    if show_copy {
+        if let Some(time) = ui.data(|d| d.get_temp::<f64>(id)) {
+            if ui.input(|i| i.time) - time < 2.0 {
+                btn_text = "✅ Copied";
+            }
         }
     }
 
@@ -512,14 +521,16 @@ pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, 
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).size(11.0).color(Color32::BLACK));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if accent_button_sized(ui, btn_text, lighten(color, 28), Vec2::new(76.0, 24.0)).clicked() {
-                        let current_time = ui.input(|i| i.time);
-                        ui.ctx().copy_text(code.to_string());
-                        ui.data_mut(|d| d.insert_temp(id, current_time));
-                        copied = true;
-                    }
-                });
+                if show_copy {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if accent_button_sized(ui, btn_text, lighten(color, 28), Vec2::new(76.0, 24.0)).clicked() {
+                            let current_time = ui.input(|i| i.time);
+                            ui.ctx().copy_text(code.to_string());
+                            ui.data_mut(|d| d.insert_temp(id, current_time));
+                            copied = true;
+                        }
+                    });
+                }
             });
             ui.add_space(2.0);
 
@@ -542,6 +553,12 @@ pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, 
         });
 
     copied
+}
+
+/// Display a code/ticket with a copy button. Long tickets are truncated.
+#[cfg(test)]
+pub fn code_display(ui: &mut egui::Ui, label: &str, code: &str, color: Color32, marked: bool) -> bool {
+    code_display_with_copy(ui, label, code, color, marked, true)
 }
 
 // ── Helpers ────────────────────────────────────────────────────────

@@ -3068,6 +3068,43 @@ fn spawn_prepared_croc_transfer_inner<Build>(
 where
     Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
 {
+    spawn_prepared_croc_transfer_with_early_refresh(
+        initial_code,
+        announce_code,
+        configured_relay,
+        offer_gate,
+        pick_code,
+        prepare,
+        resolve_relay,
+        probe_relays,
+        |code| {
+            if crate::croc_relays::refresh_pool_early_on_failure() {
+                Some(crate::croc_relays::current_pool().receive_candidates(code))
+            } else {
+                None
+            }
+        },
+        alternate_relay_wait,
+        network_watch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_prepared_croc_transfer_with_early_refresh<Build>(
+    initial_code: Option<String>, announce_code: bool,
+    configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    pick_code: Option<CodePicker>,
+    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
+    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
+    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+    early_refresh_candidates: impl Fn(&str) -> Option<Vec<String>> + Send + 'static,
+    alternate_relay_wait: Duration,
+    network_watch: Option<CrocNetworkWatch>,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
+where
+    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel2 = cancel.clone();
@@ -3080,9 +3117,12 @@ where
         let mut rotation_relay: Option<String> = None;
         let mut dns_retried = false;
         let mut health_checked = false;
-        let custom_relay = relay_override.is_some() || ["CROC_RELAY", "CROC_RELAY6"]
+        let mut early_refresh_attempted = false;
+        let env_custom_relay = ["CROC_RELAY", "CROC_RELAY6"]
             .iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
-        let receive_candidates = if !announce_code && !custom_relay {
+        let initial_custom_relay = relay_override.is_some() || env_custom_relay;
+        let custom_relay = initial_custom_relay;
+        let mut receive_candidates = if !announce_code && !custom_relay {
             code.as_deref()
                 .map(|c| crate::croc_relays::current_pool().receive_candidates(c))
                 .unwrap_or_default()
@@ -3654,6 +3694,54 @@ where
                 .error
                 .clone()
                 .unwrap_or_else(|| format!("Process exited with code: {status}"));
+            if !announce_code
+                && !initial_custom_relay
+                && !output.payload_started
+                && !early_refresh_attempted
+                && crate::croc_relays::is_receive_mismatch_or_not_found_error(&error)
+            {
+                if let Some(active_code) = code.as_deref() {
+                    early_refresh_attempted = true;
+                    if let Some(updated_candidates) = early_refresh_candidates(active_code) {
+                        if last_resolved_relay.is_none() && !receive_candidates.is_empty() {
+                            let current = &receive_candidates[candidate_index];
+                            let current_resolved = resolve_relay(current)
+                                .filter(|v| !v.trim().is_empty())
+                                .unwrap_or_else(|| current.clone());
+                            tried_resolved_relays.insert(current_resolved.clone());
+                            last_resolved_relay = Some(current_resolved);
+                        }
+                        let first_new_index = receive_candidates.len();
+                        for candidate in updated_candidates {
+                            if !receive_candidates.iter().any(|existing| existing == &candidate) {
+                                receive_candidates.push(candidate);
+                            }
+                        }
+                        if let Some((next_index, next_resolved)) =
+                            (first_new_index..receive_candidates.len()).find_map(|idx| {
+                                let ep = &receive_candidates[idx];
+                                let resolved = resolve_relay(ep)
+                                    .filter(|v| !v.trim().is_empty())
+                                    .unwrap_or_else(|| ep.clone());
+                                (last_resolved_relay.as_deref() != Some(resolved.as_str())
+                                    && !tried_resolved_relays.contains(&resolved))
+                                .then_some((idx, resolved))
+                            })
+                        {
+                            candidate_index = next_index;
+                            candidates_failed = first_new_index;
+                            rotation_relay = Some(next_resolved);
+                            relay_override = None;
+                            let next = &receive_candidates[candidate_index];
+                            let _ = tx.send(TransferMsg::Output(format!(
+                                "Updated public relay directory; checking relay {next}…"
+                            )));
+                            let _ = tx.send(TransferMsg::CrocRoute(None));
+                            continue;
+                        }
+                    }
+                }
+            }
             let _ = tx.send(TransferMsg::Error(error));
             return;
         }
@@ -5267,7 +5355,7 @@ pub fn parse_croc_direction(line: &str) -> Option<CrocRoute> {
 }
 
 /// Strip ANSI escape sequences from a string without allocating on clean lines.
-fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
     if !s
         .as_bytes()
         .iter()
@@ -6183,6 +6271,91 @@ mod tests {
         }
         assert!(suggested);
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn croc_receive_mismatch_triggers_early_refresh_and_tries_new_relay_once() {
+        let code = "early-refresh-code-test".to_string();
+        let initial_candidates = crate::croc_relays::current_pool().receive_candidates(&code);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let observed = calls.clone();
+        let refresh_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refreshes = refresh_count.clone();
+
+        let (rx, _) = super::spawn_prepared_croc_transfer_with_early_refresh(
+            Some(code),
+            false,
+            None,
+            None,
+            None,
+            move |_, _| {
+                let observed = observed.clone();
+                Ok(move |_: Option<&str>, relay: Option<&str>| {
+                    let mut list = observed.lock().unwrap();
+                    list.push(relay.map(str::to_owned));
+                    if list.len() == 1 {
+                        fake_croc(&["error: room not found"], 1)
+                    } else {
+                        fake_croc(&["authenticating code...", "Receiving (<-203.0.113.7)"], 0)
+                    }
+                })
+            },
+            |endpoint| Some(format!("resolved-{endpoint}")),
+            |_| panic!("mismatch must not trigger health probe"),
+            move |_| {
+                refreshes.fetch_add(1, Ordering::Relaxed);
+                let mut grown = initial_candidates.clone();
+                grown.insert(0, "7.example.org:9009".to_string());
+                Some(grown)
+            },
+            Duration::from_secs(6),
+            None,
+        );
+        let mut saw_notice = false;
+        let completed;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+                super::TransferMsg::Output(line)
+                    if line.contains("Updated public relay directory; checking relay 7.example.org:9009") =>
+                {
+                    saw_notice = true;
+                }
+                super::TransferMsg::Completed => {
+                    completed = true;
+                    break;
+                }
+                super::TransferMsg::Error(error) => panic!("unexpected error: {error}"),
+                _ => {}
+            }
+        }
+        assert!(completed && saw_notice);
+        assert_eq!(refresh_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[None, Some("resolved-7.example.org:9009".to_string())]
+        );
+
+        // Sender or custom relay failures must not invoke early public-pool refresh.
+        let custom_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let custom_ref = custom_calls.clone();
+        let (rx2, _) = super::spawn_prepared_croc_transfer_with_early_refresh(
+            Some("custom-code".to_string()),
+            false,
+            Some("my.relay:9009".to_string()),
+            None,
+            None,
+            |_, _| Ok(|_: Option<&str>, _: Option<&str>| fake_croc(&["error: room not found"], 1)),
+            |_| None,
+            |_| Vec::new(),
+            move |_| {
+                custom_ref.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+            Duration::from_secs(6),
+            None,
+        );
+        assert!(matches!(croc_terminal_message(rx2), super::TransferMsg::Error(e) if e.contains("room not found")));
+        assert_eq!(custom_calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]

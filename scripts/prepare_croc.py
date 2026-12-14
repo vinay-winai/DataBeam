@@ -65,6 +65,9 @@ def main():
             str(ROOT / 'patches' / RECIPE['patch']))
         run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
             '--directory=' + source.relative_to(ROOT).as_posix(),
+            str(ROOT / 'patches' / RECIPE['route_patch']))
+        run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
+            '--directory=' + source.relative_to(ROOT).as_posix(),
             str(ROOT / 'patches' / RECIPE['receive_patch']))
         run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
             '--directory=' + source.relative_to(ROOT).as_posix(),
@@ -87,10 +90,11 @@ def main():
             # mode/admin rights. Retain declined-symlink protection coverage.
             test_flags = ['-skip', '^TestReceiveStdinNamedFileCollision/symlink/(approved|overwrite|rename)$']
         run('go', 'test', './internal/tailcat', './src/tailcattransport', './src/croc', './src/receivefs', './src/tcp', './src/utils', *test_flags, '-run',
-            'Test(DataBeam|ReceiveControlFrame|FormatTransferDirection|LocalRelay|RunWithListener|SendingTextOffer|ReceiveStdinNamedFileCollision|StagedTransport|Tailcat|ServerStartWaitsForDERP|ClientPingRetries|PathTracker|AcceptTimeout|ConfigValidation|DerivedRole|ValidateOffer|BundleCounts|ListenerRejects|ExpectedClose|PublishNew|AndroidInterfacesFallback|PickBestRegion)', '-count=1',
+            'Test(DataBeam|RelayControl|ReceiveControlFrame|FormatTransferDirection|LocalRelay|RunWithListener|SendingTextOffer|ReceiveStdinNamedFileCollision|StagedTransport|Tailcat|ServerStartWaitsForDERP|ClientPingRetries|PathTracker|AcceptTimeout|ConfigValidation|DerivedRole|ValidateOffer|BundleCounts|ListenerRejects|ExpectedClose|PublishNew|AndroidInterfacesFallback|PickBestRegion)', '-count=1',
             '-timeout', '60s', cwd=source, env=test_env)
         patch_hashes = dict(
             patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['patch']).read_bytes()).hexdigest(),
+            route_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['route_patch']).read_bytes()).hexdigest(),
             receive_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['receive_patch']).read_bytes()).hexdigest(),
             downloads_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['downloads_patch']).read_bytes()).hexdigest(),
             revision_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['revision_patch']).read_bytes()).hexdigest(),

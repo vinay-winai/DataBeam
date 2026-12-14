@@ -212,6 +212,7 @@ class MainActivity:ComponentActivity() {
         if(notificationsAllowed() && !cleanupScanned)showStorageCleanup(false)
     }
     private lateinit var sharing:LinearLayout
+    private lateinit var copyCode:Button
     private lateinit var copyBrowserLink:Button
     private lateinit var bar:ProgressBar
     private lateinit var detail:TextView
@@ -640,7 +641,7 @@ class MainActivity:ComponentActivity() {
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
         relayNotice=label(transfer,"").apply{setTextColor(Color.rgb(255,205,110))}
         sharing=row(transfer)
-        button(sharing,"Copy code"){val value=shareValue();(getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("DataBeam",value));Toast.makeText(this,"Copied",Toast.LENGTH_SHORT).show()}
+        copyCode=button(sharing,"Copy code"){val value=shareValue();(getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("DataBeam",value));Toast.makeText(this,"Copied",Toast.LENGTH_SHORT).show()}
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER}
         copyBrowserLink=button(sharing,"Copy link"){val value=browserShareUrl();copyTextToClipboard("DataBeam link",value);Toast.makeText(this,"Browser link copied",Toast.LENGTH_SHORT).show()}
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;visibility=View.GONE}
@@ -2518,7 +2519,9 @@ class MainActivity:ComponentActivity() {
         clearTransferNote.visibility=newTransfer.visibility
         clearTransferNote.text="Clears this card. Saved files and history remain."
         sharing.visibility=if(running && !receiving)View.VISIBLE else View.GONE
-        copyBrowserLink.visibility=if(running && !receiving && !s.optBoolean("troubleshooting") && s.optString("mode")=="Croc" && s.optBoolean("browserSend"))View.VISIBLE else View.GONE
+        val browserSendActive=running && !receiving && s.optString("mode")=="Croc" && s.optBoolean("browserSend")
+        copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE
+        copyBrowserLink.visibility=if(browserSendActive && !s.optBoolean("troubleshooting"))View.VISIBLE else View.GONE
         if(s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
         relayNotice.text=s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked

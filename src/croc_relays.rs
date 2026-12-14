@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, OnceLock, RwLock};
+use std::sync::{mpsc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const RELAYS_MANIFEST_URL: &str = "https://wisesloth.pages.dev/DataBeam/croc-relays.json";
@@ -25,6 +25,7 @@ const DEFAULT_COMPAT_POOL_SIZES: [usize; 3] = [4, 5, 6];
 const DEFAULT_MANIFEST_REVISION: u64 = 2;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub(crate) const EARLY_REFRESH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_RELAYS: usize = 16;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 
@@ -381,6 +382,7 @@ fn remaining_initial_delay(checked_at_epoch_s: u64, now_secs: u64) -> Duration {
 }
 
 static ACTIVE_POOL: OnceLock<RwLock<CrocRelayPool>> = OnceLock::new();
+static LAST_EARLY_REFRESH: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 fn active_pool_lock() -> &'static RwLock<CrocRelayPool> {
     ACTIVE_POOL.get_or_init(|| {
@@ -393,6 +395,10 @@ fn active_pool_lock() -> &'static RwLock<CrocRelayPool> {
     })
 }
 
+fn last_early_refresh_lock() -> &'static Mutex<Option<Instant>> {
+    LAST_EARLY_REFRESH.get_or_init(|| Mutex::new(None))
+}
+
 pub fn current_pool() -> CrocRelayPool {
     active_pool_lock()
         .read()
@@ -400,13 +406,51 @@ pub fn current_pool() -> CrocRelayPool {
         .clone()
 }
 
-pub(crate) fn apply_pool_update(pool: CrocRelayPool, cache_file: Option<&Path>) -> bool {
+pub(crate) fn is_receive_mismatch_or_not_found_error(error: &str) -> bool {
+    let lower = crate::backend::strip_ansi(error).trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || crate::backend::is_sas_failure_line(&lower)
+        || lower.contains("waiting for peer to rejoin")
+        || lower.contains("did not rejoin")
+    {
+        return false;
+    }
+    [
+        "room not found",
+        "not found on the relay",
+        "wrong password",
+        "incorrect password",
+        "wrong passphrase",
+        "incorrect passphrase",
+        "could not secure channel",
+        "pake",
+        "code mismatch",
+        "encryption check failed",
+        "encryption verification failed",
+        "did not join",
+        "did not reach the sender",
+        "sender was not found",
+        "no sender waiting",
+        "no sender found",
+        "context deadline exceeded",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn should_run_early_refresh(last_attempt: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+    last_attempt.is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown)
+}
+
+fn apply_pool_update_to(
+    pool_lock: &RwLock<CrocRelayPool>,
+    pool: CrocRelayPool,
+    cache_file: Option<&Path>,
+) -> bool {
     if pool.revision < DEFAULT_MANIFEST_REVISION {
         return false;
     }
-    let mut guard = active_pool_lock()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = pool_lock.write().unwrap_or_else(|e| e.into_inner());
     if pool.revision < guard.revision {
         return false;
     }
@@ -417,6 +461,65 @@ pub(crate) fn apply_pool_update(pool: CrocRelayPool, cache_file: Option<&Path>) 
         save_cached_state(path, &pool, now_epoch_secs());
     }
     changed
+}
+
+pub(crate) fn apply_pool_update(pool: CrocRelayPool, cache_file: Option<&Path>) -> bool {
+    apply_pool_update_to(active_pool_lock(), pool, cache_file)
+}
+
+fn refresh_pool_early_with<F>(
+    pool_lock: &RwLock<CrocRelayPool>,
+    last_state: &Mutex<Option<Instant>>,
+    now: Instant,
+    cooldown: Duration,
+    cache_file: Option<&Path>,
+    fetcher: F,
+) -> bool
+where
+    F: FnOnce(u64) -> Result<CrocRelayPool, String>,
+{
+    {
+        let mut last = last_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !should_run_early_refresh(*last, now, cooldown) {
+            return false;
+        }
+        *last = Some(now);
+    }
+    let min_revision = pool_lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .revision
+        .max(DEFAULT_MANIFEST_REVISION);
+    match fetcher(min_revision) {
+        Ok(pool) => apply_pool_update_to(pool_lock, pool, cache_file),
+        Err(_) => false,
+    }
+}
+
+/// Synchronously refreshes the Croc public relay pool after a public-relay receive failure,
+/// enforcing a 5-minute cooldown; returns `true` when the active pool changed.
+pub(crate) fn refresh_pool_early_on_failure() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    refresh_pool_early_with(
+        active_pool_lock(),
+        last_early_refresh_lock(),
+        Instant::now(),
+        EARLY_REFRESH_COOLDOWN,
+        Some(&cache_path()),
+        fetch_pool_primary_dns_with_backup,
+    )
+}
+
+/// Triggers an early cooldown-gated DoH refresh in the background after a receive failure.
+pub(crate) fn spawn_early_refresh_on_failure() {
+    if cfg!(test) {
+        return;
+    }
+    crate::backend::spawn_worker(|| {
+        let _ = refresh_pool_early_on_failure();
+    });
 }
 
 pub struct CrocRelayMonitor {
@@ -664,5 +767,97 @@ mod tests {
             remaining_initial_delay(state.checked_at_epoch_s, 1_000_000 + 7 * 3600),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn receive_mismatch_classifier_excludes_sas_and_rejoin_timeouts() {
+        for failure in [
+            "error: room not found",
+            "Transfer code was not found on the relay",
+            "error: incorrect password",
+            "wrong passphrase",
+            "could not secure channel",
+            "pake handshake mismatch",
+            "Sender did not join within 7s",
+            "context deadline exceeded",
+        ] {
+            assert!(
+                is_receive_mismatch_or_not_found_error(failure),
+                "expected receive mismatch/not-found match for {failure}"
+            );
+        }
+        for non_match in [
+            "SAS verification refused",
+            "SAS commitment mismatch",
+            "timed out after 30s waiting for peer to rejoin",
+            "relay admission rejected",
+            "connection refused",
+        ] {
+            assert!(
+                !is_receive_mismatch_or_not_found_error(non_match),
+                "did not expect early DoH refresh for {non_match}"
+            );
+        }
+    }
+
+    #[test]
+    fn early_refresh_enforces_five_minute_cooldown_and_updates_pool() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("croc-relays.json");
+        let pool_lock = RwLock::new(CrocRelayPool::default());
+        let last_state = Mutex::new(None);
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        let changed = refresh_pool_early_with(
+            &pool_lock,
+            &last_state,
+            t0,
+            EARLY_REFRESH_COOLDOWN,
+            Some(&file),
+            |min_rev| {
+                calls += 1;
+                let mut expanded = CrocRelayPool::default();
+                expanded.revision = min_rev;
+                expanded.relays.push("7.example.org:9009".to_string());
+                expanded.compat_pool_sizes = default_compat_pool_sizes(expanded.relays.len());
+                Ok(expanded)
+            },
+        );
+        assert!(changed);
+        assert_eq!(calls, 1);
+        assert_eq!(pool_lock.read().unwrap().relays.len(), 7);
+        assert_eq!(load_cached_pool(&file).unwrap().relays.len(), 7);
+
+        // Within the 5-minute cooldown, repeated failures do not query DoH again.
+        let skipped = refresh_pool_early_with(
+            &pool_lock,
+            &last_state,
+            t0 + Duration::from_secs(299),
+            EARLY_REFRESH_COOLDOWN,
+            Some(&file),
+            |_| unreachable!("cooldown must block repeated early refresh"),
+        );
+        assert!(!skipped);
+        assert_eq!(calls, 1);
+
+        // Once 5 minutes elapse, early refresh runs again.
+        let ran_again = refresh_pool_early_with(
+            &pool_lock,
+            &last_state,
+            t0 + EARLY_REFRESH_COOLDOWN,
+            EARLY_REFRESH_COOLDOWN,
+            Some(&file),
+            |min_rev| {
+                calls += 1;
+                let mut same = CrocRelayPool::default();
+                same.revision = min_rev;
+                same.relays.push("7.example.org:9009".to_string());
+                same.compat_pool_sizes = default_compat_pool_sizes(same.relays.len());
+                Ok(same)
+            },
+        );
+        assert!(!ran_again); // Pool unchanged, cache timestamp refreshed.
+        assert_eq!(calls, 2);
     }
 }
