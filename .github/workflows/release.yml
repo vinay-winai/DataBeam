@@ -367,6 +367,11 @@ jobs:
       - name: Build native Android engines
         run: python android/scripts/build.py --sdk "${ANDROID_HOME}"
 
+      - name: Cache Gradle artifacts
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: false
+
       - name: Run Android unit tests
         shell: bash
         run: |
