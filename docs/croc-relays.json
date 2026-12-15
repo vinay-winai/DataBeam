@@ -1,15 +1,16 @@
 {
   "version": 1,
-  "revision": 4,
+  "revision": 5,
   "relays": [
     "1.getcroc.com:9009",
     "2.getcroc.com:9009",
     "3.getcroc.com:9009",
     "4.getcroc.com:9009",
     "croc.fyrastack.com:9009",
-    "relay.crocapp.dev:9009"
+    "relay.crocapp.dev:9009",
+    "croc1.neveda.com.br:9009"
   ],
-  "compat_pool_sizes": [4, 5, 6],
+  "compat_pool_sizes": [4, 5, 6, 7],
   "esm_relays": [
     "129.225.84.238:9009"
   ]
