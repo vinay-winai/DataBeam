@@ -1,6 +1,7 @@
 {
   "version": 1,
   "revision": 5,
+  "override_public_relays": false,
   "relays": [
     "1.getcroc.com:9009",
     "2.getcroc.com:9009",

@@ -30,7 +30,8 @@ object RelayRecovery {
     internal const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
     private const val RETRY_INTERVAL_MS = 5L * 60L * 1000L
     internal const val EARLY_REFRESH_COOLDOWN_MS = RETRY_INTERVAL_MS
-    private const val MAX_RELAYS = 16
+    private const val MAX_RELAYS = 64
+    private const val MAX_PROBE_THREADS = 16
     private const val MAX_MANIFEST_BYTES = 16 * 1024
     private val DOH_TXT_URLS = listOf(
         "https://1.1.1.1/dns-query?name=relays.getcroc.com&type=TXT",
@@ -56,6 +57,8 @@ object RelayRecovery {
         val revision: Long = DEFAULT_REVISION,
         val relays: List<String> = DEFAULT_RELAYS,
         val compatPoolSizes: List<Int> = listOf(4, 5, 6),
+        val overridePublicRelays: Boolean = false,
+        val minCompatPoolSize: Int? = null,
         val esmRelays: List<String> = DEFAULT_ESM_RELAYS,
         val esmRevision: Long = DEFAULT_REVISION,
     ) {
@@ -420,18 +423,27 @@ object RelayRecovery {
             require(seen.add(valid)) { "Duplicate relay endpoint: $valid" }
             relays.add(valid)
         }
+        val minCompatPoolSize = if (json.has("min_compat_pool_size") && !json.isNull("min_compat_pool_size")) {
+            val value = json.getInt("min_compat_pool_size")
+            require(value in 1..MAX_RELAYS) { "Relay min_compat_pool_size out of range" }
+            value
+        } else {
+            null
+        }
+        val minFloor = minCompatPoolSize ?: 1
         val compatRaw = json.optJSONArray("compat_pool_sizes")
         val compat = if (compatRaw != null) {
             (0 until compatRaw.length())
                 .map { compatRaw.getInt(it) }
-                .filter { it in 1..relays.size }
+                .filter { it in minFloor..relays.size }
                 .distinct()
                 .sorted()
         } else {
             emptyList()
         }.ifEmpty {
-            defaultCompatPoolSizes(relays.size)
+            compatPoolSizesWithMin(relays.size, minCompatPoolSize)
         }
+        val overridePublicRelays = json.optBoolean("override_public_relays", false)
         val esmRelays = ArrayList<String>()
         val rawEsm = json.optJSONArray("esm_relays")
         if (rawEsm != null) {
@@ -449,13 +461,20 @@ object RelayRecovery {
             revision = revision,
             relays = relays,
             compatPoolSizes = compat,
+            overridePublicRelays = overridePublicRelays,
+            minCompatPoolSize = minCompatPoolSize,
             esmRelays = esmRelays,
             esmRevision = esmRevision,
         )
     }
 
     private fun defaultCompatPoolSizes(poolLen: Int): List<Int> =
-        if (poolLen >= 4) (4..poolLen).toList() else listOf(poolLen)
+        compatPoolSizesWithMin(poolLen, null)
+
+    private fun compatPoolSizesWithMin(poolLen: Int, minCompat: Int?): List<Int> {
+        val floor = (minCompat ?: 4).coerceAtLeast(1)
+        return if (poolLen >= floor) (floor..poolLen).toList() else listOf(poolLen)
+    }
 
     internal fun unquoteDnsTxt(raw: String): String {
         val trimmed = raw.trim()
@@ -528,6 +547,8 @@ object RelayRecovery {
     private fun serializeManifest(pool: RelayPool): String = JSONObject()
         .put("version", pool.version)
         .put("revision", pool.revision)
+        .put("override_public_relays", pool.overridePublicRelays)
+        .apply { pool.minCompatPoolSize?.let { put("min_compat_pool_size", it) } }
         .put("relays", org.json.JSONArray(pool.relays))
         .put("compat_pool_sizes", org.json.JSONArray(pool.compatPoolSizes))
         .put("esm_relays", org.json.JSONArray(pool.esmRelays))
@@ -566,18 +587,39 @@ object RelayRecovery {
         manifestPool: RelayPool,
         current: RelayPool? = null,
     ): RelayPool {
-        val base = if (manifestPool.revision >= dnsPool.revision) manifestPool else dnsPool
+        val currentRev = current?.revision ?: 0L
+        val freshManifest = manifestPool.revision >= currentRev
+        val (overridePublic, minCompat, publicRelays, publicCompat) = when {
+            freshManifest && manifestPool.overridePublicRelays ->
+                Quad(true, manifestPool.minCompatPoolSize, manifestPool.relays, manifestPool.compatPoolSizes)
+            !freshManifest && current?.overridePublicRelays == true ->
+                Quad(true, current.minCompatPoolSize, current.relays, current.compatPoolSizes)
+            else -> {
+                val minC = if (freshManifest) manifestPool.minCompatPoolSize else current?.minCompatPoolSize
+                val compat = if (minC != null) compatPoolSizesWithMin(dnsPool.relays.size, minC) else dnsPool.compatPoolSizes
+                Quad(false, minC, dnsPool.relays, compat)
+            }
+        }
         val baselineEsmRev = maxOf(dnsPool.esmRevision, current?.esmRevision ?: 0L)
         val useManifestEsm = manifestPool.esmRevision >= baselineEsmRev
+        val nextRev = if (freshManifest) {
+            maxOf(dnsPool.revision, manifestPool.revision, if (useManifestEsm) manifestPool.esmRevision else baselineEsmRev)
+        } else {
+            maxOf(dnsPool.revision, currentRev, if (useManifestEsm) manifestPool.esmRevision else baselineEsmRev)
+        }
         return RelayPool(
-            version = base.version,
-            revision = maxOf(base.revision, current?.revision ?: 0L),
-            relays = base.relays,
-            compatPoolSizes = base.compatPoolSizes,
+            version = dnsPool.version,
+            revision = nextRev,
+            relays = publicRelays,
+            compatPoolSizes = publicCompat,
+            overridePublicRelays = overridePublic,
+            minCompatPoolSize = minCompat,
             esmRelays = if (useManifestEsm) manifestPool.esmRelays else (current?.esmRelays ?: dnsPool.esmRelays),
             esmRevision = if (useManifestEsm) manifestPool.esmRevision else baselineEsmRev,
         )
     }
+
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
     private fun fetchAndParsePool(minRevision: Long): Pair<RelayPool, String> {
         var dnsResult: Result<RelayPool>? = null
@@ -601,9 +643,19 @@ object RelayRecovery {
                 merged to serializeManifest(merged)
             }
             dns != null -> {
-                // Keep cached/default esmRelays when only DNS TXT responded (TXT has public relays only).
+                // Keep cached/default esmRelays and any active emergency public override when manifest fails.
+                val relays = if (current.overridePublicRelays) current.relays else dns.relays
+                val compat = when {
+                    current.overridePublicRelays -> current.compatPoolSizes
+                    current.minCompatPoolSize != null -> compatPoolSizesWithMin(dns.relays.size, current.minCompatPoolSize)
+                    else -> dns.compatPoolSizes
+                }
                 val merged = dns.copy(
                     revision = maxOf(dns.revision, current.revision),
+                    relays = relays,
+                    compatPoolSizes = compat,
+                    overridePublicRelays = current.overridePublicRelays,
+                    minCompatPoolSize = current.minCompatPoolSize,
                     esmRelays = current.esmRelays,
                     esmRevision = current.esmRevision,
                 )
@@ -617,6 +669,8 @@ object RelayRecovery {
                     revision = maxOf(manifest.revision, current.revision, if (useManifestEsm) manifest.esmRevision else current.esmRevision),
                     relays = if (useManifestPublic) manifest.relays else current.relays,
                     compatPoolSizes = if (useManifestPublic) manifest.compatPoolSizes else current.compatPoolSizes,
+                    overridePublicRelays = if (useManifestPublic) manifest.overridePublicRelays else current.overridePublicRelays,
+                    minCompatPoolSize = if (useManifestPublic) manifest.minCompatPoolSize else current.minCompatPoolSize,
                     esmRelays = if (useManifestEsm) manifest.esmRelays else current.esmRelays,
                     esmRevision = if (useManifestEsm) manifest.esmRevision else current.esmRevision,
                 )
@@ -925,7 +979,7 @@ object RelayRecovery {
             true
         },
     ): List<String> {
-        val poolSize = relays.size.coerceIn(1, MAX_RELAYS)
+        val poolSize = relays.size.coerceIn(1, MAX_PROBE_THREADS)
         val pool = Executors.newFixedThreadPool(poolSize)
         try {
             val tasks = relays.map { endpoint ->

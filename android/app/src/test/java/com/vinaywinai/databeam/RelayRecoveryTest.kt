@@ -317,4 +317,39 @@ class RelayRecoveryTest {
         assertTrue(RelayRecovery.explainFailure("bad password").contains("relay password"))
         assertTrue(RelayRecovery.explainFailure("room not found").contains("different/custom relay"))
     }
+
+    @Test fun dohAuthoritativeByDefaultOverrideMinCompatAndExpandedLimitWork() {
+        val dns24 = RelayRecovery.parseDohTxtResponse(
+            """{"Status":0,"Answer":[{"type":16,"data":"v=croc1;relays=${(1..24).joinToString(",") { "$it.example.org:9009" }}"}]}""",
+            4L,
+        )
+        assertEquals(24, dns24.relays.size)
+        assertEquals(21, dns24.compatPoolSizes.size)
+
+        // Default (override_public_relays omitted/false) keeps DoH authoritative even on higher manifest revision, while min_compat_pool_size retires older sizes.
+        val minManifest = RelayRecovery.parseManifest(
+            """{"version":1,"revision":5,"relays":["1.getcroc.com:9009"],"min_compat_pool_size":20,"esm_relays":["129.225.84.238:9009"]}""",
+        )
+        val merged = RelayRecovery.mergePoolSources(dns24, minManifest, RelayRecovery.RelayPool())
+        assertEquals(24, merged.relays.size)
+        assertFalse(merged.overridePublicRelays)
+        assertEquals(listOf(20, 21, 22, 23, 24), merged.compatPoolSizes)
+
+        // Emergency override takes over when override_public_relays=true and hands back control when cleared.
+        val overrideManifest = RelayRecovery.parseManifest(
+            """{"version":1,"revision":6,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2]}""",
+        )
+        val overridden = RelayRecovery.mergePoolSources(dns24, overrideManifest, merged)
+        assertTrue(overridden.overridePublicRelays)
+        assertEquals(listOf("1.getcroc.com:9009", "2.getcroc.com:9009"), overridden.relays)
+        assertEquals(listOf(2), overridden.compatPoolSizes)
+
+        val cleared = RelayRecovery.parseManifest(
+            """{"version":1,"revision":7,"override_public_relays":false,"relays":["1.getcroc.com:9009"]}""",
+        )
+        val restored = RelayRecovery.mergePoolSources(dns24, cleared, overridden)
+        assertFalse(restored.overridePublicRelays)
+        assertEquals(24, restored.relays.size)
+        assertEquals(4, restored.compatPoolSizes.first())
+    }
 }
