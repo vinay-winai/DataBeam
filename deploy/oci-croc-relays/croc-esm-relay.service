@@ -1,0 +1,16 @@
+[Unit]
+Description=DataBeam Croc EasySendMe Public Ticket Relay (ports 9009-9010, 50 KB cap)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+Group=nogroup
+LimitNOFILE=65535
+ExecStart=/usr/local/bin/croc relay --ports 9009,9010
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

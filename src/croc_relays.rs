@@ -21,12 +21,14 @@ pub const DEFAULT_CROC_PUBLIC_RELAYS: [&str; 6] = [
     "croc.fyrastack.com:9009",
     "relay.crocapp.dev:9009",
 ];
+pub const DEFAULT_CROC_ESM_RELAYS: [&str; 1] = ["129.225.84.238:9009"];
 const DEFAULT_COMPAT_POOL_SIZES: [usize; 3] = [4, 5, 6];
-const DEFAULT_MANIFEST_REVISION: u64 = 2;
+const DEFAULT_MANIFEST_REVISION: u64 = 4;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub(crate) const EARLY_REFRESH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_RELAYS: usize = 16;
+const MAX_ESM_RELAYS: usize = 8;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +39,10 @@ pub struct CrocRelayPool {
     pub relays: Vec<String>,
     #[serde(default)]
     pub compat_pool_sizes: Vec<usize>,
+    #[serde(default)]
+    pub esm_relays: Vec<String>,
+    #[serde(default = "default_revision")]
+    pub esm_revision: u64,
 }
 
 fn default_revision() -> u64 {
@@ -53,6 +59,11 @@ impl Default for CrocRelayPool {
                 .map(|s| (*s).to_owned())
                 .collect(),
             compat_pool_sizes: DEFAULT_COMPAT_POOL_SIZES.to_vec(),
+            esm_relays: DEFAULT_CROC_ESM_RELAYS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            esm_revision: DEFAULT_MANIFEST_REVISION,
         }
     }
 }
@@ -65,6 +76,10 @@ struct RawRelayManifest {
     relays: Vec<String>,
     #[serde(default)]
     compat_pool_sizes: Vec<usize>,
+    #[serde(default)]
+    esm_relays: Vec<String>,
+    #[serde(default)]
+    esm_revision: Option<u64>,
 }
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
@@ -115,6 +130,114 @@ pub fn validate_relay_endpoint(raw: &str) -> Result<String, String> {
     Ok(format!("{host}:{port}"))
 }
 
+fn split_host_and_optional_port(raw: &str) -> Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.contains('/') {
+        return Err("Relay address cannot contain spaces or slashes.".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return Err("Invalid IPv6 relay address (missing ']').".to_string());
+        };
+        if host.is_empty() {
+            return Err("Relay host cannot be empty.".to_string());
+        }
+        if suffix.is_empty() {
+            return Ok((host.to_ascii_lowercase(), None));
+        }
+        let Some(port_str) = suffix.strip_prefix(':') else {
+            return Err("Invalid port separator after IPv6 address.".to_string());
+        };
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("Invalid relay port: {port_str}"))?;
+        if port == 0 || port.to_string() != port_str {
+            return Err(format!("Invalid relay port: {port_str}"));
+        }
+        return Ok((host.to_ascii_lowercase(), Some(port_str.to_string())));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if !host.contains(':') {
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| format!("Invalid relay port: {port_str}"))?;
+            if port == 0 || port.to_string() != port_str {
+                return Err(format!("Invalid relay port: {port_str}"));
+            }
+            if host.is_empty() {
+                return Err("Relay host cannot be empty.".to_string());
+            }
+            return Ok((host.to_ascii_lowercase(), Some(port_str.to_string())));
+        }
+    }
+    Ok((trimmed.to_ascii_lowercase(), None))
+}
+
+/// Validates a user-entered Custom Croc relay (`host:port`), allowing private LAN and IPv6 endpoints.
+pub fn validate_custom_relay_endpoint(raw: &str) -> Result<String, String> {
+    let (host, port) = split_host_and_optional_port(raw)?;
+    let port = port.ok_or_else(|| "Enter relay as host:port (for example, 1.2.3.4:9109).".to_string())?;
+    let host_ok = host.parse::<std::net::IpAddr>().is_ok()
+        || (!host.is_empty()
+            && host.len() <= 253
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.starts_with('-')
+            && !host.ends_with('-')
+            && !host.contains("..")
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
+    if !host_ok {
+        return Err(format!("Invalid relay host: {host}"));
+    }
+    if host.contains(':') {
+        Ok(format!("[{host}]:{port}"))
+    } else {
+        Ok(format!("{host}:{port}"))
+    }
+}
+
+pub fn normalize_relay_for_match(raw: &str) -> Option<String> {
+    let (host, port) = split_host_and_optional_port(raw).ok()?;
+    let port = port.unwrap_or_else(|| "9009".to_string());
+    if host.contains(':') {
+        Some(format!("[{host}]:{port}"))
+    } else {
+        Some(format!("{host}:{port}"))
+    }
+}
+
+pub fn is_loopback_relay_endpoint(raw: &str) -> bool {
+    let Ok((host, _)) = split_host_and_optional_port(raw) else {
+        return false;
+    };
+    let clean = host.trim_matches(['[', ']']);
+    clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn is_known_public_relay_in_pool(raw: &str, pool: &CrocRelayPool) -> bool {
+    let Some(candidate) = normalize_relay_for_match(raw) else {
+        return false;
+    };
+    pool.relays
+        .iter()
+        .chain(pool.esm_relays.iter())
+        .map(String::as_str)
+        .chain(DEFAULT_CROC_PUBLIC_RELAYS.iter().copied())
+        .chain(std::iter::once("croc.schollz.com:9009"))
+        .filter_map(normalize_relay_for_match)
+        .any(|known| known == candidate)
+}
+
+pub fn is_known_public_relay(raw: &str) -> bool {
+    is_known_public_relay_in_pool(raw, &current_pool())
+}
+
 pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {
     if raw.len() > MAX_MANIFEST_BYTES {
         return Err("Croc relay manifest exceeds size limit".to_string());
@@ -136,6 +259,18 @@ pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {
         }
         relays.push(valid);
     }
+    if parsed.esm_relays.len() > MAX_ESM_RELAYS {
+        return Err("Croc ESM relay pool size out of range".to_string());
+    }
+    let mut esm_relays = Vec::with_capacity(parsed.esm_relays.len());
+    let mut esm_seen = HashSet::with_capacity(parsed.esm_relays.len());
+    for entry in &parsed.esm_relays {
+        let valid = validate_relay_endpoint(entry)?;
+        if !esm_seen.insert(valid.clone()) {
+            return Err(format!("Duplicate Croc ESM relay endpoint: {valid}"));
+        }
+        esm_relays.push(valid);
+    }
     let mut compat: Vec<usize> = parsed
         .compat_pool_sizes
         .into_iter()
@@ -151,6 +286,8 @@ pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {
         revision: parsed.revision,
         relays,
         compat_pool_sizes: compat,
+        esm_relays,
+        esm_revision: parsed.esm_revision.unwrap_or(parsed.revision),
     })
 }
 
@@ -231,6 +368,8 @@ pub fn parse_dns_txt_pool(txt_record: &str, min_revision: u64) -> Result<CrocRel
         revision: min_revision.max(DEFAULT_MANIFEST_REVISION),
         compat_pool_sizes: default_compat_pool_sizes(relays.len()),
         relays,
+        esm_relays: Vec::new(),
+        esm_revision: DEFAULT_MANIFEST_REVISION,
     })
 }
 
@@ -315,6 +454,44 @@ impl CrocRelayPool {
         self.compat_intersection_relays()
             .iter()
             .any(|entry| entry == endpoint)
+    }
+
+    pub fn easy_sendme_send_candidates(&self, code: &str) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.esm_relays.len() + 1);
+        if !self.esm_relays.is_empty() {
+            let start = Self::sha256_mod(code, self.esm_relays.len());
+            for offset in 0..self.esm_relays.len() {
+                let candidate = &self.esm_relays[(start + offset) % self.esm_relays.len()];
+                if !out.iter().any(|existing| existing == candidate) {
+                    out.push(candidate.clone());
+                }
+            }
+        }
+        let primary = self.primary_relay(code);
+        if !out.iter().any(|existing| existing == primary) {
+            out.push(primary.to_owned());
+        }
+        out
+    }
+
+    pub fn easy_sendme_receive_candidates(&self, code: &str) -> Vec<String> {
+        let public = self.receive_candidates(code);
+        let mut out = Vec::with_capacity(self.esm_relays.len() + public.len());
+        if !self.esm_relays.is_empty() {
+            let start = Self::sha256_mod(code, self.esm_relays.len());
+            for offset in 0..self.esm_relays.len() {
+                let candidate = &self.esm_relays[(start + offset) % self.esm_relays.len()];
+                if !out.iter().any(|existing| existing == candidate) {
+                    out.push(candidate.clone());
+                }
+            }
+        }
+        for candidate in public {
+            if !out.iter().any(|existing| existing == &candidate) {
+                out.push(candidate);
+            }
+        }
+        out
     }
 }
 
@@ -649,12 +826,79 @@ fn fetch_manifest() -> Result<CrocRelayPool, String> {
     parse_manifest(&body)
 }
 
+fn merge_pool_sources(
+    current: &CrocRelayPool,
+    dns_result: Result<CrocRelayPool, String>,
+    manifest_result: Result<CrocRelayPool, String>,
+) -> Result<CrocRelayPool, String> {
+    match (dns_result, manifest_result) {
+        (Ok(dns), Ok(manifest)) => {
+            let (esm_relays, esm_revision) = if manifest.esm_revision >= current.esm_revision {
+                (manifest.esm_relays, manifest.esm_revision)
+            } else {
+                (current.esm_relays.clone(), current.esm_revision)
+            };
+            Ok(CrocRelayPool {
+                version: dns.version,
+                revision: dns.revision.max(manifest.revision).max(esm_revision),
+                relays: dns.relays,
+                compat_pool_sizes: dns.compat_pool_sizes,
+                esm_relays,
+                esm_revision,
+            })
+        }
+        (Ok(dns), Err(_)) => Ok(CrocRelayPool {
+            version: dns.version,
+            revision: dns.revision.max(current.revision),
+            relays: dns.relays,
+            compat_pool_sizes: dns.compat_pool_sizes,
+            esm_relays: current.esm_relays.clone(),
+            esm_revision: current.esm_revision,
+        }),
+        (Err(_), Ok(manifest)) => {
+            let (relays, compat_pool_sizes) = if manifest.revision >= current.revision {
+                (manifest.relays, manifest.compat_pool_sizes)
+            } else {
+                (current.relays.clone(), current.compat_pool_sizes.clone())
+            };
+            let (esm_relays, esm_revision) = if manifest.esm_revision >= current.esm_revision {
+                (manifest.esm_relays, manifest.esm_revision)
+            } else {
+                (current.esm_relays.clone(), current.esm_revision)
+            };
+            Ok(CrocRelayPool {
+                version: manifest.version,
+                revision: manifest.revision.max(current.revision).max(esm_revision),
+                relays,
+                compat_pool_sizes,
+                esm_relays,
+                esm_revision,
+            })
+        }
+        (Err(dns_err), Err(manifest_err)) => Err(format!(
+            "DNS TXT failed ({dns_err}); backup manifest failed ({manifest_err})"
+        )),
+    }
+}
+
 fn fetch_pool_primary_dns_with_backup(min_revision: u64) -> Result<CrocRelayPool, String> {
-    fetch_dns_txt_pool(min_revision).or_else(|dns_err| {
-        fetch_manifest().map_err(|manifest_err| {
-            format!("DNS TXT failed ({dns_err}); backup manifest failed ({manifest_err})")
-        })
-    })
+    let current = current_pool();
+    let min_rev = min_revision.max(current.revision).max(DEFAULT_MANIFEST_REVISION);
+    let (dns_tx, dns_rx) = mpsc::channel();
+    let (man_tx, man_rx) = mpsc::channel();
+    crate::backend::spawn_worker(move || {
+        let _ = dns_tx.send(fetch_dns_txt_pool(min_rev));
+    });
+    crate::backend::spawn_worker(move || {
+        let _ = man_tx.send(fetch_manifest());
+    });
+    let dns_result = dns_rx
+        .recv()
+        .unwrap_or_else(|_| Err("Croc DNS TXT worker cancelled".to_string()));
+    let manifest_result = man_rx
+        .recv()
+        .unwrap_or_else(|_| Err("Croc manifest worker cancelled".to_string()));
+    merge_pool_sources(&current, dns_result, manifest_result)
 }
 
 #[cfg(test)]
@@ -713,33 +957,36 @@ mod tests {
         let file = temp.path().join("croc-relays.json");
         fs::write(
             &file,
-            r#"{"version":1,"revision":1,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009"],"compat_pool_sizes":[4,5]}"#,
+            r#"{"version":1,"revision":2,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6]}"#,
         )
         .unwrap();
         assert!(load_cached_pool(&file).is_none());
 
         fs::write(
             &file,
-            r#"{"version":1,"revision":3,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6]}"#,
+            r#"{"version":1,"revision":4,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6],"esm_relays":["144.225.80.238:9009"]}"#,
         )
         .unwrap();
         let loaded = load_cached_pool(&file).unwrap();
-        assert_eq!(loaded.revision, 3);
+        assert_eq!(loaded.revision, 4);
         assert_eq!(loaded.relays.len(), 6);
         assert_eq!(loaded.compat_pool_sizes, vec![4, 5, 6]);
+        assert_eq!(loaded.esm_relays, vec!["144.225.80.238:9009"]);
     }
 
     #[test]
     fn doh_txt_discovery_parses_quoted_and_unquoted_and_derives_compat_sizes() {
         let cf_json = r#"{"Status":0,"Answer":[{"name":"relays.getcroc.com","type":16,"TTL":60,"data":"\"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009\""}]}"#;
-        let cf_pool = parse_doh_txt_response(cf_json, 2).unwrap();
-        assert_eq!(cf_pool, CrocRelayPool::default());
+        let cf_pool = parse_doh_txt_response(cf_json, DEFAULT_MANIFEST_REVISION).unwrap();
+        let mut expected_doh = CrocRelayPool::default();
+        expected_doh.esm_relays.clear();
+        assert_eq!(cf_pool, expected_doh);
 
         let google_json = r#"{"Status":0,"Answer":[{"name":"relays.getcroc.com.","type":16,"TTL":60,"data":"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009,7.example.org:9009"}]}"#;
-        let grown = parse_doh_txt_response(google_json, 2).unwrap();
+        let grown = parse_doh_txt_response(google_json, DEFAULT_MANIFEST_REVISION).unwrap();
         assert_eq!(grown.relays.len(), 7);
         assert_eq!(grown.compat_pool_sizes, vec![4, 5, 6, 7]);
-        assert_eq!(grown.revision, 2);
+        assert_eq!(grown.revision, DEFAULT_MANIFEST_REVISION);
 
         for bad in [
             r#"{"Status":0,"Answer":[{"type":1,"data":"1.2.3.4"}]}"#,
@@ -859,5 +1106,74 @@ mod tests {
         );
         assert!(!ran_again); // Pool unchanged, cache timestamp refreshed.
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn esm_relays_validate_merge_and_prioritize_before_public_pool() {
+        for bad in [
+            r#"{"version":1,"relays":["1.getcroc.com:9009"],"esm_relays":["127.0.0.1:9009"]}"#,
+            r#"{"version":1,"relays":["1.getcroc.com:9009"],"esm_relays":["192.168.1.10:9009"]}"#,
+            r#"{"version":1,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009","144.225.80.238:9009"]}"#,
+        ] {
+            assert!(parse_manifest(bad).is_err(), "expected ESM validation failure for {bad}");
+        }
+
+        let current = CrocRelayPool::default();
+        let manifest = parse_manifest(
+            r#"{"version":1,"revision":4,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
+        )
+        .unwrap();
+        let mut dns_pool = CrocRelayPool::default();
+        dns_pool.relays.push("7.example.org:9009".to_string());
+        dns_pool.compat_pool_sizes = default_compat_pool_sizes(dns_pool.relays.len());
+
+        let merged = merge_pool_sources(&current, Ok(dns_pool.clone()), Ok(manifest)).unwrap();
+        assert_eq!(merged.relays.len(), 7);
+        assert_eq!(merged.esm_relays, vec!["144.225.80.238:9009"]);
+        assert_eq!(merged.esm_revision, 4);
+
+        // If manifest temporarily fails, DoH updates keep cached esm_relays.
+        let doh_only = merge_pool_sources(&merged, Ok(dns_pool), Err("offline".into())).unwrap();
+        assert_eq!(doh_only.esm_relays, vec!["144.225.80.238:9009"]);
+
+        // Clearing esm_relays with a higher revision rolls back cleanly to empty.
+        let cleared_manifest = parse_manifest(
+            r#"{"version":1,"revision":5,"relays":["1.getcroc.com:9009"],"esm_relays":[]}"#,
+        )
+        .unwrap();
+        let rolled_back = merge_pool_sources(&doh_only, Err("doh down".into()), Ok(cleared_manifest)).unwrap();
+        assert!(rolled_back.esm_relays.is_empty());
+        assert_eq!(rolled_back.esm_revision, 5);
+
+        // EasySendMe candidates place esm_relays first and retain public pool fallback.
+        let send_cands = merged.easy_sendme_send_candidates("custom-token-esm");
+        assert_eq!(send_cands[0], "144.225.80.238:9009");
+        assert_eq!(send_cands.last().unwrap(), merged.primary_relay("custom-token-esm"));
+        let recv_cands = merged.easy_sendme_receive_candidates("custom-token-esm");
+        assert_eq!(recv_cands[0], "144.225.80.238:9009");
+        assert!(recv_cands.contains(&merged.primary_relay("custom-token-esm").to_string()));
+    }
+
+    #[test]
+    fn custom_relay_helpers_classify_public_loopback_and_private_endpoints() {
+        let mut pool = CrocRelayPool::default();
+        pool.esm_relays = vec!["144.225.80.238:9009".to_string()];
+
+        assert!(is_known_public_relay_in_pool("1.getcroc.com:9009", &pool));
+        assert!(is_known_public_relay_in_pool("1.getcroc.com", &pool));
+        assert!(is_known_public_relay_in_pool("144.225.80.238:9009", &pool));
+        assert!(!is_known_public_relay_in_pool("144.225.80.238:9109", &pool));
+
+        assert!(is_loopback_relay_endpoint("127.0.0.1:19009"));
+        assert!(is_loopback_relay_endpoint("[::1]:9009"));
+        assert!(is_loopback_relay_endpoint("localhost:9009"));
+        assert!(!is_loopback_relay_endpoint("192.168.1.50:9009"));
+
+        assert_eq!(
+            validate_custom_relay_endpoint(" 192.168.1.50:9109 ").unwrap(),
+            "192.168.1.50:9109"
+        );
+        assert!(validate_custom_relay_endpoint("192.168.1.50").is_err());
+        assert!(validate_custom_relay_endpoint("bad host:9109").is_err());
     }
 }

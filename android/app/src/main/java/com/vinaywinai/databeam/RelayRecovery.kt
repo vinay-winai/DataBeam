@@ -26,7 +26,7 @@ object RelayRecovery {
     private const val KEY_CHECKED_AT_WALL_MS = "checked_at_wall_ms"
     private const val KEY_RETRY_AFTER_MS = "retry_after_ms"
     private const val KEY_RETRY_AFTER_WALL_MS = "retry_after_wall_ms"
-    private const val DEFAULT_REVISION = 2L
+    private const val DEFAULT_REVISION = 4L
     internal const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
     private const val RETRY_INTERVAL_MS = 5L * 60L * 1000L
     internal const val EARLY_REFRESH_COOLDOWN_MS = RETRY_INTERVAL_MS
@@ -47,11 +47,17 @@ object RelayRecovery {
         "relay.crocapp.dev:9009",
     )
 
+    val DEFAULT_ESM_RELAYS = listOf(
+        "129.225.84.238:9009",
+    )
+
     data class RelayPool(
         val version: Int = 1,
         val revision: Long = DEFAULT_REVISION,
         val relays: List<String> = DEFAULT_RELAYS,
         val compatPoolSizes: List<Int> = listOf(4, 5, 6),
+        val esmRelays: List<String> = DEFAULT_ESM_RELAYS,
+        val esmRevision: Long = DEFAULT_REVISION,
     ) {
         fun primaryRelay(code: String): String = relays[sha256Mod(code, relays.size)]
 
@@ -63,6 +69,36 @@ object RelayRecovery {
                     val candidate = relays[sha256Mod(code, n)]
                     if (candidate !in out) out.add(candidate)
                 }
+            }
+            return out
+        }
+
+        fun easySendMeSendCandidates(code: String): List<String> {
+            val out = ArrayList<String>(esmRelays.size + 1)
+            if (esmRelays.isNotEmpty()) {
+                val start = sha256Mod(code, esmRelays.size)
+                for (offset in esmRelays.indices) {
+                    val candidate = esmRelays[(start + offset) % esmRelays.size]
+                    if (candidate !in out) out.add(candidate)
+                }
+            }
+            val pub = primaryRelay(code)
+            if (pub !in out) out.add(pub)
+            return out
+        }
+
+        fun easySendMeReceiveCandidates(code: String): List<String> {
+            val public = receiveCandidates(code)
+            val out = ArrayList<String>(esmRelays.size + public.size)
+            if (esmRelays.isNotEmpty()) {
+                val start = sha256Mod(code, esmRelays.size)
+                for (offset in esmRelays.indices) {
+                    val candidate = esmRelays[(start + offset) % esmRelays.size]
+                    if (candidate !in out) out.add(candidate)
+                }
+            }
+            for (candidate in public) {
+                if (candidate !in out) out.add(candidate)
             }
             return out
         }
@@ -227,8 +263,94 @@ object RelayRecovery {
     }
 
     val relays: List<String> get() = currentPool.relays
+    val esmRelays: List<String> get() = currentPool.esmRelays
     fun relay(code:String):String = currentPool.primaryRelay(code)
     fun receiveCandidates(code: String): List<String> = currentPool.receiveCandidates(code)
+    fun easySendMeSendCandidates(code: String): List<String> = currentPool.easySendMeSendCandidates(code)
+    fun easySendMeReceiveCandidates(code: String): List<String> = currentPool.easySendMeReceiveCandidates(code)
+
+    internal fun isKnownPublicRelay(raw: String, pool: RelayPool = currentPool): Boolean {
+        val candidate = normalizeRelayForMatch(raw) ?: return false
+        return (pool.relays + pool.esmRelays + DEFAULT_RELAYS + listOf("croc.schollz.com:9009"))
+            .mapNotNull(::normalizeRelayForMatch)
+            .any { it == candidate }
+    }
+
+    internal fun normalizeRelayForMatch(raw: String): String? {
+        val (host, port) = splitCustomHostAndOptionalPort(raw).getOrNull() ?: return null
+        val effectivePort = port ?: "9009"
+        return if (':' in host) "[$host]:$effectivePort" else "$host:$effectivePort"
+    }
+
+    private fun splitCustomHostAndOptionalPort(raw: String): Result<Pair<String, String?>> {
+        val trimmed = raw.trim().lowercase()
+        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("Enter a custom relay endpoint as host:port."))
+        if ("://" in trimmed || '/' in trimmed || '\\' in trimmed || trimmed.any { it.isWhitespace() }) {
+            return Result.failure(IllegalArgumentException("Enter relay as host:port without URL schemes or paths."))
+        }
+        if (trimmed.startsWith("[")) {
+            val end = trimmed.indexOf(']')
+            if (end <= 1) return Result.failure(IllegalArgumentException("Invalid IPv6 relay endpoint."))
+            val host = trimmed.substring(1, end)
+            val rest = trimmed.substring(end + 1)
+            val port = if (rest.isEmpty()) null else {
+                if (!rest.startsWith(":")) return Result.failure(IllegalArgumentException("Invalid port syntax after IPv6 address."))
+                val p = rest.substring(1)
+                val parsed = p.toIntOrNull()
+                if (parsed == null || parsed !in 1..65535 || parsed.toString() != p) {
+                    return Result.failure(IllegalArgumentException("Invalid relay port: $p"))
+                }
+                p
+            }
+            return Result.success(host to port)
+        }
+        val firstColon = trimmed.indexOf(':')
+        val lastColon = trimmed.lastIndexOf(':')
+        if (firstColon != lastColon) {
+            return Result.failure(IllegalArgumentException("Wrap IPv6 relay addresses in brackets, e.g. [::1]:9009."))
+        }
+        if (lastColon < 0) return Result.success(trimmed to null)
+        val host = trimmed.substring(0, lastColon)
+        val p = trimmed.substring(lastColon + 1)
+        val parsed = p.toIntOrNull()
+        if (host.isEmpty() || parsed == null || parsed !in 1..65535 || parsed.toString() != p) {
+            return Result.failure(IllegalArgumentException("Invalid relay port: $p"))
+        }
+        return Result.success(host to p)
+    }
+
+    fun validateCustomRelayEndpoint(raw: String): Result<String> {
+        val split = splitCustomHostAndOptionalPort(raw)
+        if (split.isFailure) return Result.failure(split.exceptionOrNull()!!)
+        val (host, port) = split.getOrThrow()
+        val effectivePort = port ?: return Result.failure(IllegalArgumentException("Enter relay as host:port (for example, 1.2.3.4:9109)."))
+        val cleanHost = host.trim('[', ']')
+        val isIp = RelayDns.isIpLiteral(cleanHost)
+        val hostOk = isIp || (cleanHost.isNotEmpty() && cleanHost.length <= 253 &&
+            !cleanHost.startsWith('.') && !cleanHost.endsWith('.') &&
+            !cleanHost.startsWith('-') && !cleanHost.endsWith('-') &&
+            ".." !in cleanHost &&
+            cleanHost.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' })
+        if (!hostOk) {
+            return Result.failure(IllegalArgumentException("Invalid relay host: $host"))
+        }
+        return Result.success(if (':' in cleanHost) "[$cleanHost]:$effectivePort" else "$cleanHost:$effectivePort")
+    }
+
+    fun checkCustomRelay(rawEndpoint: String, stopped: () -> Boolean = { false }): Result<Boolean> {
+        val validated = validateCustomRelayEndpoint(rawEndpoint)
+        if (validated.isFailure) return Result.failure(validated.exceptionOrNull()!!)
+        val endpoint = validated.getOrThrow()
+        val target = RelayDns.resolveEndpoint(endpoint, stopped = stopped)
+        val (host, port) = RelayDns.parseEndpoint(target) ?: return Result.success(false)
+        val portNum = port.toIntOrNull() ?: return Result.success(false)
+        return runCatching {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, portNum), 3000)
+            }
+            true
+        }.recover { false }
+    }
 
     internal fun sha256Mod(code: String, modulo: Int): Int {
         val hash = MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
@@ -310,7 +432,26 @@ object RelayRecovery {
         }.ifEmpty {
             defaultCompatPoolSizes(relays.size)
         }
-        return RelayPool(version = version, revision = revision, relays = relays, compatPoolSizes = compat)
+        val esmRelays = ArrayList<String>()
+        val rawEsm = json.optJSONArray("esm_relays")
+        if (rawEsm != null) {
+            require(rawEsm.length() <= MAX_RELAYS) { "ESM relay pool size out of range" }
+            val seenEsm = HashSet<String>()
+            for (i in 0 until rawEsm.length()) {
+                val valid = validateEndpoint(rawEsm.getString(i))
+                require(seenEsm.add(valid)) { "Duplicate ESM relay endpoint: $valid" }
+                esmRelays.add(valid)
+            }
+        }
+        val esmRevision = if (json.has("esm_revision")) json.optLong("esm_revision", revision) else revision
+        return RelayPool(
+            version = version,
+            revision = revision,
+            relays = relays,
+            compatPoolSizes = compat,
+            esmRelays = esmRelays,
+            esmRevision = esmRevision,
+        )
     }
 
     private fun defaultCompatPoolSizes(poolLen: Int): List<Int> =
@@ -389,6 +530,8 @@ object RelayRecovery {
         .put("revision", pool.revision)
         .put("relays", org.json.JSONArray(pool.relays))
         .put("compat_pool_sizes", org.json.JSONArray(pool.compatPoolSizes))
+        .put("esm_relays", org.json.JSONArray(pool.esmRelays))
+        .apply { if (pool.esmRevision > 0) put("esm_revision", pool.esmRevision) }
         .toString()
 
     internal fun shouldFetchManifest(checkedAtWallMs: Long, retryAfterElapsedMs: Long, nowWallMs: Long, nowElapsedMs: Long): Boolean {
@@ -418,14 +561,73 @@ object RelayRecovery {
         cooldownMs: Long = EARLY_REFRESH_COOLDOWN_MS,
     ): Boolean = lastAttemptElapsedMs == Long.MIN_VALUE || nowElapsedMs - lastAttemptElapsedMs >= cooldownMs
 
-    private fun fetchAndParsePool(minRevision: Long): Pair<RelayPool, String> =
-        runCatching {
-            val dnsPool = fetchDnsTxtPool(minRevision)
-            dnsPool to serializeManifest(dnsPool)
-        }.getOrElse {
-            val backupRaw = fetchManifestRaw()
-            parseManifest(backupRaw) to backupRaw
+    internal fun mergePoolSources(
+        dnsPool: RelayPool,
+        manifestPool: RelayPool,
+        current: RelayPool? = null,
+    ): RelayPool {
+        val base = if (manifestPool.revision >= dnsPool.revision) manifestPool else dnsPool
+        val baselineEsmRev = maxOf(dnsPool.esmRevision, current?.esmRevision ?: 0L)
+        val useManifestEsm = manifestPool.esmRevision >= baselineEsmRev
+        return RelayPool(
+            version = base.version,
+            revision = maxOf(base.revision, current?.revision ?: 0L),
+            relays = base.relays,
+            compatPoolSizes = base.compatPoolSizes,
+            esmRelays = if (useManifestEsm) manifestPool.esmRelays else (current?.esmRelays ?: dnsPool.esmRelays),
+            esmRevision = if (useManifestEsm) manifestPool.esmRevision else baselineEsmRev,
+        )
+    }
+
+    private fun fetchAndParsePool(minRevision: Long): Pair<RelayPool, String> {
+        var dnsResult: Result<RelayPool>? = null
+        var manifestResult: Result<RelayPool>? = null
+        val latch = CountDownLatch(2)
+        Thread {
+            dnsResult = runCatching { fetchDnsTxtPool(minRevision) }
+            latch.countDown()
+        }.apply { isDaemon = true; start() }
+        Thread {
+            manifestResult = runCatching { parseManifest(fetchManifestRaw()) }
+            latch.countDown()
+        }.apply { isDaemon = true; start() }
+        latch.await(16, TimeUnit.SECONDS)
+        val dns = dnsResult?.getOrNull()
+        val manifest = manifestResult?.getOrNull()
+        val current = currentPool
+        return when {
+            dns != null && manifest != null -> {
+                val merged = mergePoolSources(dns, manifest, current)
+                merged to serializeManifest(merged)
+            }
+            dns != null -> {
+                // Keep cached/default esmRelays when only DNS TXT responded (TXT has public relays only).
+                val merged = dns.copy(
+                    revision = maxOf(dns.revision, current.revision),
+                    esmRelays = current.esmRelays,
+                    esmRevision = current.esmRevision,
+                )
+                merged to serializeManifest(merged)
+            }
+            manifest != null -> {
+                val useManifestPublic = manifest.revision >= current.revision
+                val useManifestEsm = manifest.esmRevision >= current.esmRevision
+                val merged = RelayPool(
+                    version = manifest.version,
+                    revision = maxOf(manifest.revision, current.revision, if (useManifestEsm) manifest.esmRevision else current.esmRevision),
+                    relays = if (useManifestPublic) manifest.relays else current.relays,
+                    compatPoolSizes = if (useManifestPublic) manifest.compatPoolSizes else current.compatPoolSizes,
+                    esmRelays = if (useManifestEsm) manifest.esmRelays else current.esmRelays,
+                    esmRevision = if (useManifestEsm) manifest.esmRevision else current.esmRevision,
+                )
+                merged to serializeManifest(merged)
+            }
+            else -> {
+                val err = dnsResult?.exceptionOrNull() ?: manifestResult?.exceptionOrNull()
+                throw (err ?: IllegalStateException("Croc relay directory fetch failed"))
+            }
         }
+    }
 
     private fun applyAndPersistPool(
         prefs: android.content.SharedPreferences,
@@ -638,17 +840,20 @@ object RelayRecovery {
         }
         if(lower.contains("waiting for peer to rejoin")){
             val wait=Regex("after\\s+(\\S+)\\s+waiting for peer to rejoin").find(lower)?.groupValues?.get(1)
-            return if(wait!=null)"Other device did not rejoin within $wait after the transfer was interrupted."
-            else "Other device did not rejoin before the reconnect timeout expired (the connection or network may have changed)."
+            return if(wait!=null)"Other device did not rejoin within $wait (transfer interrupted, wrong code, or different/custom relay)."
+            else "Other device did not rejoin before the reconnect timeout expired (the connection, network, or relay may have changed)."
         }
         if(lower=="eof" || lower.endsWith(": eof") || lower.contains("unexpected eof")){
             return "Connection was closed unexpectedly by the sender or relay (EOF)."
         }
         if(lower.contains("room not found")){
-            return "Transfer code was not found on the relay (the sender may have stopped sharing or used a different code)."
+            return "Transfer code was not found on the relay (the sender hasn't started sharing, you entered a different code, or the sender is on a different/custom relay)."
         }
         if(lower.contains("room is full")){
             return "Another receiver is already using this Croc code."
+        }
+        if(lower.contains("bad password")){
+            return "Custom relay rejected the relay password. Check Settings -> Relays on both devices and retry."
         }
         if(lower.contains("sas verification refused") || lower.contains("peer refused sas verification") || lower.contains("sas commitment mismatch")){
             return "2FA code-word verification did not match or was declined."

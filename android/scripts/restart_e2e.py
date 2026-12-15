@@ -26,6 +26,7 @@ def main():
     parser.add_argument('--broadcast',action='store_true',help='Sendme only: verify two real receivers and retain sharing until Stop')
     parser.add_argument('--work',type=Path)
     parser.add_argument('--relay',default='1.getcroc.com:9009',help='Croc rendezvous endpoint shared by phone and desktop')
+    parser.add_argument('--esm-relay',default='129.225.84.238:9009',help='EasySendMe Croc ticket-handoff endpoint')
     args=parser.parse_args()
     work=args.work or ROOT/'android/.tools/smoke/restart-e2e'/str(uuid.uuid4())
     work=work.resolve();work.mkdir(parents=True,exist_ok=True)
@@ -95,7 +96,7 @@ def main():
     def ticket_for(case,mode,s,label):
         if mode=='Sendme':return s['ticket']
         if mode=='Croc':return None
-        p=spawn([relay_binary,'--yes','--ignore-stdin','--relay',args.relay],case+'-'+label+'-handoff',croc_env(s['code']))
+        p=spawn([relay_binary,'--yes','--ignore-stdin','--relay',args.esm_relay],case+'-'+label+'-handoff',croc_env(s['code']))
         p.wait(timeout=50)
         raw=(work/(case+'-'+label+'-handoff.out')).read_text(encoding='utf8',errors='replace')
         match=re.search(r'\bblob[a-z2-7]+\b',raw)

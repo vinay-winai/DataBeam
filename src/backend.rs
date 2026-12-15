@@ -1474,6 +1474,8 @@ pub struct CrocSendOptions {
     pub local_vpn: bool,
     pub allow_peer_vpn_wait: bool,
     pub disable_clipboard: bool,
+    pub relay_password: Option<String>,
+    pub easy_sendme: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1484,6 +1486,8 @@ pub struct CrocReceiveOptions {
     pub sas_resume_token: Option<String>,
     pub local_vpn: bool,
     pub allow_peer_vpn_wait: bool,
+    pub relay_password: Option<String>,
+    pub easy_sendme: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2664,6 +2668,31 @@ fn croc_transfer_command_with_options(
     local_vpn: bool,
     allow_peer_vpn_wait: bool,
 ) -> Command {
+    croc_transfer_command_with_relay_password(
+        binary,
+        code,
+        relay,
+        None,
+        confirm_sas,
+        sas_resume_token,
+        reconnect_timeout,
+        local_vpn,
+        allow_peer_vpn_wait,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn croc_transfer_command_with_relay_password(
+    binary: &str,
+    code: Option<&str>,
+    relay: Option<&str>,
+    relay_password: Option<&str>,
+    confirm_sas: bool,
+    sas_resume_token: Option<&str>,
+    reconnect_timeout: Option<Duration>,
+    local_vpn: bool,
+    allow_peer_vpn_wait: bool,
+) -> Command {
     let mut cmd = new_hidden_command(binary);
     // A GUI must not let croc treat an inherited pipe as the payload instead
     // of the selected files or --text. All these flags are global.
@@ -2709,8 +2738,16 @@ fn croc_transfer_command_with_options(
     } else {
         None
     };
-    if let Some(relay) = relay.or(default_relay.as_deref()) {
-        cmd.arg("--relay").arg(relay);
+    if let Some(target_relay) = relay.or(default_relay.as_deref()) {
+        cmd.arg("--relay").arg(target_relay);
+    }
+    if let Some(password) = relay_password
+        .map(str::trim)
+        .filter(|password| !password.is_empty() && relay.is_some())
+    {
+        cmd.env("CROC_PASS", password);
+    } else {
+        cmd.env_remove("CROC_PASS");
     }
     if let Some(code) = code {
         cmd.env("CROC_SECRET", code);
@@ -2780,21 +2817,68 @@ pub fn public_croc_relays() -> Vec<String> {
 pub struct PublicRelayStatus {
     pub endpoint: String,
     pub reachable: bool,
+    pub is_esm: bool,
 }
 
 pub fn check_public_croc_relays() -> mpsc::Receiver<Vec<PublicRelayStatus>> {
     let (tx, rx) = mpsc::channel();
     spawn_worker(move || {
-        let relays = public_croc_relays();
+        let pool = crate::croc_relays::current_pool();
+        let relays = pool.relays;
+        let esm_relays: Vec<String> = pool
+            .esm_relays
+            .into_iter()
+            .filter(|ep| !relays.iter().any(|pub_ep| pub_ep.eq_ignore_ascii_case(ep)))
+            .collect();
+        let esm_for_worker = esm_relays.clone();
+        let esm_handle = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            esm_for_worker
+                .into_iter()
+                .map(|ep| {
+                    let (reachable, _) = tcp_connect_first_reachable_timed(&ep, &cancel, Duration::from_secs(3));
+                    (ep, reachable)
+                })
+                .collect::<Vec<_>>()
+        });
         let healthy = probe_public_croc_relays(&Arc::new(AtomicBool::new(false)));
-        let results = relays
+        let esm_checked = esm_handle.join().unwrap_or_default();
+        let mut results: Vec<PublicRelayStatus> = relays
             .into_iter()
             .map(|endpoint| PublicRelayStatus {
                 reachable: healthy.contains(&endpoint),
                 endpoint,
+                is_esm: false,
             })
             .collect();
+        for (endpoint, reachable) in esm_checked {
+            results.push(PublicRelayStatus {
+                endpoint,
+                reachable,
+                is_esm: true,
+            });
+        }
         let _ = tx.send(results);
+    });
+    rx
+}
+
+pub fn check_custom_croc_relay(endpoint: String) -> mpsc::Receiver<Result<bool, String>> {
+    let (tx, rx) = mpsc::channel();
+    spawn_worker(move || {
+        let result = match crate::croc_relays::validate_custom_relay_endpoint(&endpoint) {
+            Ok(normalized) => {
+                let cancel = AtomicBool::new(false);
+                let (reachable, _) = tcp_connect_first_reachable_timed(
+                    &normalized,
+                    &cancel,
+                    Duration::from_secs(3),
+                );
+                Ok(reachable)
+            }
+            Err(error) => Err(error),
+        };
+        let _ = tx.send(result);
     });
     rx
 }
@@ -3024,7 +3108,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_prepared_croc_transfer_with_network_wait<Build>(
+fn spawn_prepared_croc_transfer_with_network_wait_mode<Build>(
     initial_code: Option<String>, announce_code: bool,
     configured_relay: Option<String>,
     offer_gate: CrocOfferGate,
@@ -3033,11 +3117,12 @@ fn spawn_prepared_croc_transfer_with_network_wait<Build>(
     probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
     alternate_relay_wait: Duration,
     network_watch: Option<CrocNetworkWatch>,
+    easy_sendme: bool,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
 where
     Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
 {
-    spawn_prepared_croc_transfer_inner(
+    spawn_prepared_croc_transfer_inner_with_mode(
         initial_code,
         announce_code,
         configured_relay,
@@ -3048,6 +3133,7 @@ where
         probe_relays,
         alternate_relay_wait,
         network_watch,
+        easy_sendme,
     )
 }
 
@@ -3068,7 +3154,7 @@ fn spawn_prepared_croc_transfer_inner<Build>(
 where
     Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
 {
-    spawn_prepared_croc_transfer_with_early_refresh(
+    spawn_prepared_croc_transfer_inner_with_mode(
         initial_code,
         announce_code,
         configured_relay,
@@ -3077,15 +3163,52 @@ where
         prepare,
         resolve_relay,
         probe_relays,
-        |code| {
+        alternate_relay_wait,
+        network_watch,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_prepared_croc_transfer_inner_with_mode<Build>(
+    initial_code: Option<String>, announce_code: bool,
+    configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    pick_code: Option<CodePicker>,
+    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
+    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
+    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+    alternate_relay_wait: Duration,
+    network_watch: Option<CrocNetworkWatch>,
+    easy_sendme: bool,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
+where
+    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
+{
+    spawn_prepared_croc_transfer_with_early_refresh_mode(
+        initial_code,
+        announce_code,
+        configured_relay,
+        offer_gate,
+        pick_code,
+        prepare,
+        resolve_relay,
+        probe_relays,
+        move |code| {
             if crate::croc_relays::refresh_pool_early_on_failure() {
-                Some(crate::croc_relays::current_pool().receive_candidates(code))
+                let pool = crate::croc_relays::current_pool();
+                Some(if easy_sendme {
+                    pool.easy_sendme_receive_candidates(code)
+                } else {
+                    pool.receive_candidates(code)
+                })
             } else {
                 None
             }
         },
         alternate_relay_wait,
         network_watch,
+        easy_sendme,
     )
 }
 
@@ -3101,6 +3224,39 @@ fn spawn_prepared_croc_transfer_with_early_refresh<Build>(
     early_refresh_candidates: impl Fn(&str) -> Option<Vec<String>> + Send + 'static,
     alternate_relay_wait: Duration,
     network_watch: Option<CrocNetworkWatch>,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
+where
+    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
+{
+    spawn_prepared_croc_transfer_with_early_refresh_mode(
+        initial_code,
+        announce_code,
+        configured_relay,
+        offer_gate,
+        pick_code,
+        prepare,
+        resolve_relay,
+        probe_relays,
+        early_refresh_candidates,
+        alternate_relay_wait,
+        network_watch,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_prepared_croc_transfer_with_early_refresh_mode<Build>(
+    initial_code: Option<String>, announce_code: bool,
+    configured_relay: Option<String>,
+    offer_gate: CrocOfferGate,
+    pick_code: Option<CodePicker>,
+    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
+    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
+    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+    early_refresh_candidates: impl Fn(&str) -> Option<Vec<String>> + Send + 'static,
+    alternate_relay_wait: Duration,
+    network_watch: Option<CrocNetworkWatch>,
+    easy_sendme: bool,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
 where
     Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
@@ -3122,13 +3278,48 @@ where
             .iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
         let initial_custom_relay = relay_override.is_some() || env_custom_relay;
         let custom_relay = initial_custom_relay;
+        let pool_snapshot = crate::croc_relays::current_pool();
         let mut receive_candidates = if !announce_code && !custom_relay {
             code.as_deref()
-                .map(|c| crate::croc_relays::current_pool().receive_candidates(c))
+                .map(|c| {
+                    if easy_sendme {
+                        pool_snapshot.easy_sendme_receive_candidates(c)
+                    } else {
+                        pool_snapshot.receive_candidates(c)
+                    }
+                })
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
+        let esm_send_candidates = if announce_code && easy_sendme && !custom_relay {
+            code.as_deref()
+                .map(|c| pool_snapshot.easy_sendme_send_candidates(c))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut esm_send_index = 0usize;
+        if easy_sendme && !custom_relay {
+            if !announce_code {
+                if let (Some(first), Some(c)) = (receive_candidates.first(), code.as_deref()) {
+                    if *first != croc_relay_for_code(c) {
+                        rotation_relay = Some(
+                            resolve_relay(first)
+                                .filter(|v| !v.trim().is_empty())
+                                .unwrap_or_else(|| first.clone()),
+                        );
+                    }
+                }
+            } else if esm_send_candidates.len() > 1 {
+                let first = &esm_send_candidates[0];
+                rotation_relay = Some(
+                    resolve_relay(first)
+                        .filter(|v| !v.trim().is_empty())
+                        .unwrap_or_else(|| first.clone()),
+                );
+            }
+        }
         let mut candidate_index = 0usize;
         let mut rotation_hops = 0u32;
         let mut candidates_failed = 0usize;
@@ -3617,6 +3808,29 @@ where
                     continue;
                 }
             }
+            if announce_code
+                && easy_sendme
+                && !custom_relay
+                && !output.payload_started
+                && !peer_joined.load(Ordering::Acquire)
+                && esm_send_index + 1 < esm_send_candidates.len()
+                && (dns_retried || output.dns_relay().is_none())
+                && (output.error.as_deref().is_some_and(public_relay_connection_error)
+                    || output.dns_relay().is_some())
+            {
+                let prev = &esm_send_candidates[esm_send_index];
+                esm_send_index += 1;
+                let next = &esm_send_candidates[esm_send_index];
+                let next_resolved = resolve_relay(next)
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| next.clone());
+                rotation_relay = Some(next_resolved);
+                let _ = tx.send(TransferMsg::Output(format!(
+                    "Dedicated EasySendMe relay {prev} unavailable; falling back to public Croc relay {next}…"
+                )));
+                let _ = tx.send(TransferMsg::CrocRoute(None));
+                continue;
+            }
             if !health_checked && !custom_relay && !output.payload_started
                 && output.error.as_deref().is_some_and(public_relay_connection_error) {
                 health_checked = true;
@@ -3796,17 +4010,23 @@ fn croc_send_command(
     reconnect_timeout: Option<Duration>,
     text_file: Option<&Path>,
 ) -> Command {
-    let mut cmd = croc_transfer_command_with_options(
+    let has_relay_password = relay.is_some()
+        && opts
+            .relay_password
+            .as_deref()
+            .is_some_and(|password| !password.trim().is_empty());
+    let mut cmd = croc_transfer_command_with_relay_password(
         binary,
         code,
         relay,
+        opts.relay_password.as_deref(),
         opts.confirm_sas,
         opts.sas_resume_token.as_deref(),
         reconnect_timeout,
         opts.local_vpn,
         opts.allow_peer_vpn_wait,
     );
-    if opts.disable_clipboard {
+    if opts.disable_clipboard || has_relay_password {
         cmd.arg("--disable-clipboard");
     }
     cmd.arg("send");
@@ -3832,15 +4052,30 @@ pub fn croc_send_with_mode_and_network_wait(
     let binary = binary_path.to_owned();
     let (initial_code, pick_code, configured_relay): (Option<String>, Option<CodePicker>, Option<String>) =
         if browser_send {
+            opts.easy_sendme = false;
+            opts.relay_password = None;
             let picker: CodePicker = Box::new(|tx, cancel| {
                 let _ = tx.send(TransferMsg::Output("Selecting fastest Croc relay…".to_string()));
                 Some(fastest_browser_croc_code(cancel))
             });
             (None, Some(picker), None)
         } else {
-            (Some(opts.custom_code.clone().unwrap_or_else(random_croc_code)), None, relay)
+            let effective_relay = if opts.easy_sendme {
+                relay.filter(|ep| crate::croc_relays::is_loopback_relay_endpoint(ep))
+            } else {
+                relay
+            };
+            if opts.easy_sendme {
+                opts.relay_password = None;
+            }
+            (
+                Some(opts.custom_code.clone().unwrap_or_else(random_croc_code)),
+                None,
+                effective_relay,
+            )
         };
-    spawn_prepared_croc_transfer_inner(
+    let easy_sendme = opts.easy_sendme && !browser_send;
+    spawn_prepared_croc_transfer_inner_with_mode(
         initial_code,
         true,
         configured_relay,
@@ -3881,6 +4116,7 @@ pub fn croc_send_with_mode_and_network_wait(
         probe_public_croc_relays,
         Duration::from_secs(6),
         network_watch,
+        easy_sendme,
     )
 }
 
@@ -4117,11 +4353,13 @@ pub fn croc_receive_ticket_with_vpn_timeouts(
             sas_resume_token: None,
             local_vpn,
             allow_peer_vpn_wait,
+            relay_password: None,
+            easy_sendme: true,
         },
         binary_path,
         Some(directory),
         None,
-        relay,
+        relay.filter(|ep| crate::croc_relays::is_loopback_relay_endpoint(ep)),
         None,
         alternate_relay_wait,
         reconnect_timeout,
@@ -4185,16 +4423,28 @@ fn spawn_croc_receive_with_timeouts(
     let binary = binary_path.to_owned();
     let app_directory = std::env::current_dir().ok();
     let has_gate = offer_gate.is_some();
-    spawn_prepared_croc_transfer_with_network_wait(
+    let easy_sendme = opts.easy_sendme;
+    let effective_relay = if easy_sendme {
+        configured_relay.filter(|ep| crate::croc_relays::is_loopback_relay_endpoint(ep))
+    } else {
+        configured_relay
+    };
+    let relay_password = if easy_sendme {
+        None
+    } else {
+        opts.relay_password.clone()
+    };
+    spawn_prepared_croc_transfer_with_network_wait_mode(
         Some(opts.code),
         false,
-        configured_relay,
+        effective_relay,
         offer_gate,
         move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
-            let mut cmd = croc_transfer_command_with_options(
+            let mut cmd = croc_transfer_command_with_relay_password(
                 &binary,
                 code,
                 relay,
+                relay_password.as_deref(),
                 opts.confirm_sas,
                 opts.sas_resume_token.as_deref(),
                 reconnect_timeout,
@@ -4230,6 +4480,7 @@ fn spawn_croc_receive_with_timeouts(
         probe_public_croc_relays,
         alternate_relay_wait,
         network_watch,
+        easy_sendme,
     )
 }
 
@@ -8417,6 +8668,62 @@ mod tests {
         assert!(
             disable_pos < send_pos,
             "--disable-clipboard must appear before `send`: {disabled_args:?}"
+        );
+    }
+
+    #[test]
+    fn croc_send_command_sets_croc_pass_env_and_disables_croc_clipboard_when_password_set() {
+        let mut opts = super::CrocSendOptions::default();
+        opts.relay_password = Some("s3cr3t-pass".to_string());
+        let files = vec![std::path::PathBuf::from("sample.bin")];
+        let cmd = super::croc_send_command(
+            "croc",
+            &opts,
+            &files,
+            Some("code-123"),
+            Some("129.225.84.238:9109"),
+            None,
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg == "--disable-clipboard"),
+            "custom relay password must disable croc's clipboard writer so CROC_PASS never leaks: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--pass" || arg == "s3cr3t-pass"),
+            "relay password must never be passed as a CLI flag: {args:?}"
+        );
+        let has_env = cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new("CROC_PASS")
+                && v == Some(std::ffi::OsStr::new("s3cr3t-pass"))
+        });
+        assert!(has_env, "expected CROC_PASS env var on custom relay command");
+    }
+
+    #[test]
+    fn croc_transfer_command_ignores_relay_password_when_no_explicit_relay() {
+        let cmd = super::croc_transfer_command_with_relay_password(
+            "croc",
+            Some("code-123"),
+            None,
+            Some("should-not-send"),
+            false,
+            None,
+            None,
+            false,
+            false,
+        );
+        let pass_entry = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("CROC_PASS"));
+        assert_eq!(
+            pass_entry,
+            Some((std::ffi::OsStr::new("CROC_PASS"), None)),
+            "default public relay transfers must remove CROC_PASS from child env"
         );
     }
 }

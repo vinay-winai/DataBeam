@@ -208,4 +208,12 @@ internal object RelayDns {
         val ip = resolveHost(host, stopped = stopped, onFallback = onFallback, onDohSuccess = onDohSuccess) ?: return endpoint
         return formatEndpoint(ip, port)
     }
+
+    fun isLoopbackEndpoint(endpoint: String): Boolean {
+        val trimmed = endpoint.trim().lowercase()
+        if (trimmed.isEmpty()) return false
+        val host = parseEndpoint(trimmed)?.first ?: trimmed.trim('[', ']')
+        val clean = host.trim('[', ']')
+        return clean == "localhost" || clean == "::1" || clean == "127.0.0.1" || clean.startsWith("127.")
+    }
 }

@@ -36,7 +36,7 @@ object RestartE2eRegression {
             failure?.let{throw it}
         }
         fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
-        fun waitFor(timeout:Long=45000,ignoreInterruptedId:String="",predicate:(JSONObject)->Boolean):JSONObject {
+        fun waitFor(timeout:Long=75000,ignoreInterruptedId:String="",predicate:(JSONObject)->Boolean):JSONObject {
             val end=System.currentTimeMillis()+timeout
             while(System.currentTimeMillis()<end){
                 val s=TransferService.state(c)

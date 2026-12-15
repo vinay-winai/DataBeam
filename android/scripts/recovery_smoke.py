@@ -41,7 +41,7 @@ for check in checks:
    sender=spawn([PEER,'send',str(fixture),str(W/(token+'-cache'))],'sender',True)
    ticket=sender.stdout.readline().strip().removeprefix('TICKET=');assert ticket.startswith('blob'),ticket
    if mode=='Sendme':cfg['ticket']=ticket
-   else:spawn([C,'--yes','--ignore-stdin','--relay','1.getcroc.com:9009','send','--text',ticket],'handoff',env=dict(os.environ,CROC_SECRET=code))
+   else:spawn([C,'--yes','--ignore-stdin','--relay','129.225.84.238:9009','send','--text',ticket],'handoff',env=dict(os.environ,CROC_SECRET=code))
   phone_log=W/(token+'-phone.log')
   current=phone(cfg,'phone')
   deadline=time.monotonic()+50

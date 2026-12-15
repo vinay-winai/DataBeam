@@ -181,7 +181,11 @@ class SmokeInstrumentation:Instrumentation(){
             rows.keys().asSequence().sumOf{path->
                 c.contentResolver.openFileDescriptor(android.net.Uri.parse(rows.getString(path)),"r")!!.use{it.statSize}
             }
-        }else File(c.filesDir,if(config.optString("mode")=="Croc")"received/${saved.getString("id")}" else "blobs/${saved.getString("id")}").walkTopDown().filter{it.isFile}.sumOf{it.length()}
+        }else {
+            val cacheDir=saved.optString("cacheBase").takeIf{it.isNotEmpty()}?.let{File(it)}
+                ?: File(c.filesDir,if(config.optString("mode")=="Croc")"received/${saved.getString("id")}" else "blobs/${saved.getString("id")}")
+            cacheDir.walkTopDown().filter{it.isFile}.sumOf{it.length()}
+        }
         check(cache>0){"Pause discarded the partial cache"}
         sendStatus(1,Bundle().apply{putString("paused_cache_bytes",cache.toString())})
         saved.remove("log")

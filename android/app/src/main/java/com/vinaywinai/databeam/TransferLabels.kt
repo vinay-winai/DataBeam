@@ -154,7 +154,7 @@ object TransferLabels {
                         "Did not reach Croc relay$host within $wait to fetch the Sendme ticket (network blocked relay access or relay timed out)."
                 "Finding sender","Waiting for sender"->
                     if(mode=="Croc")
-                        "Connected to relay$host, but the sender did not join or respond on this code within $wait (sender may be offline or using a different code)."
+                        "Connected to relay$host, but the sender did not join within $wait (sender hasn't started sharing, wrong code, or sender is on a different/custom relay)."
                     else
                         "Connected to Croc relay$host, but the sender did not join this code within $wait (sender may be offline, still preparing files, or using a different code)."
                 else->

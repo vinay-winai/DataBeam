@@ -272,4 +272,49 @@ class RelayRecoveryTest {
         assertFalse(RelayRecovery.shouldRunEarlyRefresh(10_000L, 10_000L + RelayRecovery.EARLY_REFRESH_COOLDOWN_MS - 1L))
         assertTrue(RelayRecovery.shouldRunEarlyRefresh(10_000L, 10_000L + RelayRecovery.EARLY_REFRESH_COOLDOWN_MS))
     }
+
+    @Test fun esmRelaysMergeCandidatesPublicCheckAndBadPasswordWork() {
+        val manifest = RelayRecovery.parseManifest(
+            """{"version":1,"revision":3,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6],"esm_relays":["129.225.84.238:9009"]}""",
+        )
+        assertEquals(listOf("129.225.84.238:9009"), manifest.esmRelays)
+        val dns = RelayRecovery.parseDnsTxtPool("v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009")
+        val merged = RelayRecovery.mergePoolSources(dns, manifest)
+        assertEquals(listOf("129.225.84.238:9009"), merged.esmRelays)
+
+        val sendCands = merged.easySendMeSendCandidates("goodboy-esm")
+        assertEquals("129.225.84.238:9009", sendCands.first())
+        assertTrue(sendCands.size >= 2)
+        val recvCands = merged.easySendMeReceiveCandidates("goodboy-esm")
+        assertEquals("129.225.84.238:9009", recvCands.first())
+        assertTrue(recvCands.size >= 2)
+
+        assertTrue(RelayRecovery.isKnownPublicRelay("1.getcroc.com:9009", merged))
+        assertTrue(RelayRecovery.isKnownPublicRelay("croc.schollz.com", merged))
+        assertTrue(RelayRecovery.isKnownPublicRelay("129.225.84.238:9009", merged))
+        assertFalse(RelayRecovery.isKnownPublicRelay("129.225.84.238:9109", merged))
+
+        assertEquals("192.168.1.50:9009", RelayRecovery.validateCustomRelayEndpoint(" 192.168.1.50:9009 ").getOrThrow())
+        assertEquals("127.0.0.1:19009", RelayRecovery.validateCustomRelayEndpoint("127.0.0.1:19009").getOrThrow())
+        assertTrue(RelayRecovery.validateCustomRelayEndpoint("129.225.84.238").isFailure)
+        assertTrue(RelayRecovery.validateCustomRelayEndpoint("http://1.2.3.4:9009").isFailure)
+
+        val defaultPool = RelayRecovery.RelayPool()
+        assertEquals(listOf("129.225.84.238:9009"), defaultPool.esmRelays)
+        assertEquals(4L, defaultPool.esmRevision)
+        val staleManifest = RelayRecovery.parseManifest(
+            """{"version":1,"revision":3,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6],"esm_relays":[]}""",
+        )
+        val keptDefault = RelayRecovery.mergePoolSources(dns, staleManifest, defaultPool)
+        assertEquals(listOf("129.225.84.238:9009"), keptDefault.esmRelays)
+        val rolledBack = RelayRecovery.mergePoolSources(
+            dns,
+            RelayRecovery.parseManifest("""{"version":1,"revision":5,"relays":["1.getcroc.com:9009"],"esm_relays":[]}"""),
+            defaultPool,
+        )
+        assertTrue(rolledBack.esmRelays.isEmpty())
+
+        assertTrue(RelayRecovery.explainFailure("bad password").contains("relay password"))
+        assertTrue(RelayRecovery.explainFailure("room not found").contains("different/custom relay"))
+    }
 }

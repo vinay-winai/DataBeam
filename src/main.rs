@@ -317,6 +317,14 @@ const NORMAL_CONNECTION_TIMEOUT_SECS: u64 = 7;
 const VPN_CONNECTION_TIMEOUT_SECS: u64 = 30;
 const VPN_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedCustomCrocRelay {
+    id: String,
+    endpoint: String,
+    #[serde(default)]
+    password: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UserSettings {
     #[serde(default)]
@@ -351,6 +359,10 @@ struct UserSettings {
     always_unwrap_sendme: Option<bool>,
     #[serde(default)]
     croc_custom_relay: String,
+    #[serde(default)]
+    croc_saved_relays: Vec<SavedCustomCrocRelay>,
+    #[serde(default)]
+    croc_active_relay_id: Option<String>,
     #[serde(default)]
     native_engines_always_expanded: bool,
     #[serde(default)]
@@ -482,6 +494,17 @@ struct DataBeamApp {
     receive_output_dir: Option<PathBuf>,
     always_unwrap: bool,
     croc_custom_relay: String,
+    croc_saved_relays: Vec<SavedCustomCrocRelay>,
+    croc_active_relay_id: Option<String>,
+    croc_relay_editor_open: bool,
+    croc_relay_edit_id: Option<String>,
+    croc_relay_draft_endpoint: String,
+    croc_relay_draft_password: String,
+    croc_relay_draft_show_password: bool,
+    croc_relay_editor_error: Option<String>,
+    croc_custom_relay_check_rx: Option<(String, mpsc::Receiver<Result<bool, String>>)>,
+    croc_custom_relay_health: HashMap<String, Result<bool, String>>,
+    pending_croc_clipboard_code: Option<String>,
     sendme_blob_dir_mode: SendmeBlobDirMode,
     sendme_blob_custom_dir: Option<PathBuf>,
     sendme_blob_cleanup_dirs: Vec<PathBuf>,
@@ -1038,6 +1061,17 @@ impl Default for DataBeamApp {
             receive_output_dir: None,
             always_unwrap: true,
             croc_custom_relay: String::new(),
+            croc_saved_relays: Vec::new(),
+            croc_active_relay_id: None,
+            croc_relay_editor_open: false,
+            croc_relay_edit_id: None,
+            croc_relay_draft_endpoint: String::new(),
+            croc_relay_draft_password: String::new(),
+            croc_relay_draft_show_password: false,
+            croc_relay_editor_error: None,
+            croc_custom_relay_check_rx: None,
+            croc_custom_relay_health: HashMap::new(),
+            pending_croc_clipboard_code: None,
             sendme_blob_dir_mode: SendmeBlobDirMode::DownloadDir,
             sendme_blob_custom_dir: None,
             sendme_blob_cleanup_dirs: Vec::new(),
@@ -1888,7 +1922,19 @@ impl DataBeamApp {
                 (croc, sendme) => croc.unwrap_or(false) || sendme.unwrap_or(false),
             }
         });
-        self.croc_custom_relay = settings.croc_custom_relay;
+        self.croc_saved_relays = settings.croc_saved_relays;
+        self.croc_active_relay_id = settings.croc_active_relay_id;
+        let legacy_relay = settings.croc_custom_relay.trim();
+        if self.croc_saved_relays.is_empty() && !legacy_relay.is_empty() {
+            let migrated_id = "legacy-custom-relay".to_string();
+            self.croc_saved_relays.push(SavedCustomCrocRelay {
+                id: migrated_id.clone(),
+                endpoint: legacy_relay.to_owned(),
+                password: String::new(),
+            });
+            self.croc_active_relay_id = Some(migrated_id);
+        }
+        self.sync_custom_croc_relay_cache();
         self.native_engines_always_expanded = settings.native_engines_always_expanded;
         self.native_engines_expanded = self.native_engines_always_expanded;
         self.eazysendme_custom_code = settings.eazysendme_custom_code;
@@ -1934,6 +1980,8 @@ impl DataBeamApp {
         let Some(path) = Self::settings_file_path() else {
             return;
         };
+        self.sync_custom_croc_relay_cache();
+        let legacy_compat_relay = self.custom_croc_relay().unwrap_or_default();
         let settings = UserSettings {
             croc_recent_codes: self.croc_recent_codes.clone(),
             eazysendme_recent_codes: self.eazysendme_recent_codes.clone(),
@@ -1956,7 +2004,9 @@ impl DataBeamApp {
             always_unwrap_payload: Some(self.always_unwrap),
             always_unwrap_croc: Some(self.always_unwrap),
             always_unwrap_sendme: Some(self.always_unwrap),
-            croc_custom_relay: self.croc_custom_relay.trim().to_owned(),
+            croc_custom_relay: legacy_compat_relay,
+            croc_saved_relays: self.croc_saved_relays.clone(),
+            croc_active_relay_id: self.croc_active_relay_id.clone(),
             native_engines_always_expanded: self.native_engines_always_expanded,
             eazysendme_custom_code: self.eazysendme_custom_code.clone(),
             eazysendme_random_code: self.eazysendme_random_code,
@@ -3077,16 +3127,18 @@ impl DataBeamApp {
                 .map(|(w, _)| w.trim())
                 .filter(|w| !w.is_empty());
             if let Some(wait) = wait {
-                Some(format!("The other device did not rejoin within {wait} after the transfer was interrupted."))
+                Some(format!("The other device did not connect or rejoin within {wait} (sender hasn't started, wrong code, or different/custom relay)."))
             } else {
-                Some("The other device did not rejoin before the reconnect timeout expired (the connection or network may have changed).".to_string())
+                Some("The other device did not rejoin before the reconnect timeout expired (the connection, network, or relay may have changed).".to_string())
             }
         } else if lower == "eof" || lower.ends_with(": eof") || lower.contains("unexpected eof") {
             Some("Connection was closed unexpectedly by the peer or relay (EOF).".to_string())
         } else if lower.contains("room not found") {
-            Some("Transfer code was not found on the relay (the sender may have stopped sharing or you entered a different code).".to_string())
+            Some("Transfer code was not found on the relay (the sender hasn't started sharing, you entered a different code, or the sender is on a different/custom relay).".to_string())
         } else if lower.contains("room is full") {
             Some("Another receiver is already using this Croc transfer code.".to_string())
+        } else if lower.contains("bad password") {
+            Some("Custom relay rejected the relay password. Check Settings -> Relays on both devices and retry.".to_string())
         } else if lower.contains("wrong password")
             || lower.contains("incorrect password")
             || lower.contains("pake")
@@ -4825,13 +4877,15 @@ impl DataBeamApp {
                                                     allow_peer_vpn_wait: self.connection_delay_mode
                                                         != ConnectionDelayMode::SevenSec,
                                                     disable_clipboard: !self.croc_copy_to_clipboard,
+                                                    relay_password: None,
+                                                    easy_sendme: true,
                                                 };
                                                 let (croc_rx, croc_handle) =
                                                     backend::croc_send_with_mode_and_wait(
                                                         opts,
                                                         &binary,
                                                         false,
-                                                        self.custom_croc_relay(),
+                                                        self.easy_sendme_croc_relay(),
                                                         false,
                                                         Some(self.connection_wait_duration()),
                                                     );
@@ -4848,6 +4902,17 @@ impl DataBeamApp {
                                         // Keep Eazy receive code field owned by Croc flow.
                                     } else {
                                         // Normal Sendme or Croc: show the code/ticket we got
+                                        if self.selected_tool == SelectedTool::Croc
+                                            && self.active_transfer_is_send()
+                                            && !self.croc_browser_send
+                                            && self.croc_copy_to_clipboard
+                                            && self.active_custom_croc_relay_and_password()
+                                                .is_ok_and(|cfg| cfg.is_some_and(|(_, pass)| pass.is_some()))
+                                        {
+                                            // Croc's own clipboard helper was suppressed so --pass/CROC_PASS
+                                            // cannot leak; copy only the share code here.
+                                            self.pending_croc_clipboard_code = Some(code.clone());
+                                        }
                                         self.transfer_code = Some(code);
                                     }
                                 }
@@ -5585,8 +5650,18 @@ impl DataBeamApp {
 
         let mut croc_custom_code_validated = None;
         let mut croc_text_validated = None;
+        let mut croc_relay_config = None;
         match self.selected_tool {
             SelectedTool::Croc => {
+                if !self.croc_browser_send {
+                    match self.active_custom_croc_relay_and_password() {
+                        Ok(cfg) => croc_relay_config = cfg,
+                        Err(error) => {
+                            self.show_toast(error, WARNING);
+                            return;
+                        }
+                    }
+                }
                 let wants_custom = self.croc_use_custom_code && !self.croc_browser_send;
                 let custom_code = if wants_custom {
                     let trimmed = self.croc_custom_code.trim();
@@ -5669,6 +5744,14 @@ impl DataBeamApp {
                         self.persist_user_settings();
                     }
                 }
+                let (relay, relay_password) = if self.croc_browser_send {
+                    (None, None)
+                } else {
+                    match croc_relay_config {
+                        Some((ep, pass)) => (Some(ep), pass),
+                        None => (None, None),
+                    }
+                };
                 let opts = CrocSendOptions {
                     paths: self.send_paths(),
                     custom_code: croc_custom_code_validated,
@@ -5686,8 +5769,9 @@ impl DataBeamApp {
                     local_vpn: self.vpn_detected,
                     allow_peer_vpn_wait,
                     disable_clipboard: !self.croc_copy_to_clipboard,
+                    relay_password,
+                    easy_sendme: false,
                 };
-                let relay = if self.croc_browser_send { None } else { self.custom_croc_relay() };
                 self.record_send_draft(opts.text_value.clone(), opts.custom_code.clone());
                 self.begin_send_history(
                     opts.text_value.clone(),
@@ -5826,12 +5910,21 @@ impl DataBeamApp {
             self.show_toast("Code phrase is not entered".to_string(), WARNING);
             return;
         }
-        if self.selected_tool == SelectedTool::Croc {
+        let croc_relay_config = if self.selected_tool == SelectedTool::Croc {
             if let Some(reason) = unsupported_croc_link_feature(&self.receive_code) {
                 self.show_toast(reason, WARNING);
                 return;
             }
-        }
+            match self.active_custom_croc_relay_and_password() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.show_toast(error, WARNING);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let binary = if needs_croc {
             let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
                 self.show_toast("Croc not found".to_string(), ERROR);
@@ -5907,13 +6000,16 @@ impl DataBeamApp {
         match self.selected_tool {
             SelectedTool::Croc => {
                 let parsed = croc_input.unwrap_or_else(|| parse_croc_receive_input(&self.receive_code));
-                let relay = self.custom_croc_relay().or(parsed.relay);
+                let (relay, relay_password) = match croc_relay_config {
+                    Some((ep, pass)) => (Some(ep), pass),
+                    None => (parsed.relay, None),
+                };
                 let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                 let result = Self::croc_history_path()
                     .zip(self.effective_receive_folder())
                     .ok_or_else(|| std::io::Error::other("Choose a receive destination"))
                     .and_then(|(history, destination)| {
-                        croc_history::start_with_sas_vpn_and_network_timeouts(
+                        croc_history::start_with_sas_vpn_network_and_relay_password(
                             history,
                             destination,
                             parsed.code,
@@ -5921,6 +6017,7 @@ impl DataBeamApp {
                             None,
                             self.always_unwrap,
                             relay,
+                            relay_password,
                             verify_sas,
                             alternate_wait,
                             wait_duration,
@@ -5981,7 +6078,7 @@ impl DataBeamApp {
                 let (rx, handle) = match crate::backend::croc_receive_ticket_with_vpn_timeouts(
                     code_key,
                     &binary,
-                    self.custom_croc_relay(),
+                    self.easy_sendme_croc_relay(),
                     verify_sas,
                     alternate_wait,
                     Some(wait_duration),
@@ -6117,6 +6214,20 @@ impl DataBeamApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some((relay_id, rx)) = self.croc_custom_relay_check_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.croc_custom_relay_health.insert(relay_id, result);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.croc_custom_relay_health
+                        .insert(relay_id, Err("Relay check could not complete.".to_string()));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.croc_custom_relay_check_rx = Some((relay_id, rx));
+                }
+            }
+        }
         if let Some(rx) = &self.sendme_relay_check_rx {
             match rx.try_recv() {
                 Ok(result) => { self.sendme_relay_result = Some(result); self.sendme_relay_check_rx = None; }
@@ -6129,7 +6240,10 @@ impl DataBeamApp {
     fn show_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = Palette::for_ui(ui);
         self.poll_relay_checks();
-        if self.croc_relay_check_rx.is_some() || self.sendme_relay_check_rx.is_some() {
+        if self.croc_relay_check_rx.is_some()
+            || self.croc_custom_relay_check_rx.is_some()
+            || self.sendme_relay_check_rx.is_some()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
         section_header(ui, "⚙", "Settings");
@@ -6279,23 +6393,139 @@ impl DataBeamApp {
                     }
                 });
                 egui::CollapsingHeader::new("Relays").show(ui, |ui| {
-                    ui.label("Custom Croc relay");
-                    ui.horizontal(|ui| {
-                        let response = ui.add(egui::TextEdit::singleline(&mut self.croc_custom_relay)
-                            .hint_text("host:port").desired_width(225.0));
-                        let cleared = ui.add_enabled(!self.croc_custom_relay.is_empty(), egui::Button::new("Clear")).clicked();
-                        if cleared {
-                            self.croc_custom_relay.clear();
-                            self.persist_user_settings();
-                        } else if response.lost_focus() {
-                            if self.settings_dirty_at.is_some() {
-                                self.persist_user_settings();
+                    ui.label("Custom Croc relays");
+                    if ui
+                        .radio(self.croc_active_relay_id.is_none(), "None (Auto public relays)")
+                        .clicked()
+                    {
+                        self.select_saved_custom_croc_relay(None);
+                    }
+                    let saved_snapshot = self.croc_saved_relays.clone();
+                    let checking_id = self
+                        .croc_custom_relay_check_rx
+                        .as_ref()
+                        .map(|(id, _)| id.clone());
+                    for relay in &saved_snapshot {
+                        let is_selected =
+                            self.croc_active_relay_id.as_deref() == Some(relay.id.as_str());
+                        let is_public = croc_relays::is_known_public_relay(&relay.endpoint);
+                        let is_loopback = croc_relays::is_loopback_relay_endpoint(&relay.endpoint);
+                        let has_pass = !relay.password.trim().is_empty();
+                        let tag = if is_public || is_loopback {
+                            if has_pass { "Password set" } else { "Default password" }
+                        } else if has_pass {
+                            "Password set"
+                        } else {
+                            "Password required"
+                        };
+                        let tag_color = if !is_public && !is_loopback && !has_pass {
+                            p.warning_text
+                        } else {
+                            p.text_muted
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.radio(is_selected, &relay.endpoint).clicked() {
+                                self.select_saved_custom_croc_relay(Some(relay.id.clone()));
                             }
-                        } else if response.changed() {
-                            self.settings_dirty_at = Some(Instant::now());
+                            ui.label(RichText::new(format!("({tag})")).size(11.0).color(tag_color));
+                            let this_checking = checking_id.as_deref() == Some(relay.id.as_str());
+                            if ui
+                                .add_enabled(
+                                    checking_id.is_none(),
+                                    egui::Button::new(if this_checking { "Checking…" } else { "Check" }).small(),
+                                )
+                                .clicked()
+                            {
+                                let allow_offline = is_private_or_local_host(&relay.endpoint)
+                                    || croc_relays::is_loopback_relay_endpoint(&relay.endpoint);
+                                if allow_offline || self.ensure_online_for_action() {
+                                    self.croc_custom_relay_health.remove(&relay.id);
+                                    self.croc_custom_relay_check_rx = Some((
+                                        relay.id.clone(),
+                                        backend::check_custom_croc_relay(relay.endpoint.clone()),
+                                    ));
+                                    ctx.request_repaint();
+                                }
+                            }
+                            if ui.small_button("Edit").clicked() {
+                                self.open_custom_croc_relay_editor(Some(relay));
+                            }
+                            if ui.small_button("Delete").clicked() {
+                                self.delete_saved_custom_croc_relay(&relay.id);
+                            }
+                        });
+                        if let Some(health) = self.croc_custom_relay_health.get(&relay.id) {
+                            let (status_text, status_color) = match health {
+                                Ok(true) => ("  Reachable".to_string(), p.success_text),
+                                Ok(false) => ("  Unreachable".to_string(), p.warning_text),
+                                Err(err) => (format!("  {err}"), p.warning_text),
+                            };
+                            ui.label(RichText::new(status_text).size(11.0).color(status_color));
                         }
-                    });
-                    ui.label(RichText::new("Leave blank for automatic public relay selection. Use the same endpoint on both devices. Send to browser uses a public relay.").size(11.0).color(p.text_muted));
+                    }
+                    if !self.croc_relay_editor_open {
+                        if ui.button("+ Add custom relay").clicked() {
+                            self.open_custom_croc_relay_editor(None);
+                        }
+                    } else {
+                        ui.add_space(4.0);
+                        ui.group(|ui| {
+                            let title = if self.croc_relay_edit_id.is_some() {
+                                "Edit custom Croc relay"
+                            } else {
+                                "Add custom Croc relay"
+                            };
+                            ui.label(RichText::new(title).strong().size(11.5));
+                            ui.horizontal(|ui| {
+                                ui.label("Relay address");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.croc_relay_draft_endpoint)
+                                        .hint_text("host:port")
+                                        .desired_width(210.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Relay password");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.croc_relay_draft_password)
+                                        .password(!self.croc_relay_draft_show_password)
+                                        .hint_text("Required for private relays")
+                                        .desired_width(175.0),
+                                );
+                                let toggle_label = if self.croc_relay_draft_show_password {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                };
+                                if ui.small_button(toggle_label).clicked() {
+                                    self.croc_relay_draft_show_password = !self.croc_relay_draft_show_password;
+                                }
+                            });
+                            ui.label(
+                                RichText::new("Known public Croc relays allow blank password; private/personal relays require a matching password on both devices.")
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                            );
+                            if let Some(error) = &self.croc_relay_editor_error {
+                                ui.label(RichText::new(error).size(11.0).color(p.warning_text));
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Save").clicked() {
+                                    if let Err(err) = self.save_custom_croc_relay_draft() {
+                                        self.croc_relay_editor_error = Some(err);
+                                    }
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.close_custom_croc_relay_editor();
+                                }
+                            });
+                        });
+                    }
+                    ui.label(
+                        RichText::new("Applies strictly to non-browser Croc transfers. Send to browser and EasySendMe always use public/ESM relays.")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
                     ui.separator();
                     ui.label(RichText::new("Checks reachability from this PC.").size(11.0).color(p.text_muted));
                     if ui.add_enabled(self.croc_relay_check_rx.is_none(), egui::Button::new("Check Croc public relays")).clicked()
@@ -6309,7 +6539,8 @@ impl DataBeamApp {
                         ui.horizontal(|ui| { ui.spinner(); ui.label("Checking Croc public relays…"); });
                     }
                     for result in &self.croc_relay_results {
-                        ui.label(RichText::new(format!("{} · {}", result.endpoint, if result.reachable { "Reachable" } else { "Unreachable" }))
+                        let suffix = if result.is_esm { " (ESM)" } else { "" };
+                        ui.label(RichText::new(format!("{}{} · {}", result.endpoint, suffix, if result.reachable { "Reachable" } else { "Unreachable" }))
                             .size(11.0).color(if result.reachable { p.success_text } else { p.warning_text }));
                     }
                     if !self.croc_relay_results.is_empty() && self.croc_relay_results.iter().all(|result| !result.reachable) {
@@ -6775,9 +7006,156 @@ impl DataBeamApp {
         }
     }
 
+    fn sync_custom_croc_relay_cache(&mut self) {
+        if let Some(active_id) = &self.croc_active_relay_id {
+            if !self.croc_saved_relays.iter().any(|entry| &entry.id == active_id) {
+                self.croc_active_relay_id = None;
+            }
+        }
+        if self.croc_active_relay_id.is_some() || !self.croc_saved_relays.is_empty() {
+            self.croc_custom_relay = self
+                .active_saved_custom_relay()
+                .map(|entry| entry.endpoint.trim().to_owned())
+                .unwrap_or_default();
+        }
+    }
+
+    fn active_saved_custom_relay(&self) -> Option<&SavedCustomCrocRelay> {
+        let active_id = self.croc_active_relay_id.as_deref()?;
+        self.croc_saved_relays
+            .iter()
+            .find(|entry| entry.id == active_id)
+    }
+
     fn custom_croc_relay(&self) -> Option<String> {
-        let relay = self.croc_custom_relay.trim();
-        (!relay.is_empty()).then(|| relay.to_owned())
+        if let Some(entry) = self.active_saved_custom_relay() {
+            let trimmed = entry.endpoint.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if self.croc_active_relay_id.is_none() && self.croc_saved_relays.is_empty() {
+            let relay = self.croc_custom_relay.trim();
+            return (!relay.is_empty()).then(|| relay.to_owned());
+        }
+        None
+    }
+
+    fn custom_croc_relay_requires_password(endpoint: &str) -> bool {
+        !croc_relays::is_known_public_relay(endpoint)
+            && !croc_relays::is_loopback_relay_endpoint(endpoint)
+    }
+
+    fn active_custom_croc_relay_and_password(
+        &self,
+    ) -> Result<Option<(String, Option<String>)>, String> {
+        if let Some(entry) = self.active_saved_custom_relay() {
+            let endpoint = croc_relays::validate_custom_relay_endpoint(&entry.endpoint)?;
+            let password = entry.password.trim();
+            if Self::custom_croc_relay_requires_password(&endpoint) && password.is_empty() {
+                return Err(format!(
+                    "Custom relay {endpoint} requires a relay password. Open Settings -> Relays to set it."
+                ));
+            }
+            return Ok(Some((
+                endpoint,
+                (!password.is_empty()).then(|| password.to_owned()),
+            )));
+        }
+        if self.croc_active_relay_id.is_none() && self.croc_saved_relays.is_empty() {
+            let legacy = self.croc_custom_relay.trim();
+            if !legacy.is_empty() {
+                let endpoint = croc_relays::validate_custom_relay_endpoint(legacy)?;
+                if Self::custom_croc_relay_requires_password(&endpoint) {
+                    return Err(format!(
+                        "Custom relay {endpoint} requires a relay password. Open Settings -> Relays to set it."
+                    ));
+                }
+                return Ok(Some((endpoint, None)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn easy_sendme_croc_relay(&self) -> Option<String> {
+        self.custom_croc_relay()
+            .filter(|endpoint| croc_relays::is_loopback_relay_endpoint(endpoint))
+    }
+
+    fn open_custom_croc_relay_editor(&mut self, existing: Option<&SavedCustomCrocRelay>) {
+        self.croc_relay_editor_open = true;
+        self.croc_relay_draft_show_password = false;
+        self.croc_relay_editor_error = None;
+        if let Some(entry) = existing {
+            self.croc_relay_edit_id = Some(entry.id.clone());
+            self.croc_relay_draft_endpoint = entry.endpoint.clone();
+            self.croc_relay_draft_password = entry.password.clone();
+        } else {
+            self.croc_relay_edit_id = None;
+            self.croc_relay_draft_endpoint.clear();
+            self.croc_relay_draft_password.clear();
+        }
+    }
+
+    fn close_custom_croc_relay_editor(&mut self) {
+        self.croc_relay_editor_open = false;
+        self.croc_relay_edit_id = None;
+        self.croc_relay_draft_endpoint.clear();
+        self.croc_relay_draft_password.clear();
+        self.croc_relay_draft_show_password = false;
+        self.croc_relay_editor_error = None;
+    }
+
+    fn save_custom_croc_relay_draft(&mut self) -> Result<(), String> {
+        let endpoint = croc_relays::validate_custom_relay_endpoint(&self.croc_relay_draft_endpoint)?;
+        let password = self.croc_relay_draft_password.trim().to_owned();
+        if Self::custom_croc_relay_requires_password(&endpoint) && password.is_empty() {
+            return Err("Password is required for custom non-public Croc relays.".to_string());
+        }
+        let edit_id = self.croc_relay_edit_id.clone();
+        if self.croc_saved_relays.iter().any(|entry| {
+            entry.endpoint.eq_ignore_ascii_case(&endpoint)
+                && edit_id.as_deref() != Some(entry.id.as_str())
+        }) {
+            return Err(format!("Relay {endpoint} is already in your saved list."));
+        }
+        if let Some(id) = edit_id {
+            if let Some(entry) = self.croc_saved_relays.iter_mut().find(|entry| entry.id == id) {
+                entry.endpoint = endpoint;
+                entry.password = password;
+            }
+            self.croc_custom_relay_health.remove(&id);
+        } else {
+            let new_id = format!("relay-{:016x}", rand::random::<u64>());
+            self.croc_saved_relays.push(SavedCustomCrocRelay {
+                id: new_id.clone(),
+                endpoint,
+                password,
+            });
+            self.croc_active_relay_id = Some(new_id);
+        }
+        self.close_custom_croc_relay_editor();
+        self.sync_custom_croc_relay_cache();
+        self.persist_user_settings();
+        Ok(())
+    }
+
+    fn select_saved_custom_croc_relay(&mut self, relay_id: Option<String>) {
+        self.croc_active_relay_id = relay_id;
+        self.sync_custom_croc_relay_cache();
+        self.persist_user_settings();
+    }
+
+    fn delete_saved_custom_croc_relay(&mut self, relay_id: &str) {
+        self.croc_saved_relays.retain(|entry| entry.id != relay_id);
+        self.croc_custom_relay_health.remove(relay_id);
+        if self.croc_relay_edit_id.as_deref() == Some(relay_id) {
+            self.close_custom_croc_relay_editor();
+        }
+        if self.croc_active_relay_id.as_deref() == Some(relay_id) {
+            self.croc_active_relay_id = None;
+            self.croc_custom_relay.clear();
+        }
+        self.sync_custom_croc_relay_cache();
+        self.persist_user_settings();
     }
 
     fn allows_offline_lan_croc(&self, tool: SelectedTool, browser_send: bool) -> bool {
@@ -7059,6 +7437,11 @@ impl DataBeamApp {
         }
         let was_running = self.transfer_state == TransferState::Running;
         self.poll_transfer();
+        if let Some(code) = self.pending_croc_clipboard_code.take() {
+            if self.croc_copy_to_clipboard {
+                ctx.copy_text(code);
+            }
+        }
         if self.transfer_state == TransferState::Running {
             self.update_native_receive_entry(None);
         }
@@ -8191,9 +8574,18 @@ impl DataBeamApp {
                         let wait_duration = std::time::Duration::from_secs(wait_secs);
                         let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                         let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
-                        match croc_history::start_with_sas_vpn_and_network_timeouts(
+                        let (resume_relay, resume_relay_password) =
+                            match self.active_custom_croc_relay_and_password() {
+                                Ok(Some((ep, pass))) => (Some(ep), pass),
+                                Ok(None) => (None, None),
+                                Err(error) => {
+                                    self.show_toast(error, ERROR);
+                                    return;
+                                }
+                            };
+                        match croc_history::start_with_sas_vpn_network_and_relay_password(
                             directory.clone(), entry.destination.clone(), code.clone(), &binary,
-                            Some(entry), self.always_unwrap, self.custom_croc_relay(), verify_sas,
+                            Some(entry), self.always_unwrap, resume_relay, resume_relay_password, verify_sas,
                             alternate_wait, wait_duration, self.vpn_detected, allow_peer_vpn_wait,
                             Some(self.croc_network_watch(true)),
                         ) {
@@ -8617,6 +9009,16 @@ impl DataBeamApp {
                 }
                 ui.add_space(4.0);
                 self.render_sas_verify_checkbox(ui, true, !self.croc_browser_send);
+                if !self.croc_browser_send {
+                    if let Some(active_relay) = self.custom_croc_relay() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Custom relay active: {active_relay}"))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
+                    }
+                }
             });
         });
     }
@@ -9242,6 +9644,16 @@ impl DataBeamApp {
                 }
             }
 
+            if self.selected_tool == SelectedTool::Croc {
+                if let Some(active_relay) = self.custom_croc_relay() {
+                    ui.label(
+                        RichText::new(format!("Custom relay active: {active_relay}"))
+                            .size(11.0)
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(3.0);
+                }
+            }
             ui.add_space(3.0);
             if self.selected_tool == SelectedTool::EazySendme {
                 let code_key = self.easy_receive_code().to_owned();
@@ -11549,9 +11961,10 @@ mod parse_tests {
     #[ignore="requires public relay network access"]
     fn desktop_live_public_relay_checks() {
         let croc=super::backend::check_public_croc_relays().recv_timeout(std::time::Duration::from_secs(8)).unwrap();
-        assert_eq!(croc.len(), super::backend::public_croc_relays().len());
-        assert!(croc.len() >= 5);
-        for result in croc {println!("{} reachable={}",result.endpoint,result.reachable);}
+        let public_count = croc.iter().filter(|r| !r.is_esm).count();
+        assert_eq!(public_count, super::backend::public_croc_relays().len());
+        assert!(public_count >= 5);
+        for result in croc {println!("{} esm={} reachable={}",result.endpoint,result.is_esm,result.reachable);}
         let sendme=super::backend::check_public_sendme_relay().recv_timeout(std::time::Duration::from_secs(24)).unwrap().unwrap();
         assert!(!sendme.is_empty());println!("Sendme Iroh relay connected: {}",sendme.join(", "));
     }
@@ -15919,5 +16332,58 @@ mod parse_tests {
             regular_labels.iter().any(|(text, _)| text.contains("📋 Copy")),
             "non-browser Croc send card must keep Copy button: {regular_labels:?}"
         );
+    }
+
+    #[test]
+    fn saved_custom_croc_relay_management_password_rules_and_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = SettingsFileGuard::set(&dir.path().join("settings.json"));
+        let mut app = DataBeamApp::default();
+
+        // Non-public, non-loopback custom relay requires password before saving or transferring.
+        app.open_custom_croc_relay_editor(None);
+        app.croc_relay_draft_endpoint = "129.225.84.238:9109".to_string();
+        app.croc_relay_draft_password.clear();
+        assert!(app.save_custom_croc_relay_draft().is_err());
+
+        app.croc_relay_draft_password = "vault-password".to_string();
+        app.save_custom_croc_relay_draft().unwrap();
+        assert_eq!(app.croc_saved_relays.len(), 1);
+        assert_eq!(app.custom_croc_relay().as_deref(), Some("129.225.84.238:9109"));
+        assert_eq!(
+            app.active_custom_croc_relay_and_password().unwrap(),
+            Some(("129.225.84.238:9109".to_string(), Some("vault-password".to_string())))
+        );
+
+        // EasySendMe omits user non-loopback custom relays.
+        assert_eq!(app.easy_sendme_croc_relay(), None);
+
+        // Selecting None clears active custom relay without deleting saved entry.
+        app.select_saved_custom_croc_relay(None);
+        assert_eq!(app.custom_croc_relay(), None);
+        assert_eq!(app.croc_saved_relays.len(), 1);
+
+        // Adding a known public Croc relay allows blank password, and loopback harnesses work for ESM.
+        app.open_custom_croc_relay_editor(None);
+        app.croc_relay_draft_endpoint = "croc.schollz.com:9009".to_string();
+        app.croc_relay_draft_password.clear();
+        app.save_custom_croc_relay_draft().unwrap();
+        assert_eq!(
+            app.active_custom_croc_relay_and_password().unwrap(),
+            Some(("croc.schollz.com:9009".to_string(), None))
+        );
+
+        app.open_custom_croc_relay_editor(None);
+        app.croc_relay_draft_endpoint = "127.0.0.1:19009".to_string();
+        app.save_custom_croc_relay_draft().unwrap();
+        assert_eq!(app.easy_sendme_croc_relay().as_deref(), Some("127.0.0.1:19009"));
+
+        // Relay password and room-not-found explanations match strict Option A diagnostics.
+        assert!(DataBeamApp::explain_croc_failure("bad password")
+            .unwrap()
+            .contains("relay password"));
+        assert!(DataBeamApp::explain_croc_failure("room not found")
+            .unwrap()
+            .contains("different/custom relay"));
     }
 }

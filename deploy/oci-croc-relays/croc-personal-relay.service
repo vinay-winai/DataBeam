@@ -1,0 +1,17 @@
+[Unit]
+Description=Personal Password-Protected Croc Relay (ports 9109-9113, uncapped)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+Group=nogroup
+LimitNOFILE=65535
+EnvironmentFile=/etc/croc/personal-relay.env
+ExecStart=/usr/local/bin/croc relay --ports 9109,9110,9111,9112,9113
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

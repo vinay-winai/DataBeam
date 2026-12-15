@@ -3,6 +3,10 @@
 **Please join this group to participate in google play closed testing**
 https://groups.google.com/g/databeam-closed-test
 
+## DataBeam 1.1.0 released
+
+`v1.1.0` (Desktop & Android `versionCode` 822) adds selectable password-protected custom Croc relays, dedicated EasySendMe relay support, link-first Send-to-Browser UX, Android's live update-available badge, and Android Send-tab / receive-isolation fixes.
+
 ## DataBeam 1.0.4 released
 
 `v1.0.4` (Desktop & Android `versionCode` 821) hardens VPN/DNS resilience, Peer VPN badges, Android QR scanning & Croc resume choices, and desktop updater DoH fallback.
@@ -41,6 +45,8 @@ The AArch64 AppImage also runs through DroidDeck on Android; it is separate from
 ## Transfer issues
 
 - If transfers are failing even when there is no issue with the sender, receiver, or relays, check your network and see if a VPN or DNS is causing this.
+- **Dual-VPN transfers (`Sendme` / `EasySendMe` vs `Croc`):** If both sender and receiver are connected through VPNs (especially free or high-latency VPNs across different regions), `Sendme` or `EasySendMe` pause/resume or long transfers may stall or drop due to public Iroh relay throttling (`connection lost`). Partial data remains saved locally—tap **Resume** or **Resend** to start a fresh stream, or switch to **Croc** (preferably with a custom Croc relay configured in Settings, or **Prefer Direct / Tailcat**) for better Dual-VPN stability.
+- **Custom Croc relays:** Custom relays configured in **Settings → Relays** apply strictly to non-browser **Croc** transfers (non-public/non-loopback relays require the same relay password on both peers; **EasySendMe** and **Send to browser** always use public/ESM relays).
 
 ## For Mobile hotspot & cellular transfers
 

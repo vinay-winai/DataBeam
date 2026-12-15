@@ -78,6 +78,8 @@ class MainActivity:ComponentActivity() {
     private lateinit var backgroundNotice:TextView
     private lateinit var headerVpnRow:LinearLayout
     private lateinit var headerVpnBadge:TextView
+    private lateinit var headerUpdateRow:LinearLayout
+    private lateinit var headerUpdateBadge:TextView
     private var vpnCallbackRegistered=false
     private var lastKnownVpnActive:Boolean?=null
     private var scannedPeerVpnCode=""
@@ -248,7 +250,16 @@ class MainActivity:ComponentActivity() {
     private var slowRelayDialog:AlertDialog?=null
     private var shownSlowRelayPromptId=""
     private lateinit var browserGuidance:TextView
+    private lateinit var sendCodeHint:TextView
+    private lateinit var receiveCodeHint:TextView
+    private lateinit var sendRelayBadge:TextView
+    private lateinit var receiveRelayBadge:TextView
+    private var customRelayDialog:AlertDialog?=null
+    private val customRelayHealth=linkedMapOf<String,Result<Boolean>>()
+    private val dynamicRelaySettingsViews=mutableListOf<View>()
+    private var checkingCustomRelayId:String?=null
     private var browserSend=false
+    private var updateDialog:AlertDialog?=null
     private lateinit var troubleshootButton:Button
     private lateinit var troubleshootBadge:View
     private fun dp(value:Int)=(resources.displayMetrics.density*value).toInt()
@@ -438,6 +449,21 @@ class MainActivity:ComponentActivity() {
             setPadding(dp(10),dp(3),dp(10),dp(3))
             headerVpnRow.addView(this,LinearLayout.LayoutParams(-2,-2))
         }
+        headerUpdateRow=LinearLayout(this).apply{
+            orientation=LinearLayout.HORIZONTAL
+            gravity=Gravity.CENTER_VERTICAL
+            visibility=View.GONE
+            layout.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)})
+        }
+        headerUpdateBadge=TextView(this).apply{
+            textSize=11.5f;setTextColor(Color.BLACK);setTypeface(typeface,android.graphics.Typeface.BOLD)
+            background=rounded(Color.rgb(125,211,252)).apply{cornerRadius=dp(12).toFloat()}
+            setPadding(dp(10),dp(4),dp(10),dp(4))
+            minimumHeight=dp(28)
+            gravity=Gravity.CENTER_VERTICAL
+            isClickable=true;isFocusable=true
+            headerUpdateRow.addView(this,LinearLayout.LayoutParams(-2,-2))
+        }
         backgroundNotice=label(layout,"",12f).apply{
             setTextColor(Color.rgb(255,205,110));visibility=View.GONE;minHeight=dp(48)
             setOnClickListener{showSettings("background")}
@@ -503,18 +529,18 @@ class MainActivity:ComponentActivity() {
         mode.setSelection(engines.indexOf(initialMode))
         engineDescription=label(engine,"",12f).apply{setTextColor(Color.LTGRAY)}
         sendPanel=card(layout)
-        contentSwitch=row(sendPanel)
+        contentSwitch=row(sendPanel).apply{(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(10)}
         filesChoice=button(contentSwitch,"Files"){if(sendKind!="files")clearSendSasToken();sendKind="files";updatePanels()}
-        textChoice=button(contentSwitch,"Text"){if(sendKind!="text")clearSendSasToken();sendKind="text";updatePanels()}
+        textChoice=button(contentSwitch,"Text"){if(sendKind!="text")clearSendSasToken();sendKind="text";updatePanels()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         fileSelectionPanel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;sendPanel.addView(this)}
         selection=label(fileSelectionPanel,"No files selected")
         clearFiles=button(fileSelectionPanel,"Clear all"){sources.clear();restartedNames.clear();clearSendSasToken();if(!TransferService.isBusy())setVerifySasChecked(true,false);refreshSelection()}.apply{
             textSize=12f;layoutParams=LinearLayout.LayoutParams(-2,dp(36)).apply{gravity=Gravity.END;bottomMargin=dp(6)}
         }
         selectionList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;fileSelectionPanel.addView(this)}
-        val pick=row(fileSelectionPanel)
+        val pick=row(fileSelectionPanel).apply{(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(8)}
         button(pick,"Add files"){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addCategory(Intent.CATEGORY_OPENABLE),10)}
-        button(pick,"Add folder"){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)}
+        button(pick,"Add folder"){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         fun clearInputButton(parent:LinearLayout,description:String,gravity:Int,action:()->Unit)=Button(this).apply{
             text="×";isAllCaps=false;textSize=18f;includeFontPadding=false;this.gravity=Gravity.CENTER
             setPadding(0,0,0,0);minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
@@ -534,7 +560,27 @@ class MainActivity:ComponentActivity() {
             }
             val field=EditText(this).apply{
                 this.hint=hint;setTextColor(ink);setHintTextColor(Color.rgb(150,150,150));textSize=15f
-                if(multiline){setSingleLine(false);minLines=2;maxLines=5;gravity=Gravity.TOP}
+                if(multiline){
+                    setSingleLine(false);minLines=5;maxLines=10;gravity=Gravity.TOP or Gravity.START
+                    isVerticalScrollBarEnabled=true;scrollBarStyle=View.SCROLLBARS_INSIDE_INSET;overScrollMode=View.OVER_SCROLL_ALWAYS
+                    background=android.graphics.drawable.GradientDrawable().apply{
+                        cornerRadius=dp(8).toFloat()
+                        setColor(Color.rgb(16,16,16))
+                        setStroke(dp(1),Color.rgb(62,62,62))
+                    }
+                    setPadding(dp(12),dp(10),dp(12),dp(10))
+                    setOnTouchListener{v,event->
+                        if(canScrollVertically(-1) || canScrollVertically(1)){
+                            when(event.actionMasked){
+                                android.view.MotionEvent.ACTION_DOWN,
+                                android.view.MotionEvent.ACTION_MOVE->v.parent?.requestDisallowInterceptTouchEvent(true)
+                                android.view.MotionEvent.ACTION_UP,
+                                android.view.MotionEvent.ACTION_CANCEL->v.parent?.requestDisallowInterceptTouchEvent(false)
+                            }
+                        }
+                        false
+                    }
+                }
                 else{setSingleLine();gravity=Gravity.CENTER_VERTICAL}
             }
             box.addView(field,LinearLayout.LayoutParams(0,if(multiline)-2 else dp(52),1f))
@@ -542,12 +588,16 @@ class MainActivity:ComponentActivity() {
             return Triple(box,field,clear)
         }
         val (msgBox,msgInput,msgClear)=fieldWithClear(sendPanel,"Text to send","Clear text",multiline=true){message.setText("")}
+        (msgBox.layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(8)
         messageRow=msgBox;message=msgInput;clearText=msgClear
         message.setText(savedInstanceState?.getString("message") ?: "")
         val (sendCodeBox,sendCodeInput,sendCodeClear)=fieldWithClear(sendPanel,"Custom sharing code (optional)","Clear code"){
             clearSendSasToken();sendCode.setText("");AppSettings.setCode(this,selectedMode(),"")
         }
         sendCodeRow=sendCodeBox;sendCode=sendCodeInput;clearSendCode=sendCodeClear
+        sendCodeHint=label(sendPanel,"",12f).apply{
+            setTextColor(Color.rgb(255,205,110));visibility=View.GONE
+        }
         sendCode.addTextChangedListener(object:android.text.TextWatcher{
             override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
             override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){
@@ -556,10 +606,11 @@ class MainActivity:ComponentActivity() {
             }
             override fun afterTextChanged(s:android.text.Editable?){
                 clearSendCode.visibility=if(sendCodeRow.visibility==View.VISIBLE && !s.isNullOrEmpty())View.VISIBLE else View.GONE
+                updateValidationAndPrimary()
             }
         })
-        sendCodeActions=row(sendPanel)
-        sendRecent=button(sendCodeActions,"Recent codes"){showRecent("send",sendCode)}
+        sendCodeActions=row(sendPanel).apply{(layoutParams as LinearLayout.LayoutParams).topMargin=dp(6);(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(4)}
+        sendRecent=button(sendCodeActions,"Recent codes"){showRecent("send",sendCode)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         broadcastChoice=CheckBox(this).apply{
             text="Broadcast · keep sharing for multiple receivers";setTextColor(ink)
             buttonTintList=android.content.res.ColorStateList.valueOf(accent)
@@ -587,21 +638,28 @@ class MainActivity:ComponentActivity() {
             }
             sendPanel.addView(this)
         }
+        sendRelayBadge=label(sendPanel,"",12f).apply{
+            setTextColor(Color.LTGRAY);visibility=View.GONE
+        }
         receivePanel=card(layout)
         receiveInputTitle=label(receivePanel,"Enter the sender’s code",17f)
         val (_,receiveInput,receiveClear)=fieldWithClear(receivePanel,"Paste a code or Sendme ticket","Clear receive code"){code.setText("")}
         code=receiveInput;clearReceiveCode=receiveClear
+        receiveCodeHint=label(receivePanel,"",12f).apply{
+            setTextColor(Color.rgb(255,205,110));visibility=View.GONE
+        }
         code.addTextChangedListener(object:android.text.TextWatcher{
             override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
             override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){}
             override fun afterTextChanged(s:android.text.Editable?){
                 clearReceiveCode.visibility=if(s.isNullOrEmpty())View.GONE else View.VISIBLE
+                updateValidationAndPrimary()
             }
         })
         code.setText(if(savedInstanceState?.getString("modeName")==selectedMode())savedInstanceState.getString("code") else if(current.optString("action")=="receive" && current.optString("mode")==selectedMode() && current.optString("status")!="complete")receivedCodeText(current) else "")
         val receiveActions=row(receivePanel)
         button(receiveActions,"Paste"){val clipboard=getSystemService(CLIPBOARD_SERVICE) as ClipboardManager;code.setText(clipboard.primaryClip?.getItemAt(0)?.coerceToText(this));normalizeInput()}
-        button(receiveActions,"Scan QR"){scan()}
+        button(receiveActions,"Scan QR"){scan()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         receiveRecent=button(receivePanel,"Recent codes"){showRecent("receive",code)}
         verifySasReceiveChoice=CheckBox(this).apply{
             text="Verify 2 code words before transfer (2FA)";setTextColor(ink)
@@ -624,6 +682,9 @@ class MainActivity:ComponentActivity() {
         }
         saveLocation=label(receivePanel,"",12f).apply{setTextColor(accent)}
         updateSaveLocation()
+        receiveRelayBadge=label(receivePanel,"",12f).apply{
+            setTextColor(Color.LTGRAY);visibility=View.GONE
+        }
         transferEmpty=label(layout,"No active or recent transfer").apply{setTextColor(Color.LTGRAY);visibility=View.GONE}
         val transfer=card(layout);transferPanel=transfer;transfer.visibility=View.GONE
         transferDirection=label(transfer,"",12f).apply{setTextColor(Color.LTGRAY)}
@@ -761,6 +822,7 @@ class MainActivity:ComponentActivity() {
             }
         }
         updateTroubleshootBadge()
+        updateAppUpdateBadge()
         savedInstanceState?.getStringArrayList("sources")?.forEach{sources.add(Uri.parse(it))}
         if((savedInstanceState==null || (sources.isEmpty() && current.optString("status") in listOf("running","stopping"))) && current.optString("action")=="send" && current.optString("id").isNotEmpty() && current.optString("status") in listOf("running","stopping")){
             val uris=current.optJSONArray("uris");val paths=current.optJSONArray("paths")
@@ -810,10 +872,56 @@ class MainActivity:ComponentActivity() {
         updateBackgroundStatus()
         if(compatCleared)showTopToast("Cleared previous transfers and partials after an incompatible update.")
     }
+    private fun sendCodeValidationError():String? {
+        val selected=selectedMode()
+        if(selected=="Sendme" || (selected=="Croc" && browserSend))return null
+        val raw=sendCode.text.toString().trim()
+        if(raw.isEmpty())return null
+        return if(selected=="Croc") {
+            when {
+                raw.endsWith("esm",ignoreCase=true)->"Choose a Croc code phrase that doesn’t end with esm."
+                raw.codePointCount(0,raw.length)<7->"Custom Croc code must be at least 7 characters."
+                else->null
+            }
+        } else {
+            val normalized=QrSharing.newEasySendMeCode(raw)
+            if(QrSharing.easySendMeCode(normalized)==null)"EasySendMe code must be at least 7 characters (and no spaces)." else null
+        }
+    }
+    private fun receiveCodeValidationError():String? {
+        val selected=selectedMode()
+        if(selected !in listOf("Croc","EasySendMe"))return null
+        val raw=code.text.toString().trim()
+        if(raw.isEmpty() || QrSharing.looksLikeLink(raw))return null
+        return if(selected=="EasySendMe") {
+            val normalized=QrSharing.newEasySendMeCode(raw)
+            if(QrSharing.easySendMeCode(normalized)==null)"Code must be at least 7 characters (before -esm) with no spaces." else null
+        } else {
+            if(raw.codePointCount(0,raw.length)<7)"Croc code must be at least 7 characters." else null
+        }
+    }
+    private fun updateValidationAndPrimary(){
+        if(!::primary.isInitialized)return
+        val sendErr=sendCodeValidationError()
+        val recvErr=receiveCodeValidationError()
+        if(::sendCodeHint.isInitialized){
+            sendCodeHint.text=sendErr.orEmpty()
+            sendCodeHint.visibility=if(tab=="send" && sendErr!=null)View.VISIBLE else View.GONE
+        }
+        if(::receiveCodeHint.isInitialized){
+            receiveCodeHint.text=recvErr.orEmpty()
+            receiveCodeHint.visibility=if(tab=="receive" && recvErr!=null)View.VISIBLE else View.GONE
+        }
+        val locked=configurationLocked()
+        val blocked=(tab=="send" && sendErr!=null) || (tab=="receive" && recvErr!=null)
+        primary.isEnabled=!locked && !blocked
+        primary.alpha=if(locked || blocked).45f else 1f
+    }
     private fun updatePrimaryLabel(){
         if(::primary.isInitialized){
             primary.visibility=if(tab in listOf("send","receive"))View.VISIBLE else View.GONE
             primary.text=if(tab=="receive")"Start download" else if(selectedMode()=="Croc" && sendKind=="text")"Share text" else "Share files"
+            updateValidationAndPrimary()
         }
     }
     private fun configurationLocked(state:JSONObject=TransferService.state(this))=cleanupBusy || pendingStartId.isNotEmpty() || state.optString("status") in listOf("running","stopping")
@@ -845,7 +953,7 @@ class MainActivity:ComponentActivity() {
         quickActions.isEnabled=!locked;quickActions.alpha=if(locked).45f else 1f
         quickBack.isEnabled=!locked;quickBack.alpha=if(locked).45f else 1f
         for(panel in listOf(enginePanel,sendPanel,receivePanel)){enableTree(panel,!locked);panel.alpha=if(locked).55f else 1f}
-        primary.isEnabled=!locked;primary.alpha=if(locked).45f else 1f
+        updateValidationAndPrimary()
         settingsConfiguration.forEach{enableTree(it,!locked);it.alpha=if(locked).45f else 1f}
         val canChangeEngines=!locked && !TransferService.isBusy()
         verifySasSendChoice.isEnabled=canChangeEngines
@@ -1209,31 +1317,194 @@ class MainActivity:ComponentActivity() {
         updateBackgroundStatus()
 
         val relays=section("relays","Relays")
-        val custom=EditText(this).apply{
-            hint="Custom Croc relay (optional)";setSingleLine();setText(AppSettings.relay(this@MainActivity))
-            addTextChangedListener(object:android.text.TextWatcher{
-                override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
-                override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){}
-                override fun afterTextChanged(s:android.text.Editable?){
-                    if(!resettingDefaults && !configurationLocked())AppSettings.setRelay(this@MainActivity,s?.toString().orEmpty())
+        label(relays,"Custom Croc relays").apply{textSize=14f;setTypeface(typeface,android.graphics.Typeface.BOLD)}
+        val customRelaysContainer=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            relays.addView(this,LinearLayout.LayoutParams(-1,-2))
+        }
+        lateinit var renderCustomRelaysList:()->Unit
+        fun openCustomRelayEditor(existing:AppSettings.SavedCustomCrocRelay?){
+            customRelayDialog?.dismiss()
+            val body=LinearLayout(this).apply{
+                orientation=LinearLayout.VERTICAL
+                setPadding(dp(20),dp(12),dp(20),0)
+            }
+            val endpointInput=EditText(this).apply{
+                hint="host:port (e.g. 129.225.84.238:9109)"
+                setSingleLine();setText(existing?.endpoint.orEmpty())
+                body.addView(this)
+            }
+            val passwordInput=EditText(this).apply{
+                hint="Relay password (required for private relays)"
+                setSingleLine()
+                inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setText(existing?.password.orEmpty())
+                body.addView(this)
+            }
+            val showPass=CheckBox(this).apply{
+                text="Show password"
+                setOnCheckedChangeListener{_,checked->
+                    val sel=passwordInput.selectionEnd
+                    passwordInput.inputType=if(checked)
+                        android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    else
+                        android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    if(sel>=0)passwordInput.setSelection(sel.coerceAtMost(passwordInput.text.length))
                 }
-            })
-            relays.addView(this)
-        };settingsConfiguration.add(custom)
-        label(relays,"Leave empty for automatic public relay selection and recovery.").textSize=12f
+                body.addView(this)
+            }
+            TextView(this).apply{
+                text="Known public Croc relays allow a blank password; personal/private relays require a matching password on both devices."
+                textSize=12f
+                setPadding(0,dp(4),0,dp(4))
+                body.addView(this)
+            }
+            val errorLabel=TextView(this).apply{
+                setTextColor(Color.rgb(255,140,120));textSize=12f;visibility=View.GONE
+                body.addView(this)
+            }
+            val dlg=AlertDialog.Builder(this)
+                .setTitle(if(existing==null)"Add custom Croc relay" else "Edit custom Croc relay")
+                .setView(body)
+                .setNegativeButton("Cancel",null)
+                .setPositiveButton("Save",null)
+                .create()
+            customRelayDialog=dlg
+            dlg.setOnDismissListener{if(customRelayDialog===dlg)customRelayDialog=null}
+            dlg.show()
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+                val res=AppSettings.upsertCustomRelay(this,existing?.id,endpointInput.text.toString(),passwordInput.text.toString())
+                res.onSuccess{saved->
+                    customRelayHealth.remove(saved.id)
+                    dlg.dismiss()
+                    renderCustomRelaysList()
+                    updatePanels()
+                }.onFailure{err->
+                    errorLabel.text=err.message ?: "Invalid custom relay"
+                    errorLabel.visibility=View.VISIBLE
+                }
+            }
+        }
+        renderCustomRelaysList={
+            settingsConfiguration.removeAll(dynamicRelaySettingsViews)
+            dynamicRelaySettingsViews.clear()
+            customRelaysContainer.removeAllViews()
+            val saved=AppSettings.savedCustomRelays(this)
+            val activeId=AppSettings.activeCustomRelayId(this)
+            val locked=configurationLocked()
+            val noneRadio=android.widget.RadioButton(this).apply{
+                text="None (Auto public relays)"
+                isChecked=activeId==null
+                setTextColor(ink)
+                buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+                setOnClickListener{
+                    if(configurationLocked())return@setOnClickListener
+                    AppSettings.selectCustomRelay(this@MainActivity,null)
+                    renderCustomRelaysList()
+                    updatePanels()
+                }
+            }
+            customRelaysContainer.addView(noneRadio)
+            dynamicRelaySettingsViews.add(noneRadio)
+            for(entry in saved){
+                val rowRadio=android.widget.RadioButton(this).apply{
+                    val isPublic=RelayRecovery.isKnownPublicRelay(entry.endpoint) || RelayDns.isLoopbackEndpoint(entry.endpoint)
+                    val tag=when{
+                        entry.password.isNotBlank()->"(Password set)"
+                        isPublic->"(Default password)"
+                        else->"(Password required)"
+                    }
+                    text="${entry.endpoint} $tag"
+                    isChecked=entry.id==activeId
+                    setTextColor(if(!isPublic && entry.password.isBlank())Color.rgb(255,205,110) else ink)
+                    buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+                    setOnClickListener{
+                        if(configurationLocked())return@setOnClickListener
+                        AppSettings.selectCustomRelay(this@MainActivity,entry.id)
+                        renderCustomRelaysList()
+                        updatePanels()
+                    }
+                }
+                customRelaysContainer.addView(rowRadio)
+                dynamicRelaySettingsViews.add(rowRadio)
+                val statusLabel=label(customRelaysContainer,"").apply{textSize=12f;visibility=View.GONE}
+                if(checkingCustomRelayId==entry.id){
+                    statusLabel.visibility=View.VISIBLE
+                    statusLabel.setTextColor(Color.LTGRAY)
+                    statusLabel.text="Checking ${entry.endpoint}…"
+                } else customRelayHealth[entry.id]?.let{health->
+                    statusLabel.visibility=View.VISIBLE
+                    health.onSuccess{ok->
+                        statusLabel.text=if(ok)"Reachable" else "Unreachable"
+                        statusLabel.setTextColor(if(ok)Color.rgb(115,220,130) else Color.rgb(255,205,110))
+                    }.onFailure{err->
+                        statusLabel.text=err.message ?: "Check failed"
+                        statusLabel.setTextColor(Color.rgb(255,205,110))
+                    }
+                }
+                val btnRow=LinearLayout(this).apply{
+                    orientation=LinearLayout.HORIZONTAL
+                    customRelaysContainer.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(4)})
+                }
+                val checkOne=button(btnRow,if(checkingCustomRelayId==entry.id)"Checking…" else "Check"){
+                    val host=RelayDns.parseEndpoint(entry.endpoint)?.first ?: entry.endpoint
+                    val allowOffline=NetworkStatus.isPrivateOrLocalRelayHost(host) || RelayDns.isLoopbackEndpoint(entry.endpoint)
+                    if(!allowOffline && !ensureOnlineForAction())return@button
+                    checkingCustomRelayId=entry.id
+                    customRelayHealth.remove(entry.id)
+                    renderCustomRelaysList()
+                    Thread{
+                        val res=RelayRecovery.checkCustomRelay(entry.endpoint,stopped={isDestroyed})
+                        runOnUiThread{
+                            if(isDestroyed)return@runOnUiThread
+                            checkingCustomRelayId=null
+                            customRelayHealth[entry.id]=res
+                            renderCustomRelaysList()
+                        }
+                    }.start()
+                }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
+                val editBtn=button(btnRow,"Edit"){openCustomRelayEditor(entry)}.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
+                val delBtn=button(btnRow,"Delete"){
+                    AppSettings.deleteCustomRelay(this@MainActivity,entry.id)
+                    customRelayHealth.remove(entry.id)
+                    renderCustomRelaysList()
+                    updatePanels()
+                }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
+                dynamicRelaySettingsViews.addAll(listOf(checkOne,editBtn,delBtn))
+            }
+            val addRelay=button(customRelaysContainer,"+ Add custom relay"){openCustomRelayEditor(null)}
+            dynamicRelaySettingsViews.add(addRelay)
+            settingsConfiguration.addAll(dynamicRelaySettingsViews)
+            for(v in dynamicRelaySettingsViews){
+                v.isEnabled=!locked && !(checkingCustomRelayId!=null && v is Button && v.text=="Checking…")
+                v.alpha=if(locked).45f else 1f
+            }
+        }
+        renderCustomRelaysList()
+        label(relays,"Applies strictly to non-browser Croc transfers. Send to browser and EasySendMe always use public/ESM relays.").textSize=12f
         val results=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
         val check=button(relays,"Check Croc public relays"){}
         check.setOnClickListener{
             if(!ensureOnlineForAction())return@setOnClickListener
             check.isEnabled=false;results.visibility=View.VISIBLE;results.text="Checking Croc public relays…"
             Thread{
-                val outcome=runCatching{RelayRecovery.healthy(stopped={isDestroyed})}
+                val outcome=runCatching{
+                    val healthyPublic=RelayRecovery.healthy(stopped={isDestroyed})
+                    val esmList=RelayRecovery.esmRelays.filter{it !in RelayRecovery.relays}
+                    val healthyEsm=esmList.filter{ep->
+                        RelayRecovery.checkCustomRelay(ep,stopped={isDestroyed}).getOrDefault(false)
+                    }
+                    healthyPublic to healthyEsm
+                }
                 runOnUiThread{
                     if(isDestroyed)return@runOnUiThread
                     check.isEnabled=true
-                    results.text=outcome.fold({healthy->
-                        RelayRecovery.relays.joinToString("\n"){"$it · ${if(it in healthy)"Reachable" else "Unreachable"}"}+"\n\n"+
-                        if(healthy.isEmpty())"No public relay reachable. Use Sendme instead." else "Reachability from this phone; a transfer may still fail later."
+                    results.text=outcome.fold({(healthyPublic,healthyEsm)->
+                        val publicLines=RelayRecovery.relays.map{"$it · ${if(it in healthyPublic)"Reachable" else "Unreachable"}"}
+                        val esmLines=RelayRecovery.esmRelays.filter{it !in RelayRecovery.relays}.map{"$it (ESM) · ${if(it in healthyEsm)"Reachable" else "Unreachable"}"}
+                        val allLines=publicLines+esmLines
+                        allLines.joinToString("\n")+"\n\n"+
+                        if(healthyPublic.isEmpty() && healthyEsm.isEmpty())"No public relay reachable. Use Sendme instead." else "Reachability from this phone; a transfer may still fail later."
                     },{"Check failed: ${it.message}"})
                     results.text=relayResultColors(results.text)
                 }
@@ -1428,10 +1699,12 @@ class MainActivity:ComponentActivity() {
         verifySasSendChoice.buttonTintList=tint
         verifySasReceiveChoice.buttonTintList=tint
         val highlight=Color.argb(110,Color.red(color),Color.green(color),Color.blue(color))
-        listOf(code,sendCode,message).forEach{
+        listOf(code,sendCode).forEach{
             it.backgroundTintList=tint
             it.highlightColor=highlight
         }
+        // Multiline message keeps its dark GradientDrawable fill; backgroundTintList would paint it solid accent.
+        message.highlightColor=highlight
         refreshSelection()
     }
     private fun updatePanels(){
@@ -1485,6 +1758,17 @@ class MainActivity:ComponentActivity() {
         clearText.visibility=if(textMode && message.text.isNotEmpty())View.VISIBLE else View.GONE
         filesChoice.background=rounded(if(!textMode)accent else Color.rgb(28,28,28));filesChoice.setTextColor(if(!textMode)Color.BLACK else ink)
         textChoice.background=rounded(if(textMode)accent else Color.rgb(28,28,28));textChoice.setTextColor(if(textMode)Color.BLACK else ink)
+        val activeCustomRelay=AppSettings.relay(this)
+        if(::sendRelayBadge.isInitialized){
+            val showSendRelay=selectedMode()=="Croc" && !browserSend && activeCustomRelay.isNotEmpty()
+            sendRelayBadge.visibility=if(showSendRelay)View.VISIBLE else View.GONE
+            sendRelayBadge.text=if(showSendRelay)"Custom relay active: $activeCustomRelay" else ""
+        }
+        if(::receiveRelayBadge.isInitialized){
+            val showRecvRelay=selectedMode()=="Croc" && activeCustomRelay.isNotEmpty()
+            receiveRelayBadge.visibility=if(showRecvRelay)View.VISIBLE else View.GONE
+            receiveRelayBadge.text=if(showRecvRelay)"Custom relay active: $activeCustomRelay" else ""
+        }
         updatePrimaryLabel()
     }
     private fun showEngineInfo(){
@@ -1627,6 +1911,36 @@ class MainActivity:ComponentActivity() {
         troubleshootBadge.visibility=if(unread)View.VISIBLE else View.GONE
         troubleshootButton.contentDescription=if(unread)"Troubleshoot: new guide or release news" else "Troubleshoot"
     }
+    private fun installedVersionName():String=runCatching{
+        @Suppress("DEPRECATION") packageManager.getPackageInfo(packageName,0).versionName.orEmpty()
+    }.getOrDefault("")
+    private fun updateAppUpdateBadge(){
+        val update=AppUpdateChecker.availableUpdate(this,installedVersionName())
+        if(update==null){
+            headerUpdateBadge.text=""
+            headerUpdateBadge.contentDescription="No app updates available"
+            headerUpdateBadge.setOnClickListener(null)
+            headerUpdateRow.visibility=View.GONE
+            return
+        }
+        headerUpdateBadge.text="Update available · v${update.version} · Tap to view"
+        headerUpdateBadge.contentDescription="App update available: v${update.version}. Tap to open update details."
+        headerUpdateBadge.setOnClickListener{showUpdateDialog(update)}
+        headerUpdateRow.visibility=View.VISIBLE
+    }
+    private fun showUpdateDialog(update:AppUpdateInfo){
+        val installed=installedVersionName().ifEmpty{"unknown"}
+        updateDialog?.dismiss()
+        updateDialog=AlertDialog.Builder(this)
+            .setTitle("DataBeam v${update.version} available")
+            .setMessage("Installed version: v$installed\n\nIf you installed via Google Play, check Play Store updates. Otherwise download the signed Android APK from GitHub Releases.")
+            .setNegativeButton("Close",null)
+            .setPositiveButton("Open GitHub Releases"){_,_->
+                if(!ensureOnlineForAction())return@setPositiveButton
+                runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(update.url)))}.onFailure{alert("Could not open release page")}
+            }
+            .show()
+    }
     private fun launchQrScanner(launcher:androidx.activity.result.ActivityResultLauncher<Intent>){
         val now=android.os.SystemClock.elapsedRealtime()
         if(now-lastScanLaunchAtMs<500L)return
@@ -1696,6 +2010,8 @@ class MainActivity:ComponentActivity() {
             if(selectedMode()=="EasySendMe"){
                 entered=QrSharing.newEasySendMeCode(entered)
                 require(QrSharing.easySendMeCode(entered)!=null){"Enter the sender’s EasySendMe code."}
+            } else if(selectedMode()=="Croc") {
+                require(entered.codePointCount(0,entered.length)>=7){"Croc code must be at least 7 characters."}
             }
             if(state.optString("action")=="receive" && state.optString("mode")==selectedMode() && state.optString("status") in listOf("paused","interrupted")) {
                 val old=if(selectedMode()=="Sendme")state.optString("ticket") else state.optString("code")
@@ -1710,9 +2026,12 @@ class MainActivity:ComponentActivity() {
                 }
             }
         }
-        val sendingText=selectedMode()=="Croc" && sendKind=="text"
+        val sendingText=action=="send" && selectedMode()=="Croc" && sendKind=="text"
         val rawOutgoing=if(selectedMode()=="Croc" && browserSend)"" else sendCode.text.toString().trim()
-        if(action=="send" && selectedMode()=="Croc")require(!rawOutgoing.endsWith("esm",true)){"Choose a Croc code that ends with something other than esm."}
+        if(action=="send" && selectedMode()=="Croc"){
+            require(!rawOutgoing.endsWith("esm",true)){"Choose a Croc code that ends with something other than esm."}
+            if(rawOutgoing.isNotEmpty())require(rawOutgoing.codePointCount(0,rawOutgoing.length)>=7){"Custom Croc code must be at least 7 characters."}
+        }
         val outgoingCode=if(selectedMode()=="EasySendMe" && rawOutgoing.isNotEmpty()){
             QrSharing.newEasySendMeCode(rawOutgoing).also{
                 require(QrSharing.easySendMeCode(it)!=null){"Enter an EasySendMe code with at least 7 characters and no spaces."}
@@ -1727,8 +2046,18 @@ class MainActivity:ComponentActivity() {
             sendChecked=verifySasSendChoice.isChecked,
             receiveChecked=verifySasReceiveChoice.isChecked,
         )
-        val effectiveRelay=if(action=="send" && selectedMode()=="Croc" && browserSend) "" else AppSettings.relay(this)
-        val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",selectedMode()).put("action",action).put("code",if(selectedMode()=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(selectedMode()=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(sendingText)emptyList<String>() else sources.map{it.toString()})).put("payloadNames",JSONArray(if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("broadcast",action=="send" && selectedMode()=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
+        val customRelayConfig=if(effectiveMode=="Croc" && !(action=="send" && browserSend)){
+            AppSettings.activeCustomRelayConfig(this).getOrThrow()
+        } else null
+        val effectiveRelay=when{
+            action=="send" && effectiveMode=="Croc" && browserSend -> ""
+            effectiveMode=="EasySendMe" -> AppSettings.easySendMeCrocRelay(this)
+            else -> customRelayConfig?.first.orEmpty()
+        }
+        val effectiveRelayPassword=if(effectiveMode=="Croc" && !(action=="send" && browserSend)){
+            customRelayConfig?.second.orEmpty()
+        } else ""
+        val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",selectedMode()).put("action",action).put("code",if(selectedMode()=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(selectedMode()=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(action=="send" && !sendingText)sources.map{it.toString()} else emptyList<String>())).put("payloadNames",JSONArray(if(action!="send")emptyList<String>() else if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("relayPassword",effectiveRelayPassword).put("broadcast",action=="send" && selectedMode()=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
         if(action=="send" && selectedMode()=="Croc" && !browserSend && confirmSas && activeSendSasToken.isNotEmpty()){
             c.put("crocSasResumeToken",activeSendSasToken)
         }
@@ -2518,8 +2847,13 @@ class MainActivity:ComponentActivity() {
         newTransfer.visibility=if(!running && !stopping && !s.optBoolean("connectionRetained"))View.VISIBLE else View.GONE
         clearTransferNote.visibility=newTransfer.visibility
         clearTransferNote.text="Clears this card. Saved files and history remain."
-        sharing.visibility=if(running && !receiving)View.VISIBLE else View.GONE
         val browserSendActive=running && !receiving && s.optString("mode")=="Croc" && s.optBoolean("browserSend")
+        ticket.text=if(running && !receiving && !s.optBoolean("troubleshooting")) {
+            if(browserSendActive) s.optString("code").takeIf{it.isNotEmpty()}?.let{browserShareUrl(s)}.orEmpty()
+            else s.optString(if(s.optString("mode")=="Sendme")"ticket" else "code")
+        } else ""
+        ticket.visibility=if(ticket.text.isNotEmpty())View.VISIBLE else View.GONE
+        sharing.visibility=if(running && !receiving && ticket.text.isNotEmpty())View.VISIBLE else View.GONE
         copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE
         copyBrowserLink.visibility=if(browserSendActive && !s.optBoolean("troubleshooting"))View.VISIBLE else View.GONE
         if(s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
@@ -2527,10 +2861,6 @@ class MainActivity:ComponentActivity() {
         sendmeFallback.visibility=if(s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
         crocFallback.visibility=if(s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
         val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();if(!s.optBoolean("browserSend"))setSendCodeQuietly(replacement);lastReplacement=replacement}
-        ticket.text=if(running && !receiving && !s.optBoolean("troubleshooting")) {
-            if(browserSendActive) s.optString("code").takeIf{it.isNotEmpty()}?.let{browserShareUrl(s)}.orEmpty()
-            else s.optString(if(s.optString("mode")=="Sendme")"ticket" else "code")
-        } else ""
         openReceived.visibility=if(receiving && s.optString("status")=="complete" && ((s.optJSONObject("published")?.length() ?: 0)>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0))View.VISIBLE else View.GONE
         receivedText.text=if(receiving)s.optString("text") else "";receivedText.visibility=if(receivedText.text.isEmpty())View.GONE else View.VISIBLE;receivedTextTitle.visibility=receivedText.visibility
         copyReceivedText.visibility=receivedText.visibility
@@ -2676,8 +3006,9 @@ class MainActivity:ComponentActivity() {
             val savedReceiveSas=AppSettings.verifySas(this,"receive")
             if(verifySasReceiveChoice.isChecked!=savedReceiveSas)setVerifySasChecked(false,savedReceiveSas,persist=false)
         }
-        updateBackgroundStatus();updateVpnBadges();render();handler.removeCallbacks(ticker);handler.postDelayed(ticker,500);updateTroubleshootBadge()
+        updateBackgroundStatus();updateVpnBadges();render();handler.removeCallbacks(ticker);handler.postDelayed(ticker,500);updateTroubleshootBadge();updateAppUpdateBadge()
         TroubleshootNews.check(applicationContext,force=true){runOnUiThread{if(!isDestroyed)updateTroubleshootBadge()}}
+        AppUpdateChecker.check(applicationContext,installedVersionName()){runOnUiThread{if(!isDestroyed)updateAppUpdateBadge()}}
         RelayRecovery.refreshRelaysAsync(applicationContext)
         // The first scan also clears inactive senders and expired transfer data.
         if(notificationsAllowed()){
@@ -2686,5 +3017,5 @@ class MainActivity:ComponentActivity() {
         }
     }
     override fun onPause(){handler.removeCallbacks(ticker);super.onPause()}
-    override fun onDestroy(){handler.removeCallbacks(hideTopToast);engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
+    override fun onDestroy(){handler.removeCallbacks(hideTopToast);updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
 }

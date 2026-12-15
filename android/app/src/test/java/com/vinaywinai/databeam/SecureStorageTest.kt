@@ -418,4 +418,35 @@ class SecureStorageTest {
         assertFalse(updatedSend.has("crocSasResumeToken"))
         assertEquals(sendTs, updatedSend.optLong("updatedAt"))
     }
+
+    @Test fun savedCustomCrocRelaysMigrateValidatePasswordAndIsolateEasySendMe() {
+        val ctx = fakeContext()
+        AppSettings.setRelay(ctx, "192.168.1.50:9009")
+        assertEquals("192.168.1.50:9009", AppSettings.relay(ctx))
+        assertEquals(1, AppSettings.savedCustomRelays(ctx).size)
+
+        // Personal non-public relay requires password before saving or transferring.
+        assertTrue(AppSettings.activeCustomRelayConfig(ctx).isFailure)
+        assertTrue(AppSettings.upsertCustomRelay(ctx, null, "129.225.84.238:9109", "").isFailure)
+
+        val personal = AppSettings.upsertCustomRelay(ctx, null, "129.225.84.238:9109", "my-relay-secret").getOrThrow()
+        assertEquals("129.225.84.238:9109", AppSettings.relay(ctx))
+        assertEquals("129.225.84.238:9109" to "my-relay-secret", AppSettings.activeCustomRelayConfig(ctx).getOrThrow())
+        // EasySendMe omits user non-loopback custom relays.
+        assertEquals("", AppSettings.easySendMeCrocRelay(ctx))
+
+        // Selecting None clears active custom relay while preserving saved list.
+        AppSettings.selectCustomRelay(ctx, null)
+        assertEquals("", AppSettings.relay(ctx))
+        assertEquals(2, AppSettings.savedCustomRelays(ctx).size)
+
+        // Known public and loopback relays allow blank password; loopback stays enabled for ESM tests.
+        assertTrue(AppSettings.upsertCustomRelay(ctx, null, "croc.schollz.com:9009", "").isSuccess)
+        val loopback = AppSettings.upsertCustomRelay(ctx, null, "127.0.0.1:19009", "").getOrThrow()
+        assertEquals("127.0.0.1:19009", AppSettings.easySendMeCrocRelay(ctx))
+
+        AppSettings.deleteCustomRelay(ctx, loopback.id)
+        AppSettings.deleteCustomRelay(ctx, personal.id)
+        assertEquals("", AppSettings.relay(ctx))
+    }
 }

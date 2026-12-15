@@ -158,7 +158,7 @@ object AppSettings {
     }
 
     private val transferDefaultKeys=listOf(
-        "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","crocRoutePreference",
+        "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","customCrocRelays","activeCustomCrocRelayId","crocRoutePreference",
         "connectionDelayMode","autoThirtySecReceives","autoThirtySecSends",
         "sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme",
         "transferCleanupDays","transferHistoryCap"
@@ -232,8 +232,191 @@ object AppSettings {
             settings.put("defaultEngine",engine)
         }
     }
-    fun relay(c:Context)=optString(readStore(c),"relay","")
-    fun setRelay(c:Context,value:String){updateStore(c,sync=false){it.put("relay",value.trim())}}
+    data class SavedCustomCrocRelay(
+        val id:String,
+        val endpoint:String,
+        val password:String="",
+    )
+
+    private fun parseSavedCustomRelays(store:JSONObject):MutableList<SavedCustomCrocRelay> {
+        val raw=optString(store,"customCrocRelays","")
+        val out=mutableListOf<SavedCustomCrocRelay>()
+        if(raw.isNotBlank()) {
+            val arr=runCatching{JSONArray(raw)}.getOrNull()
+            if(arr!=null) {
+                for(i in 0 until arr.length()) {
+                    val obj=arr.optJSONObject(i) ?: continue
+                    val id=obj.optString("id").trim()
+                    val ep=obj.optString("endpoint").trim()
+                    if(id.isNotEmpty() && ep.isNotEmpty()) {
+                        out.add(SavedCustomCrocRelay(id=id,endpoint=ep,password=obj.optString("password")))
+                    }
+                }
+            }
+        }
+        if(out.isEmpty() && !store.has("customCrocRelays")) {
+            val legacy=optString(store,"relay","").trim()
+            if(legacy.isNotEmpty()) {
+                out.add(SavedCustomCrocRelay(id="legacy-custom-relay",endpoint=legacy,password=""))
+            }
+        }
+        return out
+    }
+
+    private fun serializeSavedCustomRelays(list:List<SavedCustomCrocRelay>):String {
+        val arr=JSONArray()
+        for(entry in list) {
+            arr.put(JSONObject().put("id",entry.id).put("endpoint",entry.endpoint).put("password",entry.password))
+        }
+        return arr.toString()
+    }
+
+    fun savedCustomRelays(c:Context):List<SavedCustomCrocRelay> = parseSavedCustomRelays(readStore(c))
+
+    fun activeCustomRelayId(c:Context):String? {
+        val store=readStore(c)
+        val saved=parseSavedCustomRelays(store)
+        if(saved.isEmpty())return null
+        val explicit=optStringOrNull(store,"activeCustomCrocRelayId")?.trim()?.takeIf{it.isNotEmpty()}
+        if(explicit!=null) return explicit.takeIf{id->saved.any{it.id==id}}
+        if(!store.has("customCrocRelays")) {
+            val legacy=optString(store,"relay","").trim()
+            if(legacy.isNotEmpty()) return saved.firstOrNull()?.id
+        }
+        return null
+    }
+
+    fun activeCustomRelay(c:Context):SavedCustomCrocRelay? {
+        val id=activeCustomRelayId(c) ?: return null
+        return savedCustomRelays(c).firstOrNull{it.id==id}
+    }
+
+    fun customRelayRequiresPassword(endpoint:String):Boolean =
+        !RelayRecovery.isKnownPublicRelay(endpoint) && !RelayDns.isLoopbackEndpoint(endpoint)
+
+    fun activeCustomRelayConfig(c:Context):Result<Pair<String,String>?> {
+        val active=activeCustomRelay(c) ?: return Result.success(null)
+        val validated=RelayRecovery.validateCustomRelayEndpoint(active.endpoint)
+        if(validated.isFailure) return Result.failure(validated.exceptionOrNull()!!)
+        val ep=validated.getOrThrow()
+        val pass=active.password.trim()
+        if(customRelayRequiresPassword(ep) && pass.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Custom relay $ep requires a relay password. Open Settings -> Relays to set it."))
+        }
+        return Result.success(ep to pass)
+    }
+
+    fun activeCustomRelayPassword(c:Context,endpoint:String=""):String {
+        val active=activeCustomRelay(c) ?: return ""
+        val targetNorm=endpoint.trim().lowercase()
+        if(targetNorm.isEmpty() || active.endpoint.trim().lowercase()==targetNorm) {
+            return active.password.trim()
+        }
+        return ""
+    }
+
+    fun easySendMeCrocRelay(c:Context):String =
+        relay(c).takeIf{it.isNotEmpty() && RelayDns.isLoopbackEndpoint(it)}.orEmpty()
+
+    @Synchronized fun selectCustomRelay(c:Context,relayId:String?) {
+        updateStore(c,sync=true,"Could not save relay selection") { store ->
+            val list=parseSavedCustomRelays(store)
+            val chosen=relayId?.let{id->list.firstOrNull{it.id==id}}
+            store.put("customCrocRelays",serializeSavedCustomRelays(list))
+            if(chosen!=null) {
+                store.put("activeCustomCrocRelayId",chosen.id)
+                store.put("relay",chosen.endpoint)
+            } else {
+                store.remove("activeCustomCrocRelayId")
+                store.put("relay","")
+            }
+        }
+    }
+
+    @Synchronized fun upsertCustomRelay(c:Context,editId:String?,endpointRaw:String,passwordRaw:String):Result<SavedCustomCrocRelay> {
+        val endpointResult=RelayRecovery.validateCustomRelayEndpoint(endpointRaw)
+        if(endpointResult.isFailure) return Result.failure(endpointResult.exceptionOrNull()!!)
+        val endpoint=endpointResult.getOrThrow()
+        val password=passwordRaw.trim()
+        if(customRelayRequiresPassword(endpoint) && password.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Password is required for custom non-public Croc relays."))
+        }
+        var savedEntry:SavedCustomCrocRelay?=null
+        var dupError:String?=null
+        updateStore(c,sync=true,"Could not save custom Croc relay") { store ->
+            val list=parseSavedCustomRelays(store)
+            val duplicate=list.any{it.endpoint.equals(endpoint,ignoreCase=true) && editId!=it.id}
+            if(duplicate) {
+                dupError="Relay $endpoint is already in your saved list."
+                return@updateStore
+            }
+            if(editId!=null) {
+                val idx=list.indexOfFirst{it.id==editId}
+                if(idx>=0) {
+                    val updated=SavedCustomCrocRelay(id=editId,endpoint=endpoint,password=password)
+                    list[idx]=updated
+                    savedEntry=updated
+                    store.put("customCrocRelays",serializeSavedCustomRelays(list))
+                    if(optString(store,"activeCustomCrocRelayId","")==editId) {
+                        store.put("relay",endpoint)
+                    }
+                    return@updateStore
+                }
+            }
+            val newId="relay-${java.util.UUID.randomUUID().toString().replace("-","").take(12)}"
+            val created=SavedCustomCrocRelay(id=newId,endpoint=endpoint,password=password)
+            list.add(created)
+            savedEntry=created
+            store.put("customCrocRelays",serializeSavedCustomRelays(list))
+            store.put("activeCustomCrocRelayId",newId)
+            store.put("relay",endpoint)
+        }
+        dupError?.let{return Result.failure(IllegalArgumentException(it))}
+        return Result.success(savedEntry ?: error("Could not save custom relay"))
+    }
+
+    @Synchronized fun deleteCustomRelay(c:Context,relayId:String) {
+        updateStore(c,sync=true,"Could not delete custom Croc relay") { store ->
+            val list=parseSavedCustomRelays(store)
+            list.removeAll{it.id==relayId}
+            store.put("customCrocRelays",serializeSavedCustomRelays(list))
+            if(optString(store,"activeCustomCrocRelayId","")==relayId) {
+                store.remove("activeCustomCrocRelayId")
+                store.put("relay","")
+            }
+        }
+    }
+
+    fun relay(c:Context):String {
+        val store=readStore(c)
+        val active=activeCustomRelay(c)
+        if(active!=null) return active.endpoint
+        if(!store.has("customCrocRelays")) return optString(store,"relay","").trim()
+        return ""
+    }
+    @Synchronized fun setRelay(c:Context,value:String){
+        val trimmed=value.trim()
+        updateStore(c,sync=false){store->
+            val list=parseSavedCustomRelays(store)
+            if(trimmed.isEmpty()) {
+                store.put("customCrocRelays",serializeSavedCustomRelays(list))
+                store.remove("activeCustomCrocRelayId")
+                store.put("relay","")
+            } else {
+                val existing=list.firstOrNull{it.endpoint.equals(trimmed,ignoreCase=true)}
+                val targetId=existing?.id ?: "relay-${java.util.UUID.randomUUID().toString().replace("-","").take(12)}"
+                if(existing==null) {
+                    list.add(SavedCustomCrocRelay(id=targetId,endpoint=trimmed,password=""))
+                } else {
+                    val idx=list.indexOfFirst{it.id==targetId}
+                    list[idx]=existing.copy(endpoint=trimmed)
+                }
+                store.put("customCrocRelays",serializeSavedCustomRelays(list))
+                store.put("activeCustomCrocRelayId",targetId)
+                store.put("relay",trimmed)
+            }
+        }
+    }
     fun crocRoutePreference(c:Context)=CrocRoutePreference.fromStored(optStringOrNull(readStore(c),"crocRoutePreference"))
     fun setCrocRoutePreference(c:Context,value:CrocRoutePreference){updateStore(c,sync=false){it.put("crocRoutePreference",value.name)}}
     fun connectionDelayMode(c:Context)=ConnectionDelayMode.fromStored(optStringOrNull(readStore(c),"connectionDelayMode"))

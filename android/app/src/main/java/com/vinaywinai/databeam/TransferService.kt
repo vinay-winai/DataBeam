@@ -897,9 +897,10 @@ class TransferService : Service() {
         triedCandidates:List<String>,
         triedResolved:Set<String>,
         lastResolved:String?,
+        easySendMe:Boolean=false,
     ):Pair<Int,String>? {
         if(!RelayRecovery.refreshRelaysOnReceiveFailure(this) || stopping.get()) return null
-        val updated=RelayRecovery.receiveCandidates(code)
+        val updated=if(easySendMe) RelayRecovery.easySendMeReceiveCandidates(code) else RelayRecovery.receiveCandidates(code)
         val triedSet=triedCandidates.toHashSet()
         val newIdx=updated.indexOfFirst{it !in triedSet}
         if(newIdx<0) return null
@@ -924,14 +925,29 @@ class TransferService : Service() {
         triedResolved:MutableSet<String> = mutableSetOf(),
         lastResolved:String?=null,
         candidatesFailed:Int=0,
+        esmSendIndex:Int=0,
     ):String {
-        val isEasyCrocLookup=action=="receive" && c.optString("mode")=="EasySendMe"
-        val customRelayInput=c.optString("relay")
+        val isEasyMode=c.optString("mode")=="EasySendMe"
+        val isEasyCrocLookup=action=="receive" && isEasyMode
+        val isBrowserCrocSend=action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")
+        val rawCustomRelay=c.optString("relay").trim()
+        val customRelayInput=when {
+            isBrowserCrocSend -> ""
+            isEasyMode && rawCustomRelay.isNotEmpty() && !RelayDns.isLoopbackEndpoint(rawCustomRelay) -> ""
+            else -> rawCustomRelay
+        }
+        val relayPassword=if(c.optString("mode")=="Croc" && !isBrowserCrocSend && customRelayInput.isNotEmpty()) {
+            c.optString("relayPassword").ifBlank{AppSettings.activeCustomRelayPassword(this,customRelayInput)}.trim()
+        } else ""
+        if(c.optString("mode")=="Croc" && !isBrowserCrocSend && customRelayInput.isNotEmpty() &&
+            AppSettings.customRelayRequiresPassword(customRelayInput) && relayPassword.isEmpty()
+        ) {
+            error("Custom relay $customRelayInput requires a relay password. Open Settings -> Relays to set it.")
+        }
         val initialRelayHint=RelayDns.parseEndpoint(customRelayInput.ifEmpty { c.optString("code").takeIf{it.length>=7}?.let{RelayRecovery.relay(it)} ?: "" })?.first.orEmpty()
         check(deadline==null || SystemClock.elapsedRealtime()<deadline){
             synchronized(this){timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),false,initialRelayHint,isEasyCrocLookup)}
         }
-        val isBrowserCrocSend=action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")
         val oldCode=if(isBrowserCrocSend && allowRecovery) "" else c.optString("code")
         if(action=="send" && oldCode.isEmpty())c.put("randomCode",true)
         val code=when {
@@ -939,19 +955,28 @@ class TransferService : Service() {
                 synchronized(this){state.put("message","Selecting fastest Croc relay…")};persist()
                 RelayRecovery.newFastestCode(stopped={stopping.get()})
             }
-            action=="send" && c.optString("mode")=="EasySendMe" ->
+            action=="send" && isEasyMode ->
                 QrSharing.newEasySendMeCode(oldCode.ifEmpty { RelayRecovery.newCode() })
             else -> oldCode.ifEmpty { RelayRecovery.newCode() }
         }
         check(!stopping.get()){"Stopped"}
         if(code!=oldCode){c.put("code",code);synchronized(this){state.put("code",code)};persist()}
-        if(c.optString("mode")=="EasySendMe")require(QrSharing.easySendMeCode(code)!=null){"Enter an EasySendMe code with at least 7 characters and no spaces."}
+        if(isEasyMode)require(QrSharing.easySendMeCode(code)!=null){"Enter an EasySendMe code with at least 7 characters and no spaces."}
         require(code.length>=7){"Code must have at least 7 characters"}
         if(action=="send" && !c.optBoolean("randomCode")){
             AppSettings.remember(this,c.getString("mode"),"send",code)
         }
-        val receiveCandidates=if(action=="receive" && customRelayInput.isEmpty()) RelayRecovery.receiveCandidates(code) else emptyList()
-        val relay=customRelayInput.ifEmpty { receiveCandidates.getOrElse(candidateIndex){ RelayRecovery.relay(code) } }
+        val esmSendCandidates=if(action=="send" && isEasyMode && customRelayInput.isEmpty()) RelayRecovery.easySendMeSendCandidates(code) else emptyList()
+        val receiveCandidates=if(action=="receive" && customRelayInput.isEmpty()) {
+            if(isEasyMode) RelayRecovery.easySendMeReceiveCandidates(code) else RelayRecovery.receiveCandidates(code)
+        } else emptyList()
+        val relay=customRelayInput.ifEmpty {
+            when {
+                action=="receive" -> receiveCandidates.getOrElse(candidateIndex){ RelayRecovery.relay(code) }
+                esmSendCandidates.isNotEmpty() -> esmSendCandidates.getOrElse(esmSendIndex){ RelayRecovery.relay(code) }
+                else -> RelayRecovery.relay(code)
+            }
+        }
         val relayHint=RelayDns.parseEndpoint(relay)?.first ?: initialRelayHint
         val attemptId=c.getString("id")
         val attemptReceipt by lazy { CrocBatchReview.receipt(this,attemptId) }
@@ -987,6 +1012,7 @@ class TransferService : Service() {
             triedResolved.add(resolvedRelay)
         }
         val args=mutableListOf(File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,"--yes","--ignore-stdin","--relay",resolvedRelay)
+        if(relayPassword.isNotEmpty()) args.add("--disable-clipboard")
         if(c.optBoolean("confirmSas") && !(action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")))args.add("--confirm")
         if(action=="send") {
             args.add("send")
@@ -1026,6 +1052,7 @@ class TransferService : Service() {
             val command=listOf("/system/bin/sh","-c","echo DATABEAM_CHILD_PID=$$; exec \"$@\"","databeam-croc")+args
             builder=ProcessBuilder(command).directory(output)
             builder.environment().putAll(mapOf("CROC_SECRET" to code,"HOME" to filesDir.absolutePath,"TMPDIR" to cacheDir.absolutePath,"DATABEAM_CROC_PROGRESS" to "1","DATABEAM_CROC_SAS_GATE" to "1","DATABEAM_CROC_RECONNECT_TIMEOUT_MS" to connectionWaitMs.toString(),"DATABEAM_LOCAL_VPN" to localVpnEnv,"DATABEAM_ALLOW_PEER_VPN_WAIT" to allowPeerVpnEnv,"CROC_NO_UPDATE_CHECK" to "1"))
+            if(relayPassword.isNotEmpty()) builder.environment()["CROC_PASS"]=relayPassword else builder.environment().remove("CROC_PASS")
             textFile?.let{builder.environment()["DATABEAM_CROC_TEXT_FILE"]=it.absolutePath}
             if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend") && c.optBoolean("confirmSas")){
                 c.optString("crocSasResumeToken").takeIf{it.matches(SAS_TOKEN_HEX_REGEX)}?.let{
@@ -1551,8 +1578,8 @@ class TransferService : Service() {
                 !payloadStarted.get() &&
                 !stopping.get()
             ) {
-                tryRefreshPublicRelaysAndPickNewCandidate(code,receiveCandidates,triedResolved,resolvedRelay)?.let{(newIdx,newResolved)->
-                    val nextRelay=RelayRecovery.receiveCandidates(code)[newIdx]
+                tryRefreshPublicRelaysAndPickNewCandidate(code,receiveCandidates,triedResolved,resolvedRelay,isEasyMode)?.let{(newIdx,newResolved)->
+                    val nextRelay=if(isEasyMode) RelayRecovery.easySendMeReceiveCandidates(code)[newIdx] else RelayRecovery.receiveCandidates(code)[newIdx]
                     log("Updated public relay directory; checking compatible relay $nextRelay…")
                     return crocAttempt(
                         c,action,text,allowRecovery=false,
@@ -1615,8 +1642,8 @@ class TransferService : Service() {
                 !resumeTimedOut.get() &&
                 RelayRecovery.isReceiveMismatchOrNotFoundFailure(rawErrors)
             ) {
-                tryRefreshPublicRelaysAndPickNewCandidate(code,receiveCandidates,triedResolved,resolvedRelay)?.let{(newIdx,newResolved)->
-                    val nextRelay=RelayRecovery.receiveCandidates(code)[newIdx]
+                tryRefreshPublicRelaysAndPickNewCandidate(code,receiveCandidates,triedResolved,resolvedRelay,isEasyMode)?.let{(newIdx,newResolved)->
+                    val nextRelay=if(isEasyMode) RelayRecovery.easySendMeReceiveCandidates(code)[newIdx] else RelayRecovery.receiveCandidates(code)[newIdx]
                     log("Updated public relay directory; checking compatible relay $nextRelay…")
                     return crocAttempt(
                         c,action,text,allowRecovery=false,
@@ -1627,7 +1654,24 @@ class TransferService : Service() {
                     )
                 }
             }
-            if(allowRecovery && !resumeTimedOut.get() && !retainedCrocResumeTimedOut && c.optString("relay").isEmpty() && !payloadStarted.get() && !stopping.get() && RelayRecovery.transportError(rawErrors)) {
+            if(!payloadStarted.get() &&
+                action=="send" &&
+                isEasyMode &&
+                customRelayInput.isEmpty() &&
+                esmSendIndex+1<esmSendCandidates.size &&
+                !peerJoined.get() &&
+                !stopping.get() &&
+                !resumeTimedOut.get() &&
+                (RelayRecovery.transportError(rawErrors) || RelayRecovery.isDnsFailure(rawErrors))
+            ) {
+                val nextIdx=esmSendIndex+1
+                log("Dedicated EasySendMe relay $relay unavailable; falling back to public Croc relay ${esmSendCandidates[nextIdx]}…")
+                return crocAttempt(
+                    c,action,text,allowRecovery,effectiveDeadlineRef.get(),
+                    esmSendIndex=nextIdx,
+                )
+            }
+            if(allowRecovery && !resumeTimedOut.get() && !retainedCrocResumeTimedOut && customRelayInput.isEmpty() && !payloadStarted.get() && !stopping.get() && RelayRecovery.transportError(rawErrors)) {
                 synchronized(this){state.put("relayNotice","Auto troubleshooting Croc public relays…").put("troubleshooting",true)}
                 update("running","Auto troubleshooting Croc public relays…")
                 val healthy=RelayRecovery.healthy(stopped={stopping.get()})

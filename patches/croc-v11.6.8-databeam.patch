@@ -2813,7 +2813,7 @@ index 5360a78..d32c4dd 100644
  	Features []string `json:"f,omitempty"`
  }
 diff --git a/src/tcp/tcp.go b/src/tcp/tcp.go
-index 7d3b3a9..8132b39 100644
+index 7d3b3a9..de3bfe6 100644
 --- a/src/tcp/tcp.go
 +++ b/src/tcp/tcp.go
 @@ -362,14 +362,15 @@ func (s *server) serve(listener net.Listener) error {
@@ -2835,7 +2835,21 @@ index 7d3b3a9..8132b39 100644
  				if deleteIt {
  					s.deleteRoom(room)
  					break
-@@ -528,11 +529,11 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
+@@ -519,6 +520,13 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
+ 		if sendErr := send(enc); sendErr != nil {
+ 			return handshakeResult{}, fmt.Errorf("send error: %w", sendErr)
+ 		}
++		// Half-close write and drain any already-pipelined room frame so TCP sends FIN
++		// after "bad password" instead of resetting the socket with unread recv data.
++		if cw, ok := c.Connection().(interface{ CloseWrite() error }); ok {
++			_ = cw.CloseWrite()
++		}
++		_ = c.Connection().SetReadDeadline(time.Now().Add(200 * time.Millisecond))
++		_, _ = io.CopyN(io.Discard, c.Connection(), maxHandshakeRoomSize+32)
+ 		return handshakeResult{}, passwordErr
+ 	}
+ 
+@@ -528,11 +536,11 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
  	// after this bounded wait and then send the room as before.
  	var earlyRoom []byte
  	if s.fastAdmission != nil && s.banner != "" {
@@ -2849,8 +2863,22 @@ index 7d3b3a9..8132b39 100644
  		if err != nil {
  			if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
  				return handshakeResult{}, err
-@@ -893,18 +894,27 @@ func ConnectToTCPServerControl(address, password, room string, timelimit ...time
+@@ -891,20 +899,62 @@ func ConnectToTCPServerControl(address, password, room string, timelimit ...time
+ 
+ // ConnectToTCPServerControlContext joins a control room and closes the
  // connection if the caller cancels during dialing or relay authentication.
++func isPostAuthReset(err error) bool {
++	if err == nil {
++		return false
++	}
++	msg := strings.ToLower(err.Error())
++	return errors.Is(err, io.EOF) ||
++		strings.Contains(msg, "connection reset") ||
++		strings.Contains(msg, "forcibly closed") ||
++		strings.Contains(msg, "broken pipe") ||
++		strings.Contains(msg, "eof")
++}
++
  func ConnectToTCPServerControlContext(ctx context.Context, address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, capability string, err error) {
  	defer func() { err = redact.Error(err, password, room) }()
 -	c, err = comm.NewConnectionContext(ctx, address, timelimit...)
@@ -2861,28 +2889,50 @@ index 7d3b3a9..8132b39 100644
 +			handshakeCtx, cancelHandshake = context.WithTimeout(ctx, timelimit[0])
 +		}
 +	}
++	defer cancelHandshake()
 +	c, err = comm.NewConnectionContext(handshakeCtx, address, timelimit...)
  	if err != nil {
-+		cancelHandshake()
  		log.Debug(err)
  		return
  	}
 -	stopClose := context.AfterFunc(ctx, c.Close)
 -	defer stopClose()
-+	stopClose := context.AfterFunc(handshakeCtx, c.Close)
- 	banner, ipaddr, capability, err = HandshakeTCPServerCapability(c, password, room)
+-	banner, ipaddr, capability, err = HandshakeTCPServerCapability(c, password, room)
 -	if ctxErr := ctx.Err(); ctxErr != nil {
++	stopClose := context.AfterFunc(handshakeCtx, c.Close)
++	var resetAfterAuth bool
++	banner, ipaddr, capability, resetAfterAuth, err = handshakeTCPServerCapabilityMode(c, password, room, true)
 +	closeStopped := stopClose()
++	if err != nil && resetAfterAuth && closeStopped && handshakeCtx.Err() == nil &&
++		strings.TrimSpace(password) != "" && strings.TrimSpace(password) != "pass123" {
++		// Unpatched Linux relays can RST a socket when a pipelined room frame sits unread after
++		// a wrong-password response, masking "bad password". Retry once without pipelining.
++		c.Close()
++		c2, err2 := comm.NewConnectionContext(handshakeCtx, address, timelimit...)
++		if err2 == nil {
++			stopClose2 := context.AfterFunc(handshakeCtx, c2.Close)
++			var b2, ip2, cap2 string
++			b2, ip2, cap2, _, err2 = handshakeTCPServerCapabilityMode(c2, password, room, false)
++			closeStopped2 := stopClose2()
++			if err2 == nil && closeStopped2 && handshakeCtx.Err() == nil {
++				return c2, b2, ip2, cap2, nil
++			}
++			c2.Close()
++			if ctxErr := handshakeCtx.Err(); ctxErr != nil {
++				err2 = ctxErr
++			}
++			return nil, "", "", "", err2
++		}
++	}
 +	if ctxErr := handshakeCtx.Err(); ctxErr != nil {
  		err = ctxErr
  	}
 -	if err != nil {
-+	cancelHandshake()
 +	if err != nil || !closeStopped {
  		c.Close()
  		c = nil
  		log.Debug(err)
-@@ -927,10 +937,16 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+@@ -927,10 +977,16 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
  		if len(timelimit) > 0 {
  			timeout = timelimit[0]
  		}
@@ -2902,7 +2952,7 @@ index 7d3b3a9..8132b39 100644
  			var request []byte
  			request, err = encodeFastAdmissionRequest(capability, room)
  			if err == nil {
-@@ -940,17 +956,23 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+@@ -940,17 +996,23 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
  				var confirmation []byte
  				confirmation, err = c.Receive()
  				if err == nil && bytes.Equal(confirmation, []byte("ok")) {
@@ -2928,7 +2978,7 @@ index 7d3b3a9..8132b39 100644
  					c.Close()
  					return nil, "", "", false, errors.New("relay room full")
  				}
-@@ -958,6 +980,7 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+@@ -958,6 +1020,7 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
  			stopClose()
  			c.Close()
  		}
@@ -2936,11 +2986,88 @@ index 7d3b3a9..8132b39 100644
  		log.Debug("fast relay admission unavailable; retrying legacy handshake")
  	}
  	c, banner, ipaddr, _, err = ConnectToTCPServerControlContext(ctx, address, password, room, timelimit...)
+@@ -975,6 +1038,11 @@ func HandshakeTCPServer(c *comm.Comm, password, room string) (banner string, ipa
+ // HandshakeTCPServerCapability is HandshakeTCPServer plus the optional opaque
+ // data-port capability advertised by an upgraded relay.
+ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner string, ipaddr string, capability string, err error) {
++	banner, ipaddr, capability, _, err = handshakeTCPServerCapabilityMode(c, password, room, true)
++	return
++}
++
++func handshakeTCPServerCapabilityMode(c *comm.Comm, password, room string, pipelineRoom bool) (banner string, ipaddr string, capability string, resetAfterAuth bool, err error) {
+ 	defer func() { err = redact.Error(err, password, room) }()
+ 
+ 	// get PAKE connection with server to establish strong key to transfer info
+@@ -1027,26 +1095,26 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
+ 		return
+ 	}
+ 
+-	// The room identifier uses the same relay-session key as the password, so
+-	// there is no need to wait for the authentication banner before sending it.
+-	// Existing relays read the frames in their original order and simply find
+-	// this one already buffered after password verification. This pipelines the
+-	// last admission flight without changing the wire format.
+-	log.Debug("sending encrypted room identifier")
+-	bRoom, err := crypt.Encrypt([]byte(room), strongKeyForEncryption)
+-	if err != nil {
+-		log.Debug(err)
+-		return
++	sendRoom := func() error {
++		log.Debug("sending encrypted room identifier")
++		bRoom, encryptErr := crypt.Encrypt([]byte(room), strongKeyForEncryption)
++		if encryptErr != nil {
++			return encryptErr
++		}
++		return c.Send(bRoom)
+ 	}
+-	err = c.Send(bRoom)
+-	if err != nil {
+-		log.Debug(err)
+-		return
++	if pipelineRoom {
++		// Wait for nothing on the happy path; server reads earlyRoom before banner.
++		if err = sendRoom(); err != nil {
++			log.Debug(err)
++			return
++		}
+ 	}
+ 
+ 	log.Debug("waiting for first ok")
+ 	enc, err := c.Receive()
+ 	if err != nil {
++		resetAfterAuth = pipelineRoom && isPostAuthReset(err)
+ 		log.Debug(err)
+ 		return
+ 	}
+@@ -1070,6 +1138,12 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
+ 	if len(parts) > 2 {
+ 		capability = parts[2]
+ 	}
++	if !pipelineRoom {
++		if err = sendRoom(); err != nil {
++			log.Debug(err)
++			return
++		}
++	}
+ 	log.Debug("waiting for room confirmation")
+ 	enc, err = c.Receive()
+ 	if err != nil {
 diff --git a/src/tcp/tcp_test.go b/src/tcp/tcp_test.go
-index 68d2957..4d037f4 100644
+index 68d2957..f9762e1 100644
 --- a/src/tcp/tcp_test.go
 +++ b/src/tcp/tcp_test.go
-@@ -1028,3 +1028,21 @@ func TestDualStackRelayBridgesIPv4AndIPv6(t *testing.T) {
+@@ -12,8 +12,10 @@ import (
+ 	"time"
+ 
+ 	"github.com/schollz/croc/v11/src/comm"
++	"github.com/schollz/croc/v11/src/crypt"
+ 	log "github.com/schollz/croc/v11/src/logger"
+ 	"github.com/schollz/croc/v11/src/message"
++	"github.com/schollz/pake/v3"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -1028,3 +1030,102 @@ func TestDualStackRelayBridgesIPv4AndIPv6(t *testing.T) {
  	}
  	assert.Equal(t, want, got)
  }
@@ -2961,6 +3088,87 @@ index 68d2957..4d037f4 100644
 +		t.Fatal(err)
 +	}
 +	c2.Close()
++}
++
++
++func TestDataBeamBadPasswordSurvivesPipelinedRoomFrame(t *testing.T) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer listener.Close()
++	go func() {
++		_ = RunWithListener(listener, "server-secret", WithBanner("12345"), WithLogLevel("error"))
++	}()
++
++	conn, err := comm.NewConnection(listener.Addr().String(), 5*time.Second)
++	require.NoError(t, err)
++	defer conn.Close()
++
++	A, err := pake.InitCurve(weakKey, 0, "siec")
++	require.NoError(t, err)
++	require.NoError(t, conn.Send(A.Bytes()))
++	Bbytes, err := conn.Receive()
++	require.NoError(t, err)
++	require.NoError(t, A.Update(Bbytes))
++	strongKey, err := A.SessionKey()
++	require.NoError(t, err)
++	cryptKey, salt, err := crypt.New(strongKey, nil)
++	require.NoError(t, err)
++	require.NoError(t, conn.Send(salt))
++
++	badPassEnc, err := crypt.Encrypt([]byte("pass123"), cryptKey)
++	require.NoError(t, err)
++	roomEnc, err := crypt.Encrypt([]byte("my-room"), cryptKey)
++	require.NoError(t, err)
++	require.NoError(t, conn.Send(badPassEnc))
++	require.NoError(t, conn.Send(roomEnc))
++
++	respEnc, err := conn.Receive()
++	require.NoError(t, err)
++	resp, err := crypt.Decrypt(respEnc, cryptKey)
++	require.NoError(t, err)
++	assert.Equal(t, []byte("bad password"), resp)
++}
++
++func TestDataBeamCustomPasswordFallbackRecoversBadPasswordAfterPostAuthReset(t *testing.T) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer listener.Close()
++
++	go func() {
++		for i := 0; i < 2; i++ {
++			rawConn, acceptErr := listener.Accept()
++			if acceptErr != nil {
++				return
++			}
++			c := comm.New(rawConn)
++			Abytes, rErr := c.Receive()
++			if rErr != nil {
++				c.Close()
++				continue
++			}
++			B, _ := pake.InitCurve(weakKey, 1, "siec")
++			_ = B.Update(Abytes)
++			_ = c.Send(B.Bytes())
++			sKey, _ := B.SessionKey()
++			salt, _ := c.Receive()
++			cryptKey, _, _ := crypt.New(sKey, salt)
++			_, _ = c.Receive() // password
++			if i == 0 {
++				if tc, ok := rawConn.(*net.TCPConn); ok {
++					_ = tc.SetLinger(0)
++				}
++				c.Close()
++			} else {
++				enc, _ := crypt.Encrypt([]byte("bad password"), cryptKey)
++				_ = c.Send(enc)
++				c.Close()
++			}
++		}
++	}()
++
++	_, _, _, badErr := ConnectToTCPServer(listener.Addr().String(), "wrong-secret", "custom-room", 5*time.Second)
++	require.Error(t, badErr)
++	assert.Contains(t, badErr.Error(), "bad password")
 +}
 diff --git a/src/utils/ctx.go b/src/utils/ctx.go
 index 447167d..d1a9045 100644

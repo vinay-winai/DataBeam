@@ -1355,6 +1355,41 @@ pub fn start_with_sas_vpn_and_network_timeouts(
     allow_peer_vpn_wait: bool,
     network_watch: Option<CrocNetworkWatch>,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
+    start_with_sas_vpn_network_and_relay_password(
+        history,
+        destination,
+        code,
+        binary,
+        previous,
+        unwrap_on_save,
+        relay,
+        None,
+        confirm_sas,
+        alternate_relay_wait,
+        connection_wait,
+        local_vpn,
+        allow_peer_vpn_wait,
+        network_watch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_sas_vpn_network_and_relay_password(
+    history: PathBuf,
+    destination: PathBuf,
+    code: String,
+    binary: &str,
+    previous: Option<ReceiveEntry>,
+    unwrap_on_save: bool,
+    relay: Option<String>,
+    relay_password: Option<String>,
+    confirm_sas: bool,
+    alternate_relay_wait: std::time::Duration,
+    connection_wait: std::time::Duration,
+    local_vpn: bool,
+    allow_peer_vpn_wait: bool,
+    network_watch: Option<CrocNetworkWatch>,
+) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
     fs::create_dir_all(&history)?;
     let is_fresh = previous.is_none();
     let review_changes = previous.as_ref().is_some_and(|entry| entry.can_change_code(&history));
@@ -1486,6 +1521,8 @@ pub fn start_with_sas_vpn_and_network_timeouts(
                 ),
                 local_vpn,
                 allow_peer_vpn_wait,
+                relay_password,
+                easy_sendme: false,
             },
             binary,
             entry.offer(&history),

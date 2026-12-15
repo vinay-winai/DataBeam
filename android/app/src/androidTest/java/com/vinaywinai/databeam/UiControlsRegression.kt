@@ -165,6 +165,8 @@ object UiControlsRegression {
                 for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, expanded")){
                     check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected only Relays open: $description"}
                 }
+                check(find(settingsRoot()){it is RadioButton && it.text.toString()=="None (Auto public relays)"}!=null){"None relay radio missing"}
+                check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}!=null){"Add custom relay button missing"}
             }
             Thread.sleep(250)
             main {
@@ -283,11 +285,19 @@ object UiControlsRegression {
                 check((field("clearReceiveCode") as View).visibility==View.GONE)
                 (field("sendCode") as EditText).setText("demo-clear-code")
                 check((field("clearSendCode") as View).visibility==View.VISIBLE)
+                (field("sendCode") as EditText).setText("abc")
+                check(!(field("primary") as Button).isEnabled){"Primary button stayed enabled for <7-char send code"}
+                check((field("sendCodeHint") as View).visibility==View.VISIBLE){"Inline send code length hint missing"}
                 (field("clearSendCode") as Button).performClick()
                 check((field("sendCode") as EditText).text.isEmpty())
                 check((field("clearSendCode") as View).visibility==View.GONE)
+                check((field("primary") as Button).isEnabled){"Primary button stayed disabled after clearing send code"}
                 navigationButton(activity,"receive").performClick()
+                (field("code") as EditText).setText("short")
+                check(!(field("primary") as Button).isEnabled){"Primary button stayed enabled for <7-char receive code"}
+                check((field("receiveCodeHint") as View).visibility==View.VISIBLE){"Inline receive code length hint missing"}
                 (field("code") as EditText).setText("demo-recv-code")
+                check((field("primary") as Button).isEnabled){"Primary button stayed disabled for valid receive code"}
                 check((field("clearReceiveCode") as View).visibility==View.VISIBLE)
                 (field("clearReceiveCode") as Button).performClick()
                 check((field("code") as EditText).text.isEmpty())
@@ -312,6 +322,7 @@ object UiControlsRegression {
             main {
                 (field("textChoice") as Button).performClick()
                 check((field("clearText") as View).visibility==View.GONE)
+                check((field("message") as EditText).minLines>=5 && (field("message") as EditText).scrollBarStyle==View.SCROLLBARS_INSIDE_INSET){"Text area styling missing"}
                 (field("message") as EditText).setText(text)
                 check((field("clearText") as View).visibility==View.VISIBLE)
                 (field("clearText") as Button).performClick()
@@ -434,6 +445,11 @@ object UiControlsRegression {
                 val sharingRow=field("sharing") as LinearLayout
                 TransferService.setBusyForTests(true)
                 try {
+                    val messageBox=field("message") as EditText
+                    check(messageBox.backgroundTintList==null){"Multiline message input must not be tinted with accent color"}
+                    transfer.edit().putString("state",JSONObject().put("id","empty-code-prep-$nonce").put("action","send").put("mode","Croc").put("status","running").put("code","").toString()).commit()
+                    invoke("render")
+                    check((field("ticket") as View).visibility==View.GONE && sharingRow.visibility==View.GONE){"Empty sharing code slot or share buttons remained visible before code generation"}
                     transfer.edit().putString("state",JSONObject().put("id","browser-link-on-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",true).put("code","amber-river-cloud").toString()).commit()
                     invoke("render")
                     check(sharingRow.visibility==View.VISIBLE && copyCodeButton.visibility==View.GONE && copyLinkButton.visibility==View.VISIBLE){"Copy code/Copy link visibility wrong for Croc Send to browser"}
@@ -443,7 +459,7 @@ object UiControlsRegression {
                     check(browserUrl.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Unexpected Copy link URL: $browserUrl"}
                     transfer.edit().putString("state",JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud").toString()).commit()
                     invoke("render")
-                    check(sharingRow.visibility==View.VISIBLE && copyCodeButton.visibility==View.VISIBLE && copyLinkButton.visibility==View.GONE){"Copy code/Copy link visibility wrong for regular Croc send"}
+                    check(sharingRow.visibility==View.VISIBLE && (field("ticket") as View).visibility==View.VISIBLE && copyCodeButton.visibility==View.VISIBLE && copyLinkButton.visibility==View.GONE){"Copy code/Copy link visibility wrong for regular Croc send"}
                 } finally {
                     TransferService.setBusyForTests(false)
                 }
@@ -473,6 +489,40 @@ object UiControlsRegression {
                 AppSettings.setConnectionDelayMode(c,ConnectionDelayMode.SEVEN_SEC)
                 check(AppSettings.autoThirtySecRemaining(c,"send")==0){"Changing ConnectionDelayMode did not clear auto-30s escalation"}
                 AppSettings.setConnectionDelayMode(c,ConnectionDelayMode.AUTO)
+                navigationButton(activity,"send").performClick()
+                selectMode.invoke(activity,"Croc")
+                (field("textChoice") as Button).performClick()
+                val lengthy=(1..25).joinToString("\n"){"Line $it of lengthy Croc message payload"}
+                (field("message") as EditText).setText(lengthy)
+            }
+            runner.waitForIdleSync()
+            main {
+                val msg=field("message") as EditText
+                check(msg.lineCount>=25 && msg.canScrollVertically(1)){"Lengthy multiline message cannot scroll down: lineCount=${msg.lineCount}"}
+                val bottom=(msg.layout!!.height-msg.height+msg.paddingTop+msg.paddingBottom).coerceAtLeast(1)
+                msg.scrollTo(0,bottom)
+                check(msg.canScrollVertically(-1)){"Scrolled multiline message cannot scroll back up"}
+                msg.scrollTo(0,0)
+                msg.setText("draft-secret-$nonce")
+                navigationButton(activity,"receive").performClick()
+                MainActivity::class.java.getDeclaredMethod("selectMode",String::class.java).apply{isAccessible=true}.invoke(activity,"Croc")
+                (field("code") as EditText).setText("1234-test-code")
+                (field("primary") as Button).performClick()
+            }
+            val receiveDraftLeakCheck=waitFor{it.optString("action")=="receive" && it.optString("code")=="1234-test-code"}
+            sessions.add(receiveDraftLeakCheck.getString("id"))
+            check(receiveDraftLeakCheck.optString("text").isEmpty() && (receiveDraftLeakCheck.optJSONArray("payloadNames")?.length() ?: 0)==0 && (receiveDraftLeakCheck.optJSONArray("uris")?.length() ?: 0)==0){"Croc receive leaked Send-tab draft state: $receiveDraftLeakCheck"}
+            main {
+                check((field("receivedText") as View).visibility==View.GONE && (field("copyReceivedText") as View).visibility==View.GONE){"Received text UI leaked Send-tab draft"}
+            }
+            if(TransferService.state(c).optString("status") in listOf("running","stopping")){
+                c.startService(Intent(c,TransferService::class.java).setAction("stop"))
+                waitFor{it.optString("status") !in listOf("running","stopping")}
+            }
+            main {
+                (field("message") as EditText).setText("")
+                (field("filesChoice") as Button).performClick()
+                (field("code") as EditText).setText("")
             }
             result.putString("result","PASS selection controls, engine accents, Settings section memory and bottom scroll, immediate file and text resend, missing-file guard, transfer lock and ongoing notification progress")
         }catch(error:Throwable){code=1;result.putString("error",error.stackTraceToString())}
