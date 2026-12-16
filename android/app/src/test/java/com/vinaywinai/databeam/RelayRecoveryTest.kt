@@ -352,4 +352,51 @@ class RelayRecoveryTest {
         assertEquals(24, restored.relays.size)
         assertEquals(4, restored.compatPoolSizes.first())
     }
+
+    @Test fun settingsCheckBudgetCoversADroppedSynAndTheDnsFallback(){
+        // One dropped SYN is retried at +1s and +3s, so the check needs a window past 3s.
+        assertTrue(RelayRecovery.CHECK_CONNECT_TIMEOUT_MS >= 5000)
+        assertTrue(RelayRecovery.checkPoolDeadlineMs(RelayRecovery.relays.size) >= 5000 + 8000)
+        assertEquals(15000L, RelayRecovery.checkPoolDeadlineMs(0))
+        assertEquals(15000L, RelayRecovery.checkPoolDeadlineMs(8))
+        assertEquals(15000L, RelayRecovery.checkPoolDeadlineMs(17))
+        assertEquals(21600L, RelayRecovery.checkPoolDeadlineMs(33))
+        assertEquals(28800L, RelayRecovery.checkPoolDeadlineMs(64))
+        assertEquals(30000L, RelayRecovery.checkPoolDeadlineMs(65))
+    }
+
+    @Test fun settingsCheckNeverRecordsASlowPath(){
+        NetworkStatus.clearSlowPath()
+        val result=RelayRecovery.healthyForCheck(
+            stopped={false},
+            connect={endpoint->
+                if(endpoint=="1.getcroc.com:9009")Thread.sleep(1200)
+                true
+            },
+        )
+        assertEquals(RelayRecovery.relays.sorted(),result)
+        // 1.2s clears the 1s slow-path threshold the transfer path records from.
+        assertFalse(NetworkStatus.isSlowPathRecent())
+    }
+
+    @Test fun settingsCheckSpacesProbeStartsSoSharedRelayIpsAreNotStampeded(){
+        val starts=java.util.Collections.synchronizedList(mutableListOf<Long>())
+        val begun=System.nanoTime()
+        val result=RelayRecovery.healthyForCheck(
+            stopped={false},
+            connect={starts.add((System.nanoTime()-begun)/1_000_000);true},
+        )
+        assertEquals(RelayRecovery.relays.sorted(),result)
+        val ordered=starts.sorted()
+        assertEquals(RelayRecovery.relays.size,ordered.size)
+        assertTrue("probes must be staggered: $ordered",(ordered[1]-ordered[0])>=50)
+        assertTrue("probes must be staggered: $ordered",(ordered[2]-ordered[1])>=50)
+    }
+
+    @Test fun settingsCheckReportsUnreachableInsteadOfHanging(){
+        val begun=System.nanoTime()
+        val result=RelayRecovery.healthyForCheck(stopped={false},connect={false})
+        assertTrue(result.isEmpty())
+        assertTrue((System.nanoTime()-begun)/1_000_000<RelayRecovery.CHECK_POOL_DEADLINE_MIN_MS)
+    }
 }

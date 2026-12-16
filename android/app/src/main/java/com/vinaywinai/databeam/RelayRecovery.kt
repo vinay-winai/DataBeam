@@ -33,6 +33,28 @@ object RelayRecovery {
     private const val MAX_RELAYS = 64
     private const val MAX_PROBE_THREADS = 16
     private const val MAX_MANIFEST_BYTES = 16 * 1024
+
+    /**
+     * Settings-page relay checks use their own probe policy: a dropped SYN is retried by the
+     * kernel at +1s and again at +3s, so a 3s connect reported healthy relays as Unreachable.
+     * Transfers keep the original 3s/10s/no-stagger contract through [healthy]'s defaults.
+     */
+    internal const val CHECK_CONNECT_TIMEOUT_MS = 5_000
+    internal const val CHECK_STAGGER_MS = 80L
+    internal const val CHECK_STAGGER_CAP_MS = 2_000L
+    private const val CHECK_BATCH_MS = 7_200L
+    internal const val CHECK_POOL_DEADLINE_MIN_MS = 15_000L
+    internal const val CHECK_POOL_DEADLINE_MAX_MS = 30_000L
+
+    /**
+     * Worst-case wall time for [relayCount] probes under the check policy: relays run
+     * [MAX_PROBE_THREADS] at a time and each probe may spend its 5s connect window after an
+     * 8s DNS fallback. Clamped so an oversized manifest cannot hang the Settings page.
+     */
+    internal fun checkPoolDeadlineMs(relayCount: Int): Long {
+        val batches = ((relayCount.coerceAtLeast(1) + MAX_PROBE_THREADS - 1) / MAX_PROBE_THREADS).toLong()
+        return (batches * CHECK_BATCH_MS).coerceIn(CHECK_POOL_DEADLINE_MIN_MS, CHECK_POOL_DEADLINE_MAX_MS)
+    }
     private val DOH_TXT_URLS = listOf(
         "https://1.1.1.1/dns-query?name=relays.getcroc.com&type=TXT",
         "https://8.8.8.8/resolve?name=relays.getcroc.com&type=TXT",
@@ -340,20 +362,52 @@ object RelayRecovery {
         return Result.success(if (':' in cleanHost) "[$cleanHost]:$effectivePort" else "$cleanHost:$effectivePort")
     }
 
-    fun checkCustomRelay(rawEndpoint: String, stopped: () -> Boolean = { false }): Result<Boolean> {
+    /**
+     * Diagnostics-only TCP probe: resolves with [onDohFallback] so a Settings click can stay
+     * silent about slow links, and honours [connectTimeoutMs].
+     */
+    private fun tcpProbe(
+        endpoint: String,
+        stopped: () -> Boolean,
+        connectTimeoutMs: Int,
+        onDohFallback: () -> Unit,
+    ): Boolean {
+        val target = RelayDns.resolveEndpoint(endpoint, stopped = stopped, onDohSuccess = onDohFallback)
+        val (host, port) = RelayDns.parseEndpoint(target) ?: (endpoint.substringBefore(':') to "9009")
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(host, port.toIntOrNull() ?: 9009), connectTimeoutMs)
+        }
+        return true
+    }
+
+    fun checkCustomRelay(
+        rawEndpoint: String,
+        stopped: () -> Boolean = { false },
+        timeoutMs: Int = 3000,
+        onDohFallback: () -> Unit = { NetworkStatus.recordSlowPath() },
+    ): Result<Boolean> {
         val validated = validateCustomRelayEndpoint(rawEndpoint)
         if (validated.isFailure) return Result.failure(validated.exceptionOrNull()!!)
         val endpoint = validated.getOrThrow()
-        val target = RelayDns.resolveEndpoint(endpoint, stopped = stopped)
+        val target = RelayDns.resolveEndpoint(endpoint, stopped = stopped, onDohSuccess = onDohFallback)
         val (host, port) = RelayDns.parseEndpoint(target) ?: return Result.success(false)
         val portNum = port.toIntOrNull() ?: return Result.success(false)
         return runCatching {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, portNum), 3000)
+                socket.connect(InetSocketAddress(host, portNum), timeoutMs)
             }
             true
         }.recover { false }
     }
+
+    /** Settings "Check" for a saved custom relay: tolerant timeout, no slow-path recording. */
+    fun checkCustomRelayForSettings(rawEndpoint: String, stopped: () -> Boolean = { false }): Result<Boolean> =
+        checkCustomRelay(
+            rawEndpoint,
+            stopped = stopped,
+            timeoutMs = CHECK_CONNECT_TIMEOUT_MS,
+            onDohFallback = {},
+        )
 
     internal fun sha256Mod(code: String, modulo: Int): Int {
         val hash = MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
@@ -973,23 +1027,32 @@ object RelayRecovery {
         slowThresholdNs: Long = NetworkStatus.SLOW_PATH_PROBE_THRESHOLD_NS,
         onSlowPath: () -> Unit = { NetworkStatus.recordSlowPath() },
         connect: (String) -> Boolean = { endpoint ->
-            val target = RelayDns.resolveEndpoint(endpoint, stopped = stopped)
-            val (host, port) = RelayDns.parseEndpoint(target) ?: (endpoint.substringBefore(':') to "9009")
-            Socket().use { socket -> socket.connect(InetSocketAddress(host, port.toIntOrNull() ?: 9009), 3000) }
-            true
+            tcpProbe(endpoint, stopped, 3000, { NetworkStatus.recordSlowPath() })
         },
+        poolDeadlineMs: Long = 10_000L,
+        staggerMs: Long = 0L,
     ): List<String> {
-        val poolSize = relays.size.coerceIn(1, MAX_PROBE_THREADS)
+        val targets = relays
+        val poolSize = targets.size.coerceIn(1, MAX_PROBE_THREADS)
         val pool = Executors.newFixedThreadPool(poolSize)
         try {
-            val tasks = relays.map { endpoint ->
+            val tasks = targets.mapIndexed { index, endpoint ->
                 pool.submit(Callable {
+                    // Relays sharing one IP drop their own simultaneous SYNs, so the check
+                    // path spaces probe starts; transfers pass 0 and behave as before.
+                    var remaining = (index * staggerMs).coerceAtMost(CHECK_STAGGER_CAP_MS)
+                    while (remaining > 0L && !stopped()) {
+                        val step = minOf(remaining, 10L)
+                        Thread.sleep(step)
+                        remaining -= step
+                    }
+                    if (stopped()) return@Callable null
                     val startedNs = System.nanoTime()
                     val ok = runCatching { connect(endpoint) }.getOrDefault(false)
                     if (ok) endpoint to (System.nanoTime() - startedNs) else null
                 })
             }
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(poolDeadlineMs)
             while (!stopped() && System.nanoTime() < deadline && tasks.any { !it.isDone }) Thread.sleep(50)
             val results = tasks.filter { it.isDone && !it.isCancelled }.mapNotNull { runCatching { it.get() }.getOrNull() }
             if (results.isNotEmpty() && results.minOf { it.second } >= slowThresholdNs) {
@@ -1000,6 +1063,21 @@ object RelayRecovery {
             pool.shutdownNow()
         }
     }
+
+    /**
+     * Settings-page "Check Croc public relays": tolerant of one dropped SYN, staggered, and
+     * silent on the slow-link marker so a diagnostic never steers later transfers.
+     */
+    fun healthyForCheck(
+        stopped: () -> Boolean,
+        connect: (String) -> Boolean = { endpoint -> tcpProbe(endpoint, stopped, CHECK_CONNECT_TIMEOUT_MS, {}) },
+    ): List<String> = healthy(
+        stopped = stopped,
+        onSlowPath = {},
+        connect = connect,
+        poolDeadlineMs = checkPoolDeadlineMs(relays.size),
+        staggerMs = CHECK_STAGGER_MS,
+    )
     fun replacement(old:String,endpoint:String,easySendMe:Boolean=false):String {
         val pool = currentPool
         if (pool.canSatisfyAllCompat(endpoint)) {

@@ -1454,7 +1454,7 @@ class MainActivity:ComponentActivity() {
                     customRelayHealth.remove(entry.id)
                     renderCustomRelaysList()
                     Thread{
-                        val res=RelayRecovery.checkCustomRelay(entry.endpoint,stopped={isDestroyed})
+                        val res=RelayRecovery.checkCustomRelayForSettings(entry.endpoint,stopped={isDestroyed})
                         runOnUiThread{
                             if(isDestroyed)return@runOnUiThread
                             checkingCustomRelayId=null
@@ -1489,10 +1489,10 @@ class MainActivity:ComponentActivity() {
             check.isEnabled=false;results.visibility=View.VISIBLE;results.text="Checking Croc public relays…"
             Thread{
                 val outcome=runCatching{
-                    val healthyPublic=RelayRecovery.healthy(stopped={isDestroyed})
+                    val healthyPublic=RelayRecovery.healthyForCheck(stopped={isDestroyed})
                     val esmList=RelayRecovery.esmRelays.filter{it !in RelayRecovery.relays}
                     val healthyEsm=esmList.filter{ep->
-                        RelayRecovery.checkCustomRelay(ep,stopped={isDestroyed}).getOrDefault(false)
+                        RelayRecovery.checkCustomRelayForSettings(ep,stopped={isDestroyed}).getOrDefault(false)
                     }
                     healthyPublic to healthyEsm
                 }
@@ -1516,12 +1516,7 @@ class MainActivity:ComponentActivity() {
             if(!ensureOnlineForAction())return@setOnClickListener
             checkSendme.isEnabled=false;sendmeResults.visibility=View.VISIBLE;sendmeResults.text="Connecting to a Sendme public relay…"
             Thread{
-                val startedNs=System.nanoTime()
                 val outcome=runCatching{JSONObject(NativeBridge.checkSendmeRelay())}
-                val elapsedNs=System.nanoTime()-startedNs
-                if(outcome.getOrNull()?.optBoolean("reachable")==true && elapsedNs>=NetworkStatus.SLOW_SENDME_PROBE_THRESHOLD_NS){
-                    NetworkStatus.recordSlowPath()
-                }
                 runOnUiThread{
                     if(isDestroyed)return@runOnUiThread
                     checkSendme.isEnabled=true

@@ -41,7 +41,7 @@ class SmokeInstrumentation:Instrumentation(){
    }
    if(args.getString("relay_test")=="true"){
     NativeBridge.initialize(targetContext)
-    val healthy=RelayRecovery.healthy({false})
+    val healthy=RelayRecovery.healthyForCheck({false})
     val sendme=JSONObject(NativeBridge.checkSendmeRelay())
     finish(0,Bundle().apply{putString("croc",healthy.joinToString());putString("sendme",sendme.toString())});return
    }
