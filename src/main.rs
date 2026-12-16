@@ -9986,19 +9986,6 @@ impl DataBeamApp {
                     if self.ticket_verification_deadline.is_some() && !self.ticket_verification_status.is_empty() {
                         ui.label(RichText::new(self.ticket_verification_status).color(p.text_secondary).size(12.0));
                     }
-                    let connecting = self.ticket_verification_deadline.is_some()
-                        || (!self.active_transfer_is_send()
-                            && self.transfer_phase != TransferPhase::Transferring)
-                        || matches!(
-                            self.transfer_phase,
-                            TransferPhase::Preparing | TransferPhase::EazySharingTicket
-                        );
-                    if connecting {
-                        if let Some(badge) = self.vpn_status_badge() {
-                            ui.add_space(2.0);
-                            status_badge(ui, &badge, WARNING);
-                        }
-                    }
                     ui.add_space(4.0);
 
                     let preparation_panel = self.build_preparation_panel_data();
@@ -16377,6 +16364,60 @@ mod parse_tests {
                 "{tool:?} receive must keep the log button: {labels:?}"
             );
         }
+    }
+
+    #[test]
+    fn vpn_badge_appears_only_in_the_header_not_the_transfer_card() {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Receive;
+        app.transfer_state = TransferState::Running;
+        app.transfer_is_send = Some(false);
+        app.transfer_phase = TransferPhase::WaitingForReceiver;
+        app.vpn_detected = true;
+        app.ticket_verification_deadline =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(7));
+
+        let card = transfer_card_labels(&mut app);
+        assert!(
+            !card.iter().any(|(text, _)| text.contains("VPN")
+                || text.contains("30s wait")
+                || text.contains("30s timeout")),
+            "the transfer card must not repeat the header's VPN/timeout badge: {card:?}"
+        );
+
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 560.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui_ctx| {
+                app.show_top_bar(ui_ctx);
+                egui::CentralPanel::default().show(ui_ctx, |ui| {
+                    app.show_transfer_status(ui);
+                });
+            },
+        );
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            collect_test_labels(&shape.shape, &mut labels);
+        }
+        let vpn_badges: Vec<_> = labels
+            .iter()
+            .filter(|(text, _)| text.contains("VPN detected") || text.contains("Local & Peer VPN"))
+            .collect();
+        assert_eq!(
+            vpn_badges.len(),
+            1,
+            "the VPN badge must render once (header only): {labels:?}"
+        );
+        assert!(
+            vpn_badges[0].0.contains("30s wait"),
+            "badge must keep its wait label: {vpn_badges:?}"
+        );
     }
 
     #[test]
