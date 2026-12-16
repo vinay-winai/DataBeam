@@ -10338,20 +10338,14 @@ impl DataBeamApp {
             {
                 wants_croc = true;
             }
-            // Code/ticket — for Croc sender, only show once past the Preparing phase
-            let show_code = self.transfer_code.is_some() && {
-                let sendme_receiver =
-                    self.selected_tool == SelectedTool::Sendme && self.view == AppView::Receive;
-                let croc_sender =
-                    self.selected_tool == SelectedTool::Croc && self.view == AppView::Send;
-                if sendme_receiver {
-                    false
-                } else if croc_sender {
-                    self.transfer_phase != TransferPhase::Preparing
-                } else {
-                    true
-                }
-            };
+            // Code/ticket — only a sender shares a code. Receiving already knows it, so the
+            // card (and its QR button) stays hidden for every engine while receiving, and a
+            // Croc sender only shows it once past the Preparing phase.
+            let show_code = self.transfer_code.is_some()
+                && self.view != AppView::Receive
+                && !(self.selected_tool == SelectedTool::Croc
+                    && self.view == AppView::Send
+                    && self.transfer_phase == TransferPhase::Preparing);
             if show_code {
                 if let Some(code) = &self.transfer_code.clone() {
                     ui.add_space(6.0);
@@ -16331,6 +16325,106 @@ mod parse_tests {
         assert!(
             regular_labels.iter().any(|(text, _)| text.contains("📋 Copy")),
             "non-browser Croc send card must keep Copy button: {regular_labels:?}"
+        );
+    }
+
+    fn transfer_card_labels(app: &mut DataBeamApp) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 560.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| {
+                    app.show_transfer_status(ui);
+                });
+            },
+        );
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            collect_test_labels(&shape.shape, &mut labels);
+        }
+        labels
+    }
+
+    #[test]
+    fn receive_cards_never_show_a_share_code_or_qr_button() {
+        for (tool, code) in [
+            (SelectedTool::Croc, "amber-river-cloud"),
+            (SelectedTool::EazySendme, "amber-river-cloud-esm"),
+            (SelectedTool::Sendme, "blobabc"),
+        ] {
+            let mut app = DataBeamApp::default();
+            app.selected_tool = tool;
+            app.view = AppView::Receive;
+            app.transfer_state = TransferState::Running;
+            app.transfer_phase = TransferPhase::Transferring;
+            app.transfer_code = Some(code.to_string());
+            app.transfer_log.push("Downloading ... 1.0 MiB/2.0 MiB".to_string());
+
+            let labels = transfer_card_labels(&mut app);
+            for hidden in ["Share this code:", "Share this ticket:", "EasySendMe code:", "Show QR"] {
+                assert!(
+                    !labels.iter().any(|(text, _)| text.contains(hidden)),
+                    "{tool:?} receive must hide {hidden:?}: {labels:?}"
+                );
+            }
+            assert!(
+                labels.iter().any(|(text, _)| text.contains("Copy Log")),
+                "{tool:?} receive must keep the log button: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_cards_still_show_the_share_code_and_qr_button() {
+        for (tool, expected) in [
+            (SelectedTool::Croc, "Share this code:"),
+            (SelectedTool::EazySendme, "EasySendMe code:"),
+            (SelectedTool::Sendme, "Share this ticket:"),
+        ] {
+            let mut app = DataBeamApp::default();
+            app.selected_tool = tool;
+            app.view = AppView::Send;
+            app.transfer_state = TransferState::Running;
+            app.transfer_phase = TransferPhase::WaitingForReceiver;
+            app.transfer_code = Some("amber-river-cloud".to_string());
+
+            let labels = transfer_card_labels(&mut app);
+            assert!(
+                labels.iter().any(|(text, _)| text.contains(expected)),
+                "{tool:?} send must keep {expected:?}: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|(text, _)| text.contains("Show QR")),
+                "{tool:?} send must keep the QR button: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn croc_send_hides_the_code_only_while_preparing() {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Send;
+        app.transfer_state = TransferState::Running;
+        app.transfer_phase = TransferPhase::Preparing;
+        app.transfer_code = Some("amber-river-cloud".to_string());
+
+        let preparing = transfer_card_labels(&mut app);
+        assert!(
+            !preparing.iter().any(|(text, _)| text.contains("Share this code:")),
+            "Croc send must hide the code while preparing: {preparing:?}"
+        );
+
+        app.transfer_phase = TransferPhase::WaitingForReceiver;
+        let sharing = transfer_card_labels(&mut app);
+        assert!(
+            sharing.iter().any(|(text, _)| text.contains("Share this code:")),
+            "Croc send must show the code once the relay accepts it: {sharing:?}"
         );
     }
 
