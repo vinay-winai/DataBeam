@@ -1294,6 +1294,22 @@ mod tests {
     }
 
     #[test]
+    fn public_manifest_accepts_up_to_sixty_four_relays_and_rejects_more() {
+        let manifest = |count: usize| {
+            let relays = (1..=count)
+                .map(|index| format!("\"{index}.example.org:9009\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{\"version\":1,\"revision\":8,\"relays\":[{relays}]}}")
+        };
+        let full = parse_manifest(&manifest(MAX_RELAYS)).expect("64 relays must be accepted");
+        assert_eq!(full.relays.len(), 64);
+        assert_eq!(full.compat_pool_sizes.first(), Some(&4));
+        assert_eq!(full.compat_pool_sizes.last(), Some(&64));
+        assert!(parse_manifest(&manifest(MAX_RELAYS + 1)).is_err());
+    }
+
+    #[test]
     fn custom_relay_helpers_classify_public_loopback_and_private_endpoints() {
         let mut pool = CrocRelayPool::default();
         pool.esm_relays = vec!["144.225.80.238:9009".to_string()];

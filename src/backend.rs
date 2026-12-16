@@ -3028,6 +3028,13 @@ pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>
     rx
 }
 
+// Transfer probes launch one worker per relay, so the whole capped 64-relay
+// pool runs in a single wave. Keep one wave's budget above the slowest probe:
+// the 8s DNS fallback plus a 3s connect window. Settings checks retain their
+// separate staggered policy above.
+const CROC_TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CROC_TRANSFER_POOL_DEADLINE: Duration = Duration::from_millis(11_500);
+
 fn tcp_connect_first_reachable_timed(
     endpoint: &str,
     cancel: &AtomicBool,
@@ -3048,12 +3055,12 @@ fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<String> {
     for endpoint in relays {
         let tx = tx.clone(); let cancel = cancel.clone();
         spawn_worker(move || {
-            let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, Duration::from_secs(3));
+            let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, CROC_TRANSFER_CONNECT_TIMEOUT);
             let _ = tx.send((endpoint, reachable, elapsed));
         });
     }
     drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + CROC_TRANSFER_POOL_DEADLINE;
     let mut healthy = Vec::new();
     let mut min_healthy_elapsed = None::<Duration>;
     let mut replies = 0;
@@ -3086,12 +3093,12 @@ fn fastest_public_compat_relay(cancel: &Arc<AtomicBool>) -> Option<String> {
     for endpoint in candidates {
         let tx = tx.clone(); let cancel = cancel.clone();
         spawn_worker(move || {
-            let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, Duration::from_secs(3));
+            let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, CROC_TRANSFER_CONNECT_TIMEOUT);
             let _ = tx.send((endpoint, reachable, elapsed));
         });
     }
     drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(9);
+    let deadline = Instant::now() + CROC_TRANSFER_POOL_DEADLINE;
     let mut replies = 0;
     while replies < total && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(25)) {
@@ -8649,6 +8656,18 @@ mod tests {
                 "probes must be staggered instead of fired together: {starts:?}"
             );
         }
+    }
+
+    #[test]
+    fn croc_transfer_pool_deadline_covers_a_full_wave_of_up_to_sixty_four_relays() {
+        use super::*;
+        // Desktop launches one probe per relay concurrently, unlike Android's
+        // 16-thread pool, so each wave needs enough time for the slowest probe:
+        // the 8s DNS fallback plus the 3s connect timeout. This still holds at
+        // the raised 64-relay cap.
+        assert_eq!(CROC_TRANSFER_CONNECT_TIMEOUT, Duration::from_secs(3));
+        assert!(CROC_TRANSFER_POOL_DEADLINE >= Duration::from_secs(8) + CROC_TRANSFER_CONNECT_TIMEOUT);
+        assert!(CROC_TRANSFER_POOL_DEADLINE > Duration::from_secs(10));
     }
 
     #[test]
