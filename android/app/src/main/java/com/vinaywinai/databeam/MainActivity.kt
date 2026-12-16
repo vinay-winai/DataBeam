@@ -220,7 +220,6 @@ class MainActivity:ComponentActivity() {
     private lateinit var detail:TextView
     private lateinit var transferPanel:LinearLayout
     private lateinit var route:TextView
-    private lateinit var transferVpnBadge:TextView
     private lateinit var transferDirection:TextView
     private lateinit var newTransfer:Button
     private lateinit var clearTransferNote:TextView
@@ -690,13 +689,6 @@ class MainActivity:ComponentActivity() {
         transferDirection=label(transfer,"",12f).apply{setTextColor(Color.LTGRAY)}
         status=label(transfer,"",20f).apply{setTextIsSelectable(true)}
         route=label(transfer,"",12f).apply{setTextColor(accent)}
-        transferVpnBadge=TextView(this).apply{
-            textSize=11.5f;setTextColor(Color.BLACK);setTypeface(typeface,android.graphics.Typeface.BOLD)
-            background=rounded(Color.rgb(255,193,7)).apply{cornerRadius=dp(12).toFloat()}
-            setPadding(dp(10),dp(3),dp(10),dp(3))
-            visibility=View.GONE
-            transfer.addView(this,LinearLayout.LayoutParams(-2,-2).apply{topMargin=dp(4)})
-        }
         detail=label(transfer,"").apply{setTextColor(Color.LTGRAY)}
         bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
@@ -2974,9 +2966,6 @@ class MainActivity:ComponentActivity() {
         )
         headerVpnBadge.text=headerBadge.orEmpty()
         headerVpnRow.visibility=if(headerBadge!=null)View.VISIBLE else View.GONE
-        val showTransferBadge=headerBadge!=null && hasCard && (running || peerVpn || extendedActive)
-        transferVpnBadge.text=headerBadge.orEmpty()
-        transferVpnBadge.visibility=if(showTransferBadge)View.VISIBLE else View.GONE
     }
     override fun onStart(){
         super.onStart()
