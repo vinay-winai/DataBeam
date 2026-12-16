@@ -399,4 +399,37 @@ class RelayRecoveryTest {
         assertTrue(result.isEmpty())
         assertTrue((System.nanoTime()-begun)/1_000_000<RelayRecovery.CHECK_POOL_DEADLINE_MIN_MS)
     }
+
+    @Test fun transferPoolDeadlineScalesWithProbeBatchesBeyondSixteenRelays(){
+        // One probe may spend an 8s DNS fallback plus its 3s connect window; the transfer
+        // pool runs 16 at a time so 17+ relays need more than the old fixed 10s deadline.
+        assertTrue(RelayRecovery.transferPoolDeadlineMs(0)>=RelayRecovery.TRANSFER_POOL_DEADLINE_MIN_MS)
+        assertEquals(11_500L,RelayRecovery.transferPoolDeadlineMs(16))
+        assertTrue(RelayRecovery.transferPoolDeadlineMs(16)>=8_000L+RelayRecovery.TRANSFER_CONNECT_TIMEOUT_MS)
+        assertEquals(23_000L,RelayRecovery.transferPoolDeadlineMs(17))
+        assertEquals(23_000L,RelayRecovery.transferPoolDeadlineMs(32))
+        assertEquals(46_000L,RelayRecovery.transferPoolDeadlineMs(64))
+        assertTrue(RelayRecovery.transferPoolDeadlineMs(64)>=4*(8_000L+RelayRecovery.TRANSFER_CONNECT_TIMEOUT_MS))
+        assertEquals(57_500L,RelayRecovery.transferPoolDeadlineMs(80))
+        assertEquals(60_000L,RelayRecovery.transferPoolDeadlineMs(96))
+    }
+
+    @Test fun transferPoolKeepsReachableRelaysInBatchesPastSixteen(){
+        val targets=(1..17).map{"$it.example.org:9009"}
+        val result=RelayRecovery.healthy(
+            stopped={false},
+            connect={endpoint->
+                if(endpoint==targets.last()){
+                    true
+                }else{
+                    // The first 16 probes outlive the old fixed 10s deadline; the 17th relay
+                    // can only start once one of those threads frees up.
+                    Thread.sleep(10_300)
+                    false
+                }
+            },
+            targets=targets,
+        )
+        assertEquals(listOf(targets.last()),result)
+    }
 }

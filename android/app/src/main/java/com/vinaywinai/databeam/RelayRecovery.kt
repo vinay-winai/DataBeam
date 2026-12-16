@@ -37,8 +37,24 @@ object RelayRecovery {
     /**
      * Settings-page relay checks use their own probe policy: a dropped SYN is retried by the
      * kernel at +1s and again at +3s, so a 3s connect reported healthy relays as Unreachable.
-     * Transfers keep the original 3s/10s/no-stagger contract through [healthy]'s defaults.
+     * Transfers keep the 3s connect timeout and no-stagger contract through [healthy]'s
+     * defaults; their pool deadline scales with probe batches so relays beyond the first
+     * [MAX_PROBE_THREADS] are not cut off once a manifest grows past 16 entries.
      */
+    internal const val TRANSFER_CONNECT_TIMEOUT_MS = 3_000
+    internal const val TRANSFER_POOL_DEADLINE_MIN_MS = 10_000L
+    private const val TRANSFER_POOL_DEADLINE_MAX_MS = 60_000L
+    private const val TRANSFER_BATCH_MS = 11_500L // 8s DNS fallback + 3s connect + 0.5s margin
+
+    /**
+     * Worst-case wall time for [relayCount] transfer probes: [MAX_PROBE_THREADS] at a time,
+     * each allowed the 8s DNS fallback plus its 3s connect window.
+     */
+    internal fun transferPoolDeadlineMs(relayCount: Int): Long {
+        val batches = ((relayCount.coerceAtLeast(1) + MAX_PROBE_THREADS - 1) / MAX_PROBE_THREADS).toLong()
+        return (batches * TRANSFER_BATCH_MS).coerceIn(TRANSFER_POOL_DEADLINE_MIN_MS, TRANSFER_POOL_DEADLINE_MAX_MS)
+    }
+
     internal const val CHECK_CONNECT_TIMEOUT_MS = 5_000
     internal const val CHECK_STAGGER_MS = 80L
     internal const val CHECK_STAGGER_CAP_MS = 2_000L
@@ -1027,12 +1043,12 @@ object RelayRecovery {
         slowThresholdNs: Long = NetworkStatus.SLOW_PATH_PROBE_THRESHOLD_NS,
         onSlowPath: () -> Unit = { NetworkStatus.recordSlowPath() },
         connect: (String) -> Boolean = { endpoint ->
-            tcpProbe(endpoint, stopped, 3000, { NetworkStatus.recordSlowPath() })
+            tcpProbe(endpoint, stopped, TRANSFER_CONNECT_TIMEOUT_MS, { NetworkStatus.recordSlowPath() })
         },
-        poolDeadlineMs: Long = 10_000L,
+        targets: List<String> = relays,
+        poolDeadlineMs: Long = transferPoolDeadlineMs(targets.size),
         staggerMs: Long = 0L,
     ): List<String> {
-        val targets = relays
         val poolSize = targets.size.coerceIn(1, MAX_PROBE_THREADS)
         val pool = Executors.newFixedThreadPool(poolSize)
         try {
