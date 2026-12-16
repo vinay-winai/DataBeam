@@ -11954,7 +11954,7 @@ mod parse_tests {
     #[test]
     #[ignore="requires public relay network access"]
     fn desktop_live_public_relay_checks() {
-        let croc=super::backend::check_public_croc_relays().recv_timeout(std::time::Duration::from_secs(8)).unwrap();
+        let croc=super::backend::check_public_croc_relays().recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         let public_count = croc.iter().filter(|r| !r.is_esm).count();
         assert_eq!(public_count, super::backend::public_croc_relays().len());
         assert!(public_count >= 5);
