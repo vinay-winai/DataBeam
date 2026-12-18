@@ -1011,8 +1011,7 @@ class TransferService : Service() {
             triedResolved.clear()
             triedResolved.add(resolvedRelay)
         }
-        val args=mutableListOf(File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,"--yes","--ignore-stdin","--relay",resolvedRelay)
-        if(relayPassword.isNotEmpty()) args.add("--disable-clipboard")
+        val args=CrocCommand.baseArgs(File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,resolvedRelay,relayPassword)
         if(c.optBoolean("confirmSas") && !(action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")))args.add("--confirm")
         if(action=="send") {
             args.add("send")
@@ -1051,8 +1050,8 @@ class TransferService : Service() {
         try {
             val command=listOf("/system/bin/sh","-c","echo DATABEAM_CHILD_PID=$$; exec \"$@\"","databeam-croc")+args
             builder=ProcessBuilder(command).directory(output)
-            builder.environment().putAll(mapOf("CROC_SECRET" to code,"HOME" to filesDir.absolutePath,"TMPDIR" to cacheDir.absolutePath,"DATABEAM_CROC_PROGRESS" to "1","DATABEAM_CROC_SAS_GATE" to "1","DATABEAM_CROC_RECONNECT_TIMEOUT_MS" to connectionWaitMs.toString(),"DATABEAM_LOCAL_VPN" to localVpnEnv,"DATABEAM_ALLOW_PEER_VPN_WAIT" to allowPeerVpnEnv,"CROC_NO_UPDATE_CHECK" to "1"))
-            if(relayPassword.isNotEmpty()) builder.environment()["CROC_PASS"]=relayPassword else builder.environment().remove("CROC_PASS")
+            CrocCommand.applyBaseEnvironment(builder.environment(),code,relayPassword,filesDir,cacheDir)
+            builder.environment().putAll(mapOf("DATABEAM_CROC_SAS_GATE" to "1","DATABEAM_CROC_RECONNECT_TIMEOUT_MS" to connectionWaitMs.toString(),"DATABEAM_LOCAL_VPN" to localVpnEnv,"DATABEAM_ALLOW_PEER_VPN_WAIT" to allowPeerVpnEnv))
             textFile?.let{builder.environment()["DATABEAM_CROC_TEXT_FILE"]=it.absolutePath}
             if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend") && c.optBoolean("confirmSas")){
                 c.optString("crocSasResumeToken").takeIf{it.matches(SAS_TOKEN_HEX_REGEX)}?.let{

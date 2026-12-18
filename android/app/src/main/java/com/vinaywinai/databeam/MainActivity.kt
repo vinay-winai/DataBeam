@@ -1322,8 +1322,21 @@ class MainActivity:ComponentActivity() {
                 setPadding(dp(20),dp(12),dp(20),0)
             }
             val endpointInput=EditText(this).apply{
-                hint="host:port (e.g. 129.225.84.238:9109)"
+                hint="host:port"
                 setSingleLine();setText(existing?.endpoint.orEmpty())
+                body.addView(this)
+            }
+            val howToUse=TextView(this).apply{
+                text="How to use"
+                setTextColor(accent);textSize=13f
+                setPadding(0,dp(2),0,dp(6))
+                setOnClickListener{
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Custom relay address")
+                        .setMessage("Enter the relay as host:port. The port is required; IPv6 addresses must be in brackets. Private/LAN addresses are allowed — no https://, paths, or spaces.\n\nValid examples:\n✓ relay.example.com:9009\n✓ 192.168.1.50:9009\n✓ myrelay:9009\n✓ [2001:db8::1]:9009\n✓ localhost:9009")
+                        .setPositiveButton("OK",null)
+                        .show()
+                }
                 body.addView(this)
             }
             val passwordInput=EditText(this).apply{
@@ -1346,7 +1359,7 @@ class MainActivity:ComponentActivity() {
                 body.addView(this)
             }
             TextView(this).apply{
-                text="Known public Croc relays allow a blank password; personal/private relays require a matching password on both devices."
+                text="Known public Croc relays allow a blank password; personal/private relays require a matching password on both devices. Saving verifies the password with the relay first."
                 textSize=12f
                 setPadding(0,dp(4),0,dp(4))
                 body.addView(this)
@@ -1365,16 +1378,58 @@ class MainActivity:ComponentActivity() {
             dlg.setOnDismissListener{if(customRelayDialog===dlg)customRelayDialog=null}
             dlg.show()
             dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
-                val res=AppSettings.upsertCustomRelay(this,existing?.id,endpointInput.text.toString(),passwordInput.text.toString())
-                res.onSuccess{saved->
-                    customRelayHealth.remove(saved.id)
-                    dlg.dismiss()
-                    renderCustomRelaysList()
-                    updatePanels()
-                }.onFailure{err->
-                    errorLabel.text=err.message ?: "Invalid custom relay"
+                // Save-time verification is mandatory: pre-validate locally, then
+                // ask the relay to accept the entered password, and only persist
+                // the entry after the relay has accepted it.
+                val endpointResult=RelayRecovery.validateCustomRelayEndpoint(endpointInput.text.toString())
+                if(endpointResult.isFailure){
+                    errorLabel.text=endpointResult.exceptionOrNull()?.message ?: "Invalid custom relay"
                     errorLabel.visibility=View.VISIBLE
+                    return@setOnClickListener
                 }
+                val endpoint=endpointResult.getOrThrow()
+                val password=passwordInput.text.toString().trim()
+                if(AppSettings.customRelayRequiresPassword(endpoint) && password.isEmpty()){
+                    errorLabel.text="Password is required for custom non-public Croc relays."
+                    errorLabel.visibility=View.VISIBLE
+                    return@setOnClickListener
+                }
+                if(AppSettings.savedCustomRelays(this).any{it.endpoint.equals(endpoint,true) && existing?.id!=it.id}){
+                    errorLabel.text="Relay $endpoint is already in your saved list."
+                    errorLabel.visibility=View.VISIBLE
+                    return@setOnClickListener
+                }
+                val saveButton=dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+                saveButton.isEnabled=false;saveButton.text="Verifying…"
+                endpointInput.isEnabled=false;passwordInput.isEnabled=false;showPass.isEnabled=false;howToUse.isEnabled=false
+                errorLabel.visibility=View.GONE
+                Thread{
+                    val verified=RelayRecovery.verifyCustomRelayPassword(
+                        endpoint,password,
+                        File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,
+                        cacheDir,filesDir,
+                    )
+                    runOnUiThread{
+                        if(isDestroyed || !dlg.isShowing)return@runOnUiThread
+                        saveButton.isEnabled=true;saveButton.text="Save"
+                        endpointInput.isEnabled=true;passwordInput.isEnabled=true;showPass.isEnabled=true;howToUse.isEnabled=true
+                        verified.onSuccess{
+                            val res=AppSettings.upsertCustomRelay(this@MainActivity,existing?.id,endpoint,password)
+                            res.onSuccess{saved->
+                                customRelayHealth.remove(saved.id)
+                                dlg.dismiss()
+                                renderCustomRelaysList()
+                                updatePanels()
+                            }.onFailure{err->
+                                errorLabel.text=err.message ?: "Invalid custom relay"
+                                errorLabel.visibility=View.VISIBLE
+                            }
+                        }.onFailure{err->
+                            errorLabel.text=err.message ?: "Could not verify the relay password"
+                            errorLabel.visibility=View.VISIBLE
+                        }
+                    }
+                }.start()
             }
         }
         renderCustomRelaysList={
@@ -1483,9 +1538,7 @@ class MainActivity:ComponentActivity() {
                 val outcome=runCatching{
                     val healthyPublic=RelayRecovery.healthyForCheck(stopped={isDestroyed})
                     val esmList=RelayRecovery.esmRelays.filter{it !in RelayRecovery.relays}
-                    val healthyEsm=esmList.filter{ep->
-                        RelayRecovery.checkCustomRelayForSettings(ep,stopped={isDestroyed}).getOrDefault(false)
-                    }
+                    val healthyEsm=RelayRecovery.healthyEsmForCheck(esmList,stopped={isDestroyed})
                     healthyPublic to healthyEsm
                 }
                 runOnUiThread{

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -31,6 +32,7 @@ object RelayRecovery {
     private const val RETRY_INTERVAL_MS = 5L * 60L * 1000L
     internal const val EARLY_REFRESH_COOLDOWN_MS = RETRY_INTERVAL_MS
     private const val MAX_RELAYS = 64
+    private const val MAX_ESM_RELAYS = 8 // Desktop parity (MAX_ESM_RELAYS in croc_relays.rs): ESM is a small dedicated pool; 8 is generous headroom over the single default relay.
     private const val MAX_PROBE_THREADS = 16
     private const val MAX_MANIFEST_BYTES = 16 * 1024
 
@@ -58,14 +60,18 @@ object RelayRecovery {
     internal const val CHECK_CONNECT_TIMEOUT_MS = 5_000
     internal const val CHECK_STAGGER_MS = 80L
     internal const val CHECK_STAGGER_CAP_MS = 2_000L
-    private const val CHECK_BATCH_MS = 7_200L
+    // One batch's worst case: 2s stagger sleep (occupies a pool thread) + 8s DNS
+    // fallback + 5s connect window. The old 7.2s budget cut slow-but-healthy
+    // relays off once a manifest grew past one batch.
+    private const val CHECK_BATCH_MS = 15_000L
     internal const val CHECK_POOL_DEADLINE_MIN_MS = 15_000L
-    internal const val CHECK_POOL_DEADLINE_MAX_MS = 30_000L
+    internal const val CHECK_POOL_DEADLINE_MAX_MS = 60_000L
 
     /**
      * Worst-case wall time for [relayCount] probes under the check policy: relays run
-     * [MAX_PROBE_THREADS] at a time and each probe may spend its 5s connect window after an
-     * 8s DNS fallback. Clamped so an oversized manifest cannot hang the Settings page.
+     * [MAX_PROBE_THREADS] at a time and each probe may spend its stagger sleep, the
+     * 8s DNS fallback, and its 5s connect window. Clamped at 60s (transfer-pool
+     * parity) so an oversized manifest cannot hang the Settings page indefinitely.
      */
     internal fun checkPoolDeadlineMs(relayCount: Int): Long {
         val batches = ((relayCount.coerceAtLeast(1) + MAX_PROBE_THREADS - 1) / MAX_PROBE_THREADS).toLong()
@@ -274,7 +280,9 @@ object RelayRecovery {
                     (if (ok) endpoint else null) to (System.nanoTime() - startedNs)
                 }
             }
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(9)
+            // One wave (a thread per candidate): an 8s DNS fallback plus the 3s
+            // connect window needs >=11.5s; the old hardcoded 9s cut off slow-DNS relays.
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TRANSFER_BATCH_MS)
             repeat(candidates.size) {
                 if (stopped()) return null
                 val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
@@ -425,6 +433,154 @@ object RelayRecovery {
             onDohFallback = {},
         )
 
+    /**
+     * Save-time password verification for custom Croc relays (desktop parity: see
+     * `verify_custom_croc_relay_password` in backend.rs). A TCP check cannot tell a
+     * wrong relay password from a right one, so this runs the bundled Croc engine
+     * in receive mode against a throwaway room: a wrong password makes the relay
+     * answer `bad password` and the process exits, while a correct one joins the
+     * room and reaches `waiting for sender...`, which we take as the verdict and
+     * stop the probe. The 20s deadline only bounds unreachable/inconclusive relays.
+     */
+    internal const val RELAY_PASSWORD_VERIFY_TIMEOUT_MS = 20_000L
+
+    internal enum class RelayPasswordVerification { VERIFIED, BAD_PASSWORD, COULD_NOT_VERIFY }
+
+    internal fun classifyRelayPasswordProbe(output: String, exited: Boolean): RelayPasswordVerification {
+        val lower = output.lowercase()
+        if ("bad password" in lower) return RelayPasswordVerification.BAD_PASSWORD
+        // `waiting for sender...` is only printed after the relay control
+        // connection (password handshake + room join) has succeeded, so it proves
+        // acceptance immediately. The probe always passes `--no-local`, which
+        // disables the LAN-discovery goroutine that prints the optimistic
+        // `looking for sender...` line in parallel with dialing, before any
+        // verdict exists — that line is never accepted as proof.
+        if (!exited && "waiting for sender" in lower) return RelayPasswordVerification.VERIFIED
+        return RelayPasswordVerification.COULD_NOT_VERIFY
+    }
+
+    internal fun relayPasswordVerifyError(verdict: RelayPasswordVerification, output: String, exited: Boolean, password: String): String =
+        when (verdict) {
+            RelayPasswordVerification.VERIFIED -> ""
+            RelayPasswordVerification.BAD_PASSWORD ->
+                "Relay rejected this password. Check the relay password and try again."
+            RelayPasswordVerification.COULD_NOT_VERIFY -> {
+                if (!exited) {
+                    "Could not verify the relay password within 20 seconds. Check the address and network, then try again."
+                } else {
+                    var tail = output.lines().lastOrNull { it.isNotBlank() }?.trim().orEmpty()
+                    if (password.isNotEmpty()) tail = tail.replace(password, "•••")
+                    if (tail.length > 140) tail = tail.take(140)
+                    if (tail.isEmpty()) {
+                        "Could not verify the relay password: the relay closed the connection. Check the address and network, then try again."
+                    } else {
+                        "Could not verify the relay password. Last relay response: $tail"
+                    }
+                }
+            }
+        }
+
+    fun verifyCustomRelayPassword(
+        rawEndpoint: String,
+        passwordRaw: String,
+        binaryPath: String,
+        workDir: File,
+        homeDir: File,
+        timeoutMs: Long = RELAY_PASSWORD_VERIFY_TIMEOUT_MS,
+    ): Result<Unit> {
+        val validated = validateCustomRelayEndpoint(rawEndpoint)
+        if (validated.isFailure) return Result.failure(validated.exceptionOrNull()!!)
+        val endpoint = validated.getOrThrow()
+        val password = passwordRaw.trim()
+        if (binaryPath.isBlank()) {
+            return Result.failure(IllegalArgumentException("Croc engine is unavailable, so the relay password cannot be verified."))
+        }
+        val outDir = File(workDir, "relay-verify-" + java.util.UUID.randomUUID().toString().take(12))
+        if (!outDir.mkdirs() && !outDir.isDirectory) {
+            return Result.failure(IllegalArgumentException("Could not verify the relay password: cannot create a temporary folder."))
+        }
+        try {
+            val emptyInput = File(outDir, "empty").apply { createNewFile() }
+            // Shared argv/env contract only: this probe still owns its own
+            // process, stdin, cwd, reader, deadline, and kill path below.
+            val args = CrocCommand.baseArgs(binaryPath, endpoint, password)
+            // `--no-local` (receive-side, patched engine) skips LAN discovery and
+            // the local-probe stage for every endpoint form, single-label hosts
+            // included, so `waiting for sender...` is reached only after the
+            // password handshake and room join succeed.
+            args.add("--no-local")
+            args.addAll(listOf("--out", outDir.absolutePath))
+            val command = listOf("/system/bin/sh", "-c", "exec \"$@\"", "databeam-croc-verify") + args
+            val builder = ProcessBuilder(command)
+                .directory(outDir)
+                .redirectInput(emptyInput)
+                .redirectErrorStream(true)
+            CrocCommand.applyBaseEnvironment(
+                builder.environment(),
+                secret = "verifyprobe-" + java.util.UUID.randomUUID().toString().take(8),
+                relayPassword = password,
+                homeDir = homeDir,
+                tmpDir = workDir,
+            )
+            val process = try {
+                builder.start()
+            } catch (err: Exception) {
+                return Result.failure(IllegalArgumentException("Could not verify the relay password: ${err.message ?: "could not start Croc"}"))
+            }
+            val chunks = java.util.concurrent.LinkedBlockingQueue<String>()
+            val reader = Thread {
+                try {
+                    val buffer = ByteArray(4096)
+                    while (true) {
+                        val count = process.inputStream.read(buffer)
+                        if (count <= 0) break
+                        chunks.offer(String(buffer, 0, count, Charsets.UTF_8))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            reader.isDaemon = true
+            reader.start()
+            val output = StringBuilder()
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            var exited = false
+            while (System.nanoTime() < deadline) {
+                val chunk = chunks.poll(100, TimeUnit.MILLISECONDS)
+                if (chunk != null) output.append(chunk)
+                val lowerOutput = output.toString().lowercase()
+                if ("bad password" in lowerOutput) break
+                if ("waiting for sender" in lowerOutput && process.isAlive) break
+                if (!process.isAlive) {
+                    exited = true
+                    break
+                }
+            }
+            if (!exited) exited = !process.isAlive
+            // Drain whatever the reader already produced before classifying.
+            Thread.sleep(100)
+            while (true) {
+                val chunk = chunks.poll() ?: break
+                output.append(chunk)
+            }
+            val text = output.toString()
+            val verdict = classifyRelayPasswordProbe(text, exited)
+            if (process.isAlive) {
+                process.destroy()
+                if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly()
+            }
+            reader.join(1_000)
+            return if (verdict == RelayPasswordVerification.VERIFIED) {
+                Result.success(Unit)
+            } else {
+                Result.failure(IllegalArgumentException(relayPasswordVerifyError(verdict, text, exited, password)))
+            }
+        } catch (err: Exception) {
+            return Result.failure(IllegalArgumentException("Could not verify the relay password: ${err.message ?: "verification failed"}"))
+        } finally {
+            runCatching { outDir.deleteRecursively() }
+        }
+    }
+
     internal fun sha256Mod(code: String, modulo: Int): Int {
         val hash = MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
         return hash.fold(0) { acc, b -> (acc * 256 + (b.toInt() and 0xFF)) % modulo }
@@ -517,7 +673,7 @@ object RelayRecovery {
         val esmRelays = ArrayList<String>()
         val rawEsm = json.optJSONArray("esm_relays")
         if (rawEsm != null) {
-            require(rawEsm.length() <= MAX_RELAYS) { "ESM relay pool size out of range" }
+            require(rawEsm.length() <= MAX_ESM_RELAYS) { "ESM relay pool size out of range" }
             val seenEsm = HashSet<String>()
             for (i in 0 until rawEsm.length()) {
                 val valid = validateEndpoint(rawEsm.getString(i))
@@ -670,12 +826,19 @@ object RelayRecovery {
                 Quad(false, minC, dnsPool.relays, compat)
             }
         }
-        val baselineEsmRev = maxOf(dnsPool.esmRevision, current?.esmRevision ?: 0L)
-        val useManifestEsm = manifestPool.esmRevision >= baselineEsmRev
+        // Desktop parity (merge_pool_sources in croc_relays.rs): the manifest ESM
+        // pool wins iff its revision is at least the current ESM revision. The DNS
+        // pool carries no ESM relays (its esmRevision is a synthetic default), so
+        // it must not veto a newer manifest ESM pool or bump esmRevision while
+        // retaining stale relays. With no current pool, fall back to the DNS
+        // pool's ESM fields as the baseline.
+        val currentEsmRev = current?.esmRevision ?: dnsPool.esmRevision
+        val useManifestEsm = manifestPool.esmRevision >= currentEsmRev
+        val chosenEsmRev = if (useManifestEsm) manifestPool.esmRevision else currentEsmRev
         val nextRev = if (freshManifest) {
-            maxOf(dnsPool.revision, manifestPool.revision, if (useManifestEsm) manifestPool.esmRevision else baselineEsmRev)
+            maxOf(dnsPool.revision, manifestPool.revision, chosenEsmRev)
         } else {
-            maxOf(dnsPool.revision, currentRev, if (useManifestEsm) manifestPool.esmRevision else baselineEsmRev)
+            maxOf(dnsPool.revision, currentRev, chosenEsmRev)
         }
         return RelayPool(
             version = dnsPool.version,
@@ -685,7 +848,7 @@ object RelayRecovery {
             overridePublicRelays = overridePublic,
             minCompatPoolSize = minCompat,
             esmRelays = if (useManifestEsm) manifestPool.esmRelays else (current?.esmRelays ?: dnsPool.esmRelays),
-            esmRevision = if (useManifestEsm) manifestPool.esmRevision else baselineEsmRev,
+            esmRevision = chosenEsmRev,
         )
     }
 
@@ -1087,11 +1250,29 @@ object RelayRecovery {
     fun healthyForCheck(
         stopped: () -> Boolean,
         connect: (String) -> Boolean = { endpoint -> tcpProbe(endpoint, stopped, CHECK_CONNECT_TIMEOUT_MS, {}) },
+    ): List<String> = healthyForCheckTargets(relays, stopped, connect)
+
+    /**
+     * Settings-page ESM leg of the same check: probed through the shared check pool
+     * (parallel, staggered, slow-link-silent) instead of one relay at a time, so the
+     * ESM results land inside the same deadline budget as the public relays.
+     */
+    fun healthyEsmForCheck(
+        esmRelays: List<String>,
+        stopped: () -> Boolean,
+        connect: (String) -> Boolean = { endpoint -> tcpProbe(endpoint, stopped, CHECK_CONNECT_TIMEOUT_MS, {}) },
+    ): List<String> = healthyForCheckTargets(esmRelays, stopped, connect)
+
+    private fun healthyForCheckTargets(
+        targets: List<String>,
+        stopped: () -> Boolean,
+        connect: (String) -> Boolean,
     ): List<String> = healthy(
         stopped = stopped,
         onSlowPath = {},
         connect = connect,
-        poolDeadlineMs = checkPoolDeadlineMs(relays.size),
+        targets = targets,
+        poolDeadlineMs = checkPoolDeadlineMs(targets.size),
         staggerMs = CHECK_STAGGER_MS,
     )
     fun replacement(old:String,endpoint:String,easySendMe:Boolean=false):String {

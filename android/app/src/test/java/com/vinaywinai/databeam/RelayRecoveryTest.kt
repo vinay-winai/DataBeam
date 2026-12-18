@@ -181,6 +181,16 @@ class RelayRecoveryTest {
         assertEquals("2.getcroc.com:9009", picked)
     }
 
+    @Test fun fastestCompatRelayWaitsPastOldNineSecondDeadline(){
+        // Worst-case probe is an 8s DNS fallback plus a 3s connect window; the old
+        // hardcoded 9s deadline returned null before a slow-DNS relay could answer.
+        val picked = RelayRecovery.fastestCompatRelay(stopped = { false }) { endpoint ->
+            Thread.sleep(9_500)
+            endpoint == "1.getcroc.com:9009"
+        }
+        assertEquals("1.getcroc.com:9009", picked)
+    }
+
     @Test fun wallClockRetryAfterHandlesRebootAndDynamicWaitSeconds() {
         val nowWall = 10_000_000_000L
         assertFalse(RelayRecovery.shouldFetchManifestWall(nowWall - 1_000_000L, nowWall + 60_000L, nowWall))
@@ -318,6 +328,34 @@ class RelayRecoveryTest {
         assertTrue(RelayRecovery.explainFailure("room not found").contains("different/custom relay"))
     }
 
+    @Test fun manifestEsmWinsOverCurrentWithoutDnsRevisionVeto(){
+        // Desktop parity: the DNS pool's synthetic esmRevision must not veto a
+        // manifest ESM pool that is newer than the current one, nor bump
+        // esmRevision while retaining stale ESM relays.
+        val dns = RelayRecovery.parseDnsTxtPool(
+            "v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009", 10L,
+        )
+        assertEquals(10L, dns.revision)
+        val current = RelayRecovery.RelayPool(
+            esmRelays = listOf("129.225.84.238:9009"), esmRevision = 5L,
+        )
+        val manifest = RelayRecovery.parseManifest(
+            """{"version":1,"revision":6,"relays":["1.getcroc.com:9009"],"esm_revision":7,"esm_relays":["144.225.80.238:9009"]}""",
+        )
+        val merged = RelayRecovery.mergePoolSources(dns, manifest, current)
+        assertEquals(listOf("144.225.80.238:9009"), merged.esmRelays)
+        assertEquals(7L, merged.esmRevision)
+        assertEquals(10L, merged.revision)
+
+        val stale = RelayRecovery.parseManifest(
+            """{"version":1,"revision":6,"relays":["1.getcroc.com:9009"],"esm_revision":4,"esm_relays":["144.225.80.238:9009"]}""",
+        )
+        val kept = RelayRecovery.mergePoolSources(dns, stale, current)
+        assertEquals(listOf("129.225.84.238:9009"), kept.esmRelays)
+        assertEquals(5L, kept.esmRevision)
+        assertEquals(10L, kept.revision)
+    }
+
     @Test fun dohAuthoritativeByDefaultOverrideMinCompatAndExpandedLimitWork() {
         val dns24 = RelayRecovery.parseDohTxtResponse(
             """{"Status":0,"Answer":[{"type":16,"data":"v=croc1;relays=${(1..24).joinToString(",") { "$it.example.org:9009" }}"}]}""",
@@ -359,10 +397,12 @@ class RelayRecoveryTest {
         assertTrue(RelayRecovery.checkPoolDeadlineMs(RelayRecovery.relays.size) >= 5000 + 8000)
         assertEquals(15000L, RelayRecovery.checkPoolDeadlineMs(0))
         assertEquals(15000L, RelayRecovery.checkPoolDeadlineMs(8))
-        assertEquals(15000L, RelayRecovery.checkPoolDeadlineMs(17))
-        assertEquals(21600L, RelayRecovery.checkPoolDeadlineMs(33))
-        assertEquals(28800L, RelayRecovery.checkPoolDeadlineMs(64))
-        assertEquals(30000L, RelayRecovery.checkPoolDeadlineMs(65))
+        assertEquals(15000L, RelayRecovery.checkPoolDeadlineMs(16))
+        assertEquals(30000L, RelayRecovery.checkPoolDeadlineMs(17))
+        assertEquals(30000L, RelayRecovery.checkPoolDeadlineMs(32))
+        assertEquals(45000L, RelayRecovery.checkPoolDeadlineMs(33))
+        assertEquals(60000L, RelayRecovery.checkPoolDeadlineMs(64))
+        assertEquals(60000L, RelayRecovery.checkPoolDeadlineMs(65))
     }
 
     @Test fun settingsCheckNeverRecordsASlowPath(){
@@ -398,6 +438,121 @@ class RelayRecoveryTest {
         val result=RelayRecovery.healthyForCheck(stopped={false},connect={false})
         assertTrue(result.isEmpty())
         assertTrue((System.nanoTime()-begun)/1_000_000<RelayRecovery.CHECK_POOL_DEADLINE_MIN_MS)
+    }
+
+    @Test fun relayPasswordProbeClassifiesBadGoodAndUnreachable(){
+        // Wrong password: relay answers `bad password` and the process exits,
+        // even if a `looking for sender` line was printed optimistically.
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.BAD_PASSWORD,
+            RelayRecovery.classifyRelayPasswordProbe("connecting...\ncould not connect to relay: bad password", true),
+        )
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.BAD_PASSWORD,
+            RelayRecovery.classifyRelayPasswordProbe("looking for sender...\nbad password", false),
+        )
+        // Correct password with `--no-local`: `waiting for sender...` is only
+        // reached after the password handshake and room join succeed —
+        // decisive proof without waiting out the deadline.
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.VERIFIED,
+            RelayRecovery.classifyRelayPasswordProbe("connecting...\nwaiting for sender...", false),
+        )
+        // `looking for sender...` alone is optimistic (LAN discovery races the
+        // dial), so it is never accepted as proof.
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.COULD_NOT_VERIFY,
+            RelayRecovery.classifyRelayPasswordProbe("connecting...\nlooking for sender...", false),
+        )
+        // Exited after printing a status line is not a verdict either.
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.COULD_NOT_VERIFY,
+            RelayRecovery.classifyRelayPasswordProbe("waiting for sender...", true),
+        )
+        // Exited without a decisive marker, or still running without joining: not verified.
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.COULD_NOT_VERIFY,
+            RelayRecovery.classifyRelayPasswordProbe("looking for sender...", true),
+        )
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.COULD_NOT_VERIFY,
+            RelayRecovery.classifyRelayPasswordProbe("connecting...", false),
+        )
+        val badError = RelayRecovery.relayPasswordVerifyError(
+            RelayRecovery.RelayPasswordVerification.BAD_PASSWORD, "bad password", true, "wrong-secret",
+        )
+        assertTrue(badError.contains("rejected this password"))
+        val unreachableError = RelayRecovery.relayPasswordVerifyError(
+            RelayRecovery.RelayPasswordVerification.COULD_NOT_VERIFY,
+            "could not connect to relay.example:9009: connection refused (hunter2)", true, "hunter2",
+        )
+        assertTrue(unreachableError.contains("Could not verify") && unreachableError.contains("connection refused"))
+        assertFalse(unreachableError.contains("hunter2"))
+        val timeoutError = RelayRecovery.relayPasswordVerifyError(
+            RelayRecovery.RelayPasswordVerification.COULD_NOT_VERIFY, "connecting...", false, "secret",
+        )
+        assertTrue(timeoutError.contains("within 20 seconds"))
+    }
+
+    @Test fun crocCommandSharesBaseContractWithoutTransferOnlyEnv(){
+        assertEquals(
+            listOf("/bin/croc","--yes","--ignore-stdin","--relay","relay.example:9009","--disable-clipboard"),
+            CrocCommand.baseArgs("/bin/croc","relay.example:9009","secret"),
+        )
+        assertEquals(
+            listOf("/bin/croc","--yes","--ignore-stdin","--relay","relay.example:9009"),
+            CrocCommand.baseArgs("/bin/croc","relay.example:9009",""),
+        )
+        val homeDir=java.io.File("/home")
+        val tmpDir=java.io.File("/tmp")
+        val blankEnv=mutableMapOf("CROC_PASS" to "stale")
+        CrocCommand.applyBaseEnvironment(blankEnv,"room-code","",homeDir,tmpDir)
+        assertEquals("room-code",blankEnv["CROC_SECRET"])
+        assertEquals(homeDir.absolutePath,blankEnv["HOME"])
+        assertEquals(tmpDir.absolutePath,blankEnv["TMPDIR"])
+        assertEquals("1",blankEnv["DATABEAM_CROC_PROGRESS"])
+        assertEquals("1",blankEnv["CROC_NO_UPDATE_CHECK"])
+        assertFalse(blankEnv.containsKey("CROC_PASS"))
+        // The isolated password probe uses only this base env: transfer-only
+        // gates/waits/receipts must never leak into it through the helper.
+        assertFalse(blankEnv.containsKey("DATABEAM_CROC_SAS_GATE"))
+        assertFalse(blankEnv.containsKey("DATABEAM_CROC_RECONNECT_TIMEOUT_MS"))
+        assertFalse(blankEnv.containsKey("DATABEAM_LOCAL_VPN"))
+        assertFalse(blankEnv.containsKey("DATABEAM_CROC_RECEIPT"))
+        val passwordEnv=mutableMapOf<String,String>()
+        CrocCommand.applyBaseEnvironment(passwordEnv,"room-code","secret",java.io.File("/home"),java.io.File("/tmp"))
+        assertEquals("secret",passwordEnv["CROC_PASS"])
+    }
+
+    @Test fun esmRelayManifestCapIsEightLikeDesktop(){
+        fun manifest(esmCount:Int):String{
+            val esm=(1..esmCount).joinToString(","){"\"$it.esm.example.org:9009\""}
+            return """{"version":1,"revision":5,"relays":["1.getcroc.com:9009"],"esm_relays":[$esm]}"""
+        }
+        assertEquals(8,RelayRecovery.parseManifest(manifest(8)).esmRelays.size)
+        assertThrows(Exception::class.java){RelayRecovery.parseManifest(manifest(9))}
+    }
+
+    @Test fun settingsEsmCheckProbesRelaysInParallel(){
+        val targets=(1..4).map{"$it.esm.example.org:9009"}
+        val inFlight=java.util.concurrent.atomic.AtomicInteger(0)
+        val lock=Any()
+        var maxInFlight=0
+        val begun=System.nanoTime()
+        val result=RelayRecovery.healthyEsmForCheck(
+            targets,
+            stopped={false},
+            connect={
+                val now=inFlight.incrementAndGet()
+                synchronized(lock){if(now>maxInFlight)maxInFlight=now}
+                try{Thread.sleep(500)}finally{inFlight.decrementAndGet()}
+                true
+            },
+        )
+        val elapsedMs=(System.nanoTime()-begun)/1_000_000
+        assertEquals(targets.sorted(),result)
+        assertTrue("ESM probes must overlap, maxInFlight=$maxInFlight",maxInFlight>=3)
+        assertTrue("ESM probes must not run sequentially: ${elapsedMs}ms",elapsedMs<2000)
     }
 
     @Test fun transferPoolDeadlineScalesWithProbeBatchesBeyondSixteenRelays(){

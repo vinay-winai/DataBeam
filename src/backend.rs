@@ -2860,24 +2860,42 @@ fn resolve_endpoint_addrs_for_check(endpoint: &str) -> Vec<SocketAddr> {
     )
 }
 
-fn relay_check_probe_endpoint_with<R, C>(
-    endpoint: &str,
+/// Race every resolved address inside one shared connect deadline (happy
+/// eyeballs): the first success wins, so a blackholed first address (typically
+/// the IPv4 record, sorted first) cannot starve a working later address the
+/// way sequential attempts inside a shared budget could. Attempts are
+/// short-lived threads bounded by `timeout`; when this returns early on
+/// success or cancellation their sends go to a dropped receiver and are
+/// ignored. The single-address path stays on the calling thread.
+fn connect_first_reachable_with<C>(
+    addrs: Vec<SocketAddr>,
     cancel: &AtomicBool,
-    connect_timeout: Duration,
-    resolve: R,
+    timeout: Duration,
     connect: C,
-) -> (bool, Duration)
+) -> bool
 where
-    R: FnOnce(&str) -> Vec<SocketAddr>,
-    C: Fn(&SocketAddr, Duration) -> bool,
+    C: Fn(&SocketAddr, Duration) -> bool + Send + Sync + 'static,
 {
-    let started = Instant::now();
-    let addrs = resolve(endpoint);
-    // One budget for the whole endpoint, not one per resolved address: a host with
-    // A and AAAA records must not get 5s twice.
-    let deadline = Instant::now() + connect_timeout;
-    let mut reachable = false;
-    for addr in addrs {
+    let deadline = Instant::now() + timeout;
+    let mut addrs = addrs.into_iter();
+    let first = match addrs.next() {
+        Some(addr) => addr,
+        None => return false,
+    };
+    if addrs.as_slice().is_empty() {
+        // Common case: one address, no threads needed.
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        return !remaining.is_zero() && connect(&first, remaining);
+    }
+    let connect = Arc::new(connect);
+    let (tx, rx) = mpsc::channel::<bool>();
+    let mut pending = 0usize;
+    for addr in std::iter::once(first).chain(addrs) {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -2887,11 +2905,54 @@ where
         if remaining.is_zero() {
             break;
         }
-        if connect(&addr, remaining) {
-            reachable = true;
-            break;
+        let tx = tx.clone();
+        let connect = Arc::clone(&connect);
+        if thread::Builder::new()
+            .spawn(move || {
+                let _ = tx.send(connect(&addr, remaining));
+            })
+            .is_ok()
+        {
+            pending += 1;
         }
     }
+    drop(tx);
+    while pending > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(true) => return true,
+            Ok(false) => pending -= 1,
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    false
+}
+
+fn relay_check_probe_endpoint_with<R, C>(
+    endpoint: &str,
+    cancel: &AtomicBool,
+    connect_timeout: Duration,
+    resolve: R,
+    connect: C,
+) -> (bool, Duration)
+where
+    R: FnOnce(&str) -> Vec<SocketAddr>,
+    C: Fn(&SocketAddr, Duration) -> bool + Send + Sync + 'static,
+{
+    let started = Instant::now();
+    let addrs = resolve(endpoint);
+    // One budget for the whole endpoint, raced across its addresses: a host
+    // with A and AAAA records must not get 5s twice, and a hanging first
+    // address must not starve a working later one.
+    let reachable = connect_first_reachable_with(addrs, cancel, connect_timeout, connect);
     (reachable, started.elapsed())
 }
 
@@ -3018,6 +3079,172 @@ pub fn check_custom_croc_relay(endpoint: String) -> mpsc::Receiver<Result<bool, 
     rx
 }
 
+/// Save-time password verification for custom Croc relays. A TCP check cannot
+/// distinguish a wrong relay password, so this runs the bundled Croc engine in
+/// receive mode against a throwaway room: a wrong password makes the relay
+/// answer `bad password` and the process exits, while a correct one joins the
+/// room and reaches `waiting for sender...`, which we take as the verdict and
+/// stop the probe. The 20s deadline only bounds unreachable/inconclusive relays.
+pub const RELAY_PASSWORD_VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn classify_custom_relay_password_probe(lines: &[String], exited: bool, password: &str) -> Result<(), String> {
+    let lower: Vec<String> = lines.iter().map(|line| line.to_lowercase()).collect();
+    if lower.iter().any(|line| line.contains("bad password")) {
+        return Err("Relay rejected this password. Check the relay password and try again.".to_string());
+    }
+    // `waiting for sender...` is only printed after the relay control
+    // connection (password handshake + room join) has succeeded, so it proves
+    // acceptance immediately. The probe always passes `--no-local`, which
+    // disables the LAN-discovery goroutine that prints the optimistic
+    // `looking for sender...` line in parallel with dialing, before any
+    // verdict exists — that line is never accepted as proof.
+    if !exited && lower.iter().any(|line| line.contains("waiting for sender")) {
+        return Ok(());
+    }
+    if exited {
+        let tail = lines
+            .iter()
+            .rev()
+            .map(|line| line.trim().to_string())
+            .find(|line| !line.is_empty())
+            .map(|mut line| {
+                if !password.is_empty() {
+                    line = line.replace(password, "•••");
+                }
+                if line.chars().count() > 140 {
+                    line.chars().take(140).collect()
+                } else {
+                    line
+                }
+            })
+            .unwrap_or_default();
+        if tail.is_empty() {
+            Err("Could not verify the relay password: the relay closed the connection. Check the address and network, then try again.".to_string())
+        } else {
+            Err(format!("Could not verify the relay password. Last relay response: {tail}"))
+        }
+    } else {
+        Err("Could not verify the relay password within 20 seconds. Check the address and network, then try again.".to_string())
+    }
+}
+
+pub fn verify_custom_croc_relay_password(
+    endpoint: String,
+    password: String,
+    binary: String,
+) -> mpsc::Receiver<Result<(), String>> {
+    let (tx, rx) = mpsc::channel();
+    spawn_worker(move || {
+        let result = verify_custom_croc_relay_password_blocking(&endpoint, &password, &binary);
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+fn verify_custom_croc_relay_password_blocking(endpoint: &str, password: &str, binary: &str) -> Result<(), String> {
+    let endpoint = crate::croc_relays::validate_custom_relay_endpoint(endpoint)?;
+    let password = password.trim();
+    if binary.trim().is_empty() {
+        return Err("Croc engine is unavailable, so the relay password cannot be verified.".to_string());
+    }
+    let out_dir = std::env::temp_dir().join(format!("databeam-relay-verify-{:x}", rand::random::<u64>()));
+    fs::create_dir_all(&out_dir).map_err(|error| format!("Could not verify the relay password: {error}"))?;
+    let result = verify_custom_relay_password_with_dir(&endpoint, password, binary, &out_dir);
+    let _ = fs::remove_dir_all(&out_dir);
+    result
+}
+
+fn verify_custom_relay_password_with_dir(endpoint: &str, password: &str, binary: &str, out_dir: &Path) -> Result<(), String> {
+    let code = format!("verifyprobe-{:x}", rand::random::<u32>());
+    // Reuse the transfer command builder (flags, progress mode, CROC_PASS /
+    // CROC_SECRET handling) instead of duplicating its contract here. Progress
+    // mode matters: without it croc writes status lines with `\r` and no
+    // newline, which readers never see while the process is alive.
+    let mut cmd = croc_transfer_command_with_relay_password(
+        binary,
+        Some(&code),
+        Some(endpoint),
+        if password.is_empty() { None } else { Some(password) },
+        false,
+        None,
+        None,
+        false,
+        false,
+    );
+    if !password.is_empty() {
+        cmd.arg("--disable-clipboard");
+    }
+    // `--no-local` (receive-side, patched engine) skips LAN discovery and the
+    // local-probe stage for every endpoint form, single-label hosts included,
+    // so `waiting for sender...` is reached only after the password handshake
+    // and room join succeed.
+    cmd.arg("--no-local");
+    cmd.arg("--out").arg(out_dir).stdin(Stdio::null()).current_dir(out_dir);
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("Could not verify the relay password: {error}"))?;
+    let (chunk_tx, chunk_rx) = mpsc::channel::<String>();
+    let mut streams: Vec<Box<dyn Read + Send>> = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        streams.push(Box::new(stdout));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        streams.push(Box::new(stderr));
+    }
+    for stream in streams {
+        let tx = chunk_tx.clone();
+        thread::spawn(move || {
+            let mut stream = BufReader::new(stream);
+            let mut buffer = [0u8; 4096];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let _ = tx.send(String::from_utf8_lossy(&buffer[..count]).into_owned());
+                    }
+                }
+            }
+        });
+    }
+    drop(chunk_tx);
+    let deadline = Instant::now() + RELAY_PASSWORD_VERIFY_TIMEOUT;
+    let mut text = String::new();
+    let classify_now = |text: &str, exited: bool| {
+        let lines: Vec<String> = text.split(|ch| ch == '\r' || ch == '\n').map(str::to_string).collect();
+        classify_custom_relay_password_probe(&lines, exited, password)
+    };
+    let probe_result = loop {
+        let lower_text = text.to_lowercase();
+        if lower_text.contains("bad password") {
+            break classify_now(&text, false);
+        }
+        if lower_text.contains("waiting for sender") && matches!(child.try_wait(), Ok(None)) {
+            break classify_now(&text, false);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break classify_now(&text, true),
+            Ok(None) => {}
+            Err(_) => break classify_now(&text, true),
+        }
+        if Instant::now() >= deadline {
+            break classify_now(&text, false);
+        }
+        match chunk_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => text.push_str(&chunk),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break classify_now(&text, true);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    probe_result
+}
+
 pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>> {
     let (tx, rx) = mpsc::channel();
     spawn_worker(move || {
@@ -3035,32 +3262,65 @@ pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>
 const CROC_TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CROC_TRANSFER_POOL_DEADLINE: Duration = Duration::from_millis(11_500);
 
+fn tcp_connect_first_reachable_with<R, C>(
+    endpoint: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    resolve: R,
+    connect: C,
+) -> (bool, Duration)
+where
+    R: FnOnce(&str) -> Vec<SocketAddr>,
+    C: Fn(&SocketAddr, Duration) -> bool + Send + Sync + 'static,
+{
+    let started = Instant::now();
+    let addrs = resolve(endpoint);
+    // One connect budget for the whole endpoint, raced across its addresses: a
+    // relay publishing both A and AAAA records must still fit its 3s connect
+    // window so an 8s DNS fallback + connect lands inside the 11.5s pool
+    // deadline, and a blackholed IPv4 must not starve a working IPv6.
+    let reachable = connect_first_reachable_with(addrs, cancel, timeout, connect);
+    (reachable, started.elapsed())
+}
+
 fn tcp_connect_first_reachable_timed(
     endpoint: &str,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> (bool, Duration) {
-    let started = Instant::now();
-    let addrs = resolve_endpoint_addrs(endpoint);
-    let connected = addrs.into_iter().any(|addr| {
-        !cancel.load(Ordering::Relaxed) && std::net::TcpStream::connect_timeout(&addr, timeout).is_ok()
-    });
-    (connected, started.elapsed())
+    tcp_connect_first_reachable_with(
+        endpoint,
+        cancel,
+        timeout,
+        resolve_endpoint_addrs,
+        |addr, remaining| std::net::TcpStream::connect_timeout(addr, remaining).is_ok(),
+    )
 }
 
-fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<String> {
-    let relays = public_croc_relays();
+fn probe_public_croc_relays_with<P>(
+    relays: Vec<String>,
+    cancel: &Arc<AtomicBool>,
+    connect_timeout: Duration,
+    pool_deadline: Duration,
+    probe: P,
+) -> Vec<String>
+where
+    P: Fn(&str, &AtomicBool, Duration) -> (bool, Duration) + Send + Sync + 'static,
+{
     let total = relays.len();
     let (tx, rx) = mpsc::channel();
+    let probe = Arc::new(probe);
     for endpoint in relays {
-        let tx = tx.clone(); let cancel = cancel.clone();
+        let tx = tx.clone();
+        let cancel = cancel.clone();
+        let probe = Arc::clone(&probe);
         spawn_worker(move || {
-            let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, CROC_TRANSFER_CONNECT_TIMEOUT);
+            let (reachable, elapsed) = probe(&endpoint, &cancel, connect_timeout);
             let _ = tx.send((endpoint, reachable, elapsed));
         });
     }
     drop(tx);
-    let deadline = Instant::now() + CROC_TRANSFER_POOL_DEADLINE;
+    let deadline = Instant::now() + pool_deadline;
     let mut healthy = Vec::new();
     let mut min_healthy_elapsed = None::<Duration>;
     let mut replies = 0;
@@ -3080,25 +3340,47 @@ fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<String> {
     if !healthy.is_empty() && min_healthy_elapsed.is_some_and(|best| best >= SLOW_LINK_PROBE_THRESHOLD) {
         record_slow_network_link();
     }
-    healthy.sort_unstable(); healthy
+    healthy.sort_unstable();
+    healthy
 }
 
-fn fastest_public_compat_relay(cancel: &Arc<AtomicBool>) -> Option<String> {
-    let candidates = crate::croc_relays::current_pool().compat_intersection_relays().to_vec();
+fn probe_public_croc_relays(cancel: &Arc<AtomicBool>) -> Vec<String> {
+    probe_public_croc_relays_with(
+        public_croc_relays(),
+        cancel,
+        CROC_TRANSFER_CONNECT_TIMEOUT,
+        CROC_TRANSFER_POOL_DEADLINE,
+        tcp_connect_first_reachable_timed,
+    )
+}
+
+fn fastest_public_compat_relay_with<P>(
+    candidates: Vec<String>,
+    cancel: &Arc<AtomicBool>,
+    connect_timeout: Duration,
+    pool_deadline: Duration,
+    probe: P,
+) -> Option<String>
+where
+    P: Fn(&str, &AtomicBool, Duration) -> (bool, Duration) + Send + Sync + 'static,
+{
     let total = candidates.len();
     if total == 0 || cancel.load(Ordering::Relaxed) {
         return None;
     }
     let (tx, rx) = mpsc::channel();
+    let probe = Arc::new(probe);
     for endpoint in candidates {
-        let tx = tx.clone(); let cancel = cancel.clone();
+        let tx = tx.clone();
+        let cancel = cancel.clone();
+        let probe = Arc::clone(&probe);
         spawn_worker(move || {
-            let (reachable, elapsed) = tcp_connect_first_reachable_timed(&endpoint, &cancel, CROC_TRANSFER_CONNECT_TIMEOUT);
+            let (reachable, elapsed) = probe(&endpoint, &cancel, connect_timeout);
             let _ = tx.send((endpoint, reachable, elapsed));
         });
     }
     drop(tx);
-    let deadline = Instant::now() + CROC_TRANSFER_POOL_DEADLINE;
+    let deadline = Instant::now() + pool_deadline;
     let mut replies = 0;
     while replies < total && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(25)) {
@@ -3114,6 +3396,16 @@ fn fastest_public_compat_relay(cancel: &Arc<AtomicBool>) -> Option<String> {
         }
     }
     None
+}
+
+fn fastest_public_compat_relay(cancel: &Arc<AtomicBool>) -> Option<String> {
+    fastest_public_compat_relay_with(
+        crate::croc_relays::current_pool().compat_intersection_relays().to_vec(),
+        cancel,
+        CROC_TRANSFER_CONNECT_TIMEOUT,
+        CROC_TRANSFER_POOL_DEADLINE,
+        tcp_connect_first_reachable_timed,
+    )
 }
 
 fn fastest_browser_croc_code_with_probe(
@@ -8558,14 +8850,14 @@ mod tests {
     }
 
     #[test]
-    fn relay_check_probe_shares_one_connect_budget_across_addresses() {
+    fn relay_check_probe_races_addresses_within_one_connect_budget() {
         use super::*;
         let first = "203.0.113.10:9009".parse::<SocketAddr>().unwrap();
         let second = "203.0.113.11:9009".parse::<SocketAddr>().unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
         let record = Arc::clone(&seen);
         let cancel = AtomicBool::new(false);
-        let (reachable, _) = relay_check_probe_endpoint_with(
+        let (reachable, elapsed) = relay_check_probe_endpoint_with(
             "relay.example:9009",
             &cancel,
             Duration::from_millis(600),
@@ -8579,12 +8871,14 @@ mod tests {
         assert!(!reachable);
         let timeouts = seen.lock().unwrap().clone();
         assert_eq!(timeouts.len(), 2, "both resolved addresses must be attempted");
-        assert!(timeouts[0] <= Duration::from_millis(600), "{timeouts:?}");
         assert!(
-            timeouts[1] < Duration::from_millis(400),
-            "the second address must inherit the remaining budget: {timeouts:?}"
+            timeouts.iter().all(|timeout| *timeout <= Duration::from_millis(600) && !timeout.is_zero()),
+            "every attempt must stay inside the one shared budget: {timeouts:?}"
         );
-        assert!(!timeouts[1].is_zero(), "a zero connect timeout is invalid: {timeouts:?}");
+        assert!(
+            elapsed <= Duration::from_millis(750),
+            "raced attempts must finish inside one budget, not one per address: {elapsed:?}"
+        );
     }
 
     #[test]
@@ -8659,15 +8953,174 @@ mod tests {
     }
 
     #[test]
-    fn croc_transfer_pool_deadline_covers_a_full_wave_of_up_to_sixty_four_relays() {
+    fn transfer_probe_races_addresses_within_one_connect_budget() {
         use super::*;
-        // Desktop launches one probe per relay concurrently, unlike Android's
-        // 16-thread pool, so each wave needs enough time for the slowest probe:
-        // the 8s DNS fallback plus the 3s connect timeout. This still holds at
-        // the raised 64-relay cap.
-        assert_eq!(CROC_TRANSFER_CONNECT_TIMEOUT, Duration::from_secs(3));
-        assert!(CROC_TRANSFER_POOL_DEADLINE >= Duration::from_secs(8) + CROC_TRANSFER_CONNECT_TIMEOUT);
-        assert!(CROC_TRANSFER_POOL_DEADLINE > Duration::from_secs(10));
+        let first = "203.0.113.10:9009".parse::<SocketAddr>().unwrap();
+        let second = "203.0.113.11:9009".parse::<SocketAddr>().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let record = Arc::clone(&seen);
+        let cancel = AtomicBool::new(false);
+        let (reachable, elapsed) = tcp_connect_first_reachable_with(
+            "relay.example:9009",
+            &cancel,
+            Duration::from_millis(400),
+            move |_| vec![first, second],
+            move |_addr, timeout| {
+                record.lock().unwrap().push(timeout);
+                std::thread::sleep(Duration::from_millis(150));
+                false
+            },
+        );
+        assert!(!reachable);
+        let timeouts = seen.lock().unwrap().clone();
+        assert_eq!(timeouts.len(), 2, "both resolved addresses must be attempted");
+        assert!(
+            timeouts.iter().all(|timeout| *timeout <= Duration::from_millis(400) && !timeout.is_zero()),
+            "every attempt must stay inside the one shared budget: {timeouts:?}"
+        );
+        assert!(
+            elapsed <= Duration::from_millis(550),
+            "connect budget must not be spent per resolved address: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn transfer_probe_keeps_all_addresses_inside_one_shared_deadline() {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+        let first = "203.0.113.10:9009".parse::<SocketAddr>().unwrap();
+        let second = "203.0.113.11:9009".parse::<SocketAddr>().unwrap();
+        let third = "203.0.113.12:9009".parse::<SocketAddr>().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let cancel = AtomicBool::new(false);
+        let (reachable, elapsed) = tcp_connect_first_reachable_with(
+            "relay.example:9009",
+            &cancel,
+            Duration::from_millis(300),
+            move |_| vec![first, second, third],
+            move |_addr, timeout| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                // Each raced attempt spends its whole remaining window; none may
+                // extend the endpoint past the one shared deadline.
+                std::thread::sleep(timeout);
+                false
+            },
+        );
+        assert!(!reachable);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            3,
+            "every address races inside the same budget instead of queueing behind it"
+        );
+        assert!(elapsed <= Duration::from_millis(450), "shared budget exceeded: {elapsed:?}");
+    }
+
+    #[test]
+    fn transfer_probe_succeeds_on_second_address_when_first_hangs() {
+        use super::*;
+        let first = "203.0.113.10:9009".parse::<SocketAddr>().unwrap();
+        let second = "[2001:db8::1]:9009".parse::<SocketAddr>().unwrap();
+        let cancel = AtomicBool::new(false);
+        let (reachable, elapsed) = tcp_connect_first_reachable_with(
+            "relay.example:9009",
+            &cancel,
+            Duration::from_millis(200),
+            move |_| vec![first, second],
+            move |addr, _timeout| {
+                if *addr == first {
+                    // Blackholed IPv4: hangs past the whole connect budget.
+                    std::thread::sleep(Duration::from_millis(250));
+                    false
+                } else {
+                    true
+                }
+            },
+        );
+        assert!(reachable, "a reachable AAAA record must win while the A record hangs");
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "the probe must not wait for the hanging first address: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn transfer_probe_pools_keep_reachable_relays_past_the_old_deadlines() {
+        use super::*;
+        let _guard = SLOW_LINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_slow_network_link();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slow = "slow.example:9009".to_string();
+        let fast = "fast.example:9009".to_string();
+        let dead = "dead.example:9009".to_string();
+        let probe_delay = Duration::from_millis(10_300);
+
+        let (healthy, fastest) = std::thread::scope(|scope| {
+            let healthy_cancel = Arc::clone(&cancel);
+            let healthy_slow = slow.clone();
+            let healthy_fast = fast.clone();
+            let healthy_scope = scope.spawn(move || {
+                let relays = vec![healthy_slow.clone(), healthy_fast.clone()];
+                let mut expected = relays.clone();
+                let healthy = probe_public_croc_relays_with(
+                    relays,
+                    &healthy_cancel,
+                    CROC_TRANSFER_CONNECT_TIMEOUT,
+                    CROC_TRANSFER_POOL_DEADLINE,
+                    move |endpoint: &str, _: &AtomicBool, _: Duration| {
+                        let started = Instant::now();
+                        if endpoint == healthy_slow.as_str() {
+                            // Longer than the old 10s pool deadline, inside 11.5s.
+                            std::thread::sleep(probe_delay);
+                        }
+                        (true, started.elapsed())
+                    },
+                );
+                expected.sort_unstable();
+                (healthy, expected)
+            });
+            let fastest_cancel = Arc::clone(&cancel);
+            let fastest_slow = slow.clone();
+            let fastest_dead = dead.clone();
+            let fastest_scope = scope.spawn(move || {
+                let candidates = vec![fastest_slow.clone(), fastest_dead];
+                let expected = fastest_slow.clone();
+                let fastest = fastest_public_compat_relay_with(
+                    candidates,
+                    &fastest_cancel,
+                    CROC_TRANSFER_CONNECT_TIMEOUT,
+                    CROC_TRANSFER_POOL_DEADLINE,
+                    move |endpoint: &str, _: &AtomicBool, _: Duration| {
+                        let started = Instant::now();
+                        if endpoint == fastest_slow.as_str() {
+                            // Past the old 9s/10s deadlines, inside 11.5s.
+                            std::thread::sleep(probe_delay);
+                            (true, started.elapsed())
+                        } else {
+                            (false, started.elapsed())
+                        }
+                    },
+                );
+                (fastest, expected)
+            });
+            (healthy_scope.join().unwrap(), fastest_scope.join().unwrap())
+        });
+
+        let (healthy, expected) = healthy;
+        assert_eq!(
+            healthy, expected,
+            "a slow reachable relay must survive past the old 10s deadline"
+        );
+        assert_eq!(
+            fastest.0,
+            Some(fastest.1),
+            "the fastest-relay probe must keep a slow candidate past the old 9s/10s deadline"
+        );
+        assert!(
+            is_slow_network_link_recent(),
+            "10.3s probes must record the slow path"
+        );
+        clear_slow_network_link();
     }
 
     #[test]
@@ -8686,6 +9139,94 @@ mod tests {
             !is_slow_network_link_recent(),
             "a Settings relay check must not record a slow network link"
         );
+    }
+
+    #[test]
+    fn relay_password_probe_classifies_bad_good_and_unreachable() {
+        use super::classify_custom_relay_password_probe;
+        // Wrong password: relay answers `bad password` and the process exits,
+        // even if a `looking for sender` line was printed optimistically.
+        let bad = classify_custom_relay_password_probe(
+            &["connecting...".into(), "could not connect to relay: bad password".into()],
+            true,
+            "wrong-secret",
+        );
+        assert!(bad.unwrap_err().contains("rejected this password"));
+        // Correct password with `--no-local`: `waiting for sender...` is only
+        // reached after the password handshake and room join succeed —
+        // decisive proof without waiting out the deadline.
+        assert!(classify_custom_relay_password_probe(
+            &["connecting...".into(), "waiting for sender...".into()],
+            false,
+            "right-secret",
+        )
+        .is_ok());
+        // `looking for sender...` alone is optimistic (LAN discovery races the
+        // dial), so it is never accepted as proof.
+        assert!(classify_custom_relay_password_probe(
+            &["connecting...".into(), "looking for sender...".into()],
+            false,
+            "right-secret",
+        )
+        .is_err());
+        // Exited without any decisive marker: could-not-verify with the tail line, password redacted.
+        let unreachable = classify_custom_relay_password_probe(
+            &["could not connect to relay.example:9009: connection refused (hunter2)".into()],
+            true,
+            "hunter2",
+        );
+        let message = unreachable.unwrap_err();
+        assert!(message.contains("Could not verify") && message.contains("connection refused"));
+        assert!(!message.contains("hunter2"), "password must be redacted: {message}");
+        // Still running but never joined a room: timeout is inconclusive, not success.
+        let timed_out = classify_custom_relay_password_probe(&["connecting...".into()], false, "secret");
+        assert!(timed_out.unwrap_err().contains("within 20 seconds"));
+    }
+
+    #[test]
+    #[ignore = "live local relay probe; run with DATABEAM_CROC_BINARY pointing at a croc binary"]
+    fn relay_password_verification_against_local_relay() {
+        use super::*;
+        let binary = std::env::var("DATABEAM_CROC_BINARY")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| cached_managed_binary(&Tool::Croc).map(|path| path.to_string_lossy().into_owned()))
+            .expect("set DATABEAM_CROC_BINARY to a croc binary");
+        let dir = tempfile::tempdir().unwrap();
+        let mut relay = new_hidden_command(&binary);
+        relay
+            .args(["relay", "--host", "127.0.0.1", "--ports", "39109,39110,39111,39112,39113"])
+            .env("CROC_PASS", "verify-secret")
+            .env_remove("CROC_SECRET")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .current_dir(dir.path());
+        let mut relay = relay.spawn().expect("spawn local croc relay");
+        std::thread::sleep(Duration::from_millis(700));
+        let ok = verify_custom_croc_relay_password_blocking("127.0.0.1:39109", "verify-secret", &binary);
+        // Single-label host: `--no-local` must give the same decisive verdict
+        // path (previously only the full-window `looking` fallback applied).
+        let local_ok = verify_custom_croc_relay_password_blocking("localhost:39109", "verify-secret", &binary);
+        let _ = relay.kill();
+        let _ = relay.wait();
+        assert!(ok.is_ok(), "correct password must verify: {ok:?}");
+        assert!(local_ok.is_ok(), "correct password must verify via localhost: {local_ok:?}");
+        let mut relay = new_hidden_command(&binary);
+        relay
+            .args(["relay", "--host", "127.0.0.1", "--ports", "39109,39110,39111,39112,39113"])
+            .env("CROC_PASS", "verify-secret")
+            .env_remove("CROC_SECRET")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .current_dir(dir.path());
+        let mut relay = relay.spawn().expect("spawn local croc relay");
+        std::thread::sleep(Duration::from_millis(700));
+        let bad = verify_custom_croc_relay_password_blocking("127.0.0.1:39109", "wrong-secret", &binary);
+        let _ = relay.kill();
+        let _ = relay.wait();
+        assert!(bad.unwrap_err().contains("rejected this password"));
     }
 
     #[test]

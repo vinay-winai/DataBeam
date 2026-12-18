@@ -390,3 +390,30 @@ index e2b2171..43f2919 100644
  // imoHashV2Offsets returns the ordered sample starts used by imohash-v2. Small
  // files are represented by one complete-file window. Large files use sixteen
  // evenly spaced windows, including the beginning and end of the file.
+diff --git a/src/cli/cli.go b/src/cli/cli.go
+--- a/src/cli/cli.go
++++ b/src/cli/cli.go
+@@ -210,5 +210,6 @@
+ 		&cli.BoolFlag{Name: "confirm", Usage: "require both users to compare two verification words before transfer"},
+ 		&cli.BoolFlag{Name: "local", Usage: "force to use only local connections"},
++		&cli.BoolFlag{Name: "no-local", Usage: "disable local relay discovery when receiving"},
+ 		&cli.BoolFlag{Name: "ignore-stdin", Usage: "ignore piped stdin"},
+ 		&cli.BoolFlag{Name: "overwrite", Usage: "do not prompt to overwrite or resume"},
+ 		&cli.BoolFlag{Name: "rename", Usage: "receive files that already exist under a new name instead of prompting"},
+@@ -1070,6 +1071,9 @@
+ 	if !c.IsSet("local") {
+ 		options.OnlyLocal = remembered.OnlyLocal
+ 	}
++	if !c.IsSet("no-local") {
++		options.DisableLocal = remembered.DisableLocal
++	}
+ 	if !c.IsSet("relay") && strings.HasPrefix(remembered.RelayAddress, "non-default:") {
+ 		rememberedAddr := strings.TrimPrefix(remembered.RelayAddress, "non-default:")
+ 		options.RelayAddress = strings.TrimSpace(rememberedAddr)
+@@ -1119,5 +1123,6 @@
+ 		RelayPassword:     determinePass(c),
+ 		OnlyLocal:         c.Bool("local"),
++		DisableLocal:      c.Bool("no-local"),
+ 		IP:                c.String("ip"),
+ 		Overwrite:         c.Bool("overwrite"),
+ 		Rename:            c.Bool("rename"),

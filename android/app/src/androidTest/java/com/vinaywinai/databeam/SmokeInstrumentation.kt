@@ -235,7 +235,15 @@ class SmokeInstrumentation:Instrumentation(){
             check(!detail.text.contains("Share again")){"Completed card offered an expired payload"}
         }
      }
-     if(config.optBoolean("requireAutomaticCache"))check(cacheReuses>0){"Saved data was not automatically reused"}
+     if(config.optBoolean("requireAutomaticCache")){
+        // The 300ms poll above can miss the cachedReceiveBytes transition when a
+        // resumed transfer finishes inside one poll interval; the terminal state
+        // still carries the authoritative reused-bytes count, so accept it here.
+        if(cacheReuses==0 && s.optLong("cachedReceiveBytes")>0){
+            cacheReuses++;sendStatus(1,Bundle().apply{putString("cached_receive_bytes",s.getLong("cachedReceiveBytes").toString())})
+        }
+        check(cacheReuses>0){"Saved data was not automatically reused"}
+     }
      if(config.optBoolean("pauseTest") && s.optString("status")=="complete"){check(didPause){"Transfer finished before test pause"};check(resumedFrom>0){"Resume downloaded from zero: $resumedFrom"}}
      if(config.optBoolean("requireCachedResume"))check(resumedFrom>0){"Restart did not reuse cached data: $resumedFrom"}
      if(config.optBoolean("requireSasPrompt"))check(sasAnswered>0){"Expected SAS 2FA prompt, none appeared"}
