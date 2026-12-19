@@ -20,7 +20,8 @@ rustls-platform-verifier = "=0.7.1"
 [features]
 descriptor-sources = ["sendme/descriptor-sources"]
 [profile.release]
-panic = "abort"
+# panic must stay unwind (default): JNI catch_unwind guards (lib.rs run /
+# inspectCache / checkSendmeRelay) must convert engine panics to errors.
 opt-level = 3
 codegen-units = 1
 lto = true

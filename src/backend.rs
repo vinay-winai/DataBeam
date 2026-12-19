@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufReader, Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -98,9 +98,10 @@ fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     match RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
-            // Keep blocking threads (e.g. WMI/COM network probes) parked rather
-            // than churning OS threads every 10s inside an OpenGL GUI process.
-            .thread_keep_alive(Duration::from_secs(365 * 24 * 3600))
+            // Keep blocking threads (e.g. WMI/COM network probes) parked
+            // briefly rather than churning OS threads every 10s inside an
+            // OpenGL GUI process, but retire them after a minute idle.
+            .thread_keep_alive(Duration::from_secs(60))
             .enable_all()
             .build()
             .map_err(|error| format!("Failed to create native sendme runtime: {error}"))
@@ -109,6 +110,10 @@ fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         Err(err) => Err(err.clone()),
     }
 }
+
+const MAX_WORKER_THREADS: usize = 64;
+const MIN_WORKER_THREADS: usize = 4;
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct WorkerPoolState {
     queue: std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>,
@@ -150,6 +155,13 @@ impl WorkerPool {
             self.cv.notify_one();
             return;
         }
+        // Cap total threads: bursts beyond the cap stay queued and are picked
+        // up by busy workers finishing their current task. 64 covers the
+        // widest legitimate burst (one worker per relay in a 64-relay probe)
+        // without letting nested spawns ratchet the count without bound.
+        if guard.total_workers >= MAX_WORKER_THREADS {
+            return;
+        }
         guard.total_workers += 1;
         drop(guard);
         let pool_ref = std::sync::Arc::clone(self);
@@ -178,9 +190,22 @@ impl WorkerPool {
                         break task;
                     }
                     guard.sleeping += 1;
-                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    let (g, timeout) = self
+                        .cv
+                        .wait_timeout(guard, WORKER_IDLE_TIMEOUT)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
                     guard.sleeping = guard.sleeping.saturating_sub(1);
                     guard.notified = guard.notified.saturating_sub(1);
+                    // Retire idle excess so peak concurrency does not leak
+                    // parked threads (each holding a stack) for process life.
+                    if timeout.timed_out()
+                        && guard.queue.is_empty()
+                        && guard.total_workers > MIN_WORKER_THREADS
+                    {
+                        guard.total_workers = guard.total_workers.saturating_sub(1);
+                        return;
+                    }
                 }
             };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
@@ -341,7 +366,26 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
+    size: Option<u64>,
+    digest: Option<String>,
 }
+
+fn verify_asset_digest(bytes: &[u8], digest: Option<&str>) -> Result<(), String> {
+    let Some(expected) = digest.and_then(|d| d.strip_prefix("sha256:")) else {
+        return Ok(());
+    };
+    let actual: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if actual.eq_ignore_ascii_case(expected.trim()) {
+        Ok(())
+    } else {
+        Err("download checksum mismatch".to_string())
+    }
+}
+
+/// Hard caps for managed-binary downloads/extractions (B4): real croc/sendme
+/// assets are ~10-25 MB; 256 MiB leaves generous headroom while bounding
+/// memory/disk exposure from a hostile or compromised asset.
+const MAX_MANAGED_ASSET_BYTES: u64 = 256 << 20;
 
 fn sendme_cargo_value(section: &str, target_key: &str) -> Option<&'static str> {
     let mut in_section = false;
@@ -498,7 +542,7 @@ fn find_release_asset<'a>(tool: &Tool, release: &'a GitHubRelease) -> Option<&'a
 #[cfg(not(target_os = "windows"))]
 fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
     let output = new_hidden_command("curl")
-        .args(["-fsSL", "--connect-timeout", "20", "--max-time", "180", "-A", "databeam", url])
+        .args(["-fsSL", "--connect-timeout", "20", "--max-time", "180", "--max-filesize", &MAX_MANAGED_ASSET_BYTES.to_string(), "-A", "databeam", url])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -546,7 +590,29 @@ fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
         ));
     }
 
+    let downloaded_len = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+    if downloaded_len > MAX_MANAGED_ASSET_BYTES {
+        return Err(format!("Downloaded asset exceeds size limit: {downloaded_len} bytes"));
+    }
     fs::read(&tmp_path).map_err(|e| format!("Failed to read downloaded file: {e}"))
+}
+
+fn copy_capped(reader: &mut impl Read, out: &mut fs::File) -> Result<(), String> {
+    use std::io::Write;
+    let mut remaining = MAX_MANAGED_ASSET_BYTES;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let to_read = buf.len().min((remaining + 1) as usize);
+        let read = reader.read(&mut buf[..to_read]).map_err(|e| e.to_string())?;
+        if read == 0 {
+            return Ok(());
+        }
+        if (read as u64) > remaining {
+            return Err("Extracted binary exceeds size limit".to_string());
+        }
+        remaining -= read as u64;
+        out.write_all(&buf[..read]).map_err(|e| e.to_string())?;
+    }
 }
 
 fn extract_binary_from_tar_gz(
@@ -572,7 +638,7 @@ fn extract_binary_from_tar_gz(
             .to_string();
         if entry_name.eq_ignore_ascii_case(expected_name) {
             let mut out = fs::File::create(output_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            copy_capped(&mut entry, &mut out)?;
             set_executable_permissions(output_path);
             return Ok(());
         }
@@ -604,7 +670,7 @@ fn extract_binary_from_zip(
             .to_string();
         if entry_name.eq_ignore_ascii_case(expected_name) {
             let mut out = fs::File::create(output_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            copy_capped(&mut entry, &mut out)?;
             set_executable_permissions(output_path);
             return Ok(());
         }
@@ -663,7 +729,22 @@ fn download_managed_binary(tool: &Tool) -> Result<PathBuf, String> {
         "{} has no release asset for {}-{} in {}",
         tool.name(), std::env::consts::OS, std::env::consts::ARCH, release.tag_name
     ))?;
+    if asset.size.is_some_and(|size| size > MAX_MANAGED_ASSET_BYTES) {
+        return Err(format!("{} asset exceeds size limit: {} bytes", tool.name(), asset.size.unwrap()));
+    }
     let bytes = download_bytes(&asset.browser_download_url)?;
+    if bytes.len() as u64 > MAX_MANAGED_ASSET_BYTES {
+        return Err(format!("{} download exceeds size limit", tool.name()));
+    }
+    if let Some(size) = asset.size {
+        if bytes.len() as u64 != size {
+            return Err(format!("{} download size mismatch: expected {size} bytes, got {}", tool.name(), bytes.len()));
+        }
+    }
+    // Verify the GitHub-published SHA-256 digest (when the API provides one)
+    // BEFORE extraction or any execution of the staged binary (B4).
+    verify_asset_digest(&bytes, asset.digest.as_deref())
+        .map_err(|error| format!("{} {error}", tool.name()))?;
     stage_managed_binary(tool, &asset.name, &bytes, &release.tag_name, &output_path)?;
     Ok(output_path)
 }
@@ -1527,12 +1608,17 @@ fn derive_payload_root_name(paths: &[PathBuf], cancel: &AtomicBool) -> Result<St
     let mut largest_item = &paths[0];
     if paths.len() > 1 {
         let mut largest_size = 0u64;
+        // Finding 11: this walk only picks a cosmetic slug name. Cap the
+        // total entries visited across all top-level paths so a huge tree
+        // does not stall share setup; sizes past the cap are partial but
+        // the ordering between top-level items is preserved well enough.
+        let mut walk_budget: u64 = 50_000;
         for p in paths {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Transfer cancelled".into());
             }
             let size = match fs::symlink_metadata(p) {
-                Ok(meta) if meta.is_dir() => get_dir_size(p, cancel)?,
+                Ok(meta) if meta.is_dir() => get_dir_size_capped(p, cancel, &mut walk_budget)?,
                 Ok(meta) => meta.len(),
                 Err(_) => 0,
             };
@@ -2125,45 +2211,63 @@ fn read_lines_cr_aware(
     parser: impl Fn(&str, bool, &mpsc::Sender<TransferMsg>, &Arc<AtomicBool>),
     cancel: Arc<AtomicBool>,
 ) {
-    let mut reader = BufReader::new(reader);
+    let mut reader = BufReader::with_capacity(64 << 10, reader);
     let mut buf = Vec::with_capacity(512);
     let mut pending_cr = false;
+
+    // Flush the accumulated line through the parser.
+    let flush = |buf: &mut Vec<u8>, newline: bool, tx: &mpsc::Sender<TransferMsg>| {
+        if !buf.is_empty() {
+            let line = String::from_utf8_lossy(buf).to_string();
+            parser(&line, newline, tx, &cancel);
+            buf.clear();
+        }
+    };
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let mut byte = [0u8; 1];
-        match reader.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                // Preserve CRLF as a real newline while treating bare CR as
-                // a progress redraw. Otherwise Windows summaries look unfinished.
-                if pending_cr && byte[0] != b'\n' {
-                    if !buf.is_empty() {
-                        let line = String::from_utf8_lossy(&buf).to_string();
-                        parser(&line, false, &tx, &cancel);
-                        buf.clear();
-                    }
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) if chunk.is_empty() => break, // EOF
+            Ok(chunk) => chunk,
+            Err(_) => break,
+        };
+        let mut pos = 0usize;
+        while pos < chunk.len() {
+            // Preserve CRLF as a real newline while treating bare CR as a
+            // progress redraw. Otherwise Windows summaries look unfinished.
+            if pending_cr {
+                if chunk[pos] == b'\n' {
+                    flush(&mut buf, true, &tx);
                     pending_cr = false;
+                    pos += 1;
+                    continue;
                 }
-                if byte[0] == b'\r' {
-                    pending_cr = true;
-                } else if byte[0] == b'\n' {
-                    if !buf.is_empty() {
-                        let line = String::from_utf8_lossy(&buf).to_string();
-                        parser(&line, true, &tx, &cancel);
-                        buf.clear();
+                flush(&mut buf, false, &tx);
+                pending_cr = false;
+            }
+            match chunk[pos..].iter().position(|b| *b == b'\r' || *b == b'\n') {
+                Some(rel) => {
+                    let idx = pos + rel;
+                    buf.extend_from_slice(&chunk[pos..idx]);
+                    if chunk[idx] == b'\r' {
+                        pending_cr = true;
+                    } else {
+                        flush(&mut buf, true, &tx);
                     }
-                    pending_cr = false;
-                } else {
-                    buf.push(byte[0]);
-                    // Check for prompts that don't end in newline (like "Overwrite? (y/N)").
-                    // Prefilter in-place on raw bytes so normal output avoids per-byte ANSI/UTF-8 work.
-                    if buf.len() >= 9 && buf.windows(5).any(|w| w.eq_ignore_ascii_case(b"(y/n)")) {
+                    pos = idx + 1;
+                }
+                None => {
+                    buf.extend_from_slice(&chunk[pos..]);
+                    pos = chunk.len();
+                    // Prompts don't end in a newline (e.g. "Overwrite? (y/N)").
+                    // Only a buffer ending in ')' can complete "(y/n)", so
+                    // normal progress lines pay one byte check per segment
+                    // instead of a full rescan per appended byte.
+                    if buf.len() >= 9 && buf.last() == Some(&b')') {
                         let partial = String::from_utf8_lossy(&buf);
                         let lower = strip_ansi(&partial).to_lowercase();
-                        // Wait for the choices so the destination name has arrived.
                         if lower.contains("(y/n)")
                             && (lower.starts_with("overwrite ") || lower.starts_with("resume "))
                         {
@@ -2173,20 +2277,25 @@ fn read_lines_cr_aware(
                     }
                 }
             }
-            Err(_) => break,
         }
+        let consumed = pos;
+        reader.consume(consumed);
     }
-    if !buf.is_empty() {
-        let line = String::from_utf8_lossy(&buf).to_string();
-        parser(&line, false, &tx, &cancel);
-    }
+    // EOF: flush any pending line, including one terminated by a bare CR.
+    flush(&mut buf, false, &tx);
 }
 
 // ── Croc transfers ─────────────────────────────────────────────────
 
+pub(crate) fn starts_with_ascii_case_insensitive(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn croc_line_means_waiting_for_sender(line: &str) -> bool {
-    let lower = strip_ansi(line).trim().to_ascii_lowercase();
-    lower.starts_with("waiting for sender") || lower.starts_with("looking for sender")
+    let cleaned = strip_ansi(line);
+    let trimmed = cleaned.trim();
+    starts_with_ascii_case_insensitive(trimmed, "waiting for sender")
+        || starts_with_ascii_case_insensitive(trimmed, "looking for sender")
 }
 
 fn croc_line_means_peer_joined(line: &str) -> bool {
@@ -2201,15 +2310,14 @@ fn croc_line_means_peer_joined(line: &str) -> bool {
     {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("authenticating code")
-        || lower.starts_with("opening transfer channels")
-        || lower.starts_with("waiting for file list")
-        || lower.starts_with("receiving ")
-        || lower.starts_with("sending ")
-        || lower.starts_with("receiving (")
-        || lower.starts_with("sending (")
-        || lower.contains("retrying securely")
+    starts_with_ascii_case_insensitive(trimmed, "authenticating code")
+        || starts_with_ascii_case_insensitive(trimmed, "opening transfer channels")
+        || starts_with_ascii_case_insensitive(trimmed, "waiting for file list")
+        || starts_with_ascii_case_insensitive(trimmed, "receiving ")
+        || starts_with_ascii_case_insensitive(trimmed, "sending ")
+        || starts_with_ascii_case_insensitive(trimmed, "receiving (")
+        || starts_with_ascii_case_insensitive(trimmed, "sending (")
+        || contains_ascii_case_insensitive(trimmed, b"retrying securely")
 }
 
 #[derive(Default)]
@@ -2240,32 +2348,35 @@ impl CrocAttemptOutput {
         if line.starts_with("DATABEAM_") {
             return;
         }
-        let lower = line.to_lowercase();
-        if lower.contains("could not connect")
-            || lower.starts_with("could not ")
-            || lower.contains("relay connection failed")
-            || lower.contains("decompress")
-            || lower.contains("corrupt input")
-            || lower.contains("error:")
-            || lower.contains("failed:")
-            || lower.contains("room not found")
-            || lower.contains("room is full")
-            || lower.contains("connection reset")
-            || lower.contains("connection refused")
-            || lower.contains("no public relay")
-            || lower.contains("relay closed")
-            || lower.starts_with("the sender is sharing different files")
-            || lower.starts_with("text was sent")
-            || lower.starts_with("cannot verify this sender")
-            || lower.starts_with("no saved file list")
-            || lower.starts_with("verification failed for")
-            || lower.contains("the saved partial transfer was kept")
-            || is_sas_failure_line(&lower)
-            || lower == "eof"
+        // Allocation-free case-insensitive matching (was to_lowercase() +
+        // ~20 substring scans of the copy, per output line).
+        let contains = |needle: &[u8]| contains_ascii_case_insensitive(line, needle);
+        let starts = |prefix: &str| starts_with_ascii_case_insensitive(line, prefix);
+        if contains(b"could not connect")
+            || starts("could not ")
+            || contains(b"relay connection failed")
+            || contains(b"decompress")
+            || contains(b"corrupt input")
+            || contains(b"error:")
+            || contains(b"failed:")
+            || contains(b"room not found")
+            || contains(b"room is full")
+            || contains(b"connection reset")
+            || contains(b"connection refused")
+            || contains(b"no public relay")
+            || contains(b"relay closed")
+            || starts("the sender is sharing different files")
+            || starts("text was sent")
+            || starts("cannot verify this sender")
+            || starts("no saved file list")
+            || starts("verification failed for")
+            || contains(b"the saved partial transfer was kept")
+            || is_sas_failure_line(line)
+            || line.eq_ignore_ascii_case("eof")
         {
             // croc prints its returned error on stdout at exit. A stderr
             // reader draining older warnings later must not replace it.
-            if lower.starts_with("close decompressor:") && self.error_from_stdout {
+            if starts("close decompressor:") && self.error_from_stdout {
                 return; // Preserve the primary decoding error, not its duplicate close error.
             }
             if is_stdout || !self.error_from_stdout {
@@ -2537,8 +2648,36 @@ where
     Vec::new()
 }
 
+// Short-TTL DNS memo (finding 10): resolution was re-run on every command
+// build/retry and serially across relay candidates. Only successful results
+// are cached (30 s), so failures still retry fresh each time.
+static DNS_ADDR_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (Vec<SocketAddr>, Instant)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn dns_cache_get(endpoint: &str) -> Option<Vec<SocketAddr>> {
+    let cache = DNS_ADDR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(endpoint).and_then(|(addrs, at)| {
+        (at.elapsed() < Duration::from_secs(30)).then(|| addrs.clone())
+    })
+}
+
+fn dns_cache_put(endpoint: &str, addrs: &[SocketAddr]) {
+    if addrs.is_empty() {
+        return;
+    }
+    let mut cache = DNS_ADDR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 256 {
+        cache.clear();
+    }
+    cache.insert(endpoint.to_string(), (addrs.to_vec(), Instant::now()));
+}
+
 fn resolve_endpoint_addrs(endpoint: &str) -> Vec<SocketAddr> {
-    resolve_endpoint_addrs_with(
+    if let Some(cached) = dns_cache_get(endpoint) {
+        return cached;
+    }
+    let resolved = resolve_endpoint_addrs_with(
         endpoint,
         Duration::from_millis(2500),
         Duration::from_secs(8),
@@ -2559,7 +2698,9 @@ fn resolve_endpoint_addrs(endpoint: &str) -> Vec<SocketAddr> {
             }
             ips
         },
-    )
+    );
+    dns_cache_put(endpoint, &resolved);
+    resolved
 }
 
 fn resolve_croc_relay(endpoint: &str) -> Option<String> {
@@ -2761,13 +2902,13 @@ fn croc_transfer_command_with_relay_password(
 }
 
 pub(crate) fn is_sas_failure_line(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("sas verification refused")
-        || lower.contains("peer refused sas verification")
-        || lower.contains("sas initialization/reveal timed out")
-        || lower.contains("sas commitment mismatch")
-        || lower.contains("sas verification requires")
-        || lower.contains("--confirm requires sas support")
+    // Allocation-free (was a to_ascii_lowercase copy per output line).
+    contains_ascii_case_insensitive(line, b"sas verification refused")
+        || contains_ascii_case_insensitive(line, b"peer refused sas verification")
+        || contains_ascii_case_insensitive(line, b"sas initialization/reveal timed out")
+        || contains_ascii_case_insensitive(line, b"sas commitment mismatch")
+        || contains_ascii_case_insensitive(line, b"sas verification requires")
+        || contains_ascii_case_insensitive(line, b"--confirm requires sas support")
 }
 
 #[derive(Deserialize)]
@@ -3092,6 +3233,30 @@ fn classify_custom_relay_password_probe(lines: &[String], exited: bool, password
     if lower.iter().any(|line| line.contains("bad password")) {
         return Err("Relay rejected this password. Check the relay password and try again.".to_string());
     }
+    // Control-vs-data port: with DATABEAM_CROC_PROBE_BANNER=1 the engine emits
+    // the control handshake banner. A control port answers with its numeric
+    // data-port list (e.g. "9010,9011,9012"); a data port answers "ok" because
+    // only the first relay port carries the banner. Both complete the password
+    // handshake, so without this check a data port would verify and then fail
+    // every transfer ("dial tcp: lookup tcp/ok: unknown port").
+    if let Some(banner) = lines
+        .iter()
+        .filter_map(|line| line.trim().strip_prefix("DATABEAM_RELAY_BANNER "))
+        .last()
+    {
+        let banner = banner.trim();
+        let is_port_list = !banner.is_empty()
+            && banner.split(',').all(|port| {
+                let port = port.trim();
+                port.parse::<u32>().is_ok_and(|value| (1..=65535).contains(&value))
+            });
+        if !is_port_list {
+            return Err(
+                "This appears to be a relay data port, not the control port. Enter the relay control port (the first relay port, e.g. :9009), not a data port."
+                    .to_string(),
+            );
+        }
+    }
     // `waiting for sender...` is only printed after the relay control
     // connection (password handshake + room join) has succeeded, so it proves
     // acceptance immediately. The probe always passes `--no-local`, which
@@ -3179,6 +3344,9 @@ fn verify_custom_relay_password_with_dir(endpoint: &str, password: &str, binary:
     // so `waiting for sender...` is reached only after the password handshake
     // and room join succeed.
     cmd.arg("--no-local");
+    // Ask the engine to report the handshake banner so the classifier can
+    // reject data ports (banner "ok") even when the password is correct.
+    cmd.env("DATABEAM_CROC_PROBE_BANNER", "1");
     cmd.arg("--out").arg(out_dir).stdin(Stdio::null()).current_dir(out_dir);
     let mut child = cmd
         .spawn()
@@ -3213,33 +3381,54 @@ fn verify_custom_relay_password_with_dir(endpoint: &str, password: &str, binary:
         let lines: Vec<String> = text.split(|ch| ch == '\r' || ch == '\n').map(str::to_string).collect();
         classify_custom_relay_password_probe(&lines, exited, password)
     };
-    let probe_result = loop {
+    let mut exited = false;
+    loop {
         let lower_text = text.to_lowercase();
         if lower_text.contains("bad password") {
-            break classify_now(&text, false);
+            break;
         }
         if lower_text.contains("waiting for sender") && matches!(child.try_wait(), Ok(None)) {
-            break classify_now(&text, false);
+            break;
         }
         match child.try_wait() {
-            Ok(Some(_)) => break classify_now(&text, true),
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
             Ok(None) => {}
-            Err(_) => break classify_now(&text, true),
+            Err(_) => {
+                exited = true;
+                break;
+            }
         }
         if Instant::now() >= deadline {
-            break classify_now(&text, false);
+            break;
         }
         match chunk_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(chunk) => text.push_str(&chunk),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if matches!(child.try_wait(), Ok(Some(_))) {
-                    break classify_now(&text, true);
+                    exited = true;
+                    break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
         }
-    };
+    }
+    // Drain output the engine already emitted before classifying: stdout and
+    // stderr arrive on separate reader threads, so the handshake banner line
+    // can still be in flight when `waiting for sender...` (or process exit)
+    // ends the loop. One quiet 100ms window is enough for the banner, which
+    // the engine writes before the waiting status, to land in `text`.
+    loop {
+        match chunk_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => text.push_str(&chunk),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let probe_result = classify_now(&text, exited);
     let _ = child.kill();
     let _ = child.wait();
     probe_result
@@ -5299,6 +5488,11 @@ fn spawn_sendme_sender(
                         break;
                     } else {
                         if waiting_for_new_connection {
+                            // Dead channel: recv_timeout returns Disconnected
+                            // immediately forever, and no event can clear this
+                            // flag. Park briefly each pass so the loop head's
+                            // cancel check stays responsive without spinning.
+                            thread::sleep(Duration::from_millis(200));
                             continue;
                         }
                         let _ = tx.send(TransferMsg::Output(
@@ -5337,17 +5531,29 @@ fn spawn_sendme_sender(
 }
 /// Create a deterministic staging directory with all items copied/linked into it for sendme
 fn get_dir_size(path: &Path, cancel: &AtomicBool) -> Result<u64, String> {
+    let mut budget = u64::MAX;
+    get_dir_size_capped(path, cancel, &mut budget)
+}
+
+fn get_dir_size_capped(path: &Path, cancel: &AtomicBool, budget: &mut u64) -> Result<u64, String> {
     let mut total = 0;
+    if *budget == 0 {
+        return Ok(0);
+    }
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Transfer cancelled".into());
             }
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
             if ft.is_dir() {
-                total += get_dir_size(&entry.path(), cancel)?;
+                total += get_dir_size_capped(&entry.path(), cancel, budget)?;
             } else if ft.is_file() {
                 if let Ok(m) = entry.metadata() {
                     total += m.len();
@@ -5463,6 +5669,8 @@ fn spawn_sendme_receiver(
         ));
 
         let mut last_progress_log = Instant::now();
+        let mut last_progress_emit = Instant::now() - Duration::from_millis(90);
+        let mut last_export_emit = Instant::now() - Duration::from_millis(90);
         let mut verified = false;
         loop {
             if cancel2.load(Ordering::Relaxed) {
@@ -5493,15 +5701,22 @@ fn spawn_sendme_receiver(
                         verified = true;
                         let _ = tx.send(TransferMsg::SendmeReceiveVerified);
                     }
-                    if total > 0 {
-                        let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
-                        let _ = tx.send(TransferMsg::Progress(progress));
+                    // Coalesce to 90 ms like the sender loop: the native
+                    // emitter can fire per chunk, and the UI channel is
+                    // unbounded, so forwarding every event floods it faster
+                    // than the UI drains (600-800 msgs/frame).
+                    if done == 0 || done >= total || last_progress_emit.elapsed() >= Duration::from_millis(90) {
+                        last_progress_emit = Instant::now();
+                        if total > 0 {
+                            let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
+                            let _ = tx.send(TransferMsg::Progress(progress));
+                        }
+                        let _ = tx.send(TransferMsg::SendmeReceiveProgress {
+                            done,
+                            total,
+                            speed_bps,
+                        });
                     }
-                    let _ = tx.send(TransferMsg::SendmeReceiveProgress {
-                        done,
-                        total,
-                        speed_bps,
-                    });
                     // Progress lines are UI metrics; throttle them so the log
                     // and channel are not flooded by per-chunk events.
                     if last_progress_log.elapsed() >= Duration::from_millis(200) {
@@ -5531,14 +5746,17 @@ fn spawn_sendme_receiver(
                     ));
                 }
                 Ok(NativeSendmeEvent::ReceiveExportProgress { done, total }) => {
-                    let _ = tx.send(TransferMsg::Output(format!(
-                        "[4/4] Writing... {} / {}",
-                        format_size_unit(done),
-                        format_size_unit(total.max(done).max(1))
-                    )));
-                    if total > 0 {
-                        let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
-                        let _ = tx.send(TransferMsg::Progress(progress));
+                    if done >= total || last_export_emit.elapsed() >= Duration::from_millis(90) {
+                        last_export_emit = Instant::now();
+                        let _ = tx.send(TransferMsg::Output(format!(
+                            "[4/4] Writing... {} / {}",
+                            format_size_unit(done),
+                            format_size_unit(total.max(done).max(1))
+                        )));
+                        if total > 0 {
+                            let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
+                            let _ = tx.send(TransferMsg::Progress(progress));
+                        }
                     }
                 }
                 Ok(NativeSendmeEvent::PreparationProgress(_))
@@ -5553,7 +5771,12 @@ fn spawn_sendme_receiver(
                 | Ok(NativeSendmeEvent::TransferInterrupted)
                 | Ok(NativeSendmeEvent::ActiveConnectionCount(_)) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // Channel is dead but the native task may still be
+                    // running: recv_timeout returns immediately, so park
+                    // briefly instead of busy-spinning on is_finished().
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
 
             if task.is_finished() {
@@ -5713,6 +5936,11 @@ pub fn sendme_check_local(
                 }
                 Ok(NativeSendmeEvent::ReceiveOutput { path, wrapped }) => {
                     let _ = tx.send(TransferMsg::ReceiveOutput { path, wrapped });
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // Park instead of spinning: the emitter is gone but the
+                    // task may still finish; loop head checks cancel/task.
+                    thread::sleep(Duration::from_millis(100));
                 }
                 _ => {}
             }
@@ -5901,7 +6129,7 @@ fn find_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> Option<usize> {
         .filter(|&idx| haystack.is_char_boundary(idx))
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
     find_ascii_case_insensitive(haystack, needle).is_some()
 }
 
@@ -6097,18 +6325,44 @@ impl ProcessHandle {
 }
 
 /// Kill one process id best-effort (shared by cancel and instant-quit).
+/// On Unix: SIGTERM first, escalating to SIGKILL after 1 s if the process
+/// ignores it (a croc that ignores SIGTERM otherwise strands its worker
+/// past cancel_on_exit's shutdown wait).
 fn kill_pid(pid: u32) {
     #[cfg(unix)]
     {
         unsafe {
             libc::kill(pid as i32, libc::SIGTERM);
         }
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            unsafe {
+                if libc::kill(pid as i32, 0) == 0 {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+        });
     }
     #[cfg(not(unix))]
     {
         let mut cmd = new_hidden_command("taskkill");
 
         let _ = cmd.args(["/PID", &pid.to_string(), "/F", "/T"]).output();
+    }
+}
+
+/// Immediate force-kill for the instant-quit path, where the process is
+/// about to exit and no escalation thread would get to run.
+fn kill_pid_force(pid: u32) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        kill_pid(pid);
     }
 }
 
@@ -6138,7 +6392,7 @@ pub(crate) fn kill_all_tracked_children() {
         .map(|mut set| set.drain().collect())
         .unwrap_or_default();
     for pid in pids {
-        kill_pid(pid);
+        kill_pid_force(pid);
     }
 }
 
@@ -8276,6 +8530,17 @@ mod tests {
     }
 
     #[test]
+    fn managed_asset_digest_verification() {
+        use sha2::{Digest, Sha256};
+        let bytes = b"asset-bytes";
+        let good: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assert!(super::verify_asset_digest(bytes, Some(&format!("sha256:{good}"))).is_ok());
+        assert!(super::verify_asset_digest(bytes, Some(&format!("sha256:{}", "0".repeat(64)))).is_err());
+        assert!(super::verify_asset_digest(bytes, None).is_ok());
+        assert!(super::verify_asset_digest(bytes, Some("md5:whatever")).is_ok());
+    }
+
+    #[test]
     fn failed_managed_extraction_preserves_working_binary() {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join(super::managed_binary_name(&super::Tool::Croc));
@@ -9161,6 +9426,28 @@ mod tests {
             "right-secret",
         )
         .is_ok());
+        // Control port: banner is the numeric data-port list, still verifies.
+        assert!(classify_custom_relay_password_probe(
+            &[
+                "DATABEAM_RELAY_BANNER 39110,39111,39112".into(),
+                "waiting for sender...".into(),
+            ],
+            false,
+            "right-secret",
+        )
+        .is_ok());
+        // Data port: banner is `ok`, so the entry is rejected as not-a-control-
+        // port even though the password handshake and room join succeeded.
+        let data_port = classify_custom_relay_password_probe(
+            &["DATABEAM_RELAY_BANNER ok".into(), "waiting for sender...".into()],
+            false,
+            "right-secret",
+        );
+        let data_port_message = data_port.unwrap_err();
+        assert!(
+            data_port_message.contains("data port") && data_port_message.contains("control port"),
+            "data port must be rejected with guidance: {data_port_message}"
+        );
         // `looking for sender...` alone is optimistic (LAN discovery races the
         // dial), so it is never accepted as proof.
         assert!(classify_custom_relay_password_probe(
@@ -9205,12 +9492,20 @@ mod tests {
         let mut relay = relay.spawn().expect("spawn local croc relay");
         std::thread::sleep(Duration::from_millis(700));
         let ok = verify_custom_croc_relay_password_blocking("127.0.0.1:39109", "verify-secret", &binary);
+        // 39110 is a data port (only 39109, the first port, is control): the
+        // password handshake succeeds there too, so verification must reject it
+        // on the banner, not accept it.
+        let data_port = verify_custom_croc_relay_password_blocking("127.0.0.1:39110", "verify-secret", &binary);
         // Single-label host: `--no-local` must give the same decisive verdict
         // path (previously only the full-window `looking` fallback applied).
         let local_ok = verify_custom_croc_relay_password_blocking("localhost:39109", "verify-secret", &binary);
         let _ = relay.kill();
         let _ = relay.wait();
         assert!(ok.is_ok(), "correct password must verify: {ok:?}");
+        assert!(
+            data_port.unwrap_err().contains("data port"),
+            "data port must be rejected even with the correct password"
+        );
         assert!(local_ok.is_ok(), "correct password must verify via localhost: {local_ok:?}");
         let mut relay = new_hidden_command(&binary);
         relay
@@ -9435,6 +9730,35 @@ mod tests {
 
         assert_eq!(rx1.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         assert_eq!(rx2.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    }
+
+    #[test]
+    fn worker_pool_caps_total_threads_and_queues_excess() {
+        use std::{sync::{mpsc, Arc, Barrier}, time::Instant};
+        let pool = super::WorkerPool::new();
+        // Occupy every permitted worker, then submit one more: it must queue
+        // (not spawn thread MAX+1) and run once a worker frees up.
+        let barrier = Arc::new(Barrier::new(super::MAX_WORKER_THREADS + 1));
+        for _ in 0..super::MAX_WORKER_THREADS {
+            let b = Arc::clone(&barrier);
+            pool.spawn(move || {
+                b.wait();
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.total_workers() < super::MAX_WORKER_THREADS {
+            assert!(Instant::now() < deadline, "workers failed to reach cap");
+            std::thread::yield_now();
+        }
+        let (tx, rx) = mpsc::channel();
+        pool.spawn(move || {
+            let _ = tx.send(7);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(pool.total_workers(), super::MAX_WORKER_THREADS, "pool exceeded its thread cap");
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty), "excess task ran without a free worker");
+        barrier.wait();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
     }
 
     #[test]

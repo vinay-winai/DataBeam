@@ -468,14 +468,20 @@ pub fn log_area(ui: &mut egui::Ui, lines: &[String], max_height: f32, stick_bott
                     // Keep rendering bounded for smoother UI on long sessions.
                     let start = lines.len().saturating_sub(200);
                     for line in &lines[start..] {
-                        let lower = line.to_lowercase();
-                        let color = if lower.contains("error") || lower.contains("fail") {
+                        // Allocation-free case-insensitive match (was a full
+                        // to_lowercase() copy per line per frame).
+                        let contains = |needle: &[u8]| {
+                            line.as_bytes()
+                                .windows(needle.len())
+                                .any(|w| w.eq_ignore_ascii_case(needle))
+                        };
+                        let color = if contains(b"error") || contains(b"fail") {
                             p.error_text
-                        } else if lower.contains("warn") {
+                        } else if contains(b"warn") {
                             p.warning_text
-                        } else if lower.contains("100%")
-                            || lower.contains("complete")
-                            || lower.contains("done")
+                        } else if contains(b"100%")
+                            || contains(b"complete")
+                            || contains(b"done")
                         {
                             p.success_text
                         } else {

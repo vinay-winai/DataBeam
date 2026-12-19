@@ -6,6 +6,14 @@ import android.provider.OpenableColumns
 import java.io.File
 object Storage {
     private data class Child(val name:String,val type:String,val uri:Uri)
+    // A11: per-parent listing snapshot with a short TTL. createFresh used to
+    // query the whole parent folder for every file (O(N^2) on bulk publish);
+    // created names are added to the snapshot so a publish burst shares one
+    // listing. SAF providers uniquify on createDocument conflicts, so a
+    // snapshot stale by a few seconds can never overwrite an existing file.
+    private val parentSnapshotLock=Any()
+    private val parentSnapshots=mutableMapOf<String,Pair<Long,MutableList<Child>>>()
+    private const val PARENT_SNAPSHOT_TTL_MS=5_000L
     private fun children(c:Context,parent:Uri):List<Child> {
         val list=mutableListOf<Child>()
         val query=D.buildChildDocumentsUriUsingTree(parent,D.getDocumentId(parent))
@@ -24,10 +32,22 @@ object Storage {
         return "$base ($number)$extension"
     }
     private fun createFresh(c:Context,parent:Uri,type:String,name:String):Uri {
-        val existing=children(c,parent)
-        val uri=D.createDocument(c.contentResolver,parent,type,uniqueName(safe(name),existing.map{it.name}.toSet())) ?: error("Cannot save $name in the selected folder")
+        val key=parent.toString()
+        val snapshot=synchronized(parentSnapshotLock){
+            val hit=parentSnapshots[key]
+            if(hit!=null && android.os.SystemClock.elapsedRealtime()-hit.first<PARENT_SNAPSHOT_TTL_MS)hit.second.toList() else null
+        } ?: children(c,parent).also{listed->
+            synchronized(parentSnapshotLock){
+                parentSnapshots[key]=android.os.SystemClock.elapsedRealtime() to listed.toMutableList()
+            }
+        }
+        val chosen=uniqueName(safe(name),snapshot.map{it.name}.toSet())
+        val uri=D.createDocument(c.contentResolver,parent,type,chosen) ?: error("Cannot save $name in the selected folder")
         // Never open an existing document for writing, even with an unusual provider.
-        check(existing.none{it.uri==uri}){"The folder provider returned an existing file; choose a different folder"}
+        check(snapshot.none{it.uri==uri}){"The folder provider returned an existing file; choose a different folder"}
+        synchronized(parentSnapshotLock){
+            parentSnapshots[key]?.second?.add(Child(chosen,type,uri))
+        }
         return uri
     }
     private fun ensureTreeDirectory(
@@ -72,7 +92,7 @@ object Storage {
         val uri = createFresh(c, parent, java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream", name)
         try {
             file.inputStream().use { input ->
-                c.contentResolver.openOutputStream(uri, "w")!!.use { out ->
+                (c.contentResolver.openOutputStream(uri, "w") ?: error("Could not open destination for writing")).use { out ->
                     val buffer = ByteArray(256 * 1024)
                     while (true) {
                         check(!stopped()) { "Paused" }
@@ -143,7 +163,7 @@ object Storage {
     }
     private fun copyOut(c:Context,f:File,parent:Uri) {
         val uri=D.createDocument(c.contentResolver,parent,if(f.isDirectory)D.Document.MIME_TYPE_DIR else "application/octet-stream",safe(f.name)) ?: error("Cannot create ${f.name}")
-        if(f.isDirectory) f.listFiles()?.forEach{copyOut(c,it,uri)} else f.inputStream().use{input->c.contentResolver.openOutputStream(uri,"w")!!.use{input.copyTo(it, 256 * 1024)}}
+        if(f.isDirectory) f.listFiles()?.forEach{copyOut(c,it,uri)} else f.inputStream().use{input->(c.contentResolver.openOutputStream(uri,"w") ?: error("Could not open destination for writing")).use{input.copyTo(it, 256 * 1024)}}
     }
 
     /** Publish completed files automatically; record each URI to make export retries idempotent. */
@@ -199,7 +219,7 @@ object Storage {
                 }
                 val uri=c.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values) ?: error("Cannot save to Downloads")
                 try {
-                    file.inputStream().use{input->c.contentResolver.openOutputStream(uri,"w")!!.use{out->
+                    file.inputStream().use{input->(c.contentResolver.openOutputStream(uri,"w") ?: error("Could not open destination for writing")).use{out->
                         val buffer=ByteArray(256*1024)
                         while(true){check(!stopped()){ "Paused" };val n=input.read(buffer);if(n<0)break;out.write(buffer,0,n)}
                     }}

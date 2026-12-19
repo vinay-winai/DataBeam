@@ -134,8 +134,9 @@ class QrScannerActivity:ComponentActivity() {
                     tryDecode(reader,source,global=true,harder=true)?.let{return it}
                 }
                 3 -> {
-                    tryDecode(reader,source.invert(),global=false,harder=false)?.let{return it}
-                    tryDecode(reader,source.invert(),global=true,harder=false)?.let{return it}
+                    val inverted=source.invert()
+                    tryDecode(reader,inverted,global=false,harder=false)?.let{return it}
+                    tryDecode(reader,inverted,global=true,harder=false)?.let{return it}
                     centerCrop(source,70)?.let{cropped->
                         tryDecode(reader,cropped.invert(),global=false,harder=false)?.let{return it}
                     }
@@ -162,6 +163,9 @@ class QrScannerActivity:ComponentActivity() {
     private var camera:Camera?=null
     private var lumaScratch=ByteArray(0)
     private val frameCounter=AtomicInteger(0)
+    // Decode attempts are timestamp-gated in analyse() so the single decode
+    // thread does not saturate a core back-to-back while scanning (A17).
+    private var lastDecodeAttemptMs=0L
     private val executor=Executors.newSingleThreadExecutor()
     private val processing=AtomicBoolean(false)
     private val finished=AtomicBoolean(false)
@@ -347,6 +351,9 @@ class QrScannerActivity:ComponentActivity() {
                 }
             }
             if(isLikelyDarkOrFlatFrame(lumaScratch,width,height))return
+            val nowMs=android.os.SystemClock.elapsedRealtime()
+            if(nowMs-lastDecodeAttemptMs<100L)return
+            lastDecodeAttemptMs=nowMs
             val value=decodeYuv(lumaScratch,width,height,frameCounter.getAndIncrement())
             if(value!=null && finished.compareAndSet(false,true)) {
                 runOnUiThread{

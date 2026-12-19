@@ -458,6 +458,21 @@ class RelayRecoveryTest {
             RelayRecovery.RelayPasswordVerification.VERIFIED,
             RelayRecovery.classifyRelayPasswordProbe("connecting...\nwaiting for sender...", false),
         )
+        // Control port: banner is the numeric data-port list, still verifies.
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.VERIFIED,
+            RelayRecovery.classifyRelayPasswordProbe("DATABEAM_RELAY_BANNER 39110,39111,39112\nwaiting for sender...", false),
+        )
+        // Data port: banner is `ok`, rejected as not-a-control-port even though
+        // the password handshake and room join succeeded.
+        assertEquals(
+            RelayRecovery.RelayPasswordVerification.NOT_CONTROL_PORT,
+            RelayRecovery.classifyRelayPasswordProbe("DATABEAM_RELAY_BANNER ok\nwaiting for sender...", false),
+        )
+        val dataPortError = RelayRecovery.relayPasswordVerifyError(
+            RelayRecovery.RelayPasswordVerification.NOT_CONTROL_PORT, "DATABEAM_RELAY_BANNER ok\nwaiting for sender...", false, "secret",
+        )
+        assertTrue(dataPortError.contains("data port") && dataPortError.contains("control port"))
         // `looking for sender...` alone is optimistic (LAN discovery races the
         // dial), so it is never accepted as proof.
         assertEquals(

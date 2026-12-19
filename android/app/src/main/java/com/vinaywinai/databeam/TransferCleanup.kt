@@ -107,22 +107,36 @@ object TransferCleanup {
     }
     private fun textFile(c:Context,id:String)=File(catalog(c),"$id.text")
     private fun textAad(id:String)="databeam:transfer-record-text:$id:v1"
+    // File.renameTo does not replace an existing destination on Windows
+    // (unit tests run on a Windows host JVM; Android/Linux replaces
+    // atomically), so overwriting an existing record/epoch marker failed
+    // there while passing CI. NIO move with REPLACE_EXISTING is atomic
+    // where supported and replaces everywhere; fall back to a plain
+    // replacing move only when ATOMIC_MOVE itself is unsupported.
+    private fun moveReplacingAtomically(source:File,target:File):Boolean = try {
+        Files.move(source.toPath(),target.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        true
+    } catch(_:java.nio.file.AtomicMoveNotSupportedException){
+        runCatching{Files.move(source.toPath(),target.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING)}.isSuccess
+    } catch(_:Exception){
+        false
+    }
     private fun writeAtomicUtf8(file:File,content:String) {
-        val tmp=File(file.parentFile,"${file.name}.tmp")
-        FileOutputStream(tmp).use{stream->
-            stream.write(content.toByteArray(Charsets.UTF_8))
-            stream.flush()
-            runCatching{stream.fd.sync()}
-        }
-        if(!tmp.renameTo(file)){
-            if(file.exists() && !file.delete()){
-                tmp.delete()
+        // Unique temp name (no fixed "$name.tmp" relying on caller locking),
+        // and no delete-then-rename / copyTo fallback: either the rename
+        // lands atomically or the write fails leaving the old file intact.
+        val tmp=File(file.parentFile,"${file.name}.${java.util.UUID.randomUUID()}.tmp")
+        try {
+            FileOutputStream(tmp).use{stream->
+                stream.write(content.toByteArray(Charsets.UTF_8))
+                stream.flush()
+                runCatching{stream.fd.sync()}
+            }
+            if(!moveReplacingAtomically(tmp,file)){
                 throw java.io.IOException("Could not replace ${file.name}")
             }
-            if(!tmp.renameTo(file)){
-                tmp.copyTo(file,overwrite=true)
-                tmp.delete()
-            }
+        } finally {
+            if(tmp.exists())tmp.delete()
         }
     }
     fun saveReceivedText(c:Context,id:String,rawText:String):SavedReceivedText? {
@@ -195,7 +209,7 @@ object TransferCleanup {
                 fos.flush()
                 fos.fd.sync()
             }
-            check(temp.renameTo(file)){"Cannot record transfer cleanup state"}
+            check(moveReplacingAtomically(temp,file)){"Cannot record transfer cleanup state"}
             recordCache[file.absolutePath]=encoded to jsonText
         }
         return encoded
@@ -405,7 +419,7 @@ object TransferCleanup {
                 fos.flush()
                 fos.fd.sync()
             }
-            check(tmp.renameTo(epochFile)){"Cannot write compat-epoch marker"}
+            check(moveReplacingAtomically(tmp,epochFile)){"Cannot write compat-epoch marker"}
         }
         lock.lock()
         try {
@@ -495,6 +509,14 @@ object TransferCleanup {
                 }
                 it
             }
+    }
+
+    // Cheap stat-only signature of the record catalog (names+lengths+mtimes).
+    // Lets the history panel skip the full read/decrypt/parse load when
+    // nothing on disk changed (A1); any record rewrite bumps mtime/length.
+    fun historyStamp(c:Context):String {
+        val files=catalog(c).listFiles()?.filter{it.extension=="json"} ?: return ""
+        return files.sortedBy{it.name}.joinToString(";"){"${it.name}:${it.length()}:${it.lastModified()}"}
     }
 
     fun receiveHistory(c:Context):List<JSONObject> = historyRecords(c,"receive"){

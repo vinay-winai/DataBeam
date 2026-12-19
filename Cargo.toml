@@ -63,7 +63,8 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# panic must stay unwind (default): catch_unwind guards in the worker pool
+# (backend.rs) are relied on to turn task panics into errors, not aborts.
 
 [profile.dev]
 opt-level = 1

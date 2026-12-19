@@ -216,7 +216,7 @@ pub async fn start_share(
                 blobs.store(),
                 source_files,
                 options.jobs,
-                cancel.as_deref(),
+                cancel.clone(),
                 &app_handle,
             )
             .await?;
@@ -338,7 +338,8 @@ async fn wait_for_cancel(cancel: Option<&AtomicBool>) {
         return std::future::pending().await;
     };
     while !cancel.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // 100 ms poll (see receive.rs): far fewer wakeups, same UX latency.
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -382,11 +383,25 @@ async fn import(
     db: &Store,
     source_files: &SourceFiles,
     jobs: Option<usize>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<std::sync::Arc<AtomicBool>>,
     app_handle: &AppHandle,
 ) -> anyhow::Result<(TempTag, u64, Collection, Vec<u64>)> {
-    let (sized_sources, directories) =
-        collect_sources_and_empty_dirs(paths, &payload_root, source_files, cancel)?;
+    // B2: the source walk is synchronous filesystem work (recursive stat per
+    // entry); run it on a blocking thread so a huge tree cannot stall a
+    // tokio worker for the whole walk. Cancel stays responsive (checked per
+    // entry inside the walk).
+    let source_files_owned = source_files.clone();
+    let payload_root_owned = payload_root.clone();
+    let cancel_owned = cancel.clone();
+    let (sized_sources, directories) = tokio::task::spawn_blocking(move || {
+        collect_sources_and_empty_dirs(
+            paths,
+            &payload_root_owned,
+            &source_files_owned,
+            cancel_owned.as_deref(),
+        )
+    })
+    .await??;
     anyhow::ensure!(!sized_sources.is_empty() || !directories.is_empty(), "no valid files or folders to share");
     let manifest_name = format!("{payload_root}/{}", super::directories::NAME);
     anyhow::ensure!(!sized_sources.iter().any(|(name, _, _)| name == &manifest_name), "{} is reserved for DataBeam folder metadata; rename that file before sharing", super::directories::NAME);
@@ -405,8 +420,9 @@ async fn import(
         .map(|(name, path, expected_size)| {
             let db = db.clone();
             let progress = progress.clone();
+            let cancel = cancel.clone();
             async move {
-                check_cancelled(cancel)?;
+                check_cancelled(cancel.as_deref())?;
                 let import = db.add_path_with_opts(AddPathOptions {
                     path,
                     mode: ImportMode::TryReference,
@@ -463,7 +479,7 @@ async fn import(
                             break tt;
                         }
                     }
-                    check_cancelled(cancel)?;
+                    check_cancelled(cancel.as_deref())?;
                 };
                 anyhow::Ok((name, temp_tag, item_size))
             }
@@ -475,7 +491,7 @@ async fn import(
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     if !directories.is_empty() {
-        check_cancelled(cancel)?;
+        check_cancelled(cancel.as_deref())?;
         let bytes = super::directories::encode(directories)?;
         let size = bytes.len() as u64;
         let tag = db.add_bytes(bytes).temp_tag().await?;
@@ -484,7 +500,7 @@ async fn import(
     names_and_tags.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
     let size = names_and_tags.iter().map(|(_, _, size)| *size).sum::<u64>();
     let sizes = names_and_tags.iter().map(|(_, _, size)| *size).collect();
-    check_cancelled(cancel)?;
+    check_cancelled(cancel.as_deref())?;
     let (collection, tags) = names_and_tags
         .into_iter()
         .map(|(name, tag, _)| ((name, tag.hash()), tag))

@@ -245,7 +245,12 @@ pub fn is_known_public_relay_in_pool(raw: &str, pool: &CrocRelayPool) -> bool {
 }
 
 pub fn is_known_public_relay(raw: &str) -> bool {
-    is_known_public_relay_in_pool(raw, &current_pool())
+    // Borrow under the read lock instead of deep-cloning both pools per call
+    // (Settings evaluates this per saved relay per frame).
+    let pool = active_pool_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    is_known_public_relay_in_pool(raw, &pool)
 }
 
 pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {

@@ -101,9 +101,59 @@ pub fn has_internet_route() -> bool {
     resolve_internet_route(has_socket_route(), has_wan_reachability)
 }
 
+// Referenced only from the non-test default online_check; allow dead_code
+// so test builds (which inject probe stubs) stay warning-clean.
+#[allow(dead_code)]
+const ONLINE_CACHE_TTL: Duration = Duration::from_secs(5);
+#[allow(dead_code)]
+static ONLINE_CACHE: std::sync::Mutex<Option<(bool, Instant)>> = std::sync::Mutex::new(None);
+#[allow(dead_code)]
+static ONLINE_PROBE_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Kick a single-flight background refresh of the cached online status.
+#[allow(dead_code)]
+pub fn kick_online_refresh() {
+    if ONLINE_PROBE_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    crate::backend::spawn_worker(move || {
+        let online = has_internet_route();
+        if let Ok(mut cache) = ONLINE_CACHE.lock() {
+            *cache = Some((online, Instant::now()));
+        }
+        ONLINE_PROBE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+/// Non-blocking online status for UI-thread callers: fresh cache (5 s TTL)
+/// wins; otherwise kick a single-flight background probe and optimistically
+/// return the last known status (`true` if never probed) so a black-holed
+/// WAN can never freeze the UI for the probe's 2.5 s timeout. Offline
+/// verdicts land in the cache for the next check.
+#[allow(dead_code)]
+pub fn has_internet_route_cached() -> bool {
+    let cached = ONLINE_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| *cache);
+    if let Some((online, checked_at)) = cached {
+        if checked_at.elapsed() < ONLINE_CACHE_TTL {
+            return online;
+        }
+        kick_online_refresh();
+        return online;
+    }
+    kick_online_refresh();
+    true
+}
+
 pub fn managed_by_flatpak() -> bool {
-    cfg!(target_os = "linux") && (std::env::var_os("FLATPAK_ID").is_some()
-        || Path::new("/.flatpak-info").exists())
+    // Called every frame on Linux; the answer cannot change in-process.
+    static MANAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MANAGED.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && (std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists())
+    })
 }
 
 #[derive(Clone, Debug, Deserialize)]

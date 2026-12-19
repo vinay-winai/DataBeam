@@ -8,6 +8,7 @@ import org.json.*
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -32,22 +33,64 @@ class TransferService : Service() {
         @Volatile private var lastStatePrefs:SharedPreferences?=null
         @Volatile private var lastStateRaw:String?=null
         @Volatile private var lastDecryptedStateJson:String?=null
+        // Parsed-template cache (A2): state() used to re-run JSONObject(text)
+        // on every call (3-4x per 500 ms render tick). The template is keyed
+        // by the stored ciphertext and treated as read-only by callers; the
+        // interrupted/complete transitions below clone before mutating.
+        @Volatile private var lastParsedStateRaw:String?=null
+        @Volatile private var lastParsedState:JSONObject?=null
+        // Monotonic save revision (B5): assigned when a save begins; under
+        // stateCacheLock a save whose revision is older than the last
+        // committed one is dropped, so a slow encrypt of a stale snapshot
+        // can never overwrite a newer commit (cache or prefs).
+        private val stateRevision=AtomicLong(0L)
+        private var lastCommittedRevision=0L
 
-        fun saveState(c: Context, state: JSONObject, sync: Boolean = true) {
-            val jsonText=state.toString()
+        fun saveState(c: Context, state: JSONObject, sync: Boolean = true, revision: Long = stateRevision.incrementAndGet()) {
+            // Never persist the in-memory log tail (dead payload, A5): strip
+            // a legacy "log" key from the snapshot being written.
+            val jsonText=if(state.has("log")){
+                val copy=JSONObject(state.toString());copy.remove("log");copy.toString()
+            } else state.toString()
             val encrypted=SecureStorage.encryptString(c,TRANSFER_STATE_AAD,jsonText)
             val prefs=c.getSharedPreferences("transfer",0)
             synchronized(stateCacheLock){
+                if(revision<lastCommittedRevision)return
                 val editor=prefs.edit().putString("state",encrypted)
                 if(sync)editor.commit() else editor.apply()
+                lastCommittedRevision=revision
+                lastStatePrefs=prefs
+                lastStateRaw=encrypted
+                lastDecryptedStateJson=jsonText
+            }
+        }
+        // Guarded variant for read-modify-write transitions in state(): only
+        // commits if the stored raw is still the one the caller read, so a
+        // newer service-written state is never replaced by a stale snapshot.
+        private fun saveStateIfUnchanged(c: Context, state: JSONObject, expectedRaw: String?, sync: Boolean = true) {
+            val revision=stateRevision.incrementAndGet()
+            val jsonText=if(state.has("log")){
+                val copy=JSONObject(state.toString());copy.remove("log");copy.toString()
+            } else state.toString()
+            val encrypted=SecureStorage.encryptString(c,TRANSFER_STATE_AAD,jsonText)
+            val prefs=c.getSharedPreferences("transfer",0)
+            synchronized(stateCacheLock){
+                if(revision<lastCommittedRevision)return
+                if(prefs.getString("state",null)!=expectedRaw)return
+                val editor=prefs.edit().putString("state",encrypted)
+                if(sync)editor.commit() else editor.apply()
+                lastCommittedRevision=revision
                 lastStatePrefs=prefs
                 lastStateRaw=encrypted
                 lastDecryptedStateJson=jsonText
             }
         }
         fun clearState(c: Context, sync: Boolean = true) {
+            val revision=stateRevision.incrementAndGet()
             val prefs=c.getSharedPreferences("transfer",0)
             synchronized(stateCacheLock){
+                if(revision<lastCommittedRevision)return
+                lastCommittedRevision=revision
                 if(lastStatePrefs===prefs){
                     lastStateRaw=null
                     lastDecryptedStateJson=null
@@ -63,38 +106,57 @@ class TransferService : Service() {
             val saved=if(raw.isNullOrBlank()){
                 JSONObject()
             } else {
-                val cached=synchronized(stateCacheLock){
-                    if(prefs===lastStatePrefs && raw==lastStateRaw) lastDecryptedStateJson else null
+                val template=synchronized(stateCacheLock){
+                    if(prefs===lastStatePrefs && raw==lastParsedStateRaw) lastParsedState else null
                 }
-                if(cached!=null){
-                    runCatching{JSONObject(cached)}.getOrDefault(JSONObject())
+                if(template!=null){
+                    template
                 } else {
-                    val decrypted=runCatching{SecureStorage.decryptIfEnvelope(c,TRANSFER_STATE_AAD,raw)}.getOrNull()
-                    if(decrypted==null){
-                        JSONObject()
-                    } else {
-                        val (text,wasEncrypted)=decrypted
-                        runCatching{JSONObject(text)}.getOrNull()?.also{parsed->
-                            if(!wasEncrypted){
-                                saveState(c,parsed,sync=true)
-                            } else {
-                                synchronized(stateCacheLock){
-                                    lastStatePrefs=prefs
-                                    lastStateRaw=raw
-                                    lastDecryptedStateJson=text
-                                }
+                    val cached=synchronized(stateCacheLock){
+                        if(prefs===lastStatePrefs && raw==lastStateRaw) lastDecryptedStateJson else null
+                    }
+                    if(cached!=null){
+                        runCatching{JSONObject(cached)}.getOrDefault(JSONObject()).also{parsed->
+                            synchronized(stateCacheLock){
+                                lastParsedStateRaw=raw
+                                lastParsedState=parsed
                             }
-                        } ?: JSONObject()
+                        }
+                    } else {
+                        val decrypted=runCatching{SecureStorage.decryptIfEnvelope(c,TRANSFER_STATE_AAD,raw)}.getOrNull()
+                        if(decrypted==null){
+                            JSONObject()
+                        } else {
+                            val (text,wasEncrypted)=decrypted
+                            runCatching{JSONObject(text)}.getOrNull()?.also{parsed->
+                                if(!wasEncrypted){
+                                    saveStateIfUnchanged(c,parsed,raw,sync=true)
+                                } else {
+                                    synchronized(stateCacheLock){
+                                        lastStatePrefs=prefs
+                                        lastStateRaw=raw
+                                        lastDecryptedStateJson=text
+                                        lastParsedStateRaw=raw
+                                        lastParsedState=parsed
+                                    }
+                                }
+                            } ?: JSONObject()
+                        }
                     }
                 }
             }
+            // Transitions clone first: `saved` may be the shared read-only
+            // template above, which must never be mutated in place.
             if(!wasBusy && !busy.get() && saved.optString("status") in listOf("running","stopping","stopped","interrupted") && TransferLabels.senderFinished(saved)){
-                saved.put("connectionRetained",false).put("status","complete").put("message","Files sent successfully. Sharing has ended. Tap Share again to start a new session.")
-                saveState(c,saved,sync=true);return saved
+                val transitioned=JSONObject(saved.toString())
+                transitioned.put("connectionRetained",false).put("status","complete").put("message","Files sent successfully. Sharing has ended. Tap Share again to start a new session.")
+                saveStateIfUnchanged(c,transitioned,raw,sync=true);return transitioned
             }
             if(!wasBusy && !busy.get() && (saved.optString("status") in listOf("running","stopping") || (saved.optString("status")=="paused" && saved.optBoolean("connectionRetained")))) {
-                saved.put("connectionRetained",false).put("status","interrupted").put("message",TransferLabels.interruptedMessage(saved))
-                saveState(c,saved,sync=true)
+                val transitioned=JSONObject(saved.toString())
+                transitioned.put("connectionRetained",false).put("status","interrupted").put("message",TransferLabels.interruptedMessage(saved))
+                saveStateIfUnchanged(c,transitioned,raw,sync=true)
+                return transitioned
             }
             return saved
         }
@@ -195,6 +257,9 @@ class TransferService : Service() {
     private var state = JSONObject()
     private var job: Thread? = null
     private var lastProgressNotice=0L
+    private var lastCheckpointMs=-1000L
+    @Volatile private var lastNotifiedContent:String?=null
+    private val checkpointExecutor=Executors.newSingleThreadExecutor{runnable->Thread(runnable,"databeam-checkpoint").apply{isDaemon=true}}
     @Volatile private var lastSpeedAdvanceMs=0L
     private var timing=TransferTiming()
     private val crocPercentRegex=Regex("(\\d{1,3})%.*?\\(([^)]*)\\)")
@@ -215,6 +280,10 @@ class TransferService : Service() {
                 val activeMode = synchronized(this@TransferService) { state.optString("mode") }
                 val events = if (activeMode == "Croc") JSONArray() else JSONArray(NativeBridge.poll())
                 for (i in 0 until events.length()) {
+                  // Per-event isolation (B6): the JNI queue is drained before
+                  // Kotlin sees it, so one throwing event must not discard
+                  // the rest of the batch (ticket/completed included).
+                  runCatching {
                     val e=events.getJSONObject(i)
                     val kind=e.getString("kind"); val payload=e.getString("payload")
                     val eventNow=SystemClock.elapsedRealtime()-(System.currentTimeMillis()-e.optLong("atMs",System.currentTimeMillis())).coerceAtLeast(0)
@@ -267,6 +336,7 @@ class TransferService : Service() {
                     } else if(kind !in listOf("receive-progress","transfer-progress","preparation-progress")) {
                         log("$kind $payload")
                     }
+                  }.onFailure{android.util.Log.w("TransferService","poll event failed",it)}
                 }
                 val now=SystemClock.elapsedRealtime()
                 if(busy.get() && now-lastProgressNotice>=1000){
@@ -284,10 +354,17 @@ class TransferService : Service() {
                             (state.optJSONArray("payloadNames")?.length() ?: 0)>0)checkpointCroc()
                         else persist(sync = false)
                     }
-                    getSystemService(NotificationManager::class.java).notify(1,notification(""))
+                    notifyTransfer("")
                 }
             }
-            if(busy.get()) main.postDelayed(this,300)
+            if(busy.get()){
+                // A15: back off while idle-waiting for a peer (events are
+                // rare then); stay at 300 ms while actively transferring.
+                val waiting=synchronized(this@TransferService){
+                    state.optString("phase").startsWith("Waiting")
+                }
+                main.postDelayed(this,if(waiting)1000L else 300L)
+            }
         }
     }
     override fun onBind(i: Intent?) = null
@@ -860,7 +937,7 @@ class TransferService : Service() {
                 state.put("output",root.absolutePath).put("nativeReadyToSave",true)
                 if(wrapped)state.put("nativeWrapper",saved.name) else state.remove("nativeWrapper")
             }
-            checkpointCroc()
+            checkpointCroc(force=true)
             // Remove Sendme blobs once verified export is staged so publishing stays within ~2x peak space.
             runCatching {
                 val ticketValue=c.optString("ticket")
@@ -875,8 +952,28 @@ class TransferService : Service() {
     private fun crocReceipt(c:JSONObject):File {
         return CrocBatchReview.receipt(this,c.getString("id"))
     }
-    private fun checkpointCroc(){
-        synchronized(this){persist();TransferCleanup.record(this,state)}
+    private fun checkpointCroc(force:Boolean=false){
+        // Snapshot under the lock, persist off-thread (A3/A6): encrypt +
+        // commit + record fsync must not run on the main/stderr thread.
+        // Throttled to 500 ms: per-file prepare/publish callbacks land here
+        // very frequently; the revision guard in saveState drops snapshots
+        // that a newer commit has already superseded.
+        val snapshot:String
+        val revision:Long
+        synchronized(this){
+            val now=SystemClock.elapsedRealtime()
+            if(!force && now-lastCheckpointMs<500L)return
+            lastCheckpointMs=now
+            snapshot=state.toString()
+            revision=stateRevision.incrementAndGet()
+        }
+        checkpointExecutor.execute{
+            runCatching{
+                val parsed=JSONObject(snapshot)
+                saveState(this@TransferService,parsed,true,revision)
+                TransferCleanup.record(this@TransferService,parsed)
+            }
+        }
     }
 
     private fun connectionTimeoutMs(
@@ -1497,26 +1594,26 @@ class TransferService : Service() {
                         timing.progress(sample.done,nowMs);timing.save(state);if(!state.has("firstPayloadDone"))state.put("firstPayloadDone",sample.done);state.put("overallProgress",true).put("preparing",false).put("phase","Transferring").put("done",sample.done).put("total",sample.total).put("speed",sample.speed).put("filesDone",event.filesDone).put("filesTotal",event.filesTotal).put("progress","");lastSpeedAdvanceMs=nowMs
                     }
                     if(event.prepared){state.put("preparing",false).put("phase","Waiting for receiver").put("speed",0);state.remove("percent");state.put("progress","")}
-                };persist(sync = false);return
+                };persistObserveThrottled();return
             }
             if(c.optString("mode")=="EasySendMe" && action=="send" && ProgressEvents.croc(line)?.prepared==true){
                 synchronized(this){if(state.optString("phase")!="Transferring")state.put("preparing",false).put("phase","Waiting for receiver")}
-                persist(sync = false)
+                persistObserveThrottled()
             }
             if(c.optString("mode")=="Croc"){
                 TransferRoute.crocEvent(line)?.let{route->
-                    synchronized(this){state.put("route",route)};explicitRoute.set(true);persist(sync = false);return
+                    synchronized(this){state.put("route",route)};explicitRoute.set(true);persistObserveThrottled();return
                 }
-                if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persist(sync = false)}
+                if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persistObserveThrottled()}
             }
-            if(c.optString("mode")=="Croc")ProgressEvents.crocPhase(line)?.let{phase->synchronized(this){state.put("phase",phase).put("preparing",false)};persist(sync = false)}
+            if(c.optString("mode")=="Croc")ProgressEvents.crocPhase(line)?.let{phase->synchronized(this){state.put("phase",phase).put("preparing",false)};persistObserveThrottled()}
             else if(c.optString("mode")=="EasySendMe" && action=="receive"){
                 ProgressEvents.crocPhase(line)?.takeIf{it!="Transferring"}?.let{phase->
-                    synchronized(this){state.put("phase",phase).put("preparing",false)};persist(sync = false)
+                    synchronized(this){state.put("phase",phase).put("preparing",false)};persistObserveThrottled()
                 }
             }
             val percent=crocPercentRegex.find(line)
-            if(percent!=null && c.optString("mode")=="Croc" && !line.trimStart().startsWith("Hashing ")){synchronized(this){if(!state.optBoolean("overallProgress"))state.put("preparing",false).put("phase","Transferring").put("percent",percent.groupValues[1].toInt().coerceIn(0,100)).put("progress",percent.groupValues[2])};persist(sync = false)}
+            if(percent!=null && c.optString("mode")=="Croc" && !line.trimStart().startsWith("Hashing ")){synchronized(this){if(!state.optBoolean("overallProgress"))state.put("preparing",false).put("phase","Transferring").put("percent",percent.groupValues[1].toInt().coerceIn(0,100)).put("progress",percent.groupValues[2])};persistObserveThrottled()}
             if(line=="DATABEAM_VERIFY_V1" || line.contains("Saving files",ignoreCase=true))terminalPhase.set(true)
             if(line.startsWith("Sending (") || line.startsWith("Receiving (")){
                 if(payloadStarted.compareAndSet(false,true)){
@@ -1715,16 +1812,43 @@ class TransferService : Service() {
         return result.toString()
     }
     @Synchronized private fun log(line:String) {
+        // Logcat only (A5): this used to append to state["log"] and persist
+        // (serialize + encrypt) the whole state per line, and nothing reads
+        // that key. saveState also strips any legacy "log" key.
         android.util.Log.d("TransferService",line)
-        state.put("log",(state.optString("log")+"\n"+line).takeLast(4096));persist(sync = false)
     }
-    @Synchronized private fun update(status:String,message:String) {
-        state.put("status",status).put("message",message);persist()
-        runCatching{TransferCleanup.record(this,JSONObject(state.toString()),allowCap=false)}
-        getSystemService(NotificationManager::class.java).notify(1,notification(message))
+    private fun update(status:String,message:String) {
+        // Snapshot under the lock; record + notify happen outside it (A6) so
+        // the service monitor is not held across encrypt/record/binder work.
+        val snapshot:String
+        synchronized(this){
+            state.put("status",status).put("message",message);persist()
+            snapshot=state.toString()
+        }
+        runCatching{TransferCleanup.record(this,JSONObject(snapshot),allowCap=false)}
+        notifyTransfer(message)
+    }
+    private fun notifyTransfer(message:String) {
+        val built=notification(message)
+        val extras=built.extras
+        val key="${extras.getCharSequence(android.app.Notification.EXTRA_TITLE)}|${extras.getCharSequence(android.app.Notification.EXTRA_SUB_TEXT)}|${extras.getCharSequence(android.app.Notification.EXTRA_TEXT)}"
+        if(key==lastNotifiedContent)return
+        lastNotifiedContent=key
+        getSystemService(NotificationManager::class.java).notify(1,built)
     }
     @Synchronized private fun persist(sync:Boolean=true) {
         saveState(this,state,sync)
+    }
+    @Volatile private var lastObservePersistMs=0L
+    // A7: stderr telemetry/route/phase lines used to persist (serialize +
+    // encrypt the whole state) per line. Memory state is updated under the
+    // lock regardless; the disk write is throttled to 250 ms here and the
+    // 1 Hz poll/checkpoint flushes the latest snapshot anyway.
+    private fun persistObserveThrottled() {
+        val now=SystemClock.elapsedRealtime()
+        if(now-lastObservePersistMs<250L)return
+        lastObservePersistMs=now
+        persist(sync=false)
     }
     private fun notification(message:String):Notification {
         val open=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)

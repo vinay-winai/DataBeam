@@ -113,7 +113,7 @@ static ANDROID_DNS_CONTEXT: OnceLock<jni22::refs::Global<jni22::objects::JObject
 #[cfg(target_os = "android")]
 static ANDROID_DNS_INIT: std::sync::Once = std::sync::Once::new();
 fn event(kind: &str, payload: &str) {
-    let mut q = EVENTS.get_or_init(Default::default).lock().unwrap();
+    let mut q = EVENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     queue_event(&mut q, kind, payload);
 }
 fn queue_event(q: &mut Vec<Value>, kind: &str, payload: &str) {
@@ -438,9 +438,12 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_supportsSendmeF
 }
 
 fn run(c: Config) -> anyhow::Result<Value> {
-    let cancel = Arc::new(AtomicBool::new(STOP_REQUESTED.load(Ordering::SeqCst)));
+    // Consume-and-clear: a cancel() issued before this run (B15 sticky flag)
+    // applies to this run once, then cannot pre-cancel later runs. cancel()
+    // also sets the live CANCEL flag below, so mid-run cancels still land.
+    let cancel = Arc::new(AtomicBool::new(STOP_REQUESTED.swap(false, Ordering::SeqCst)));
     {
-        let mut current = CANCEL.get_or_init(Default::default).lock().unwrap();
+        let mut current = CANCEL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(
             current.is_none(),
             "Another native operation is still running"
@@ -450,7 +453,7 @@ fn run(c: Config) -> anyhow::Result<Value> {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
-            *CANCEL.get().unwrap().lock().unwrap() = None;
+            *CANCEL.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     let _guard = Clear;
@@ -564,8 +567,8 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_poll(
     env: JNIEnv,
     _: JClass,
 ) -> jstring {
-    let values = std::mem::take(&mut *EVENTS.get_or_init(Default::default).lock().unwrap());
-    env.new_string(serde_json::to_string(&values).unwrap())
+    let values = std::mem::take(&mut *EVENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()));
+    env.new_string(serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string()))
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
@@ -575,7 +578,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_cancel(_: JNIEn
     if let Some(c) = CANCEL
         .get_or_init(Default::default)
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
     {
         c.store(true, Ordering::Relaxed);
@@ -639,7 +642,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_setLocalVpn(
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_prepare(_: JNIEnv, _: JClass) {
     ensure_tracing_initialized();
     STOP_REQUESTED.store(false, Ordering::SeqCst);
-    EVENTS.get_or_init(Default::default).lock().unwrap().clear();
+    EVENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]

@@ -13,6 +13,10 @@ struct Peer {
 
 struct Request {
     ranges: ChunkRangesSeq,
+    // Per-file wanted bytes precomputed in begin() (B1): advance() runs per
+    // provider chunk update under the tracker lock and previously re-scanned
+    // the range boundaries twice per call for this constant.
+    wanted: Vec<u64>,
     sent: HashMap<u64, u64>,
 }
 
@@ -48,8 +52,10 @@ impl SenderProgress {
             rate: Some(super::live_rate::LiveRate::new(0, Instant::now())),
             ..Default::default()
         });
+        let mut wanted = Vec::with_capacity(self.sizes.len());
         for (i, size) in self.sizes.iter().copied().enumerate() {
             let requested = requested_bytes(&ranges[i as u64 + 2], size, size);
+            wanted.push(requested);
             // Empty ranges include fully cached files. Count them once even
             // when several requests/retries describe the same file.
             peer.done[i] = peer.done[i].max(size.saturating_sub(requested));
@@ -59,6 +65,7 @@ impl SenderProgress {
             (connection, request),
             Request {
                 ranges: ranges.clone(),
+                wanted,
                 sent: HashMap::new(),
             },
         );
@@ -78,7 +85,7 @@ impl SenderProgress {
             return;
         };
         let ranges = &request.ranges[index];
-        let wanted = requested_bytes(ranges, size, size);
+        let wanted = request.wanted[file];
         let sent = requested_bytes(ranges, size, end);
         let previous = request.sent.entry(index).or_default();
         peer.sent = peer.sent.saturating_add(sent.saturating_sub(*previous));

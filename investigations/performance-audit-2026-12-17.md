@@ -20,11 +20,28 @@ native sendme library move the bytes. The remaining problems are: one latent
 O(L²) hot text reader, and a cluster of small synchronous-write / repeat-parse
 costs. Ranked below.
 
+## Fixes applied (2026-12-19)
+
+Implemented in the working tree on top of `8f5e0de`; every finding below now
+
+carries a **Fix applied** note stating what changed, or that it was only
+partially fixed / not fixed. Verification: desktop `cargo test --locked`
+310 passed / 0 failed / 12 ignored; vendored sendme lib 52 passed / 0 failed /
+2 ignored; Android `SecureStorageTest` + `RelayRecoveryTest` 42 passed /
+0 failed. Bug-side counterparts are cross-referenced to
+`bug-hunt-2026-12-18.md` (B1–B15).
+
 ---
 
 ## Ranked findings
 
 ### 1. HIGH (bug) — Sendme sender busy-spins at 100% CPU after event-stream disconnect
+
+**Fix applied (2026-12-19): Fixed.** The sender's disconnected+waiting branch
+now sleeps 200 ms on every pass (the loop-head cancel check stays
+responsive); the receiver loop and `sendme_check_local` sleep 100 ms on
+`Disconnected` instead of tight-looping on `is_finished()`. `src/backend.rs`.
+See also bug-hunt B1.
 
 - `src/backend.rs:5082-5102`, loop head at `4842-4851`.
 - In broadcast (non-one-shot) mode, `RecvTimeoutError::Disconnected` sets
@@ -44,6 +61,13 @@ costs. Ranked below.
 
 ### 2. HIGH — "Am I online?" probe blocks the UI thread for up to 2.5 s
 
+**Fix applied (2026-12-19): Fixed (probe).** New
+`app_update::has_internet_route_cached()`: 5 s TTL cache plus single-flight
+background refresh on `spawn_worker`; the desktop `online_check` is wired to
+it, so UI checks never block on the 2.5 s WAN probe. Residual:
+`refresh_vpn_status()` still runs one synchronous `netdev` enumeration at
+send/receive click time (tens of ms, not seconds).
+
 - `src/app_update.rs:47-102` (`WAN_PROBE_TIMEOUT = 2_500ms`,
   `any_tcp_reachable` blocks the caller in `rx.recv_timeout`), wired as the
   synchronous `online_check` at `src/main.rs:1209` and invoked on the egui
@@ -61,6 +85,12 @@ costs. Ranked below.
 
 ### 3. HIGH (hot, all Croc transfers) — byte-at-a-time reader with O(L²) rescan
 
+**Fix applied (2026-12-19): Fixed.** `read_lines_cr_aware` rewritten on
+`BufReader::with_capacity(64 KiB)` + `fill_buf()` with a scan for `\r`/`\n`;
+the `(y/n)` prefilter only runs when a segment ends in `)` (suffix test, no
+per-byte full-line rescan); EOF flushes any pending bare-CR line (also fixes
+bug-hunt B11). `src/backend.rs`.
+
 - `src/backend.rs:2128-2163` (`read_lines_cr_aware`).
 - Reads one byte per `read()` call (`byte = [0u8; 1]`), loads an atomic cancel
   flag per byte, and once the line is ≥9 bytes, on *every* appended byte runs
@@ -72,6 +102,18 @@ costs. Ranked below.
   test), not the whole buffer.
 
 ### 4. MEDIUM-HIGH (hot) — each Croc output line is stripped/lowercased/parsed 6–9×
+
+**Fix applied (2026-12-19): Partially fixed.** The `to_lowercase()` copies are
+gone from the hot paths: backend stderr chain (`output.observe`,
+`croc_line_means_*`, `is_sas_failure_line`) and the UI side (`poll_transfer`
+Output arm, `update_transfer_metrics_from_log`, `croc_phase_detail`,
+`is_relay_dns_failure_line`, `is_cli_progress_line`,
+`is_probable_croc_text_payload_line`) now use allocation-free
+`contains_ascii_case_insensitive` plus a new
+`starts_with_ascii_case_insensitive` (`src/backend.rs`, `src/main.rs`).
+Residual: `DATABEAM_TRANSFER_V1` JSON is still parsed twice (`observe_line`
++ `parse_croc_output`); no single-clean `Cow<str>` pipeline;
+`explain_croc_failure` still lowercases (error path only).
 
 - Stderr callback chain `src/backend.rs:3666-3782`: `croc_line_means_peer_joined`
   (strip_ansi + `to_ascii_lowercase` alloc), `croc_line_means_waiting_for_sender`
@@ -95,6 +137,12 @@ costs. Ranked below.
 
 ### 5. MEDIUM-HIGH — unbounded channels; receiver-side progress is unthrottled
 
+**Fix applied (2026-12-19): Fixed (coalescing).** Receiver
+`ReceiveProgress` and `ReceiveExportProgress` now coalesce sender-style at
+90 ms (first event, completion, and 90 ms cadence always emitted) in
+`spawn_sendme_receiver`, `src/backend.rs`. Residual: transfer channels
+remain unbounded `mpsc` — no bounded `sync_channel`/drop-on-full.
+
 - All transfer channels are unbounded `mpsc::channel()` (`backend.rs:3482`
   Croc, `4725` sender, `5205` receiver, `5424` check-local, plus the native
   event channels at `4765/5233/5445`). The receiver forwards **two** messages
@@ -111,6 +159,14 @@ costs. Ranked below.
 
 ### 6. MEDIUM — `spawn_worker` pool is unbounded and threads never retire
 
+**Fix applied (2026-12-19): Fixed.** `MAX_WORKER_THREADS = 64` cap (tasks
+queue past the cap instead of spawning unbounded threads; covered by new
+`worker_pool_caps_total_threads_and_queues_excess` test) and idle retirement
+via `cv.wait_timeout(60s)` down to `MIN_WORKER_THREADS = 4`; shared tokio
+`thread_keep_alive` reduced 365 days → 60 s. `src/backend.rs`. See also
+bug-hunt B10. Residual: nested relay-refresh spawning not flattened (the cap
+bounds it).
+
 - `src/backend.rs:113-188`. Queue is an unbounded `VecDeque` (114); when no
   worker is sleeping, `spawn` creates a new OS thread (153-158);
   `worker_loop` parks on a condvar forever (172-188); `total_workers` only ever
@@ -125,6 +181,13 @@ costs. Ranked below.
   (`cv.wait_timeout` exit); flatten nested relay-refresh spawning.
 
 ### 7. MEDIUM — Croc receive progress: full fsync'd rewrite 1×/s for the whole transfer
+
+**Fix applied (2026-12-19): Fixed (Croc path).** Periodic `CrocProgress`
+ticks now persist via `entry.save_progress()` (`sync=false`); sync `save()`
+remains for terminal transitions; `entry.code` is only cloned when it
+changed. `src/croc_history.rs`. Residual: the native-receive 1 Hz
+`save_progress()` still runs on the UI thread (already `sync=false` and
+counters-changed-gated in `update_native_receive_entry`).
 
 - `src/croc_history.rs:1670-1672` saves on every ≥1 s `CrocProgress` tick using
   `ReceiveEntry::save()` with `sync=true` (`croc_history.rs:520`) →
@@ -144,6 +207,15 @@ costs. Ranked below.
 
 ### 8. MEDIUM — settings save is a sync fsync on the UI thread; the 400 ms debounce is dead code
 
+**Fix applied (2026-12-19): Fixed (debounce + pretty).** New
+`mark_settings_dirty()` sets `settings_dirty_at` so the existing 400 ms
+debounce and `Drop` flush are live; ~50 former `persist_user_settings()`
+call sites converted (under `cfg(test)` it still persists immediately,
+preserving synchronous test semantics); encrypted output is no longer
+pretty-printed (`pretty=false`). Residual: the flush itself is still a
+sync write on the UI thread; SAS-token clearing batching unchanged. See
+also bug-hunt B15.
+
 - `src/main.rs:1974-2040` (`persist_user_settings`): builds a cloned
   `UserSettings`, then `write_encrypted_json_atomic(…, sync=true, pretty=true)`
   (2036-2037) — pretty-printing an opaque encrypted file is pure waste.
@@ -159,6 +231,14 @@ costs. Ranked below.
   clearing with `sync=false` off-thread.
 
 ### 9. MEDIUM — history loads decrypt *everything* on the UI thread
+
+**Fix applied (2026-12-19): Fixed (load path).** `ensure_history_cache`
+now loads receive+send entries on `spawn_worker` and delivers them over an
+mpsc channel (`history_load_rx`/`history_load_in_flight`); an in-flight load
+keeps rendering the stale cache, and a result for a since-changed directory
+is dropped. `src/main.rs` (synchronous path retained under `cfg(test)`).
+Residual: `entry.title()` still re-parses `.offer` JSON per load;
+`remember_native`/`cap_*` single-entry APIs unchanged.
 
 - `src/main.rs:2155-2172` (`ensure_history_cache`) `read_dir`s + decrypts +
   parses every receive and send JSON via `croc_history.rs:342-386`
@@ -178,6 +258,12 @@ costs. Ranked below.
 
 ### 10. MEDIUM — DNS resolution is uncached and repeated (sometimes serially)
 
+**Fix applied (2026-12-19): Fixed (cache).** `resolve_endpoint_addrs` now
+memoizes successful results for 30 s (`DNS_ADDR_CACHE`, cleared past 256
+entries); failures are not cached and still retry fresh. `src/backend.rs`.
+Residual: relay-candidate resolution remains serial; DoH losers still run
+to completion.
+
 - `backend.rs:2540-2562` (`resolve_endpoint_addrs`: 2.5 s system grace, up to
   8 s budget incl. DoH fallback) has no memoization. It is re-invoked on every
   command build/retry (`default_relay` 2732-2735, `make_command` per attempt),
@@ -188,6 +274,12 @@ costs. Ranked below.
   fine given existing fallbacks); resolve candidate lists in parallel.
 
 ### 11. MEDIUM (pre-transfer) — full-tree walk for a cosmetic slug; full SHA-256 of large same-size files
+
+**Fix applied (2026-12-19): Partially fixed.** The cosmetic slug walk is now
+capped: `get_dir_size_capped` shares a 50,000-entry budget across all
+top-level paths in `derive_payload_root_name`. Residual:
+`without_duplicate_send_files` still fully SHA-256s every size-colliding
+file sequentially before sharing (no pre-hash/parallel hashing added).
 
 - `derive_payload_root_name` (`backend.rs:1519-1557`) calls recursive
   `get_dir_size` (5127-5147) for **every** top-level path when more than one is
@@ -201,6 +293,11 @@ costs. Ranked below.
   parallelize on the worker pool.
 
 ### 12. MEDIUM-LOW — long waits poll instead of blocking
+
+**Fix applied (2026-12-19): Partially fixed.** The disconnect spins are gone
+(finding 1 parks), but the general poll loops remain: blocking `recv()`
+with a cancel wake-up channel was not implemented, and
+`SENDME_RECEIVE_LOCK` still holds a pool worker for the whole receive.
 
 - Croc wait/rotate: `try_wait()` + `sleep(40ms)` (`backend.rs:3800-3865`, with
   two `transfer_watch` lock acquisitions per iteration) for what can be an
@@ -217,6 +314,11 @@ costs. Ranked below.
 
 ### 13. MEDIUM-LOW — per-frame UI work: blob-dir walk every 2 s; review files read every frame
 
+**Fix applied (2026-12-19): Partially fixed.** `pending_review` is now
+probed at ≤1 Hz via a 1 s `pending_review_cache` (was every frame) in the
+tray-restore check. Residual: the EasySendMe blob-directory size walk is
+still synchronous on the UI thread (2 s cache granularity unchanged).
+
 - EasySendMe receive widget synchronously walks the blob directory on the UI
   thread every 2 s (`main.rs:9682-9688`, cached only to 2 s granularity);
   `get_sendme_blob_directory_size` is a recursive `read_dir`+`metadata` walk
@@ -229,6 +331,14 @@ costs. Ranked below.
   `pending_review` at ≤1 Hz or watch mtimes.
 
 ### 14. LOW — allocation churn in log rendering and relay checks
+
+**Fix applied (2026-12-19): Partially fixed.** `log_area` color selection is
+allocation-free case-insensitive matching on the borrowed line
+(`src/widgets.rs`); `is_known_public_relay` borrows the pool under the read
+lock instead of deep-cloning both pools per call (`src/croc_relays.rs`).
+Residual: all 200 log labels are still laid out (`show_viewport` not
+adopted), and per-relay normalization in `is_known_public_relay_in_pool`
+still allocates.
 
 - `widgets.rs:455-488` (`log_area`): per frame, for up to 200 lines it allocates
   a `to_lowercase()` copy of each line (471) just to pick a color, and lays out
@@ -246,6 +356,14 @@ costs. Ranked below.
   itself (500) is good.
 
 ### 15. LOW — `secure_storage`: syscalls before the cache, lock held across keychain, double JSON parse
+
+**Fix applied (2026-12-19): Fixed.** Cache fast-path runs before any
+create/permissions/canonicalize syscall; per-directory load locks
+(`KEY_LOAD_LOCKS`) replace holding the global cache mutex across platform
+key loading (double-checked insert); `try_parse_envelope_checked` now
+byte-scans for `"databeam_enc"` and parses the envelope directly with
+`from_slice` — no `serde_json::Value` DOM. Residual: failed key loads are
+still not negative-cached. See also bug-hunt B7/B8/B13.
 
 - `master_key_for_dir` (`secure_storage.rs:197-216`) runs `create_dir_all` +
   unix `set_permissions` and a `fs::canonicalize` **before** the cache lookup
@@ -266,6 +384,14 @@ costs. Ranked below.
   directly.
 
 ### 16. LOW — monitor/background nits (all verified, all small)
+
+**Fix applied (2026-12-19): Partially fixed.** `managed_by_flatpak()` is
+cached in a `OnceLock<bool>` (`src/app_update.rs`); the Linux theme host
+query is bounded by a 2 s deadline with kill-on-timeout (`src/theme.rs`).
+Residual (unchanged): 3 s VPN full-interface enumeration and re-lowercasing
+in `vpn.rs`, per-frame clone/lock in `poll_vpn_check`, Linux tray startup
+sleep-poll, `%TEMP%` scan on sender completion, relay-refresh
+fan-out/`sha256_mod` rehashing.
 
 - **VPN probe every 3 s** (`vpn.rs:279-285`, `main.rs:318`): full
   `netdev::get_interfaces()` + per-interface lowercased Strings/sorted IP vecs,
@@ -379,6 +505,14 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A1. HIGH — History tab: full disk load + parse on main thread per changed tick
 
+**Fix applied (2026-12-19): Partially fixed.** A cheap stat signature now
+gates the load: `TransferCleanup.historyStamp()` (record names + lengths +
+mtimes) is computed first, and an unchanged stamp with the same
+direction/filters/busy returns without touching disk
+(`MainActivity.refreshHistoryPanel`). Residual: when the stamp does change,
+records are still read/decrypted/parsed on the main thread (off-main load
+and `hasSavedData` caching not implemented).
+
 - `MainActivity.kt:2205` loads all records before the signature check at
   `:2210-2221` (verified). Load cost in `TransferCleanup.kt:307-348`:
   `listFiles()` (308), `readText()` every `*.json` record (314 — before the
@@ -401,6 +535,14 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A2. HIGH — `state()` JSON re-parse ×3–4 + full serialize per 500 ms tick
 
+**Fix applied (2026-12-19): Fixed.** `state()` caches the *parsed* template
+JSONObject keyed by the stored ciphertext (`lastParsedStateRaw`/
+`lastParsedState`); callers treat it read-only and the getter's transitions
+clone before mutating. `lockConfiguration()`/`updateValidationAndPrimary()`
+now thread the already-fetched snapshot through instead of re-parsing, so a
+changed tick hits the template rather than re-parsing 3–4×.
+`TransferService.kt`, `MainActivity.kt`.
+
 - `TransferService.kt:59-70`: decrypt result is cached (66-67) but every
   call still executes `JSONObject(cached)` (70) — full re-parse of state
   incl. 4 KB log + per-file maps. `render()` then re-serializes with
@@ -415,6 +557,12 @@ persist/checkpoint/notification work — see A1–A3, A9.
   change detection instead of serialize+compare.
 
 ### A3. HIGH — 1 Hz Croc checkpoint on main thread: `commit()` + encrypt + record `fd.sync()`, under the service monitor
+
+**Fix applied (2026-12-19): Fixed.** `checkpointCroc()` now snapshots state
+string + revision under the lock, then runs encrypt + `commit()` +
+`TransferCleanup.record()` on a single-thread daemon `checkpointExecutor` —
+never on the main/stderr thread — throttled to 500 ms (`force=true` kept for
+the staged-export transition). `TransferService.kt`.
 
 - Poll (main) every ≥1000 ms while busy enters `synchronized(this)` (275);
   Croc receive with payload names calls `checkpointCroc()` (283-284) =
@@ -433,6 +581,14 @@ persist/checkpoint/notification work — see A1–A3, A9.
   for discrete durable transitions.
 
 ### A4. HIGH — Per-file checkpoints in prepare/publish: O(N²) serialize+encrypt, 2 fsyncs/file
+
+**Fix applied (2026-12-19): Fixed (throttled).** All `checkpointCroc()` call
+sites (prepare rows, publish callbacks, resetRevision) now funnel through
+the 500 ms-throttled off-thread checkpoint from A3, so per-file bursts
+coalesce and superseded snapshots are dropped by the revision guard.
+Residual: callbacks still clone whole published/pending maps before the
+checkpoint, no append-only row journal, and staging `copying()` still
+persists synchronously per provider file.
 
 - `CrocDownloads.prepare` calls `store()` after **every** MediaStore row
   (`CrocDownloads.kt:74-75`) → callback `checkpointCroc()` per file
@@ -454,6 +610,11 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A5. HIGH — `log()` re-encrypts entire persisted state per log line; payload is dead
 
+**Fix applied (2026-12-19): Fixed.** `log()` is Logcat-only — it no longer
+appends to `state["log"]` or persists per line — and `saveState()` strips
+any legacy `"log"` key from snapshots before serialize, so the dead payload
+also stops inflating every other persist/parse. `TransferService.kt`.
+
 - `@Synchronized log()` (1718-1720): appends to `state["log"]` (cap 4096,
   3 string copies/call) + `persist(sync=false)` → `saveState` (36-46):
   `state.toString()` + `SecureStorage.encryptString` (~5 full-state copies:
@@ -470,6 +631,14 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A6. HIGH — Service monitor held across encrypt + commit + record fsync + notification build
 
+**Fix applied (2026-12-19): Partially fixed.** `update()` now snapshots the
+state string under the lock and performs `TransferCleanup.record()` +
+notification outside the service monitor. Residual: `persist()`'s
+serialize + encrypt + commit still execute inside the `@Synchronized`
+`persist()` (also invoked under the lock by `update()`); a full
+snapshot-outside-lock persist pipeline was not implemented. The B5 revision
+guard additionally makes out-of-order commits safe.
+
 - `persist()`/`log()`/`update()` are `@Synchronized` (1718-1728). `update()`
   inside the monitor: `persist()` (encrypt+`commit()`), `TransferCleanup.
   record(JSONObject(state.toString()))` (1724 — clone + encrypt + `fd.sync()`),
@@ -485,6 +654,14 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A7. MEDIUM-HIGH — Croc `observe()`: per-line persist (unthrottled) + multi-pass reparse
 
+**Fix applied (2026-12-19): Fixed (persist throttle).** The six
+telemetry/route/phase/percent early-return persists in `observe()` now go
+through `persistObserveThrottled()` (250 ms gate); in-memory state still
+updates under the lock every line, and the 1 Hz poll/checkpoint flushes the
+latest snapshot. The offer-gate persist before writing the gate command
+stays synchronous. Residual: the multi-pass parsing (`crocPhase`/`croc`/
+route/percent re-parses per line) is unchanged.
+
 - Early-return branches call `persist(sync=false)` per telemetry/route/
   phase/percent/VPN line (1259,1501,1509-1520) — full encrypt per line on
   stderr thread, made redundant by the 1 Hz checkpoint. Per line parsing:
@@ -499,6 +676,12 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A8. MEDIUM — `lockConfiguration()` tree walk + revalidation every changed tick
 
+**Fix applied (2026-12-19): Fixed.** `lockConfiguration()` early-outs when
+the locked state is unchanged (`lastAppliedLocked`): the panel tree walk is
+skipped while a transfer holds `locked` constant, validation still runs,
+and the already-fetched snapshot is threaded through
+(`updateValidationAndPrimary(state)`). `MainActivity.kt`.
+
 - `render()` 2828-2829 → 944-955: recursively assigns `isEnabled`/`alpha`
   over engine/send/receive panels (920-923) + all `settingsConfiguration`
   views (949), unconditionally; calls `updateValidationAndPrimary()` (948)
@@ -509,6 +692,12 @@ persist/checkpoint/notification work — see A1–A3, A9.
   validation keyed by (mode, code fields).
 
 ### A9. MEDIUM — `notification()` deep-clone + PendingIntent rebuild + binder notify at 1 Hz, unconditional
+
+**Fix applied (2026-12-19): Fixed (notify dedup).** New `notifyTransfer()`
+keys on title|sub-text|text (`lastNotifiedContent`) and skips the binder
+`notify()` entirely when unchanged; the 1 Hz poll path uses it. Residual:
+`notification()` still deep-clones state and rebuilds both PendingIntents
+per call (now only paid when content actually changes).
 
 - `notification()` (1730-1746): `JSONObject(state.toString())` clone (1733),
   two `PendingIntent` recreations (1731-1732), allocation lists/formats
@@ -521,6 +710,13 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A10. MEDIUM — SHA-256 verify duplication: 2 hash-reads/file happy, 4 retry, up to 6 legacy scan
 
+**Fix applied (2026-12-19): Not fixed.** Publish still hashes local +
+exported copies (2 reads happy path, more on retry/legacy), the copy loop
+still hashes nothing, and `saved()` still re-verifies. Deferred: the
+hash-during-copy + stored-digest redesign needs on-device publish-path
+verification. (The record writes it performs did get the cross-platform
+atomic-move fix — see A13/B13 in the bug report.)
+
 - Verify hashes local file **and** exported URI (`TransferCleanup.kt:
   705-730` via `saved()` 731-734); copy loop itself hashes nothing
   (`Storage.kt:74-83,202-205`). Retry/resume: `publishDownloads.matches()`
@@ -532,6 +728,14 @@ persist/checkpoint/notification work — see A1–A3, A9.
   size+digest without re-read; pass verified-flag scan→saved.
 
 ### A11. MEDIUM — SAF `createFresh` lists whole parent folder per file (O(N²)); resume scan is O(history×files)
+
+**Fix applied (2026-12-19): Partially fixed.** `Storage.createFresh` now
+uses a per-parent listing snapshot with a 5 s TTL; names created through it
+are appended to the snapshot, so a publish burst shares one parent query
+instead of one per file (SAF providers uniquify on `createDocument`
+conflicts, so a briefly stale snapshot cannot overwrite an existing file),
+and the result-URI collision check runs against the snapshot. Residual:
+`matchingPartialCroc`'s O(history × offer-files) resume scan unchanged.
 
 - `Storage.createFresh` → `children()` full parent query + name-set build
   per file (26-32); `publishTree` per file (72). ~1000 files ≈ 1000 queries,
@@ -546,6 +750,13 @@ persist/checkpoint/notification work — see A1–A3, A9.
   add names to snapshot; batch/stat-once resume checks; mtime-cache receipts.
 
 ### A12. MEDIUM — Per-keystroke encrypted settings write; AppSettings copies map before cache check
+
+**Fix applied (2026-12-19): Fixed.** Send-code persistence is debounced
+400 ms (`sendCodeSaveRunnable`, flushed in `onPause` via
+`flushPendingSendCodeSave()`) instead of encrypt+write per keystroke on
+main; `AppSettings.readStoreState` checks the ciphertext cache before
+touching `p.all` (legacy-key scan now runs only on a cache miss).
+`MainActivity.kt`, `AppSettings.kt`.
 
 - Send-code watcher calls `AppSettings.setCode()` per character
   (`MainActivity.kt:604`) → `@Synchronized readStoreState` incl. `p.all`
@@ -562,6 +773,13 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A13. MEDIUM — Per-tick unconditional `setText`, unbounded payload join, received-text rescan+hash
 
+**Fix applied (2026-12-19): Fixed.** Detail text truncates payload names
+to 6 + "… and N more"; `setTextIfChanged()` guards detail/ticket/
+receivedText/transferDirection assignments; the received-text token scan +
+JNI `hash()` only re-runs when the text changed
+(`lastScannedReceivedText`); the browser-send URL is cached keyed by
+(value|mode|browserSend|relay|vpn). `MainActivity.kt`.
+
 - Every changed tick: joins **all** `payloadNames` (2821) into one unbounded
   `TextView` `detail` (692, no truncation — contrast `sendHistoryTitle`
   "+N more" at 2190), rebuilds detail via list/filter/join (2823-2824);
@@ -577,6 +795,12 @@ persist/checkpoint/notification work — see A1–A3, A9.
   exists at 2850.
 
 ### A14. MEDIUM — No RecyclerView: unbounded LinearLayout lists fully rebuilt
+
+**Fix applied (2026-12-19): Not fixed.** History/selection lists still
+rebuild fully (`removeAllViews()` + fresh drawables/formatters per entry);
+no RecyclerView/diffing, drawable memoization, or shared `DateFormat`
+added. Deferred as a large UI refactor needing on-device regression
+testing. (The A1 stamp gate does stop the rebuild on unchanged ticks.)
 
 - History `historyList` (762-765) and selection `selectionList` (539) in a
   single ScrollView; rebuilds `removeAllViews()` + 5–8 views/entry, fresh
@@ -595,6 +819,15 @@ persist/checkpoint/notification work — see A1–A3, A9.
   non-blocking word check on UI path; cache `recent()` lists.
 
 ### A15. MEDIUM — Interaction-time main-thread IO/SAF cluster; poll/watchdog cadence in indefinite waits
+
+**Fix applied (2026-12-19): Partially fixed.** The TransferService poll now
+backs off 300 ms → 1000 ms while the phase is `Waiting…` (300 ms retained
+while actively transferring), so indefinite waiting-for-peer phases no
+longer tick at 3.3 Hz per runnable. Residual: click-time main-thread IO
+(resend source checks, persistable-permission/canonicalFile work, StatFs
+destination inspect, resume-receipt reads, SAF folder listing, sync
+`ensureCompatEpoch` in `onCreate`) still runs on main; network-watch
+cadence unchanged.
 
 - One-off hitches on main at click time: resend source checks
   `canRead`/query/`openAssetFileDescriptor` per source (2070-2104);
@@ -621,6 +854,14 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A16. MEDIUM-LOW — State growth, record re-reads, relay DNS, duplicate walks
 
+**Fix applied (2026-12-19): Partially fixed.** `sha256Mod` re-digestion is
+gone: one `sha256Digest(code)` per code, folded for every modulus
+(`modFromDigest`), with codegen loops reusing a single digest per candidate
+(`RelayRecovery.kt`). Residual (unchanged): transient state fields retained
+and whole-state clones in publish/prepare callbacks, `readText()` before
+the record-cache compare, thread-per-resolve RelayDns with no host cache
+and fresh DoH pools, and the duplicate tree walks.
+
 - State retains `payloadNames`/`uris`/`published*`/`crocPending` maps and
   full send `text` (418,506); `JSONObject(state.toString())` clones at
   489,566,591,601-602,642,715,809-810,1724,1733 — several per-file in
@@ -644,6 +885,13 @@ persist/checkpoint/notification work — see A1–A3, A9.
 
 ### A17. MEDIUM (scanner) — QrScannerActivity: decoder saturated, double invert copy
 
+**Fix applied (2026-12-19): Fixed (gate + invert).** Decode attempts are
+timestamp-gated to ≥100 ms apart in `analyse()` so the single decode thread
+no longer saturates a core back-to-back, and case-3 frames compute
+`source.invert()` once (`val inverted`) instead of twice.
+`QrScannerActivity.kt`. Residual: `downsample2x` still allocates per
+case-1 frame (no scratch buffer).
+
 - Well-built overall: decode off-main on single-thread executor (165,303),
   `KEEP_ONLY_LATEST` + CAS frame-drop (292,319), reused luma scratch (163,
   326), ThreadLocal reader (65), static hints (40-46), PERFORMANCE preview
@@ -657,6 +905,16 @@ persist/checkpoint/notification work — see A1–A3, A9.
   reuse; scratch buffer for downsample.
 
 ### A18. LOW — miscellany (verified, small)
+
+**Fix applied (2026-12-19): Not fixed (deferred cluster).** None of the
+A18 items changed: `TroubleshootNews.check(force=true)` on resume,
+per-call `Regex` compiles (`relayResultColors` hoist not done),
+`updateVpnBadges()` Binder/`readStore` per tick, unbounded wake/WiFi lock
+holding (dead `multicast` field still present), duplicate MediaStore
+lookups in `CrocDownloads`, `QrSharing` per-char decode/formatting,
+sync `commit()` seeding in `TroubleshootNews.load`, and per-tick
+`String.format` allocations. All verified small; left for an opportunistic
+cleanup pass.
 
 - `TroubleshootNews.check(force=true)` every `onResume` (2994) bypasses its
   30-min throttle — cache-busted ≤1 MB/≤15 s fetch per resume (bg thread,
@@ -706,6 +964,11 @@ Note: chunking/hashing (BLAKE3)/redb live upstream in iroh-blobs 0.105.0, not
 auditable in this tree; below is the wrapper's own hot-path cost.
 
 - **B1. Sender progress tracker lock + range scan per provider update.**
+  **Fix applied (2026-12-19): Partially fixed.** Per-file wanted bytes are
+  precomputed in `begin()` (`Request.wanted`, `sender_progress.rs`) so
+  `advance()` no longer re-scans range boundaries twice per update for that
+  constant. Residual: the tracker mutex is still locked per provider update
+  (atomic counters not implemented).
   80 ms throttle gates *emission* only (`send.rs:1363-1364`); every update
   locks `progress_tracker` mutex (1366-1397) and `SenderProgress::advance`
   does 2 HashMap lookups + 2 `requested_bytes()` range-boundary scans
@@ -719,19 +982,35 @@ auditable in this tree; below is the wrapper's own hot-path cost.
   per file (577) then upstream re-stats/hashes. Blocks a worker for the
   whole walk on 100k-file trees. Fix: `spawn_blocking`, track empty dirs
   during walk, reuse walkdir metadata. (Kotlin already walked it — A16.)
+  **Fix applied (2026-12-19): Fixed.** `collect_sources_and_empty_dirs` now
+  runs via `tokio::task::spawn_blocking` (cancel handle cloned as `Arc`),
+  so a huge tree can no longer stall a tokio worker for the whole walk.
+  Residual: the extra per-directory `read_dir().next()` empty-check and
+  walkdir-metadata reuse are unchanged.
 - **B3. Unthrottled `receive-paths` events**: `describe_paths(...).to_string()`
   on every `paths_stream` update (`receive.rs:534-537`; builds
   `Vec<Value>`+string, `network.rs:51-58`). Route changes deduped
   (542-553), paths payload not. Each costs Kotlin JNI + JSONArray parse +
   log-persist on the poll thread. Fix: coalesce ~100 ms, emit on change only.
+  **Fix applied (2026-12-19): Fixed (change-only emit).** The receiver now
+  dedups on the serialized payload (`last_paths_json`): `receive-paths` is
+  emitted only when the `describe_paths` JSON actually changed, eliminating
+  the JNI + parse + persist cost for unchanged updates. Residual: the JSON
+  is still built per update to compare (no 100 ms coalescing timer).
 - **B4. 25 ms cancel busy-polls** for whole transfers (`receive.rs:455-462`,
   `send.rs:336-343`) — 40 wakeups/s. Fix: `tokio::sync::watch`/`Notify`
   (already used correctly for network changes, `network.rs:42-49`).
+  **Fix applied (2026-12-19): Partially fixed.** Both cancel polls slowed
+  25 ms → 100 ms (40 → 10 wakeups/s for a whole transfer; cancel latency is
+  irrelevant at transfer timescales). Residual: still sleep-polling — no
+  `tokio::sync::watch`/`Notify`.
 - **B5. Low**: resume-complete does 2 sequential `db.status` passes/file
   (849-882); `calculate_dir_size` recursive metadata over all candidates
   (1374-1415); import progress `Mutex` held across emit incl. format+JNI
   (354-368 via 436-442, ≤num_cpus workers stall); per-request
   `ChunkRangesSeq` clone (sender_progress.rs:61).
+  **Fix applied (2026-12-19): Not fixed.** All four B5 items unchanged
+  (deferred as low-impact; engine lib tests still pass 52/52).
 - **Good**: emission throttles everywhere (receive 100 ms 609-618, send
   80 ms, preparation 100 ms, export >1 MB steps 983); bounded LiveRate
   history (≤12); zero-copy `TryReference` export/import by default

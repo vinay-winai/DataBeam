@@ -60,6 +60,7 @@ class MainActivity:ComponentActivity() {
     private var historyStatusFilter=HistoryStatusFilter.All
     private var historyEngineFilter=HistoryEngineFilter.All
     private var renderedHistorySignature=""
+    private var renderedHistoryStamp=""
     private var cleanupBusy=false
     private var cleanupScanning=false
     private var cleanupScanned=false
@@ -148,6 +149,14 @@ class MainActivity:ComponentActivity() {
     private lateinit var copyReceivedText:Button
     private lateinit var receiveTextTicket:Button
     private var detectedTextTicket=""
+    // A13 tick hygiene: skip the received-text token scan + JNI hash calls
+    // when the text is unchanged, and compare-before-setText on hot labels.
+    private var lastScannedReceivedText=""
+    private var cachedBrowserUrlKey=""
+    private var cachedBrowserUrl=""
+    private fun setTextIfChanged(view:TextView,value:String){
+        if(view.text.toString()!=value)view.text=value
+    }
     private lateinit var screenScroll:ScrollView
     private lateinit var screenLayout:LinearLayout
     private var offlineToast:Toast?=null
@@ -191,6 +200,15 @@ class MainActivity:ComponentActivity() {
     private val handler=Handler(Looper.getMainLooper())
     private var previous=""
     private val ticker=object:Runnable {override fun run(){render();handler.postDelayed(this,500)}}
+    // Debounced send-code persistence (A12): typing used to encrypt+write the
+    // whole settings store per keystroke on the main thread.
+    private val sendCodeSaveRunnable=object:Runnable{override fun run(){
+        val mode=codeMode
+        if(mode.isNotEmpty() && mode!="Sendme")AppSettings.setCode(this@MainActivity,mode,sendCode.text.toString())
+    }}
+    private fun flushPendingSendCodeSave(){
+        if(::sendCode.isInitialized){handler.removeCallbacks(sendCodeSaveRunnable);sendCodeSaveRunnable.run()}
+    }
     private val whitespaceRegex=Regex("\\s+")
     private var cachedQrValue=""
     private var cachedQrBitmap:Bitmap?=null
@@ -601,7 +619,8 @@ class MainActivity:ComponentActivity() {
             override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
             override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){
                 if(!updatingSendCodeUi)clearSendSasToken()
-                if(codeMode.isNotEmpty() && codeMode!="Sendme")AppSettings.setCode(this@MainActivity,codeMode,s.toString())
+                handler.removeCallbacks(sendCodeSaveRunnable)
+                handler.postDelayed(sendCodeSaveRunnable,400)
             }
             override fun afterTextChanged(s:android.text.Editable?){
                 clearSendCode.visibility=if(sendCodeRow.visibility==View.VISIBLE && !s.isNullOrEmpty())View.VISIBLE else View.GONE
@@ -892,7 +911,7 @@ class MainActivity:ComponentActivity() {
             if(raw.codePointCount(0,raw.length)<7)"Croc code must be at least 7 characters." else null
         }
     }
-    private fun updateValidationAndPrimary(){
+    private fun updateValidationAndPrimary(state:JSONObject?=null){
         if(!::primary.isInitialized)return
         val sendErr=sendCodeValidationError()
         val recvErr=receiveCodeValidationError()
@@ -904,7 +923,7 @@ class MainActivity:ComponentActivity() {
             receiveCodeHint.text=recvErr.orEmpty()
             receiveCodeHint.visibility=if(tab=="receive" && recvErr!=null)View.VISIBLE else View.GONE
         }
-        val locked=configurationLocked()
+        val locked=if(state!=null)configurationLocked(state) else configurationLocked()
         val blocked=(tab=="send" && sendErr!=null) || (tab=="receive" && recvErr!=null)
         primary.isEnabled=!locked && !blocked
         primary.alpha=if(locked || blocked).45f else 1f
@@ -941,11 +960,16 @@ class MainActivity:ComponentActivity() {
         }finally{updatingVerifySasUi=false}
         if(persist)AppSettings.setVerifySas(this,if(send)"send" else "receive",checked)
     }
-    private fun lockConfiguration(locked:Boolean){
+    private var lastAppliedLocked:Boolean?=null
+    private fun lockConfiguration(locked:Boolean,state:JSONObject?=null){
+        // The panel tree-walk is pure churn when the locked state did not
+        // change (constant during a running transfer); validation still runs.
+        if(lastAppliedLocked==locked){updateValidationAndPrimary(state);return}
+        lastAppliedLocked=locked
         quickActions.isEnabled=!locked;quickActions.alpha=if(locked).45f else 1f
         quickBack.isEnabled=!locked;quickBack.alpha=if(locked).45f else 1f
         for(panel in listOf(enginePanel,sendPanel,receivePanel)){enableTree(panel,!locked);panel.alpha=if(locked).55f else 1f}
-        updateValidationAndPrimary()
+        updateValidationAndPrimary(state)
         settingsConfiguration.forEach{enableTree(it,!locked);it.alpha=if(locked).45f else 1f}
         val canChangeEngines=!locked && !TransferService.isBusy()
         verifySasSendChoice.isEnabled=canChangeEngines
@@ -2017,7 +2041,12 @@ class MainActivity:ComponentActivity() {
         val rawValue=shareValue(saved)
         val publicRelay=saved.optString("relay").takeIf{it in RelayRecovery.relays}
         val localVpn=saved.optBoolean("vpnDetected") || NetworkStatus.isVpnActive(this)
+        // A13: the URL builder hashes per call; render() calls this every
+        // changed tick, so cache keyed by every input that can change it.
+        val key="$rawValue|${saved.optString("mode")}|${saved.optBoolean("browserSend")}|$publicRelay|$localVpn"
+        if(key==cachedBrowserUrlKey && cachedBrowserUrl.isNotEmpty())return cachedBrowserUrl
         return QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay,localVpn)
+            .also{cachedBrowserUrlKey=key;cachedBrowserUrl=it}
     }
     private fun showQr(){
         val saved=TransferService.state(this)
@@ -2255,6 +2284,11 @@ class MainActivity:ComponentActivity() {
             historySendTab.setTextColor(if(historyDirection=="send")Color.BLACK else ink)
         }
         val busy=TransferService.isBusy()
+        // Stat-signature gate BEFORE the disk load (A1): unchanged catalog +
+        // same direction/filters/busy means the rendered panel is current.
+        val stamp=TransferCleanup.historyStamp(this)
+        val stampSig="$stamp|$historyDirection|${historyStatusFilter.name}|${historyEngineFilter.name}|$busy"
+        if(!force && stampSig==renderedHistoryStamp && renderedHistorySignature.isNotEmpty())return
         val all=if(historyDirection=="send")TransferCleanup.sendHistory(this) else TransferCleanup.receiveHistory(this)
         val hasCompleted=all.any{it.optString("status")=="complete"}
         historyClearCompleted.visibility=if(hasCompleted)View.VISIBLE else View.GONE
@@ -2271,8 +2305,9 @@ class MainActivity:ComponentActivity() {
                     .append(item.optBoolean("isText"))
             }
         }
-        if(!force && signature==renderedHistorySignature)return
+        if(!force && signature==renderedHistorySignature){renderedHistoryStamp=stampSig;return}
         renderedHistorySignature=signature
+        renderedHistoryStamp=stampSig
         historyList.removeAllViews()
         historyEmpty.visibility=if(items.isEmpty())View.VISIBLE else View.GONE
         historyList.visibility=if(items.isEmpty())View.GONE else View.VISIBLE
@@ -2856,7 +2891,7 @@ class MainActivity:ComponentActivity() {
             if(!s.optBoolean("browserSend") && s.optString("mode")!="Sendme" && selectedMode()==s.optString("mode") && s.optString("code").isNotEmpty())setSendCodeQuietly(s.optString("code"))
         }
         showedRetainedSelection=sources.isNotEmpty()
-        transferDirection.text="${s.optString("mode")} · ${if(receiving)"Receive on this phone" else "Send from this phone"}"
+        setTextIfChanged(transferDirection,"${s.optString("mode")} · ${if(receiving)"Receive on this phone" else "Send from this phone"}")
         sendCode.isEnabled=!running && !stopping;clearSendCode.isEnabled=!running && !stopping;clearReceiveCode.isEnabled=!running && !stopping;sendCodeActions.isEnabled=!running && !stopping
         for(index in 0 until sendCodeActions.childCount)sendCodeActions.getChildAt(index).isEnabled=!running && !stopping
         val hideSendCode=selectedMode()=="Sendme" || (selectedMode()=="Croc" && browserSend)
@@ -2871,15 +2906,19 @@ class MainActivity:ComponentActivity() {
         val progress=if(m.total>0 || s.optInt("filesTotal")>0)"${m.percentText} · ${ProgressEvents.size(m.done)} of ${ProgressEvents.size(m.total)}" else if(s.has("percent"))"${m.percentText} · ${s.optString("progress")}" else s.optString("progress")
         val rate=if(running && m.speed>0)"${ProgressEvents.size(m.speed.toLong())}/s"+ (ProgressEvents.eta(m.done,m.total,m.speed)?.let{" · $it left"} ?: "") else ""
         val files=if(s.optInt("filesTotal")>0)"${s.optInt("filesDone")} / ${s.optInt("filesTotal")} files" else ""
-        val names=s.optJSONArray("payloadNames")?.let{a->(0 until a.length()).joinToString("\n"){a.optString(it)}}.orEmpty()
+        // A13: bound the detail text (was every payload name, unbounded).
+        val names=s.optJSONArray("payloadNames")?.let{a->
+            val shown=(0 until minOf(a.length(),6)).joinToString("\n"){a.optString(it)}
+            if(a.length()>6)"$shown\n… and ${a.length()-6} more" else shown
+        }.orEmpty()
         val skipped=s.optInt("skippedDuplicateFiles").takeIf{it>0}?.let{if(it==1)"Skipped 1 identical file" else "Skipped $it identical files"}.orEmpty()
-        detail.text=if(s.optString("status")=="complete")listOf(names,skipped,TransferLabels.message(s),TransferTiming.elapsedText(s)).filter{it.isNotEmpty()}.joinToString("\n")
-            else listOf(TransferLabels.message(s,showedRetainedSelection),names,skipped,progress,files,rate,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n")
+        setTextIfChanged(detail,if(s.optString("status")=="complete")listOf(names,skipped,TransferLabels.message(s),TransferTiming.elapsedText(s)).filter{it.isNotEmpty()}.joinToString("\n")
+            else listOf(TransferLabels.message(s,showedRetainedSelection),names,skipped,progress,files,rate,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n"))
         bar.isIndeterminate=running && m.total==0L && !s.has("percent") && s.optInt("filesTotal")==0
         bar.progress=m.permille
         bar.visibility=if(running || paused || stopping || s.optString("status")=="stopped")View.VISIBLE else View.GONE
         val locked=configurationLocked(s)
-        lockConfiguration(locked)
+        lockConfiguration(locked,s)
         pause.visibility=if(running || stopping)View.VISIBLE else View.GONE;pause.isEnabled=!stopping;pause.text=if(receiving)"Pause" else "Stop sharing"
         resumeButton.visibility=if(paused && receiving)View.VISIBLE else View.GONE
         resend.visibility=if(TransferLabels.canResend(s))View.VISIBLE else View.GONE
@@ -2888,10 +2927,10 @@ class MainActivity:ComponentActivity() {
         clearTransferNote.visibility=newTransfer.visibility
         clearTransferNote.text="Clears this card. Saved files and history remain."
         val browserSendActive=running && !receiving && s.optString("mode")=="Croc" && s.optBoolean("browserSend")
-        ticket.text=if(running && !receiving && !s.optBoolean("troubleshooting")) {
+        setTextIfChanged(ticket,if(running && !receiving && !s.optBoolean("troubleshooting")) {
             if(browserSendActive) s.optString("code").takeIf{it.isNotEmpty()}?.let{browserShareUrl(s)}.orEmpty()
             else s.optString(if(s.optString("mode")=="Sendme")"ticket" else "code")
-        } else ""
+        } else "")
         ticket.visibility=if(ticket.text.isNotEmpty())View.VISIBLE else View.GONE
         sharing.visibility=if(running && !receiving && ticket.text.isNotEmpty())View.VISIBLE else View.GONE
         copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE
@@ -2902,9 +2941,13 @@ class MainActivity:ComponentActivity() {
         crocFallback.visibility=if(s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
         val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();if(!s.optBoolean("browserSend"))setSendCodeQuietly(replacement);lastReplacement=replacement}
         openReceived.visibility=if(receiving && s.optString("status")=="complete" && ((s.optJSONObject("published")?.length() ?: 0)>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0))View.VISIBLE else View.GONE
-        receivedText.text=if(receiving)s.optString("text") else "";receivedText.visibility=if(receivedText.text.isEmpty())View.GONE else View.VISIBLE;receivedTextTitle.visibility=receivedText.visibility
+        setTextIfChanged(receivedText,if(receiving)s.optString("text") else "");receivedText.visibility=if(receivedText.text.isEmpty())View.GONE else View.VISIBLE;receivedTextTitle.visibility=receivedText.visibility
         copyReceivedText.visibility=receivedText.visibility
-        detectedTextTicket=if(receiving)s.optString("text").splitToSequence(whitespaceRegex).map{it.trim('"','\'','`')}.firstOrNull{it.startsWith("blob") && NativeBridge.hash(it).isNotEmpty()}.orEmpty() else ""
+        val receivedTextValue=s.optString("text")
+        detectedTextTicket=if(receiving && receivedTextValue!=lastScannedReceivedText){
+            lastScannedReceivedText=receivedTextValue
+            receivedTextValue.splitToSequence(whitespaceRegex).map{it.trim('"','\'','`')}.firstOrNull{it.startsWith("blob") && NativeBridge.hash(it).isNotEmpty()}.orEmpty()
+        } else if(receiving)detectedTextTicket else {lastScannedReceivedText="";""}
         receiveTextTicket.visibility=if(detectedTextTicket.isNotEmpty() && !running && !stopping)View.VISIBLE else View.GONE
     }
 
@@ -3053,6 +3096,6 @@ class MainActivity:ComponentActivity() {
             else Thread{runCatching{TransferCleanup.clearInactiveSenders(applicationContext);TransferCleanup.clearAgedTransfers(applicationContext)}}.start()
         }
     }
-    override fun onPause(){handler.removeCallbacks(ticker);super.onPause()}
-    override fun onDestroy(){handler.removeCallbacks(hideTopToast);updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
+    override fun onPause(){flushPendingSendCodeSave();handler.removeCallbacks(ticker);super.onPause()}
+    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
 }

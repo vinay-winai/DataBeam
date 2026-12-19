@@ -106,39 +106,56 @@ object RelayRecovery {
         val esmRelays: List<String> = DEFAULT_ESM_RELAYS,
         val esmRevision: Long = DEFAULT_REVISION,
     ) {
-        fun primaryRelay(code: String): String = relays[sha256Mod(code, relays.size)]
+        // One SHA-256 digest per code, folded for every modulus (was a full
+        // re-digest per pool size, and two per candidate in codegen loops).
+        internal fun primaryRelayForDigest(hash: ByteArray): String =
+            relays[modFromDigest(hash, relays.size)]
 
-        fun receiveCandidates(code: String): List<String> {
+        internal fun isCompatIntersectionForDigest(hash: ByteArray): Boolean {
+            val primary = primaryRelayForDigest(hash)
+            return compatPoolSizes
+                .filter { it in 1..relays.size }
+                .all { n -> relays[modFromDigest(hash, n)] == primary }
+        }
+
+        fun primaryRelay(code: String): String = primaryRelayForDigest(sha256Digest(code))
+
+        private fun receiveCandidatesForDigest(hash: ByteArray): List<String> {
             val out = ArrayList<String>(compatPoolSizes.size + 1)
-            out.add(primaryRelay(code))
+            out.add(primaryRelayForDigest(hash))
             for (n in compatPoolSizes.asReversed()) {
                 if (n in 1..relays.size) {
-                    val candidate = relays[sha256Mod(code, n)]
+                    val candidate = relays[modFromDigest(hash, n)]
                     if (candidate !in out) out.add(candidate)
                 }
             }
             return out
         }
 
+        fun receiveCandidates(code: String): List<String> =
+            receiveCandidatesForDigest(sha256Digest(code))
+
         fun easySendMeSendCandidates(code: String): List<String> {
+            val hash = sha256Digest(code)
             val out = ArrayList<String>(esmRelays.size + 1)
             if (esmRelays.isNotEmpty()) {
-                val start = sha256Mod(code, esmRelays.size)
+                val start = modFromDigest(hash, esmRelays.size)
                 for (offset in esmRelays.indices) {
                     val candidate = esmRelays[(start + offset) % esmRelays.size]
                     if (candidate !in out) out.add(candidate)
                 }
             }
-            val pub = primaryRelay(code)
+            val pub = primaryRelayForDigest(hash)
             if (pub !in out) out.add(pub)
             return out
         }
 
         fun easySendMeReceiveCandidates(code: String): List<String> {
-            val public = receiveCandidates(code)
+            val hash = sha256Digest(code)
+            val public = receiveCandidatesForDigest(hash)
             val out = ArrayList<String>(esmRelays.size + public.size)
             if (esmRelays.isNotEmpty()) {
-                val start = sha256Mod(code, esmRelays.size)
+                val start = modFromDigest(hash, esmRelays.size)
                 for (offset in esmRelays.indices) {
                     val candidate = esmRelays[(start + offset) % esmRelays.size]
                     if (candidate !in out) out.add(candidate)
@@ -150,12 +167,8 @@ object RelayRecovery {
             return out
         }
 
-        fun isCompatIntersectionCode(code: String): Boolean {
-            val primary = primaryRelay(code)
-            return compatPoolSizes
-                .filter { it in 1..relays.size }
-                .all { n -> relays[sha256Mod(code, n)] == primary }
-        }
+        fun isCompatIntersectionCode(code: String): Boolean =
+            isCompatIntersectionForDigest(sha256Digest(code))
 
         fun canSatisfyAllCompat(endpoint: String): Boolean {
             val minCompat = compatPoolSizes.filter { it in 1..relays.size }.minOrNull() ?: relays.size
@@ -440,15 +453,33 @@ object RelayRecovery {
      * in receive mode against a throwaway room: a wrong password makes the relay
      * answer `bad password` and the process exits, while a correct one joins the
      * room and reaches `waiting for sender...`, which we take as the verdict and
-     * stop the probe. The 20s deadline only bounds unreachable/inconclusive relays.
+     * stop the probe. A data port (any relay port after the first) completes the
+     * same handshake but answers banner `ok` instead of the control port's
+     * numeric data-port list, so it is rejected as not-a-control-port even with
+     * the correct password. The 20s deadline only bounds unreachable relays.
      */
     internal const val RELAY_PASSWORD_VERIFY_TIMEOUT_MS = 20_000L
 
-    internal enum class RelayPasswordVerification { VERIFIED, BAD_PASSWORD, COULD_NOT_VERIFY }
+    internal enum class RelayPasswordVerification { VERIFIED, BAD_PASSWORD, NOT_CONTROL_PORT, COULD_NOT_VERIFY }
 
     internal fun classifyRelayPasswordProbe(output: String, exited: Boolean): RelayPasswordVerification {
         val lower = output.lowercase()
         if ("bad password" in lower) return RelayPasswordVerification.BAD_PASSWORD
+        // Control-vs-data port: with DATABEAM_CROC_PROBE_BANNER=1 the engine emits
+        // the control handshake banner. A control port answers with its numeric
+        // data-port list (e.g. "9010,9011,9012"); a data port answers "ok" because
+        // only the first relay port carries the banner. Both complete the password
+        // handshake, so without this check a data port would verify and then fail
+        // every transfer ("dial tcp: lookup tcp/ok: unknown port").
+        val banner = output.lines()
+            .lastOrNull { it.trim().startsWith("DATABEAM_RELAY_BANNER ") }
+            ?.trim()?.removePrefix("DATABEAM_RELAY_BANNER ")?.trim()
+        if (banner != null) {
+            val isPortList = banner.isNotEmpty() && banner.split(',').all { part ->
+                part.trim().toIntOrNull()?.let { it in 1..65535 } == true
+            }
+            if (!isPortList) return RelayPasswordVerification.NOT_CONTROL_PORT
+        }
         // `waiting for sender...` is only printed after the relay control
         // connection (password handshake + room join) has succeeded, so it proves
         // acceptance immediately. The probe always passes `--no-local`, which
@@ -464,6 +495,8 @@ object RelayRecovery {
             RelayPasswordVerification.VERIFIED -> ""
             RelayPasswordVerification.BAD_PASSWORD ->
                 "Relay rejected this password. Check the relay password and try again."
+            RelayPasswordVerification.NOT_CONTROL_PORT ->
+                "This appears to be a relay data port, not the control port. Enter the relay control port (the first relay port, e.g. :9009), not a data port."
             RelayPasswordVerification.COULD_NOT_VERIFY -> {
                 if (!exited) {
                     "Could not verify the relay password within 20 seconds. Check the address and network, then try again."
@@ -510,6 +543,7 @@ object RelayRecovery {
             // password handshake and room join succeed.
             args.add("--no-local")
             args.addAll(listOf("--out", outDir.absolutePath))
+            // Banner emission is probe-only env, set on the builder below.
             val command = listOf("/system/bin/sh", "-c", "exec \"$@\"", "databeam-croc-verify") + args
             val builder = ProcessBuilder(command)
                 .directory(outDir)
@@ -522,6 +556,9 @@ object RelayRecovery {
                 homeDir = homeDir,
                 tmpDir = workDir,
             )
+            // Ask the engine to report the handshake banner so the classifier can
+            // reject data ports (banner "ok") even when the password is correct.
+            builder.environment()["DATABEAM_CROC_PROBE_BANNER"] = "1"
             val process = try {
                 builder.start()
             } catch (err: Exception) {
@@ -581,10 +618,13 @@ object RelayRecovery {
         }
     }
 
-    internal fun sha256Mod(code: String, modulo: Int): Int {
-        val hash = MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
-        return hash.fold(0) { acc, b -> (acc * 256 + (b.toInt() and 0xFF)) % modulo }
-    }
+    internal fun sha256Digest(code: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
+
+    internal fun modFromDigest(hash: ByteArray, modulo: Int): Int =
+        hash.fold(0) { acc, b -> (acc * 256 + (b.toInt() and 0xFF)) % modulo }
+
+    internal fun sha256Mod(code: String, modulo: Int): Int = modFromDigest(sha256Digest(code), modulo)
 
     internal fun validateEndpoint(raw: String): String {
         val trimmed = raw.trim().lowercase()
@@ -1281,7 +1321,8 @@ object RelayRecovery {
             repeat(4096) {
                 val base = rawNewCode()
                 val code = if (easySendMe) QrSharing.newEasySendMeCode(base) else base
-                if (code != old && pool.primaryRelay(code) == endpoint && pool.isCompatIntersectionCode(code)) {
+                val hash = sha256Digest(code)
+                if (code != old && pool.primaryRelayForDigest(hash) == endpoint && pool.isCompatIntersectionForDigest(hash)) {
                     return code
                 }
             }
@@ -1289,7 +1330,7 @@ object RelayRecovery {
         repeat(256){
             val base=rawNewCode()
             val code=if(easySendMe)QrSharing.newEasySendMeCode(base) else base
-            if(code!=old && pool.primaryRelay(code)==endpoint)return code
+            if(code!=old && pool.primaryRelayForDigest(sha256Digest(code))==endpoint)return code
         }
         error("Could not generate a replacement code. Retry or use Sendme.")
     }

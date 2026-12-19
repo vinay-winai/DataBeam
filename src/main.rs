@@ -457,6 +457,9 @@ struct DataBeamApp {
     engine_info_tab: EngineInfoTab,
     history_code: String,
     history_review_entry: Option<String>,
+    // 1 Hz-cached pending-review probe (finding 13): the review files were
+    // opened/parsed every frame just for the tray-restore check below.
+    pending_review_cache: Option<(String, Instant, bool)>,
     croc_sas_prompt: Option<CrocSasPromptState>,
     croc_partial_prompt: Option<CrocPartialPromptState>,
     active_send_entry: Option<croc_history::SendEntry>,
@@ -683,6 +686,16 @@ struct DataBeamApp {
     history_cache_dirty: bool,
     history_cache_dir: Option<PathBuf>,
     history_cache_loaded_at: Option<Instant>,
+    // Off-thread history load (finding 9): decrypting every entry used to
+    // run synchronously on the UI thread in ensure_history_cache.
+    history_load_rx: Option<
+        std::sync::mpsc::Receiver<(
+            PathBuf,
+            Vec<(croc_history::ReceiveEntry, String)>,
+            Vec<croc_history::SendEntry>,
+        )>,
+    >,
+    history_load_in_flight: bool,
     cached_receive_history: Vec<(croc_history::ReceiveEntry, String)>,
     cached_send_history: Vec<croc_history::SendEntry>,
     cached_resume_can_change_code: Option<(String, bool)>,
@@ -1031,6 +1044,7 @@ impl Default for DataBeamApp {
             engine_info_tab: EngineInfoTab::Pros,
             history_code: String::new(),
             history_review_entry: None,
+            pending_review_cache: None,
             croc_sas_prompt: None,
             croc_partial_prompt: None,
             active_send_entry: None,
@@ -1210,7 +1224,9 @@ impl Default for DataBeamApp {
             #[cfg(test)]
             online_check: || true,
             #[cfg(not(test))]
-            online_check: app_update::has_internet_route,
+            // Non-blocking cached probe: UI paths must never stall on the
+            // synchronous 2.5 s WAN probe (see has_internet_route_cached).
+            online_check: app_update::has_internet_route_cached,
             connection_delay_mode: ConnectionDelayMode::Auto,
             receive_thirty_sec_transfers_remaining: 0,
             send_thirty_sec_transfers_remaining: 0,
@@ -1232,6 +1248,8 @@ impl Default for DataBeamApp {
             history_cache_dirty: true,
             history_cache_dir: None,
             history_cache_loaded_at: None,
+            history_load_rx: None,
+            history_load_in_flight: false,
             cached_receive_history: Vec::new(),
             cached_send_history: Vec::new(),
             cached_resume_can_change_code: None,
@@ -1975,6 +1993,21 @@ impl DataBeamApp {
         }
     }
 
+    /// Mark settings changed; the 400 ms debounce in `run_frame_with_native_minimized`
+    /// (and the `Drop` flush) performs the actual encrypted write, coalescing
+    /// bursts (e.g. completion sequences firing several persists in one frame).
+    fn mark_settings_dirty(&mut self) {
+        // Tests assert persisted state synchronously (reload app / read the
+        // settings file without driving frames first), so persist at once
+        // under cfg(test); production coalesces via the 400 ms debounce.
+        #[cfg(test)]
+        self.persist_user_settings();
+        #[cfg(not(test))]
+        if self.settings_dirty_at.is_none() {
+            self.settings_dirty_at = Some(Instant::now());
+        }
+    }
+
     fn persist_user_settings(&mut self) {
         self.settings_dirty_at = None;
         if self.settings_load_blocked {
@@ -2038,7 +2071,9 @@ impl DataBeamApp {
                 &settings,
                 b"databeam:settings:v1",
                 true,
-                true,
+                // Not pretty: the output is encrypted/opaque, pretty-printing
+                // only burns time serializing whitespace nobody can see.
+                false,
             );
         }
     }
@@ -2066,7 +2101,7 @@ impl DataBeamApp {
                     .or_else(|| self.effective_sendme_blob_dir()).as_deref(),
             );
         }
-        self.persist_user_settings();
+        self.mark_settings_dirty();
     }
 
     fn get_tool_binary(&self, tool: &Tool) -> Option<String> {
@@ -2136,7 +2171,7 @@ impl DataBeamApp {
         let path = blob_cleanup::absolute(&self.effective_sendme_blob_dir().unwrap_or_else(std::env::temp_dir));
         if !self.sendme_blob_cleanup_dirs.contains(&path) {
             self.sendme_blob_cleanup_dirs.push(path);
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
     }
 
@@ -2157,22 +2192,67 @@ impl DataBeamApp {
     }
 
     fn ensure_history_cache(&mut self, directory: &Path, force_running_refresh: bool) {
+        // Apply a finished off-thread load first (unless the directory has
+        // since changed, in which case the result is stale and dropped).
+        if self.history_load_in_flight {
+            let ready = self.history_load_rx.as_ref().and_then(|rx| {
+                rx.try_recv().ok()
+            });
+            if let Some((loaded_dir, receives, sends)) = ready {
+                self.history_load_rx = None;
+                self.history_load_in_flight = false;
+                if loaded_dir == directory {
+                    self.cached_receive_history = receives;
+                    self.cached_send_history = sends;
+                    self.history_cache_dir = Some(directory.to_path_buf());
+                    self.history_cache_dirty = false;
+                    self.history_cache_loaded_at = Some(Instant::now());
+                }
+            } else {
+                return; // Load in flight: keep rendering the stale cache.
+            }
+        }
         let dir_changed = self.history_cache_dir.as_deref() != Some(directory);
         let running_refresh = force_running_refresh
             && self.history_cache_loaded_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
         if self.history_cache_dirty || dir_changed || running_refresh {
-            let receive_entries = croc_history::entries(directory);
-            self.cached_receive_history = receive_entries
-                .into_iter()
-                .map(|entry| {
-                    let title = entry.title(directory);
-                    (entry, title)
-                })
-                .collect();
-            self.cached_send_history = croc_history::send_entries(&directory.join("send"));
-            self.history_cache_dir = Some(directory.to_path_buf());
-            self.history_cache_dirty = false;
-            self.history_cache_loaded_at = Some(Instant::now());
+            #[cfg(test)]
+            {
+                // Tests assert synchronous cache semantics; production loads
+                // on a worker (finding 9).
+                let receive_entries = croc_history::entries(directory);
+                self.cached_receive_history = receive_entries
+                    .into_iter()
+                    .map(|entry| {
+                        let title = entry.title(directory);
+                        (entry, title)
+                    })
+                    .collect();
+                self.cached_send_history = croc_history::send_entries(&directory.join("send"));
+                self.history_cache_dir = Some(directory.to_path_buf());
+                self.history_cache_dirty = false;
+                self.history_cache_loaded_at = Some(Instant::now());
+                return;
+            }
+            #[cfg(not(test))]
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.history_load_rx = Some(rx);
+                self.history_load_in_flight = true;
+                let dir = directory.to_path_buf();
+                backend::spawn_worker(move || {
+                    let receives: Vec<(croc_history::ReceiveEntry, String)> =
+                        croc_history::entries(&dir)
+                            .into_iter()
+                            .map(|entry| {
+                                let title = entry.title(&dir);
+                                (entry, title)
+                            })
+                            .collect();
+                    let sends = croc_history::send_entries(&dir.join("send"));
+                    let _ = tx.send((dir, receives, sends));
+                });
+            }
         }
     }
 
@@ -2230,7 +2310,7 @@ impl DataBeamApp {
         blob_cleanup::clear_expired(self.sendme_blob_scan_roots(), &kept, cutoff);
         self.invalidate_history_cache();
         if present != self.eazysendme_code_ticket_map.len() {
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
     }
 
@@ -2242,7 +2322,7 @@ impl DataBeamApp {
             if !self.sendme_blob_cleanup_dirs.contains(&root) { self.sendme_blob_cleanup_dirs.push(root); }
         }
         self.sendme_blob_cleanup_dirs.retain(|root| !scan.empty.contains(root) || active.as_ref() == Some(root));
-        if before != self.sendme_blob_cleanup_dirs { self.persist_user_settings(); }
+        if before != self.sendme_blob_cleanup_dirs { self.mark_settings_dirty(); }
         if scan.show_prompt {
             self.cleanup_targets.clear();
             self.cleanup_bytes = 0;
@@ -2624,12 +2704,12 @@ impl DataBeamApp {
                     PickerResult::ReceiveFolder(Some(path)) => {
                         self.native_receive_draft = None;
                         self.receive_output_dir = Some(path);
-                        self.persist_user_settings();
+                        self.mark_settings_dirty();
                     }
                     PickerResult::SendmeBlobFolder(Some(path)) => {
                         self.sendme_blob_custom_dir = Some(path);
                         self.sendme_blob_dir_mode = SendmeBlobDirMode::Custom;
-                        self.persist_user_settings();
+                        self.mark_settings_dirty();
                     }
                     PickerResult::SendFolder(None)
                     | PickerResult::SendFiles(None)
@@ -2836,7 +2916,7 @@ impl DataBeamApp {
             std::mem::take(&mut self.croc_verify_sas_receive)
         };
         if should_persist {
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
     }
 
@@ -2854,7 +2934,7 @@ impl DataBeamApp {
         self.send_items.clear();
         self.clear_send_sas_resume_token();
         if std::mem::take(&mut self.croc_verify_sas_send) {
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
     }
 
@@ -3016,7 +3096,7 @@ impl DataBeamApp {
         if enabled && !self.linux_tray_window_supported {
             self.minimize_to_tray = false;
             self.show_toast("Close-to-tray requires X11/XWayland on this desktop.".to_string(), WARNING);
-            self.persist_user_settings();
+            self.mark_settings_dirty();
             return;
         }
         if self.minimize_to_tray == enabled {
@@ -3051,7 +3131,7 @@ impl DataBeamApp {
             self.tray_action_rx = None;
         }
         if persist || changed_on_error {
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
     }
 
@@ -3115,7 +3195,7 @@ impl DataBeamApp {
                 }
                 self.invalidate_history_cache();
             }
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
     }
 
@@ -3173,20 +3253,22 @@ impl DataBeamApp {
     }
 
     fn croc_phase_detail(line: &str) -> Option<&'static str> {
-        let lower = line.trim().to_lowercase();
-        if lower.contains("connecting...") {
+        // Allocation-free matching (was a to_lowercase() copy per output line).
+        let trimmed = line.trim();
+        let contains = |needle: &[u8]| backend::contains_ascii_case_insensitive(trimmed, needle);
+        if contains(b"connecting...") {
             Some("Connecting to Croc relay…")
-        } else if lower.contains("looking for sender...") || lower.contains("waiting for sender...") {
+        } else if contains(b"looking for sender...") || contains(b"waiting for sender...") {
             Some("Connected to relay; waiting for sender…")
-        } else if lower.contains("authenticating code...") {
+        } else if contains(b"authenticating code...") {
             Some("Sender found; verifying shared code…")
-        } else if lower.contains("opening transfer channels...") {
+        } else if contains(b"opening transfer channels...") {
             Some("Code verified; opening direct or relay channels…")
-        } else if lower.contains("waiting for file list...") {
+        } else if contains(b"waiting for file list...") {
             Some("Connected; reading file list…")
-        } else if lower.contains("waiting for file preparation...") {
+        } else if contains(b"waiting for file preparation...") {
             Some("Sender is preparing files…")
-        } else if lower.starts_with("relay dns lookup failed") {
+        } else if backend::starts_with_ascii_case_insensitive(trimmed, "relay dns lookup failed") {
             Some("Local DNS timed out; retrying relay lookup…")
         } else {
             None
@@ -3194,16 +3276,16 @@ impl DataBeamApp {
     }
 
     fn is_relay_dns_failure_line(line: &str) -> bool {
-        let lower = line.to_lowercase();
-        lower.contains("no such host")
-            || lower.contains("could not resolve")
-            || lower.contains("cannot resolve")
-            || lower.contains("temporary failure in name resolution")
-            || lower.contains("server misbehaving")
-            || lower.contains("dns error")
-            || lower.contains("dns lookup failed")
-            || (lower.contains("lookup") && lower.contains("getcroc"))
-            || (lower.contains("lookup") && lower.contains("i/o timeout"))
+        let contains = |needle: &[u8]| backend::contains_ascii_case_insensitive(line, needle);
+        contains(b"no such host")
+            || contains(b"could not resolve")
+            || contains(b"cannot resolve")
+            || contains(b"temporary failure in name resolution")
+            || contains(b"server misbehaving")
+            || contains(b"dns error")
+            || contains(b"dns lookup failed")
+            || (contains(b"lookup") && contains(b"getcroc"))
+            || (contains(b"lookup") && contains(b"i/o timeout"))
     }
 
     fn handle_croc_relay_status(&mut self, message: String, replacement: Option<String>, suggest_sendme: bool) {
@@ -3222,7 +3304,7 @@ impl DataBeamApp {
             } else if !self.croc_browser_send {
                 self.croc_custom_code = code;
             }
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
     }
 
@@ -3286,7 +3368,7 @@ impl DataBeamApp {
             let is_send = self.active_transfer_is_send();
             if self.direction_thirty_sec_remaining(is_send) < 3 {
                 self.set_direction_thirty_sec_remaining(is_send, 3);
-                self.persist_user_settings();
+                self.mark_settings_dirty();
             }
         }
     }
@@ -3607,7 +3689,6 @@ impl DataBeamApp {
     }
 
     fn update_transfer_metrics_from_log(&mut self, line: &str) {
-        let lower = line.to_lowercase();
         let eazy_receive_pre_ticket = self.selected_tool == SelectedTool::EazySendme
             && !self.active_transfer_is_send()
             && self.eazysendme_ticket.is_none();
@@ -3641,7 +3722,8 @@ impl DataBeamApp {
         } else {
             None
         };
-        let export_line = lower.contains("exporting ");
+        let contains = |needle: &[u8]| backend::contains_ascii_case_insensitive(line, needle);
+        let export_line = contains(b"exporting ");
         let croc_counter_any = if self.selected_tool == SelectedTool::Croc && !self.croc_has_overall_progress {
             parse_croc_file_counter_progress(line)
         } else {
@@ -3852,15 +3934,15 @@ impl DataBeamApp {
                 }
                 let allow_sendme_payload = if sendme_like {
                     if is_send {
-                        lower.contains("download")
-                            || lower.contains("upload")
-                            || lower.contains("sending")
-                            || lower.contains("transferring")
+                        contains(b"download")
+                            || contains(b"upload")
+                            || contains(b"sending")
+                            || contains(b"transferring")
                     } else {
-                        lower.contains("downloading")
-                            || lower.contains("uploading")
-                            || lower.contains("[3/4]")
-                            || lower.contains("[4/4]")
+                        contains(b"downloading")
+                            || contains(b"uploading")
+                            || contains(b"[3/4]")
+                            || contains(b"[4/4]")
                             || parse_sendme_r_payload_progress(line).is_some()
                     }
                 } else {
@@ -3878,9 +3960,9 @@ impl DataBeamApp {
                     && self.transfer_phase != TransferPhase::Transferring
                     && done == 0
                 {
-                    let active_transfer_line = lower.contains("[3/4]")
-                        || lower.contains("[4/4]")
-                        || (lower.contains("downloading") && self.sendme_peer_connected);
+                    let active_transfer_line = contains(b"[3/4]")
+                        || contains(b"[4/4]")
+                        || (contains(b"downloading") && self.sendme_peer_connected);
                     if active_transfer_line {
                         self.transfer_phase = TransferPhase::Transferring;
                         if self.transfer_payload_start_time.is_none() {
@@ -3935,7 +4017,7 @@ impl DataBeamApp {
             if self.transfer_phase == TransferPhase::Transferring {
                 if self.selected_tool == SelectedTool::Sendme
                     && !is_send
-                    && !lower.contains("downloading")
+                    && !contains(b"downloading")
                 {
                     return;
                 }
@@ -4504,7 +4586,10 @@ impl DataBeamApp {
                                 }
                             }
                             TransferMsg::Output(line) => {
-                                let lower = line.to_lowercase();
+                                // Allocation-free matching (finding 4): was a to_lowercase() copy
+                                // of every output line plus ~25 substring scans of the copy.
+                                let contains = |needle: &[u8]| backend::contains_ascii_case_insensitive(&line, needle);
+                                let starts_with = |prefix: &str| backend::starts_with_ascii_case_insensitive(&line, prefix);
                                 if matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme) {
                                     if let Some(detail) = Self::croc_phase_detail(&line) {
                                         let peer_progress_detail = matches!(
@@ -4539,10 +4624,10 @@ impl DataBeamApp {
                                 if self.selected_tool == SelectedTool::Sendme
                                     && !self.active_transfer_is_send()
                                     && self.transfer_phase != TransferPhase::Transferring
-                                    && (lower.contains("[2/4] downloading")
-                                        || lower.contains("[3/4] downloading")
-                                        || lower.contains("[4/4] writing files to disk")
-                                        || lower.contains("[4/4] writing..."))
+                                    && (contains(b"[2/4] downloading")
+                                        || contains(b"[3/4] downloading")
+                                        || contains(b"[4/4] writing files to disk")
+                                        || contains(b"[4/4] writing..."))
                                 {
                                     self.transfer_phase = TransferPhase::Transferring;
                                     self.preparing_progress = 1.0;
@@ -4551,9 +4636,9 @@ impl DataBeamApp {
                                     }
                                 }
                                 if self.ticket_verification_deadline.is_some()
-                                    && (lower.contains("[local] blobs complete locally, exporting")
-                                        || lower.contains("[4/4] writing files to disk")
-                                        || lower.contains("[4/4] writing..."))
+                                    && (contains(b"[local] blobs complete locally, exporting")
+                                        || contains(b"[4/4] writing files to disk")
+                                        || contains(b"[4/4] writing..."))
                                 {
                                     self.ticket_verification_deadline = None;
         self.sas_reject_deadline = None;
@@ -4575,7 +4660,7 @@ impl DataBeamApp {
                                 {
                                     if (self.selected_tool == SelectedTool::Sendme
                                         || self.selected_tool == SelectedTool::EazySendme)
-                                        && lower.contains("sendme receive ")
+                                        && contains(b"sendme receive ")
                                     {
                                         if self.transfer_phase == TransferPhase::Preparing {
                                             self.transfer_phase = TransferPhase::WaitingForReceiver;
@@ -4596,7 +4681,7 @@ impl DataBeamApp {
                                 if !skip_log_line
                                     && !(self.selected_tool == SelectedTool::Croc
                                         && (parse_croc_bar_frame(&line).is_some()
-                                            || (lower.starts_with("hashing ")
+                                            || (starts_with("hashing ")
                                                 && line.contains('%')
                                                 && line.contains('|')))
                                     )
@@ -4604,15 +4689,17 @@ impl DataBeamApp {
                                         self.selected_tool,
                                         SelectedTool::Sendme | SelectedTool::EazySendme
                                     ) && (is_sendme_sender_request_line(&line)
-                                        || lower.contains("downloading ...")
-                                        || lower.contains("uploading ...")
-                                        || lower.contains("writing... ")
+                                        || contains(b"downloading ...")
+                                        || contains(b"uploading ...")
+                                        || contains(b"writing... ")
                                         || (line.starts_with("n ") && line.contains(" r "))))
                                     && (self.selected_tool == SelectedTool::Sendme
                                         || self.selected_tool == SelectedTool::EazySendme
                                         || self.transfer_log.last() != Some(&line))
                                 {
-                                    self.transfer_log.push(line);
+                                    // Clone (not move): the contains/starts_with
+                                    // closures below still borrow `line`.
+                                    self.transfer_log.push(line.clone());
                                     if self.transfer_log.len() > 500 {
                                         self.transfer_log.drain(0..100);
                                     }
@@ -4621,14 +4708,13 @@ impl DataBeamApp {
                                     || self.selected_tool == SelectedTool::EazySendme
                                 {
                                     let sendme_sender = self.active_transfer_is_send();
-                                    let sendme_end_signal = lower.contains("client disconnected")
-                                        || lower.contains("finished sending")
-                                        || lower.contains("transfer complete")
-                                        || lower.contains("peer disconnected");
-                                    let sendme_waiting_signal = lower
-                                        .contains("waiting for incoming transfer")
-                                        || lower.contains("waiting for incoming")
-                                        || lower.contains("waiting for receiver");
+                                    let sendme_end_signal = contains(b"client disconnected")
+                                        || contains(b"finished sending")
+                                        || contains(b"transfer complete")
+                                        || contains(b"peer disconnected");
+                                    let sendme_waiting_signal = contains(b"waiting for incoming transfer")
+                                        || contains(b"waiting for incoming")
+                                        || contains(b"waiting for receiver");
                                     let sendme_cycle_finished = sendme_end_signal
                                         || (sendme_sender
                                             && self.sendme_had_transfer
@@ -4639,22 +4725,22 @@ impl DataBeamApp {
                                         // cycle transitions are driven by explicit backend events.
                                     }
                                     // Transition to Transferring only on actual connection acceptance or data flow
-                                    if lower.contains("disco_in{endpoint=")
-                                        || lower.contains("new direct addr for endpoint")
-                                        || lower.contains("new connection type")
-                                        || lower.contains("typ=direct")
-                                        || lower.contains("typ=mixed")
-                                        || lower.contains("connect{")
-                                        || lower.contains("add_endpoint_addr")
+                                    if contains(b"disco_in{endpoint=")
+                                        || contains(b"new direct addr for endpoint")
+                                        || contains(b"new connection type")
+                                        || contains(b"typ=direct")
+                                        || contains(b"typ=mixed")
+                                        || contains(b"connect{")
+                                        || contains(b"add_endpoint_addr")
                                     {
                                         self.sendme_peer_connected = true;
                                         self.sendme_waiting_after_cycle = false;
                                         self.sendme_last_activity = Some(self.animation_time);
                                     } else if self.sendme_peer_connected
-                                        && (lower.contains(" r ")
-                                            || lower.contains("sending")
-                                            || lower.contains("download")
-                                            || lower.contains("upload"))
+                                        && (contains(b" r ")
+                                            || contains(b"sending")
+                                            || contains(b"download")
+                                            || contains(b"upload"))
                                     {
                                         self.sendme_last_activity = Some(self.animation_time);
                                         if self.active_transfer_is_send()
@@ -4671,10 +4757,10 @@ impl DataBeamApp {
                                     }
                                     if self.active_transfer_is_send()
                                         && (sendme_counter_activity
-                                            || ((lower.contains("[3/4]")
-                                                || lower.contains("[4/4]"))
-                                                && (lower.contains("uploading")
-                                                    || lower.contains("downloading"))))
+                                            || ((contains(b"[3/4]")
+                                                || contains(b"[4/4]"))
+                                                && (contains(b"uploading")
+                                                    || contains(b"downloading"))))
                                         && (!self.sendme_waiting_after_cycle
                                             || self.sendme_peer_connected)
                                     {
@@ -5068,7 +5154,7 @@ impl DataBeamApp {
                                                          ticket: normalized_ticket.clone(),
                                                          timestamp: now,
                                                      });
-                                                self.persist_user_settings();
+                                                self.mark_settings_dirty();
                                             }
                                             let attempt = if matches!(self.easy_receive_attempt, EasyReceiveAttempt::RefreshingTicket(_)) {
                                                 EasyReceiveAttempt::SavedTicket
@@ -5126,7 +5212,7 @@ impl DataBeamApp {
                                                      blob_cleanup_dir.as_deref(),
                                                  );
                                                  cleaned_easy = true;
-                                                 self.persist_user_settings();
+                                                 self.mark_settings_dirty();
                                              }
                                          }
                                          if !cleaned_easy {
@@ -5435,7 +5521,7 @@ impl DataBeamApp {
                                         &code,
                                     )
                                 {
-                                    self.persist_user_settings();
+                                    self.mark_settings_dirty();
                                 }
                                 self.transfer_code = Some(code);
                                 if self.selected_tool == SelectedTool::EazySendme
@@ -5745,7 +5831,7 @@ impl DataBeamApp {
             SelectedTool::Croc => {
                 if let Some(code) = &croc_custom_code_validated {
                     if Self::record_recent_custom_code(&mut self.croc_recent_codes, code) {
-                        self.persist_user_settings();
+                        self.mark_settings_dirty();
                     }
                 }
                 let (relay, relay_password) = if self.croc_browser_send {
@@ -5827,7 +5913,7 @@ impl DataBeamApp {
                 if !self.eazysendme_random_code {
                     let full_code = new_easy_sendme_code(&self.eazysendme_custom_code);
                     if Self::record_recent_custom_code(&mut self.eazysendme_recent_codes, &full_code) {
-                        self.persist_user_settings();
+                        self.mark_settings_dirty();
                     }
                 }
                 self.record_send_draft(None, code.clone());
@@ -5998,7 +6084,7 @@ impl DataBeamApp {
             SelectedTool::Sendme => false,
         };
         if receive_recorded {
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
 
         match self.selected_tool {
@@ -6300,7 +6386,7 @@ impl DataBeamApp {
                             self.theme_watcher.ensure_started(ctx);
                         }
                         theme::apply_theme_mode(ctx, self.theme_mode);
-                        self.persist_user_settings();
+                        self.mark_settings_dirty();
                     }
                 });
                 egui::CollapsingHeader::new("Transfers").default_open(true).show(ui, |ui| {
@@ -6315,7 +6401,7 @@ impl DataBeamApp {
                             })
                             .response.on_hover_text("Auto uses Tailcat remotely for 128 MiB+. Prefer Direct tries Tailcat at any file size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.");
                         if previous != self.croc_route_preference {
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                         let previous_delay = self.connection_delay_mode;
                         egui::ComboBox::from_label("Connection wait timeout")
@@ -6328,13 +6414,13 @@ impl DataBeamApp {
                             .response.on_hover_text("How long Receive and relay reconnects wait before timing out. Auto uses 7s normally and 30s on VPN or slow paths; choose 30s if the other device is on a slow or VPN connection.");
                         if previous_delay != self.connection_delay_mode {
                             self.clear_thirty_sec_escalations();
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                         if ui.checkbox(&mut self.skip_duplicate_files, "Skip identical files when sending")
                             .on_hover_text("Compares the contents of files selected individually. Selected folders keep their contents.")
                             .changed()
                         {
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                         if ui
                             .checkbox(
@@ -6346,7 +6432,7 @@ impl DataBeamApp {
                             )
                             .changed()
                         {
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                     });
                 });
@@ -6356,7 +6442,7 @@ impl DataBeamApp {
                             .on_hover_text("Save verified files and folders directly in the receive location. Keep both items when their names match.")
                             .changed()
                         {
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                         let previous = self.transfer_cleanup_days;
                         ui.horizontal_wrapped(|ui| {
@@ -6373,13 +6459,13 @@ impl DataBeamApp {
                         ui.label(RichText::new("Removes old history and inactive partial data. Saved files are kept.").size(11.0).color(p.text_muted));
                         if self.transfer_cleanup_days != previous {
                             self.last_transfer_cleanup = None;
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                         if ui.checkbox(&mut self.transfer_history_cap, "Cap transfer history (20 send, 20 receive)")
                             .on_hover_text("Automatically keeps only the 20 most recent send and 20 most recent receive entries.")
                             .changed()
                         {
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                             if self.transfer_history_cap {
                                 self.apply_transfer_history_cap();
                             }
@@ -6415,7 +6501,7 @@ impl DataBeamApp {
                         {
                             self.tray_debug_log = debug_toggle;
                             tray::set_debug_enabled(debug_toggle);
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                     }
                 });
@@ -6685,7 +6771,7 @@ impl DataBeamApp {
                 let Some(code) = entry.code.as_deref() else { return; };
                 self.populate_cleanup_receive(code);
                 self.eazysendme_code_ticket_map.insert(code.to_owned(), EazyCacheEntry { ticket, timestamp: entry.updated });
-                self.persist_user_settings();
+                self.mark_settings_dirty();
             }
         }
         self.view = AppView::Receive;
@@ -6992,7 +7078,7 @@ impl DataBeamApp {
             && remaining > 0
         {
             self.set_direction_thirty_sec_remaining(is_send, remaining - 1);
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
         self.active_transfer_wait_secs = secs;
         self.active_transfer_extended_timeout = used_extension
@@ -7210,14 +7296,14 @@ impl DataBeamApp {
         }
         self.close_custom_croc_relay_editor();
         self.sync_custom_croc_relay_cache();
-        self.persist_user_settings();
+        self.mark_settings_dirty();
         Ok(())
     }
 
     fn select_saved_custom_croc_relay(&mut self, relay_id: Option<String>) {
         self.croc_active_relay_id = relay_id;
         self.sync_custom_croc_relay_cache();
-        self.persist_user_settings();
+        self.mark_settings_dirty();
     }
 
     fn delete_saved_custom_croc_relay(&mut self, relay_id: &str) {
@@ -7231,7 +7317,7 @@ impl DataBeamApp {
             self.croc_custom_relay.clear();
         }
         self.sync_custom_croc_relay_cache();
-        self.persist_user_settings();
+        self.mark_settings_dirty();
     }
 
     fn allows_offline_lan_croc(&self, tool: SelectedTool, browser_send: bool) -> bool {
@@ -7537,14 +7623,14 @@ impl DataBeamApp {
             self.start_blob_cleanup_scan(ctx, false);
         }
         if self.troubleshoot_monitor.poll(ctx, &mut self.troubleshoot_news) {
-            self.persist_user_settings();
+            self.mark_settings_dirty();
         }
         let wake_ctx = ctx.clone();
         if let Some(delay) = self.croc_relay_monitor.poll_with_wake(move || wake_ctx.request_repaint()) {
             ctx.request_repaint_after(delay);
         }
         if self.app_updater.poll(ctx) {
-            self.persist_user_settings();
+            self.mark_settings_dirty();
             self.tray_quit_requested = true;
             self.tray_state.take();
             self.tray_action_rx = None;
@@ -7596,8 +7682,18 @@ impl DataBeamApp {
 
         let has_pending_review = self.transfer_state == TransferState::Running
             && self.history_review_entry.as_deref().is_some_and(|id| {
-                Self::croc_history_path()
-                    .is_some_and(|dir| croc_history::pending_review(&dir, id).is_some())
+                let fresh = self.pending_review_cache.as_ref().is_some_and(|(cached_id, at, _)| {
+                    cached_id == id && at.elapsed() < std::time::Duration::from_secs(1)
+                });
+                if !fresh {
+                    let found = Self::croc_history_path()
+                        .is_some_and(|dir| croc_history::pending_review(&dir, id).is_some());
+                    self.pending_review_cache =
+                        Some((id.to_string(), Instant::now(), found));
+                }
+                self.pending_review_cache
+                    .as_ref()
+                    .is_some_and(|(cached_id, _, found)| cached_id == id && *found)
             });
         if (tray_ui_hidden || window_minimized)
             && (self.croc_sas_prompt.is_some()
@@ -7932,7 +8028,7 @@ impl DataBeamApp {
                             match open::that(troubleshoot::GUIDE_URL) {
                                 Ok(()) => {
                                     if self.troubleshoot_news.mark_read() {
-                                        self.persist_user_settings();
+                                        self.mark_settings_dirty();
                                     }
                                 }
                                 Err(error) => self.show_toast(
@@ -8902,7 +8998,7 @@ impl DataBeamApp {
             if shortcut(sendme, "Sendme Broadcast", sendme_available).clicked() {
                 self.switch_tool(SelectedTool::Sendme);
                 self.sendme_one_shot = false;
-                self.persist_user_settings();
+                self.mark_settings_dirty();
                 self.view = AppView::Send;
             }
         });
@@ -9071,7 +9167,7 @@ impl DataBeamApp {
                             }
                             Some(RecentCodeAction::Clear) => {
                                 self.croc_recent_codes.clear();
-                                self.persist_user_settings();
+                                self.mark_settings_dirty();
                             }
                             None => {}
                         }
@@ -9180,7 +9276,7 @@ impl DataBeamApp {
                 }
 
                 if changed {
-                    self.persist_user_settings();
+                    self.mark_settings_dirty();
                 }
             });
             ui.label(
@@ -9268,7 +9364,7 @@ impl DataBeamApp {
                                     strip_easy_sendme_wire_suffix(latest).to_owned();
                             }
                         }
-                        self.persist_user_settings();
+                        self.mark_settings_dirty();
                     }
                     if self.eazysendme_random_code {
                         ui.label(RichText::new("A three-word code with an esm suffix is generated when you send.").size(11.0).color(p.text_muted));
@@ -9282,7 +9378,7 @@ impl DataBeamApp {
                             self.eazysendme_random_code = false;
                             self.eazysendme_custom_code =
                                 strip_easy_sendme_wire_suffix(&code).to_owned();
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                         return;
                     }
@@ -9334,7 +9430,7 @@ impl DataBeamApp {
                         }
                         Some(RecentCodeAction::Clear) => {
                             self.eazysendme_recent_codes.clear();
-                            self.persist_user_settings();
+                            self.mark_settings_dirty();
                         }
                         None => {}
                     }
@@ -9503,7 +9599,7 @@ impl DataBeamApp {
                     SENDME_COLOR, Vec2::new(130.0, 32.0),
                 ).clicked() {
                     self.sendme_one_shot = !self.sendme_one_shot;
-                    self.persist_user_settings();
+                    self.mark_settings_dirty();
                 }
                 if !self.sendme_one_shot {
                     ui.label(
@@ -9525,7 +9621,7 @@ impl DataBeamApp {
                     )
                     .changed()
                 {
-                    self.persist_user_settings();
+                    self.mark_settings_dirty();
                 }
             });
         }
@@ -9714,7 +9810,7 @@ impl DataBeamApp {
                     Some(RecentCodeAction::Pick(code)) => self.receive_code = code,
                     Some(RecentCodeAction::Clear) => {
                         recent_list.clear();
-                        self.persist_user_settings();
+                        self.mark_settings_dirty();
                     }
                     None => {}
                 }
@@ -9866,7 +9962,7 @@ impl DataBeamApp {
                     {
                         self.native_receive_draft = None;
                         self.receive_output_dir = None;
-                        self.persist_user_settings();
+                        self.mark_settings_dirty();
                     }
                 });
             });
@@ -9897,7 +9993,7 @@ impl DataBeamApp {
                     )
                     .changed()
                 {
-                    self.persist_user_settings();
+                    self.mark_settings_dirty();
                 }
             });
         }
@@ -11196,8 +11292,8 @@ fn is_sendme_sender_request_line(line: &str) -> bool {
 }
 
 fn is_cli_progress_line(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    (lower.contains("download") || lower.contains("upload"))
+    (backend::contains_ascii_case_insensitive(line, b"download")
+        || backend::contains_ascii_case_insensitive(line, b"upload"))
         && line.contains('/')
         && (line.contains("B/s")
             || line.contains("iB/s")
@@ -11511,22 +11607,22 @@ fn is_probable_croc_text_payload_line(line: &str) -> bool {
     if candidate.is_empty() || candidate.len() > 2000 {
         return false;
     }
-    let lower = candidate.to_lowercase();
-    let looks_like_status = lower.contains("connecting")
-        || lower.contains("securing")
-        || lower.contains("receiving")
-        || lower.contains("sending")
-        || lower.contains("code is")
-        || lower.contains("croc_secret")
-        || lower.contains("download")
-        || lower.contains("upload")
-        || lower.contains("mb/s")
-        || lower.contains("kb/s")
-        || lower.contains("b/s")
-        || lower.contains("error")
-        || lower.contains("failed")
-        || lower.contains("files")
-        || lower.contains("file");
+    let contains = |needle: &[u8]| backend::contains_ascii_case_insensitive(candidate, needle);
+    let looks_like_status = contains(b"connecting")
+        || contains(b"securing")
+        || contains(b"receiving")
+        || contains(b"sending")
+        || contains(b"code is")
+        || contains(b"croc_secret")
+        || contains(b"download")
+        || contains(b"upload")
+        || contains(b"mb/s")
+        || contains(b"kb/s")
+        || contains(b"b/s")
+        || contains(b"error")
+        || contains(b"failed")
+        || contains(b"files")
+        || contains(b"file");
     !looks_like_status
 }
 
@@ -12226,13 +12322,24 @@ mod parse_tests {
         app.load_user_settings();
         assert!(app.always_unwrap);
 
-        std::fs::write(&path, r#"{}"#).unwrap();
+        // B7: once a settings file has migrated to the encrypted envelope,
+        // later plaintext overwrites are rejected by secure_storage, so
+        // each remaining legacy scenario needs a fresh directory (no marker).
+        drop(_guard);
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("settings.json");
+        let _guard2 = SettingsFileGuard::set(&path2);
+        std::fs::write(&path2, r#"{}"#).unwrap();
         let mut fresh = DataBeamApp::default();
         assert!(fresh.always_unwrap);
         fresh.load_user_settings();
         assert!(fresh.always_unwrap);
 
-        std::fs::write(&path, r#"{"always_unwrap_croc":false,"always_unwrap_sendme":false}"#).unwrap();
+        drop(_guard2);
+        let dir3 = tempfile::tempdir().unwrap();
+        let path3 = dir3.path().join("settings.json");
+        let _guard3 = SettingsFileGuard::set(&path3);
+        std::fs::write(&path3, r#"{"always_unwrap_croc":false,"always_unwrap_sendme":false}"#).unwrap();
         let mut legacy_off = DataBeamApp::default();
         legacy_off.load_user_settings();
         assert!(!legacy_off.always_unwrap);

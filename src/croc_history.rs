@@ -360,12 +360,19 @@ fn load_json_entries<T: Serialize + for<'de> Deserialize<'de>>(
                 return None;
             }
             let aad = format!("databeam:history-{kind}:{id}");
-            let (entry, was_legacy) = crate::secure_storage::read_encrypted_or_legacy_json::<T>(
+            let (entry, was_legacy) = match crate::secure_storage::read_encrypted_or_legacy_json::<T>(
                 key_dir,
                 &path,
                 aad.as_bytes(),
-            )
-            .ok()?;
+            ) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    // Surface corrupt/legacy-rejected entries instead of
+                    // silently dropping history (B7).
+                    eprintln!("warning: skipping unreadable history entry {}: {error}", path.display());
+                    return None;
+                }
+            };
             if entry_id(&entry) != id {
                 return None;
             }
@@ -1066,7 +1073,15 @@ fn croc_work_existing_bytes(work: &Path, entries: &[OfferEntry]) -> u64 {
         .iter()
         .filter(|entry| entry.kind == "file" && entry.size > 0)
         .filter_map(|entry| {
-            let candidate = work.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            // Sender-supplied offer paths: never let `..`/absolute components
+            // escape the work dir (accounting only, but keep it honest).
+            let mut candidate = work.to_path_buf();
+            for part in entry.path.split('/') {
+                if part.is_empty() || part == "." || part == ".." || part.contains('\\') {
+                    return None;
+                }
+                candidate.push(part);
+            }
             let meta = fs::symlink_metadata(candidate).ok()?;
             if !meta.file_type().is_file() {
                 return None;
@@ -1666,9 +1681,13 @@ pub fn start_with_sas_vpn_network_and_relay_password(
                             last_progress = Some(progress.done);
                             entry.done = progress.done;
                             entry.total = progress.total;
-                            entry.code = Some(code.clone());
+                            if entry.code.as_deref() != Some(code.as_str()) {
+                                entry.code = Some(code.clone());
+                            }
                             if last.elapsed().as_secs() >= 1 {
-                                entry.save(&history)?;
+                                // Periodic progress: non-sync write. The sync
+                                // save() stays for terminal transitions below.
+                                entry.save_progress(&history)?;
                                 last = Instant::now();
                             }
                             let _ = tx.send(event);
@@ -2324,6 +2343,9 @@ mod tests {
         older.as_object_mut().unwrap().remove("updated_subsec_nanos");
         write_json_atomic(&send_dir, &older_path, &older).unwrap();
         write_json_atomic(&send_dir, &send_dir.join(format!("{id_partial}.json")), &e1).unwrap();
+        // Simulate a pre-migration install: plaintext records that were
+        // never encrypted have no migrated-file record (B7 per-file marker).
+        let _ = fs::remove_file(send_dir.join(".databeam-storage-v1"));
 
         let all = send_entries(&send_dir);
         assert_eq!(all.len(), 2);
@@ -2385,6 +2407,8 @@ mod tests {
             entry.updated = 1_000 + u64::from(index);
             write_json_atomic(&send_dir, &send_dir.join(format!("{}.json", entry.id)), &entry).unwrap();
         }
+        // Simulate pre-migration legacy records (see B7 per-file marker).
+        let _ = fs::remove_file(send_dir.join(".databeam-storage-v1"));
         cap_sends(&send_dir, 20, Some(&protected_send));
         let kept_sends: Vec<_> = send_entries(&send_dir).into_iter().map(|e| e.id).collect();
         assert_eq!(kept_sends.len(), 21);

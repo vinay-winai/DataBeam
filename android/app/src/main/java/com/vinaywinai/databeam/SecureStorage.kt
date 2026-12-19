@@ -42,6 +42,13 @@ object SecureStorage {
     @Volatile
     private var testEngine: KeyEngine? = null
 
+    // B14 tradeoff (accepted): the DEK spec is cached for the process
+    // lifetime because AndroidKeyStore cannot perform arbitrary AES-GCM
+    // data encryption with a non-exportable key in-process without a
+    // per-op Keystore round trip. SecretKeySpec retains its own copy of
+    // the key bytes (zeroing our source array does not clear it); the
+    // exposure is limited to same-process memory disclosure. Revisit if
+    // a Keystore-backed Cipher path becomes viable.
     @Volatile
     private var cachedDekSpec: SecretKeySpec? = null
 
@@ -71,12 +78,45 @@ object SecureStorage {
         val aad = domainAad.toByteArray(StandardCharsets.UTF_8)
         val payload = engine().encrypt(context, aad, plaintext.toByteArray(StandardCharsets.UTF_8))
         val enc = Base64.getEncoder()
-        return JSONObject()
+        val envelope = JSONObject()
             .put("databeam_enc", ENVELOPE_VERSION)
             .put("alg", ENVELOPE_ALG)
             .put("iv", enc.encodeToString(payload.iv))
             .put("ct", enc.encodeToString(payload.ciphertext))
             .toString()
+        recordMigrated(context, domainAad)
+        return envelope
+    }
+
+    // Legacy-plaintext migration record (B7, mirrors desktop secure_storage):
+    // each AAD (settings/state singletons; per-record for history files) is
+    // recorded the first time an envelope is written for it. Afterwards,
+    // plaintext presented for that AAD is rejected instead of trusted, so an
+    // attacker who can write app storage cannot strip an envelope and have
+    // crafted plaintext accepted. AADs never yet encrypted (not-yet-migrated
+    // legacy siblings) are still accepted and migrate on next write.
+    private const val MIGRATION_PREFS = "databeam_storage_migration"
+    private const val MIGRATED_AADS_KEY = "migrated_aads"
+
+    private fun recordMigrated(context: Context, domainAad: String) {
+        runCatching {
+            val prefs = context.getSharedPreferences(MIGRATION_PREFS, Context.MODE_PRIVATE)
+            val aads = prefs.getStringSet(MIGRATED_AADS_KEY, emptySet())?.toMutableSet() ?: mutableSetOf()
+            if (aads.add(domainAad)) prefs.edit().putStringSet(MIGRATED_AADS_KEY, aads).apply()
+        }
+    }
+
+    private fun wasMigrated(context: Context, domainAad: String): Boolean =
+        runCatching {
+            context.getSharedPreferences(MIGRATION_PREFS, Context.MODE_PRIVATE)
+                .getStringSet(MIGRATED_AADS_KEY, emptySet())?.contains(domainAad) == true
+        }.getOrDefault(false)
+
+    private fun legacyPlaintext(context: Context, domainAad: String, stored: String): Pair<String, Boolean> {
+        require(!wasMigrated(context, domainAad)) {
+            "Legacy plaintext rejected after encrypted-storage migration"
+        }
+        return stored to false
     }
 
     fun decryptString(context: Context, domainAad: String, stored: String): String {
@@ -91,10 +131,10 @@ object SecureStorage {
      */
     fun decryptIfEnvelope(context: Context, domainAad: String, stored: String): Pair<String, Boolean> {
         val trimmed = stored.trim()
-        if (!trimmed.startsWith("{")) return stored to false
-        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return stored to false
+        if (!trimmed.startsWith("{")) return legacyPlaintext(context, domainAad, stored)
+        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return legacyPlaintext(context, domainAad, stored)
         if (!obj.has("databeam_enc")) {
-            return stored to false
+            return legacyPlaintext(context, domainAad, stored)
         }
         require(obj.optInt("databeam_enc") == ENVELOPE_VERSION && obj.optString("alg") == ENVELOPE_ALG) {
             "Unsupported DataBeam encrypted payload"

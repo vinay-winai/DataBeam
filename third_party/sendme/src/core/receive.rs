@@ -457,7 +457,9 @@ pub async fn download(
             return std::future::pending().await;
         };
         while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            // 100 ms poll: cancel latency is irrelevant next to transfer
+            // timescales; 25 ms meant 40 wakeups/s for a whole transfer.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
 
@@ -533,8 +535,15 @@ pub async fn download(
                 async move {
                     let mut paths = connection.paths_stream();
                     let mut last = None;
+                    let mut last_paths_json: Option<String> = None;
                     while let Some(list) = paths.next().await {
-                        emit_event_with_payload(&app_handle, "receive-paths", &super::network::describe_paths(&list).to_string());
+                        // Coalesce (B3): describe_paths builds a JSON string
+                        // per update; only emit when it actually changed.
+                        let paths_json = super::network::describe_paths(&list).to_string();
+                        if last_paths_json.as_deref() != Some(paths_json.as_str()) {
+                            emit_event_with_payload(&app_handle, "receive-paths", &paths_json);
+                            last_paths_json = Some(paths_json);
+                        }
                         let selected = (&list)
                             .into_iter()
                             .find(|path| path.is_selected())
@@ -723,13 +732,16 @@ pub async fn download(
                     break;
                 }
                 
-                // If it exists, check for our databeam_hash.txt signature
+                // If it exists, check for our databeam_hash.txt signature.
+                // The marker is sender-plantable plaintext, so never delete
+                // on its authority: move the old folder aside (preserving
+                // its contents) and export fresh into place.
                 let signature_path = check_path.join("databeam_hash.txt");
                 if let Ok(existing_hash) = std::fs::read_to_string(&signature_path) {
-                    if existing_hash.trim() == content_hash {
-                        // MATCH! We can safely overwrite this version.
+                    if existing_hash.trim() == content_hash
+                        && move_aside_for_overwrite(&check_path).await
+                    {
                         final_output_dir = check_path;
-                        let _ = tokio::fs::remove_dir_all(&final_output_dir).await;
                         break;
                     }
                 }
@@ -896,6 +908,40 @@ async fn wrap_unwrapped_collection(db: &Store, collection: Collection) -> anyhow
     // Change export names only, preserving the stored collection, verified
     // blob hashes, ticket and cache identity supplied by the sender.
     Ok(collection.iter().map(|(name, hash)| (format!("{wrapper}/{name}"), *hash)).collect())
+}
+
+/// Move an existing destination folder aside instead of deleting it.
+///
+/// The matching `databeam_hash.txt` marker is unauthenticated plaintext: a
+/// sender can plant that filename (with the next payload's hash as contents)
+/// inside a first payload, and a second payload with the same root name
+/// would then match and recursively delete the folder — including anything
+/// the user added meanwhile. Renaming preserves the previous contents under
+/// a visible sibling name and never destroys data on marker authority alone.
+async fn move_aside_for_overwrite(check_path: &Path) -> bool {
+    let Some(parent) = check_path.parent() else { return false };
+    let Some(name) = check_path.file_name().and_then(|n| n.to_str()) else { return false };
+    for suffix in 1..=100u32 {
+        let aside = parent.join(format!(".databeam-replaced-{suffix}-{name}"));
+        if aside.exists() {
+            continue;
+        }
+        match tokio::fs::rename(check_path, &aside).await {
+            Ok(()) => {
+                tracing::warn!(
+                    "Moved previous {} aside to {} for smart overwrite",
+                    check_path.display(),
+                    aside.display()
+                );
+                return true;
+            }
+            Err(e) => {
+                tracing::error!("Failed to move {} aside: {e}", check_path.display());
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn uses_export_signature(collection: &Collection) -> bool {
@@ -1092,6 +1138,22 @@ pub(super) fn validate_path_component(component: &str) -> anyhow::Result<()> {
     anyhow::ensure!(component != "..", "parent directory traversal");
     anyhow::ensure!(component != ".", "current directory reference");
     anyhow::ensure!(!component.contains('\0'), "contains null byte");
+    // Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9),
+    // matched against the stem before the first dot, and trailing dots/spaces
+    // (which Windows strips silently) are rejected up front instead of
+    // failing oddly at export time under \\?\ extended paths.
+    anyhow::ensure!(
+        !component.ends_with('.') && !component.ends_with(' '),
+        "trailing dot or space"
+    );
+    let stem = component.split('.').next().unwrap_or(component);
+    let reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    anyhow::ensure!(!reserved, "reserved device name");
     Ok(())
 }
 
@@ -1278,9 +1340,10 @@ pub async fn check_and_export_local_in_with_check(
             
             let signature_path = check_path.join("databeam_hash.txt");
             if let Ok(existing_hash) = std::fs::read_to_string(&signature_path) {
-                if existing_hash.trim() == content_hash {
+                if existing_hash.trim() == content_hash
+                    && move_aside_for_overwrite(&check_path).await
+                {
                     final_output_dir = check_path;
-                    let _ = tokio::fs::remove_dir_all(&final_output_dir).await;
                     break;
                 }
             }

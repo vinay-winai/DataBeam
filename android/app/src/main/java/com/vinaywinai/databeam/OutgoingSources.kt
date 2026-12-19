@@ -76,7 +76,8 @@ class OutgoingSources(private val context:Context,val directory:File,private val
 
     private fun document(uri: Uri): Entry {
         check(!stopped()){"Stopped"}
-        return context.contentResolver.query(uri,arrayOf(D.Document.COLUMN_DISPLAY_NAME,D.Document.COLUMN_MIME_TYPE),null,null,null)!!.use{cursor->
+        return (context.contentResolver.query(uri,arrayOf(D.Document.COLUMN_DISPLAY_NAME,D.Document.COLUMN_MIME_TYPE),null,null,null)
+            ?: error("Could not read the selected item. The access permission may have been revoked.")).use{cursor->
             check(cursor.moveToFirst())
             Entry(uri, safe(cursor.getString(0)), cursor.getString(1) == D.Document.MIME_TYPE_DIR)
         }
@@ -89,11 +90,11 @@ class OutgoingSources(private val context:Context,val directory:File,private val
             dir.listFiles()?.map { child -> Entry(Uri.fromFile(child), safe(child.name), child.isDirectory) }
                 ?: error("Could not list folder ${dir.name}")
         } else {
-            context.contentResolver.query(
+            (context.contentResolver.query(
                 D.buildChildDocumentsUriUsingTree(uri, D.getDocumentId(uri)),
                 arrayOf(D.Document.COLUMN_DOCUMENT_ID, D.Document.COLUMN_DISPLAY_NAME, D.Document.COLUMN_MIME_TYPE),
                 null, null, null,
-            )!!.use { cursor ->
+            ) ?: error("Could not list the selected folder. The access permission may have been revoked.")).use { cursor ->
                 buildList {
                     while (cursor.moveToNext()) {
                         val childUri = D.buildDocumentUriUsingTree(uri, cursor.getString(0))

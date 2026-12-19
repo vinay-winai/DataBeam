@@ -29,6 +29,7 @@ class SecureStorageTest {
             when (method.name) {
                 "getAll" -> backing.toMap()
                 "getString" -> backing[args[0] as String] as? String ?: args[1] as? String
+                "getStringSet" -> backing[args[0] as String] as? Set<*> ?: args[1] as? Set<*>
                 "getBoolean" -> backing[args[0] as String] as? Boolean ?: args[1] as Boolean
                 "getInt" -> backing[args[0] as String] as? Int ?: args[1] as Int
                 "contains" -> backing.containsKey(args[0] as String)
@@ -126,6 +127,27 @@ class SecureStorageTest {
             fail("Modified ciphertext must fail GCM authentication")
         } catch (_: AEADBadTagException) {
         }
+    }
+
+    @Test fun legacyPlaintextAcceptedOnlyBeforeMigrationMarker() {
+        val ctx = fakeContext()
+        val aad = "databeam:test-b7:v1"
+        // Before any encrypted write for this AAD: legacy plaintext migrates in.
+        val (plain, wasEncrypted) = SecureStorage.decryptIfEnvelope(ctx, aad, "{\"secret\":\"old\"}")
+        assertFalse(wasEncrypted)
+        assertEquals("{\"secret\":\"old\"}", plain)
+        // First encrypted write records the migration...
+        SecureStorage.encryptString(ctx, aad, "new")
+        // ...after which a stripped/crafted plaintext replacement is rejected.
+        try {
+            SecureStorage.decryptIfEnvelope(ctx, aad, "{\"secret\":\"crafted\"}")
+            fail("Legacy plaintext must be rejected after the AAD migrated")
+        } catch (_: IllegalArgumentException) {
+        }
+        // A different, never-encrypted AAD (unmigrated legacy sibling) still migrates.
+        val (sibling, siblingEncrypted) = SecureStorage.decryptIfEnvelope(ctx, "databeam:test-b7-sibling:v1", "{\"secret\":\"old\"}")
+        assertFalse(siblingEncrypted)
+        assertEquals("{\"secret\":\"old\"}", sibling)
     }
 
     @Test fun appSettingsEncryptsAtRestAndMigratesLegacyPlaintextKeys() {

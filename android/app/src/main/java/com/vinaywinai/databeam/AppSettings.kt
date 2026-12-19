@@ -66,10 +66,13 @@ object AppSettings {
     @Synchronized private fun readStoreState(c:Context):Pair<JSONObject,Boolean> {
         val p=prefs(c)
         val raw=p.getString(ENCRYPTED_KEY,null)
-        val legacyKeys=p.all.entries.filter{(k,_)->k!=ENCRYPTED_KEY}
-        if(legacyKeys.isEmpty() && raw!=null && p===cachedPrefs && raw==cachedCiphertext){
+        // Cache hit first (A12): p.all copies the whole map on every call;
+        // our own writes clear legacy keys, so a ciphertext match implies
+        // there are none to migrate.
+        if(raw!=null && p===cachedPrefs && raw==cachedCiphertext){
             cachedStore?.let { return it to false }
         }
+        val legacyKeys=p.all.entries.filter{(k,_)->k!=ENCRYPTED_KEY}
         var blocked=false
         val obj=if(!raw.isNullOrBlank()){
             val parsed=runCatching{JSONObject(SecureStorage.decryptString(c,SETTINGS_AAD,raw))}.getOrNull()

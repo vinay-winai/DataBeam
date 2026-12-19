@@ -43,6 +43,33 @@ pub(crate) fn clear_cached_keys_for_tests() {
         .clear();
 }
 
+/// Per-directory record of filenames confirmed encrypted (one per line).
+/// read_encrypted_or_legacy_json refuses legacy plaintext only for a file
+/// recorded here (B7): an attacker who can write the storage dir cannot
+/// strip an envelope and have crafted plaintext trusted for a file that
+/// has already migrated, while not-yet-migrated legacy siblings in the
+/// same directory are still accepted (and migrated on load). A single
+/// directory-wide marker would lock those siblings out mid-migration.
+fn storage_migration_marker(dir: &Path) -> PathBuf {
+    dir.join(".databeam-storage-v1")
+}
+
+fn record_storage_migrated(dir: &Path, file_name: &str) {
+    if file_name.is_empty() || storage_file_migrated(dir, file_name) {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut marker) = fs::OpenOptions::new().create(true).append(true).open(storage_migration_marker(dir)) {
+        let _ = writeln!(marker, "{file_name}");
+    }
+}
+
+fn storage_file_migrated(dir: &Path, file_name: &str) -> bool {
+    fs::read_to_string(storage_migration_marker(dir))
+        .map(|contents| contents.lines().any(|line| line.trim() == file_name))
+        .unwrap_or(false)
+}
+
 pub(crate) fn write_bytes_atomic(dir: &Path, target: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -62,6 +89,15 @@ pub(crate) fn write_bytes_atomic(dir: &Path, target: &Path, bytes: &[u8], sync: 
         let _ = fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600));
     }
     temp.persist(target).map_err(|error| error.error)?;
+    if let Some(file_name) = target.file_name().and_then(|name| name.to_str()) {
+        record_storage_migrated(dir, file_name);
+    }
+    if sync {
+        // Fsync the directory so the rename (and marker) survive power loss.
+        if let Ok(dir_file) = fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -105,7 +141,30 @@ pub(crate) fn read_encrypted_or_legacy_json<T: DeserializeOwned>(
         let plain = decrypt_envelope_bytes(&key, context, &envelope)?;
         let value = serde_json::from_slice::<T>(&plain)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        // Record this file as migrated so a later plaintext replacement
+        // of the same file is rejected (also covers files encrypted by
+        // older builds that predate the record).
+        if let (Some(parent), Some(file_name)) = (
+            path.parent(),
+            path.file_name().and_then(|name| name.to_str()),
+        ) {
+            record_storage_migrated(parent, file_name);
+        }
         return Ok((value, false));
+    }
+    // Legacy plaintext is accepted only for files not yet recorded as
+    // migrated. A stripped/crafted plaintext replacement of a migrated
+    // file is rejected; unmigrated legacy siblings still migrate on load.
+    if let (Some(parent), Some(file_name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) {
+        if storage_file_migrated(parent, file_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Legacy plaintext storage file rejected after encrypted-storage migration",
+            ));
+        }
     }
     let value = serde_json::from_slice::<T>(&bytes)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -120,16 +179,13 @@ pub(crate) fn is_encrypted_file(path: &Path) -> bool {
 }
 
 fn try_parse_envelope_checked(bytes: &[u8]) -> io::Result<Option<EncryptedEnvelope>> {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return Ok(None);
-    };
-    let Some(obj) = value.as_object() else {
-        return Ok(None);
-    };
-    if !obj.contains_key("databeam_enc") {
+    // Cheap probe without building a serde_json DOM (which cloned every
+    // string, then from_value cloned them again): our writer always emits a
+    // literal "databeam_enc" key, so absence means legacy plaintext.
+    if !bytes.windows(14).any(|w| w == b"\"databeam_enc\"") {
         return Ok(None);
     }
-    let env = serde_json::from_value::<EncryptedEnvelope>(value).map_err(|e| {
+    let env = serde_json::from_slice::<EncryptedEnvelope>(bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Malformed encrypted storage envelope: {e}"),
@@ -194,7 +250,40 @@ fn canonical_key_dir(dir: &Path) -> PathBuf {
     fs::canonicalize(dir).unwrap_or_else(|_| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
 }
 
+static KEY_LOAD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn key_load_lock(cache_id: &Path) -> std::sync::Arc<Mutex<()>> {
+    KEY_LOAD_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(cache_id.to_path_buf())
+        .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn cached_master_key(cache_id: &Path) -> Option<Zeroizing<[u8; 32]>> {
+    key_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(cache_id)
+        .cloned()
+}
+
 fn master_key_for_dir(key_dir: &Path, create_if_missing: bool) -> io::Result<Zeroizing<[u8; 32]>> {
+    let cache_id = canonical_key_dir(key_dir);
+    // Fast path: cache hit before any create/permissions syscalls, and the
+    // global key-cache mutex is never held across platform key loading
+    // (DPAPI/Keychain/D-Bus can take seconds and may prompt).
+    if let Some(existing) = cached_master_key(&cache_id) {
+        return Ok(existing);
+    }
+    // Serialize loaders per directory only; other directories proceed.
+    let load_lock = key_load_lock(&cache_id);
+    let _load_guard = load_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cached_master_key(&cache_id) {
+        return Ok(existing);
+    }
     if create_if_missing {
         fs::create_dir_all(key_dir)?;
         #[cfg(unix)]
@@ -203,15 +292,11 @@ fn master_key_for_dir(key_dir: &Path, create_if_missing: bool) -> io::Result<Zer
             let _ = fs::set_permissions(key_dir, fs::Permissions::from_mode(0o700));
         }
     }
-    let cache_id = canonical_key_dir(key_dir);
-    let mut cache = key_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = cache.get(&cache_id) {
-        return Ok(existing.clone());
-    }
     let loaded = load_or_create_platform_key(key_dir, create_if_missing)?;
     let canonical_after = canonical_key_dir(key_dir);
-    cache.insert(cache_id, loaded.clone());
-    cache.insert(canonical_after, loaded.clone());
+    let mut cache = key_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.entry(cache_id).or_insert_with(|| loaded.clone());
+    cache.entry(canonical_after).or_insert_with(|| loaded.clone());
     Ok(loaded)
 }
 
@@ -863,6 +948,41 @@ mod tests {
             b"databeam:ctx:a",
         )
         .is_err());
+    }
+
+    #[test]
+    fn legacy_plaintext_accepted_only_before_migration_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("record.json");
+        // Before any encrypted write: legacy plaintext migrates in.
+        fs::write(&file_path, r#"{"secret":"old"}"#).unwrap();
+        let (value, was_legacy) =
+            read_encrypted_or_legacy_json::<DefaultingRecord>(dir.path(), &file_path, b"databeam:test:v1").unwrap();
+        assert!(was_legacy);
+        assert_eq!(value.secret, "old");
+
+        // First encrypted write creates the migration marker...
+        write_encrypted_json_atomic(
+            dir.path(),
+            dir.path(),
+            &file_path,
+            &DefaultingRecord { secret: "new".into() },
+            b"databeam:test:v1",
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(storage_migration_marker(dir.path()).exists());
+
+        // ...after which a stripped/crafted plaintext file is rejected.
+        fs::write(&file_path, r#"{"secret":"planted"}"#).unwrap();
+        let err = read_encrypted_or_legacy_json::<DefaultingRecord>(
+            dir.path(),
+            &file_path,
+            b"databeam:test:v1",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
