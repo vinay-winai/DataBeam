@@ -385,9 +385,14 @@ still not negative-cached. See also bug-hunt B7/B8/B13.
 
 ### 16. LOW — monitor/background nits (all verified, all small)
 
-**Fix applied (2026-12-19): Partially fixed.** `managed_by_flatpak()` is
-cached in a `OnceLock<bool>` (`src/app_update.rs`); the Linux theme host
-query is bounded by a 2 s deadline with kill-on-timeout (`src/theme.rs`).
+**Fix applied (2026-12-19): Partially fixed.** Flatpak support was then
+removed entirely (the earlier `OnceLock` caching of `managed_by_flatpak()`
+is superseded): the function, its updater guards in `check`/`install`/`poll`,
+the footer "Flatpak" label, and the separate Flatpak single-instance/
+activation names are deleted — Linux is AppImage-only (since v0.7.3), so a
+stranded old Flatpak install can no longer be detected or special-cased.
+The Linux theme host query is bounded by a 2 s deadline with
+kill-on-timeout (`src/theme.rs`).
 Residual (unchanged): 3 s VPN full-interface enumeration and re-lowercasing
 in `vpn.rs`, per-frame clone/lock in `poll_vpn_check`, Linux tray startup
 sleep-poll, `%TEMP%` scan on sender completion, relay-refresh

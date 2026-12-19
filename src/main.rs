@@ -7750,15 +7750,13 @@ impl DataBeamApp {
                             || self.eazy_next_retry_time.is_some()
                             || self.croc_update_phase != CrocUpdatePhase::Idle;
                         let available = self.app_updater.available.is_some();
-                        let managed = app_update::managed_by_flatpak();
-                        let label = if managed { "Flatpak" }
-                            else if self.app_updater.installing { "Updating…" }
+                        let label = if self.app_updater.installing { "Updating…" }
                             else if self.app_updater.busy() { "Checking…" }
                             else { "Update" };
                         let tooltip = if transfer_active { "Finish or stop the transfer before updating DataBeam." }
                             else { self.app_updater.status.as_deref().unwrap_or("Check for DataBeam updates") };
                         let update_button = ui.add_enabled(
-                            !managed && !transfer_active && !self.app_updater.busy() && !self.app_updater.installing,
+                            !transfer_active && !self.app_updater.busy() && !self.app_updater.installing,
                             egui::Button::new(RichText::new(label).size(12.0).color(if available {
                                 p.notification_orange
                             } else {
@@ -11787,11 +11785,7 @@ fn dir_size_capped(path: &std::path::Path, depth: u32, max_depth: u32) -> u64 {
     any(target_os = "windows", target_os = "linux")
 ))]
 fn enforce_single_instance_release() -> Option<single_instance::SingleInstance> {
-    let instance_name = if app_update::managed_by_flatpak() {
-        "com.vinaywinai.databeam.flatpak"
-    } else {
-        "com.vinaywinai.databeam.release"
-    };
+    let instance_name = "com.vinaywinai.databeam.release";
     match single_instance::SingleInstance::new(instance_name) {
         Ok(instance) => {
             if !instance.is_single() {

@@ -147,15 +147,6 @@ pub fn has_internet_route_cached() -> bool {
     true
 }
 
-pub fn managed_by_flatpak() -> bool {
-    // Called every frame on Linux; the answer cannot change in-process.
-    static MANAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *MANAGED.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && (std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists())
-    })
-}
-
 #[derive(Clone, Debug, Deserialize)]
 struct Asset {
     name: String,
@@ -481,10 +472,6 @@ impl AppUpdater {
     }
 
     pub fn check(&mut self, ctx: &egui::Context) {
-        if managed_by_flatpak() {
-            self.status = Some("Updates are managed by Flatpak.".into());
-            return;
-        }
         if self.busy() || self.installing {
             return;
         }
@@ -510,10 +497,6 @@ impl AppUpdater {
     }
 
     pub fn install(&mut self, ctx: &egui::Context) {
-        if managed_by_flatpak() {
-            self.status = Some("Updates are managed by Flatpak.".into());
-            return;
-        }
         if self.busy() || self.installing {
             return;
         }
@@ -545,10 +528,6 @@ impl AppUpdater {
 
     /// Returns true when a replacement helper is ready and the app should exit.
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
-        if managed_by_flatpak() {
-            self.status.get_or_insert_with(|| "Updates are managed by Flatpak.".into());
-            return false;
-        }
         if let Some(rx) = self.pending.take() {
             match rx.try_recv() {
                 Ok(Event::Checked(Ok(update))) => {

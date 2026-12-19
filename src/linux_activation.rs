@@ -7,11 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 fn activation_name() -> &'static str {
-    if crate::app_update::managed_by_flatpak() {
-        "com.vinaywinai.databeam.flatpak.activate"
-    } else {
-        "com.vinaywinai.databeam.release.activate"
-    }
+    "com.vinaywinai.databeam.release.activate"
 }
 
 fn notify_named(name: &str) -> bool {
