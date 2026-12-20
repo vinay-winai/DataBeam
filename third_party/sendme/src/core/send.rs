@@ -1560,8 +1560,9 @@ async fn show_provide_progress_with_logging(
 
                                                 // Always acquire progress_tracker before cycle.state to avoid lock cycles.
                                                 let tracker = progress_tracker_task.lock().await;
-                                                let has_active_transfers = tracker.transfers.keys().any(|(peer, _)| {
-                                                    !complete_on_first_receiver || *peer == connection_id
+                                                let has_active_transfers = tracker.transfers.iter().any(|((peer, _), state)| {
+                                                    state.count_toward_payload
+                                                        && (!complete_on_first_receiver || *peer == connection_id)
                                                 });
                                                 let should_complete = {
                                                     let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
