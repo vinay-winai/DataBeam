@@ -18,11 +18,18 @@ object ShareEntryRegression {
         // startActivitySync cannot match an alias name to the instantiated target
         // class. Alias discovery is checked above; exercise its MainActivity here.
         fun open(intent:Intent):Activity {
+            if(opened.isNotEmpty()){
+                runner.runOnMainSync{opened.forEach{if(!it.isFinishing && !it.isDestroyed)it.finish()}}
+                opened.clear()
+                runner.waitForIdleSync()
+            }
             runner.sendStatus(1,Bundle().apply{putString("step","Opening ${intent.action}")})
-            return runner.startActivitySync(intent.setComponent(ComponentName(context,MainActivity::class.java)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)).also{opened.add(it);runner.waitForIdleSync()}
+            return runner.startActivitySync(intent.setComponent(ComponentName(context,MainActivity::class.java)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)).also{opened.add(it);runner.waitForIdleSync()}
         }
         try {
             check(TransferService.state(context).optString("status") !in listOf("running","stopping")){"A user transfer is active"}
+            val mainInfo=context.packageManager.getActivityInfo(ComponentName(context,MainActivity::class.java),0)
+            check(mainInfo.launchMode==android.content.pm.ActivityInfo.LAUNCH_SINGLE_TASK){"MainActivity must use singleTask launchMode to reuse one Overview card, got ${mainInfo.launchMode}"}
             for(action in listOf(Intent.ACTION_SEND,Intent.ACTION_SEND_MULTIPLE,Intent.ACTION_PROCESS_TEXT)){
                 val matches=context.packageManager.queryIntentActivities(Intent(action).setType(if(action==Intent.ACTION_PROCESS_TEXT)"text/plain" else "*/*").setPackage(context.packageName),0)
                 check(matches.any{it.activityInfo.name.endsWith(".ShareActivity") && it.loadLabel(context.packageManager).toString()=="Send with DataBeam"}){"Share target missing for $action"}
