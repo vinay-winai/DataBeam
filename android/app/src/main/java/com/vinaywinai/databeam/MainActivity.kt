@@ -202,7 +202,10 @@ class MainActivity:ComponentActivity() {
     private val ticker=object:Runnable {override fun run(){render();handler.postDelayed(this,500)}}
     // Debounced send-code persistence (A12): typing used to encrypt+write the
     // whole settings store per keystroke on the main thread.
+    private var sendCodeDirty=false
     private val sendCodeSaveRunnable=object:Runnable{override fun run(){
+        if(!sendCodeDirty)return
+        sendCodeDirty=false
         val mode=codeMode
         if(mode.isNotEmpty() && mode!="Sendme")AppSettings.setCode(this@MainActivity,mode,sendCode.text.toString())
     }}
@@ -341,10 +344,11 @@ class MainActivity:ComponentActivity() {
         if(!ensureOnlineForAction())return
         runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)));afterOpen?.invoke()}.onFailure{alert(errorMessage)}
     }
+    private fun runAsyncUi(work:()->Unit)=runAsyncUi<Unit>(work){}
     private fun <T> runAsyncUi(work:()->T,onUi:(Result<T>)->Unit){
         Thread{
             val outcome=runCatching(work)
-            runOnUiThread{if(!isDestroyed)onUi(outcome)}
+            runOnUiThread{if(!isFinishing && !isDestroyed)onUi(outcome)}
         }.start()
     }
     private fun confirmAsyncAction(prompt:String,positiveLabel:String,errorFallback:String,work:()->Unit,onDone:()->Unit){
@@ -706,9 +710,12 @@ class MainActivity:ComponentActivity() {
             setTextColor(Color.rgb(255,205,110));visibility=View.GONE
         }
         sendCode.watchText(onChanged={
-            if(!updatingSendCodeUi)clearSendSasToken()
-            handler.removeCallbacks(sendCodeSaveRunnable)
-            handler.postDelayed(sendCodeSaveRunnable,400)
+            if(!updatingSendCodeUi){
+                clearSendSasToken()
+                sendCodeDirty=true
+                handler.removeCallbacks(sendCodeSaveRunnable)
+                handler.postDelayed(sendCodeSaveRunnable,400)
+            }
         }){s->
             clearSendCode.visibility=if(sendCodeRow.visibility==View.VISIBLE && !s.isNullOrEmpty())View.VISIBLE else View.GONE
             updateValidationAndPrimary()
@@ -740,7 +747,12 @@ class MainActivity:ComponentActivity() {
         }
         code.setText(if(savedInstanceState?.getString("modeName")==selectedMode())savedInstanceState.getString("code") else if(current.optString("action")=="receive" && current.optString("mode")==selectedMode() && current.optString("status")!="complete")receivedCodeText(current) else "")
         val receiveActions=row(receivePanel)
-        button(receiveActions,"Paste"){val clipboard=getSystemService(CLIPBOARD_SERVICE) as ClipboardManager;code.setText(clipboard.primaryClip?.getItemAt(0)?.coerceToText(this));normalizeInput()}
+        button(receiveActions,"Paste"){
+            val clipboard=getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            val clip=clipboard.primaryClip
+            code.setText(if(clip!=null && clip.itemCount>0)clip.getItemAt(0).coerceToText(this) else "")
+            normalizeInput()
+        }
         button(receiveActions,"Scan QR"){scan()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         receiveRecent=button(receivePanel,"Recent codes"){showRecent("receive",code)}
         verifySasReceiveChoice=sasCheckBox(receivePanel,isSend=false)
@@ -1008,12 +1020,16 @@ class MainActivity:ComponentActivity() {
         clearFiles.visibility=if(sources.isEmpty())View.GONE else View.VISIBLE
         selection.text=if(sources.isEmpty())"No files selected" else "${sources.size} item(s) selected"
         selectionList.removeAllViews()
-        sources.forEachIndexed{index,uri->
+        sources.forEach{uri->
             val name=sourceName(uri)
             val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
             row.addView(TextView(this).apply{text=name;setTextColor(ink);textSize=14f;maxLines=3;setPadding(0,dp(6),dp(8),dp(6))},LinearLayout.LayoutParams(0,-2,1f))
             compactSymbolButton(row,"Remove $name",22f,accent,28,LinearLayout.LayoutParams(dp(48),dp(48))){
-                if(!configurationLocked()){clearSendSasToken();val removed=sources.removeAt(index);shareAttachmentMimes.remove(removed.toString());if(sources.isEmpty())clearShareAlternate();refreshSelection()}
+                if(!configurationLocked() && sources.remove(uri)){
+                    clearSendSasToken();shareAttachmentMimes.remove(uri.toString())
+                    if(sources.isEmpty())clearShareAlternate()
+                    refreshSelection()
+                }
             }
             selectionList.addView(row,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
         }
@@ -1331,7 +1347,11 @@ class MainActivity:ComponentActivity() {
         settingsConfiguration.add(Spinner(this).apply{
             adapter=spinnerAdapter(listOf("Off","After 1 week","After 1 month"))
             setSelection(cleanupOptions.indexOf(AppSettings.cleanupDays(this@MainActivity)))
-            onItemSelected{pos->if(!configurationLocked())AppSettings.setCleanupDays(this@MainActivity,cleanupOptions[pos])}
+            onItemSelected{pos->
+                if(!configurationLocked() && cleanupOptions[pos]!=AppSettings.cleanupDays(this@MainActivity)){
+                    AppSettings.setCleanupDays(this@MainActivity,cleanupOptions[pos])
+                }
+            }
             storage.addView(this)
         })
         label(storage,"Saved files are kept.").textSize=12f
@@ -1554,9 +1574,11 @@ class MainActivity:ComponentActivity() {
                     Thread{
                         val res=RelayRecovery.checkCustomRelayForSettings(entry.endpoint,stopped={isDestroyed})
                         runOnUiThread{
-                            if(isDestroyed)return@runOnUiThread
-                            checkingCustomRelayId=null
-                            customRelayHealth[entry.id]=res
+                            if(isFinishing || isDestroyed)return@runOnUiThread
+                            if(checkingCustomRelayId==entry.id)checkingCustomRelayId=null
+                            if(AppSettings.savedCustomRelays(this@MainActivity).any{it.id==entry.id}){
+                                customRelayHealth[entry.id]=res
+                            }
                             renderCustomRelaysList()
                         }
                     }.start()
@@ -1565,6 +1587,7 @@ class MainActivity:ComponentActivity() {
                 val delBtn=button(btnRow,"Delete",styled=false){
                     AppSettings.deleteCustomRelay(this@MainActivity,entry.id)
                     customRelayHealth.remove(entry.id)
+                    if(checkingCustomRelayId==entry.id)checkingCustomRelayId=null
                     renderCustomRelaysList()
                     updatePanels()
                 }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
@@ -1574,7 +1597,8 @@ class MainActivity:ComponentActivity() {
             dynamicRelaySettingsViews.add(addRelay)
             settingsConfiguration.addAll(dynamicRelaySettingsViews)
             for(v in dynamicRelaySettingsViews){
-                v.isEnabled=!locked && !(checkingCustomRelayId!=null && v is Button && v.text=="Checking…")
+                val busyCheck=checkingCustomRelayId!=null && v is Button
+                v.isEnabled=!locked && !busyCheck
                 v.alpha=if(locked).45f else 1f
             }
         }
@@ -1587,17 +1611,19 @@ class MainActivity:ComponentActivity() {
             check.isEnabled=false;results.visibility=View.VISIBLE;results.text="Checking Croc public relays…"
             Thread{
                 val outcome=runCatching{
+                    val publicSnapshot=RelayRecovery.relays
+                    val esmSnapshot=RelayRecovery.esmRelays.filter{it !in publicSnapshot}
                     val healthyPublic=RelayRecovery.healthyForCheck(stopped={isDestroyed})
-                    val esmList=RelayRecovery.esmRelays.filter{it !in RelayRecovery.relays}
-                    val healthyEsm=RelayRecovery.healthyEsmForCheck(esmList,stopped={isDestroyed})
-                    healthyPublic to healthyEsm
+                    val healthyEsm=RelayRecovery.healthyEsmForCheck(esmSnapshot,stopped={isDestroyed})
+                    Triple(publicSnapshot to esmSnapshot,healthyPublic,healthyEsm)
                 }
                 runOnUiThread{
-                    if(isDestroyed)return@runOnUiThread
+                    if(isFinishing || isDestroyed)return@runOnUiThread
                     check.isEnabled=true
-                    results.text=outcome.fold({(healthyPublic,healthyEsm)->
-                        val publicLines=RelayRecovery.relays.map{"$it · ${if(it in healthyPublic)"Reachable" else "Unreachable"}"}
-                        val esmLines=RelayRecovery.esmRelays.filter{it !in RelayRecovery.relays}.map{"$it (ESM) · ${if(it in healthyEsm)"Reachable" else "Unreachable"}"}
+                    results.text=outcome.fold({(pools,healthyPublic,healthyEsm)->
+                        val (publicList,esmList)=pools
+                        val publicLines=publicList.map{"$it · ${if(it in healthyPublic)"Reachable" else "Unreachable"}"}
+                        val esmLines=esmList.map{"$it (ESM) · ${if(it in healthyEsm)"Reachable" else "Unreachable"}"}
                         val allLines=publicLines+esmLines
                         allLines.joinToString("\n")+"\n\n"+
                         if(healthyPublic.isEmpty() && healthyEsm.isEmpty())"No public relay reachable. Use Sendme instead." else "Reachability from this phone; a transfer may still fail later."
@@ -1686,7 +1712,7 @@ class MainActivity:ComponentActivity() {
                         cleanupBusy=true;lockConfiguration(true)
                         Thread{
                             val removed=runCatching{TransferCleanup.deleteUnused(this,candidates,extra)}
-                            runOnUiThread{cleanupBusy=false;if(!isDestroyed){lockConfiguration(configurationLocked());removed.onSuccess{alert("Freed ${ProgressEvents.size(it)}. Saved files and current resume/restart data were kept.")}.onFailure{alert(it.message ?: "Cleanup could not finish")}}}
+                            runOnUiThread{cleanupBusy=false;if(!isFinishing && !isDestroyed){lockConfiguration(configurationLocked());removed.onSuccess{alert("Freed ${ProgressEvents.size(it)}. Saved files and current resume/restart data were kept.")}.onFailure{alert(it.message ?: "Cleanup could not finish")}}}
                         }.start()
                     }
                     cleanupDialog=dialog.create().apply{setOnDismissListener{cleanupDialog=null};show()}
@@ -1919,7 +1945,7 @@ class MainActivity:ComponentActivity() {
         renderTab()
         engineInfoDialog=AlertDialog.Builder(this).setTitle("Transfer engines").setView(container)
             .setPositiveButton("Close",null).create().also{dialog->
-                dialog.setOnDismissListener{engineInfoDialog=null}
+                dialog.setOnDismissListener{if(engineInfoDialog===dialog)engineInfoDialog=null}
                 dialog.show()
             }
     }
@@ -2070,7 +2096,7 @@ class MainActivity:ComponentActivity() {
     }
     private fun browserShareUrl(saved:JSONObject=TransferService.state(this)):String {
         val rawValue=shareValue(saved)
-        val publicRelay=saved.optString("relay").takeIf{it in RelayRecovery.relays}
+        val publicRelay=saved.optString("publicRelay").ifBlank{saved.optString("relay")}.takeIf{it in RelayRecovery.relays}
         val localVpn=saved.optBoolean("vpnDetected") || NetworkStatus.isVpnActive(this)
         // A13: the URL builder hashes per call; render() calls this every
         // changed tick, so cache keyed by every input that can change it.
@@ -2558,8 +2584,9 @@ class MainActivity:ComponentActivity() {
     private fun showCrocResume(entry:JSONObject,draft:String?=null){
         require(!TransferService.isBusy() && !configurationLocked()){"Finish or end the active transfer first"}
         if(entry.optBoolean("crocReadyToSave")){start(JSONObject(entry.toString()).put("resumingCroc",true));return}
-        if(!ensureOnlineForMode("Croc",false,entry.optString("relay").ifBlank{AppSettings.relay(this)}))return
-        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entry.optString("relay").ifBlank{AppSettings.relay(this)})
+        val entryRelay=entry.optString("relay")
+        if(!ensureOnlineForMode("Croc",false,entryRelay))return
+        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entryRelay)
         val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
         val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
         val (panel,input)=buildQrInputPanel(canChange,{launchQrScanner(crocHistoryScanner)}){
@@ -2589,6 +2616,7 @@ class MainActivity:ComponentActivity() {
             }
             panel.addView(this)
         }
+        crocHistoryDialog?.dismiss()
         crocHistoryId=entry.getString("id");crocHistoryInput=input
         crocHistoryDialog=AlertDialog.Builder(this).setTitle("Resume Croc receive")
             .setMessage(if(canChange)"Enter the sender’s current code. You’ll review any changes to the file list." else "Ask the sender to share the original files with the original code.")
@@ -2599,7 +2627,7 @@ class MainActivity:ComponentActivity() {
                     start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",sasCheckbox.isChecked))
                 }.onFailure{alert(it.message ?: "Could not resume")}
             }.create().also{dialog->
-                dialog.setOnDismissListener{crocHistoryDialog=null;crocHistoryId=null;crocHistoryInput=null}
+                dialog.setOnDismissListener{if(crocHistoryDialog===dialog){crocHistoryDialog=null;crocHistoryId=null;crocHistoryInput=null}}
                 dialog.show()
             }
     }
@@ -2632,7 +2660,7 @@ class MainActivity:ComponentActivity() {
             .setOnCancelListener{respond("reject")}
             .create().also{dialog->
                 dialog.setCanceledOnTouchOutside(false)
-                dialog.setOnDismissListener{crocSasDialog=null}
+                dialog.setOnDismissListener{if(crocSasDialog===dialog)crocSasDialog=null}
                 dialog.show()
             }
     }
@@ -2642,6 +2670,7 @@ class MainActivity:ComponentActivity() {
     }
 
     private fun renderCrocPartialPrompt(state:JSONObject){
+        if(isFinishing || isDestroyed)return
         if(state.has("crocSasPrompt")){crocPartialDialog?.dismiss();crocPartialDialog=null;return}
         val prompt=state.optJSONObject("crocPartialPrompt")
         if(prompt==null || state.optString("status")!="running" || !TransferService.isBusy()){
@@ -2674,6 +2703,7 @@ class MainActivity:ComponentActivity() {
     }
 
     private fun renderCrocReview(state:JSONObject){
+        if(isFinishing || isDestroyed)return
         if(state.has("crocSasPrompt")){crocReviewDialog?.dismiss();crocReviewDialog=null;return}
         val token=state.optString("crocReview")
         if(token.isEmpty() || state.optString("status")!="running" || !TransferService.isBusy()){
@@ -2778,6 +2808,7 @@ class MainActivity:ComponentActivity() {
         }catch(error:Exception){handoff?.delete();pendingStartId="";pendingStartAtMs=0L;lockConfiguration(configurationLocked());throw error}
     }
     private fun renderSlowRelayPrompt(state:JSONObject){
+        if(isFinishing || isDestroyed)return
         val id=state.optString("id")
         if(state.has("crocSasPrompt") || !state.optBoolean("slowRelayCrocHint") || state.optString("status")!="running" || !TransferService.isBusy() || AppSettings.engineEnabled(this,"Croc")){
             slowRelayDialog?.dismiss();slowRelayDialog=null
@@ -2790,7 +2821,7 @@ class MainActivity:ComponentActivity() {
             .setMessage("This relay transfer has been under 500 KiB/s for 2 minutes. If your network speed is higher than this, try Croc from Quick actions.")
             .setPositiveButton("OK",null)
             .create().also{dialog->
-                dialog.setOnDismissListener{slowRelayDialog=null}
+                dialog.setOnDismissListener{if(slowRelayDialog===dialog)slowRelayDialog=null}
                 dialog.show()
             }
     }
@@ -2943,40 +2974,36 @@ class MainActivity:ComponentActivity() {
     }
     private fun alert(s:String){AlertDialog.Builder(this).setMessage(s).setPositiveButton("OK",null).show()}
     @Deprecated("Legacy result API") override fun onActivityResult(request:Int,result:Int,data:Intent?){
-        super.onActivityResult(request,result,data);if(request !in listOf(10,11,12) || result!=RESULT_OK || data==null)return
-        if(request==12){val source=File(TransferService.state(this).optString("output"));val uri=data.data ?: return
-            runAsyncUi({Storage.export(this,source,uri)}){outcome->
-                outcome.onSuccess{alert("Saved received files")}.onFailure{alert(it.message ?: "Export failed")}
-            };return}
+        super.onActivityResult(request,result,data);if(request !in listOf(10,11) || result!=RESULT_OK || data==null)return
         if(configurationLocked()){Toast.makeText(this,"Finish or pause the transfer before changing files",Toast.LENGTH_SHORT).show();return}
         val incoming=mutableListOf<Uri>()
-        data.clipData?.let{for(i in 0 until it.itemCount)incoming.add(it.getItemAt(i).uri)} ?: data.data?.let{incoming.add(it)}
+        data.clipData?.let{for(i in 0 until it.itemCount)it.getItemAt(i).uri?.let(incoming::add)} ?: data.data?.let{incoming.add(it)}
+        val fresh=incoming.distinct().filter{it !in sources}
         if(incoming.isNotEmpty()){clearSendSasToken();clearShareAlternate()}
-        sources.addAll(incoming.distinct().filter{it !in sources})
-        incoming.forEach{restartedNames.remove(it)}
-        sources.forEach{runCatching{contentResolver.takePersistableUriPermission(it,Intent.FLAG_GRANT_READ_URI_PERMISSION)}}
+        sources.addAll(fresh)
+        fresh.forEach{restartedNames.remove(it);runCatching{contentResolver.takePersistableUriPermission(it,Intent.FLAG_GRANT_READ_URI_PERMISSION)}}
         refreshSelection()
     }
     private fun isInternalAppFileUri(uri:Uri):Boolean {
         if(!"file".equals(uri.scheme,ignoreCase=true))return false
         val path=uri.path ?: return true
-        val targetPath=runCatching{File(path).canonicalFile.toPath()}.getOrElse{File(path).absoluteFile.toPath()}
+        val targetPath=runCatching{File(path).canonicalFile.toPath()}.getOrElse{runCatching{File(path).absoluteFile.toPath()}.getOrElse{return true}}
         val roots=listOfNotNull(
             applicationInfo?.dataDir?.let(::File),
             filesDir.parentFile,
             cacheDir,
-        ).map{root->runCatching{root.canonicalFile.toPath()}.getOrElse{root.absoluteFile.toPath()}}
+        ).mapNotNull{root->runCatching{root.canonicalFile.toPath()}.getOrElse{runCatching{root.absoluteFile.toPath()}.getOrNull()}}
         return roots.any{targetPath.startsWith(it)}
     }
     @Suppress("DEPRECATION") private fun acceptShare(i:Intent){
         if(i.action !in listOf(Intent.ACTION_SEND,Intent.ACTION_SEND_MULTIPLE,Intent.ACTION_PROCESS_TEXT))return
         val rawIncoming=mutableListOf<Uri>()
-        if(i.action==Intent.ACTION_SEND_MULTIPLE)rawIncoming.addAll(i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: arrayListOf())
+        if(i.action==Intent.ACTION_SEND_MULTIPLE)i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.filterNotNull()?.let(rawIncoming::addAll)
         else i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let{rawIncoming.add(it)}
         if(rawIncoming.isEmpty())i.clipData?.let{clip->for(index in 0 until clip.itemCount)clip.getItemAt(index).uri?.let{rawIncoming.add(it)}}
         val incoming=rawIncoming.filterNot(::isInternalAppFileUri).distinct()
         val text=i.getCharSequenceExtra(if(i.action==Intent.ACTION_PROCESS_TEXT)Intent.EXTRA_PROCESS_TEXT else Intent.EXTRA_TEXT)?.toString()
-            ?: if(rawIncoming.isEmpty())i.clipData?.getItemAt(0)?.text?.toString().orEmpty() else ""
+            ?: if(rawIncoming.isEmpty())i.clipData?.takeIf{it.itemCount>0}?.getItemAt(0)?.text?.toString().orEmpty() else ""
         if(incoming.isEmpty() && text.isBlank())return
         if(configurationLocked()){Toast.makeText(this,"Finish or pause the transfer before changing files",Toast.LENGTH_LONG).show();return}
         clearSendSasToken()
@@ -3075,5 +3102,5 @@ class MainActivity:ComponentActivity() {
         }
     }
     override fun onPause(){flushPendingSendCodeSave();handler.removeCallbacks(ticker);super.onPause()}
-    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
+    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
 }

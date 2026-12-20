@@ -119,4 +119,24 @@ class RelayDnsTest {
         assertNull(offlineResolved)
         assertFalse(offlineDohSuccess.get())
     }
+
+    @Test fun loopbackAndIpValidationRejectSpoofedHostnamesAndMalformedIpv6() {
+        assertFalse(RelayDns.isLoopbackEndpoint("127.evil.com:9009"))
+        assertFalse(RelayDns.isLoopbackEndpoint("127.1:9009"))
+        assertTrue(RelayDns.isLoopbackEndpoint("127.0.0.1:9009"))
+        assertTrue(RelayDns.isLoopbackEndpoint("127.0.0.2:9009"))
+        assertTrue(RelayDns.isLoopbackEndpoint("localhost:9009"))
+        assertTrue(RelayDns.isLoopbackEndpoint("::1"))
+        assertTrue(RelayDns.isLoopbackEndpoint("[::1]:9009"))
+        assertTrue(RelayDns.isLoopbackEndpoint("[0:0:0:0:0:0:0:1]:9009"))
+        assertNull(RelayDns.parseEndpoint("::1"))
+        assertNull(RelayDns.parseEndpoint("2001:db8::1"))
+        assertFalse(RelayDns.isIpLiteral(":::"))
+        assertFalse(RelayDns.isIpLiteral("1:2:3::4::5"))
+        assertTrue(RelayDns.isIpLiteral("2001:db8::1"))
+        assertTrue(RelayDns.isIpLiteral("::ffff:192.0.2.1"))
+        assertTrue(RelayDns.isLikelyLocalHostname("myrelay.local"))
+        assertTrue(RelayDns.isLikelyLocalHostname("nas"))
+        assertFalse(RelayDns.isLikelyLocalHostname("relay.example.com"))
+    }
 }

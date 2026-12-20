@@ -18,7 +18,12 @@ object Storage {
         val list=mutableListOf<Child>()
         val query=D.buildChildDocumentsUriUsingTree(parent,D.getDocumentId(parent))
         c.contentResolver.query(query,arrayOf(D.Document.COLUMN_DOCUMENT_ID,D.Document.COLUMN_DISPLAY_NAME,D.Document.COLUMN_MIME_TYPE),null,null,null)?.use{cursor->
-            while(cursor.moveToNext())list.add(Child(cursor.getString(1),cursor.getString(2),D.buildDocumentUriUsingTree(parent,cursor.getString(0))))
+            while(cursor.moveToNext()){
+                val id=cursor.getString(0) ?: continue
+                val name=cursor.getString(1) ?: continue
+                val mime=cursor.getString(2).orEmpty()
+                list.add(Child(name,mime,D.buildDocumentUriUsingTree(parent,id)))
+            }
         } ?: error("Cannot read the selected save folder. Choose it again in Settings.")
         return list
     }
@@ -33,12 +38,13 @@ object Storage {
     }
     private fun createFresh(c:Context,parent:Uri,type:String,name:String):Uri {
         val key=parent.toString()
+        val now=android.os.SystemClock.elapsedRealtime()
         val snapshot=synchronized(parentSnapshotLock){
-            val hit=parentSnapshots[key]
-            if(hit!=null && android.os.SystemClock.elapsedRealtime()-hit.first<PARENT_SNAPSHOT_TTL_MS)hit.second.toList() else null
+            parentSnapshots.entries.removeAll{now-it.value.first>=PARENT_SNAPSHOT_TTL_MS}
+            parentSnapshots[key]?.second?.toList()
         } ?: children(c,parent).also{listed->
             synchronized(parentSnapshotLock){
-                parentSnapshots[key]=android.os.SystemClock.elapsedRealtime() to listed.toMutableList()
+                parentSnapshots[key]=now to listed.toMutableList()
             }
         }
         val chosen=uniqueName(safe(name),snapshot.map{it.name}.toSet())
@@ -242,7 +248,7 @@ object Storage {
                     val digest=file.inputStream().use{input->(c.contentResolver.openOutputStream(uri,"w") ?: error("Could not open destination for writing")).use{out->
                         copyAndHash(input,out,stopped)
                     }}
-                    c.contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.Downloads.IS_PENDING,0)},null,null)
+                    check(c.contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.Downloads.IS_PENDING,0)},null,null)==1){"Could not finalize saved download"}
                     recordPublished(relative,uri.toString(),digest)
                 }catch(e:Throwable){c.contentResolver.delete(uri,null,null);throw e}
             } else {

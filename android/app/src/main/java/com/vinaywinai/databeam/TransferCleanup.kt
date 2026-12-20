@@ -163,14 +163,13 @@ object TransferCleanup {
     private fun deleteCatalogFiles(c:Context,id:String,requireDeleted:Boolean=false):Boolean {
         val dir=catalog(c)
         val receipt=File(dir,"$id.json")
-        val receiptTmp=File(dir,"$id.json.tmp")
+        val receiptTmp=File(dir,"$id.tmp")
         val textSidecar=textFile(c,id)
-        val textTmp=File(dir,"${textSidecar.name}.tmp")
         return synchronized(this){
             recordSequenceById[id]=Long.MAX_VALUE
             recordCache.remove(receipt.absolutePath)
             receiptTmp.delete()
-            textTmp.delete()
+            dir.listFiles { _, name -> name.startsWith("${textSidecar.name}.") && name.endsWith(".tmp") }?.forEach { it.delete() }
             val deletedJson=receipt.delete()
             val deletedText=!textSidecar.exists() || textSidecar.delete()
             if(requireDeleted)check(!receipt.exists() && !textSidecar.exists()){"Could not clear transfer history"}
@@ -464,8 +463,7 @@ object TransferCleanup {
             }
             for(kind in namespaces){
                 for(child in File(c.filesDir,kind).listFiles().orEmpty()){
-                    if(validId.matches(child.name))runCatching{remove(c.filesDir,"$kind/${child.name}")}
-                    else runCatching{child.deleteRecursively()}
+                    runCatching{remove(c.filesDir,"$kind/${child.name}")}
                 }
             }
             runCatching{File(c.filesDir,"croc-resume").deleteRecursively()}
@@ -622,6 +620,18 @@ object TransferCleanup {
             ?.takeIf{it.endsWith("_databeam")}.orEmpty()
     }
 
+    internal fun deleteUnsharedReceiveCache(c:Context,excludeId:String,ticket:String) {
+        val targetHash=NativeBridge.hash(ticket)
+        if(targetHash.isEmpty())return
+        val shared=runCatching{records(c).values}.getOrDefault(emptyList()).any{entry->
+            entry.optString("id")!=excludeId &&
+                entry.optString("action")=="receive" &&
+                entry.optString("status")!="complete" &&
+                entry.optString("mode") in listOf("Sendme","EasySendMe") &&
+                NativeBridge.hash(entry.optString("ticket"))==targetHash
+        }
+        if(!shared)ReceiveCache.delete(File(c.filesDir,"blobs"),ticket)
+    }
     fun discardReceive(c:Context,id:String) {
         lock.lock()
         try {
@@ -633,7 +643,7 @@ object TransferCleanup {
                 remove(c.filesDir,"received/$id")
                 remove(c.filesDir,"blobs/$id")
                 if(entry.optString("mode")=="Croc")CrocBatchReview.clear(c,id)
-                else if(EasyReceive.hasSavedTicket(entry,NativeBridge::hash))ReceiveCache.delete(File(c.filesDir,"blobs"),entry.getString("ticket"))
+                else if(EasyReceive.hasSavedTicket(entry,NativeBridge::hash))deleteUnsharedReceiveCache(c,id,entry.getString("ticket"))
             }
             deleteCatalogFiles(c,id)
             if(TransferService.state(c).optString("id")==id)TransferService.clearState(c,sync=true)
@@ -669,7 +679,7 @@ object TransferCleanup {
             require(wrapper.isNotEmpty() && entry.optString("saveFolder").isEmpty()){"This folder cannot be unwrapped"}
             val targetKey=if(croc)"crocMoveTargets" else "nativeMoveTargets"
             val targets=entry.optJSONObject(targetKey) ?: JSONObject().also{entry.put(targetKey,it)}
-            val prefix=if(croc)"" else entry.optString("nativeWrapper",wrapper)+"/"
+            val prefix=if(croc)"" else entry.optString("nativeWrapper").ifBlank{wrapper}+"/"
             fun relative(key:String):JSONObject {
                 val source=entry.optJSONObject(key) ?: return JSONObject()
                 if(prefix.isEmpty())return source
@@ -726,17 +736,28 @@ object TransferCleanup {
             result.add("blobs/$unreadableId")
             result.add("outgoing/$unreadableId")
         }
+        val protectedHashes=mutableSetOf<String>()
         for(entry in known.values){
             val savedId=entry.optString("id")
-            if(validId.matches(savedId) && (entry.optString("mode")=="Croc" || entry.optBoolean("nativeReadyToSave")) && entry.optString("action")=="receive" && !entry.optBoolean("workingCleaned")){
+            if(!validId.matches(savedId) || entry.optString("action")!="receive")continue
+            if((entry.optString("mode")=="Croc" || entry.optBoolean("nativeReadyToSave")) && !entry.optBoolean("workingCleaned")){
                 result.add("received/$savedId")
+            }
+            if(entry.optString("status")!="complete" && entry.optString("mode") in listOf("Sendme","EasySendMe")){
+                result.add("blobs/$savedId")
+                NativeBridge.hash(entry.optString("ticket")).takeIf(String::isNotEmpty)?.let(protectedHashes::add)
             }
         }
         current.optJSONArray("paths")?.let{a->for(i in 0 until a.length())keep(a.getString(i))}
         current.optString("cacheBase").takeIf{it.isNotEmpty()}?.let{keep(it)}
         extra.forEach{keep(it)}
         val hash=NativeBridge.hash(current.optString("ticket"))
-        if(hash.isNotEmpty() && current.optString("status")!="complete")File(c.filesDir,"blobs").listFiles()?.filter{File(it,".sendme-recv-$hash").exists()}?.forEach{result.add("blobs/${it.name}")}
+        if(hash.isNotEmpty() && current.optString("status")!="complete")protectedHashes.add(hash)
+        if(protectedHashes.isNotEmpty()){
+            File(c.filesDir,"blobs").listFiles()?.forEach{dir->
+                if(protectedHashes.any{File(dir,".sendme-recv-$it").exists()})result.add("blobs/${dir.name}")
+            }
+        }
         return result
     }
     private fun hash(input:java.io.InputStream,check:()->Unit={}):Pair<Long,ByteArray> {
@@ -748,14 +769,19 @@ object TransferCleanup {
         !(uri.scheme=="file" && File(uri.path!!).canonicalFile.toPath().startsWith(File(c.applicationInfo.dataDir).canonicalFile.toPath()))
     private fun verifyDestinationDigest(
         c:Context,file:File,uri:Uri,expectedLength:Long?=null,check:()->Unit,computeExpected:()->Pair<Long,ByteArray>
-    ):Pair<Long,ByteArray>? = runCatching {
-        if(!isSafeDestinationUri(c,uri))return@runCatching null
-        if(Files.isSymbolicLink(file.toPath()) || !file.isFile)return@runCatching null
-        if(expectedLength!=null && file.length()!=expectedLength)return@runCatching null
-        val original=computeExpected()
-        val saved=c.contentResolver.openInputStream(uri)?.let{hash(it,check)} ?: return@runCatching null
-        if(original.first==saved.first && original.second.contentEquals(saved.second)) original else null
-    }.getOrNull()
+    ):Pair<Long,ByteArray>? = try {
+        if(!isSafeDestinationUri(c,uri))null
+        else if(Files.isSymbolicLink(file.toPath()) || !file.isFile)null
+        else if(expectedLength!=null && file.length()!=expectedLength)null
+        else {
+            val original=computeExpected()
+            val saved=c.contentResolver.openInputStream(uri)?.let{hash(it,check)}
+            if(saved!=null && original.first==saved.first && original.second.contentEquals(saved.second)) original else null
+        }
+    } catch(_:Exception){
+        check()
+        null
+    }
     fun matchedDigest(c:Context,file:File,uri:Uri,check:()->Unit={}):Pair<Long,ByteArray>? =
         verifyDestinationDigest(c,file,uri,check=check){hash(file.inputStream(),check)}
     private fun matchesDigest(c:Context,file:File,uri:Uri,expected:Pair<Long,ByteArray>,check:()->Unit={}):Boolean =
@@ -796,18 +822,19 @@ object TransferCleanup {
         state:JSONObject,
         sourceDigests:Map<String,Pair<Long,ByteArray>> = emptyMap(),
         cancelled:()->Boolean = {false},
+        expectedSequence:Long? = null,
     ):Long {
         val id=state.getString("id");val directory=target(c.filesDir,"received/$id")
         val check:()->Unit={check(!cancelled()){"Paused"}}
         val verified=verify(c,directory,state.optJSONObject("published") ?: JSONObject(),state.optJSONObject("publishedDirectories") ?: JSONObject(),check,state.optString("nativeWrapper"),sourceDigests)
         check()
         require(verified){"Saved files could not be verified. Working copies were kept; resume to save them again."}
-        record(c,state,"complete") // Durable publication receipts precede deletion.
+        record(c,state,"complete",expectedSequence=expectedSequence) // Durable publication receipts precede deletion.
         var reclaimed=remove(c.filesDir,"received/$id")
         if(state.optString("mode")=="Croc")CrocBatchReview.clear(c,id)
-        if(state.optString("mode") in listOf("Sendme","EasySendMe") && NativeBridge.hash(state.optString("ticket")).isNotEmpty())ReceiveCache.delete(File(c.filesDir,"blobs"),state.getString("ticket"))
+        if(state.optString("mode") in listOf("Sendme","EasySendMe") && NativeBridge.hash(state.optString("ticket")).isNotEmpty())deleteUnsharedReceiveCache(c,id,state.getString("ticket"))
         reclaimed+=remove(c.filesDir,"blobs/$id")
-        state.put("workingCleaned",true);record(c,state,"complete");return reclaimed
+        state.put("workingCleaned",true);record(c,state,"complete",expectedSequence=expectedSequence);return reclaimed
     }
     private fun migratePublished(c:Context,directory:File,check:()->Unit):JSONObject? {
         if(android.os.Build.VERSION.SDK_INT<29)return null

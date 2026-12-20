@@ -135,7 +135,7 @@ class CrocResumeTimeoutTest {
         assertFalse(fastFail(lastProgressAtMs=12_000L,nowMs=16_999L))
         assertTrue(fastFail(lastProgressAtMs=12_000L,nowMs=17_000L))
         assertTrue(fastFail(nowMs=15_000L,route="direct"))
-        assertFalse(fastFail(route="tailcat"))
+        assertFalse(fastFail(route="derp"))
         assertFalse(fastFail(mode="EasySendMe"))
         assertFalse(fastFail(terminalPhase=true))
         // Buffered progress 112ms after network change anchors the 5s fast-fail to 10_112 + 5_000 = 15_112ms.

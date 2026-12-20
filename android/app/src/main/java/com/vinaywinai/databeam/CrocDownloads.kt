@@ -20,7 +20,12 @@ object CrocDownloads {
     private fun lookup(c: Context, uri: Uri): Download? {
         val columns = arrayOf(Downloads.DATA, Downloads.RELATIVE_PATH, Downloads.DISPLAY_NAME, Downloads.IS_PENDING)
         return c.contentResolver.query(uri, columns, null, null, null)?.use {
-            if (it.moveToFirst()) Download(File(it.getString(0)), it.getString(1), it.getString(2), it.getInt(3) == 1) else null
+            if (it.moveToFirst()) {
+                val diskPath = it.getString(0) ?: return@use null
+                val parent = it.getString(1) ?: return@use null
+                val name = it.getString(2) ?: return@use null
+                Download(File(diskPath), parent, name, it.getInt(3) == 1)
+            } else null
         }
     }
 

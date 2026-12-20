@@ -47,10 +47,10 @@ object SharePayloadParser {
         }
     }
 
-    fun isMediaStoreUri(uriString: String): Boolean {
-        val lower = uriString.lowercase()
-        return lower.startsWith("content://media/") || lower.startsWith("content://media@")
-    }
+    private val mediaStorePrefix = Regex("^content://(?:\\d+@)?media[/\\@]")
+
+    fun isMediaStoreUri(uriString: String): Boolean =
+        mediaStorePrefix.containsMatchIn(uriString.lowercase())
 
     fun isLikelyPreviewThumbnail(intentMime: String?, attachment: Attachment, hasHttpUrl: Boolean): Boolean {
         if (!hasHttpUrl) return false

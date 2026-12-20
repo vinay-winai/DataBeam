@@ -494,8 +494,10 @@ fn run(c: Config) -> anyhow::Result<Value> {
             while !cancel.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            share.router.shutdown().await?;
-            share._store.shutdown().await?;
+            let router_res = share.router.shutdown().await;
+            let store_res = share._store.shutdown().await;
+            router_res?;
+            store_res?;
             Ok(json!({"status":"stopped"}))
         } else {
             anyhow::ensure!(c.action == "receive", "Unknown action");

@@ -90,7 +90,9 @@ object StorageSpace {
             if (entry.optString("kind") != "file") continue
             val size = entry.optLong("size").coerceAtLeast(0L)
             if (size == 0L) continue
-            val file = File(outputDir, entry.optString("path"))
+            val relPath = entry.optString("path")
+            if (relPath.isEmpty() || relPath.split('/').any { it.isEmpty() || it == "." || it == ".." || '\\' in it }) continue
+            val file = File(outputDir, relPath)
             runCatching {
                 if (file.isFile) {
                     val allocated = Os.lstat(file.absolutePath).st_blocks * 512L
@@ -105,7 +107,7 @@ object StorageSpace {
         val allocated = if (direct) pendingAllocatedBytes(c, offer, rows) else stagedAllocatedBytes(output, offer)
         val dest = inspectDestination(c, saveFolder)
         return evaluateCrocReceive(
-            total = offer.getLong("total"),
+            total = offer.optLong("total").coerceAtLeast(0L),
             partialAllocated = allocated,
             direct = direct,
             customFolder = saveFolder.isNotEmpty(),

@@ -123,7 +123,7 @@ class OutgoingSources(private val context:Context,val directory:File,private val
                     (source.declaredLength==AssetFileDescriptor.UNKNOWN_LENGTH || source.declaredLength==stat.st_size) &&
                     Os.lseek(source.fileDescriptor,0,OsConstants.SEEK_CUR)>=0
             }.getOrDefault(false)
-            if(seekable && source!=null){
+            if(seekable){
                 val fd=source.parcelFileDescriptor.fd
                 val procPath="/proc/${Process.myPid()}/fd/$fd"
                 val canReopen=runCatching{java.io.FileInputStream(procPath).use{true}}.getOrDefault(false)
@@ -188,7 +188,7 @@ class OutgoingSources(private val context:Context,val directory:File,private val
         broker?.close();broker=null
         // Remove aliases before descriptor numbers can be reused for another file.
         val root=directory.canonicalFile.toPath()
-        aliases.forEach{alias->runCatching{if(alias.parentFile.canonicalFile.toPath().startsWith(root) && Files.isSymbolicLink(alias.toPath()))Files.deleteIfExists(alias.toPath())}}
+        aliases.forEach{alias->runCatching{if(alias.parentFile?.canonicalFile?.toPath()?.startsWith(root)==true && Files.isSymbolicLink(alias.toPath()))Files.deleteIfExists(alias.toPath())}}
         held.forEach{runCatching{it.close()}};held.clear();aliases.clear();restrictedDescriptors.clear()
     }
 }

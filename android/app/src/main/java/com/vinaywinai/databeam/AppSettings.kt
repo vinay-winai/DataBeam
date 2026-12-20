@@ -127,11 +127,7 @@ object AppSettings {
 
     @Synchronized fun clearForCompatBreak(c:Context) {
         val (store,blocked)=readStoreState(c)
-        if(blocked){
-            check(prefs(c).edit().clear().commit()){"Could not clear incompatible settings"}
-            resetCacheForTests()
-            return
-        }
+        if(blocked) return
         val copy=JSONObject(store.toString())
         val dropKeys=copy.keys().asSequence().filter { key ->
             key in listOf("verifySasSend","verifySasReceive") ||
@@ -378,7 +374,7 @@ object AppSettings {
             saveCustomRelays(store,list,newId,endpoint)
         }
         dupError?.let{return Result.failure(IllegalArgumentException(it))}
-        return Result.success(savedEntry ?: error("Could not save custom relay"))
+        return savedEntry?.let { Result.success(it) } ?: Result.failure(IllegalStateException("Could not save custom relay"))
     }
 
     @Synchronized fun deleteCustomRelay(c:Context,relayId:String) {

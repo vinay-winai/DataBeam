@@ -272,7 +272,10 @@ class TransferService : Service() {
     private var reviewCrocChanges=false
     @Volatile private var resumingCroc=false
     @Volatile private var retainedCrocResumeTimedOut=false
-    private var retainedCrocResumeWatchdog:Runnable?=null
+    @Volatile private var retainedCrocResumeWatchdog:Runnable?=null
+    @Volatile private var activeCrocWatchdog:Runnable?=null
+    @Volatile private var activeSwitchRelayRunnable:Runnable?=null
+    private var lastPolledPhase=""
     @Volatile private var partialDecision:String?=null
     @Volatile private var partialLatch:java.util.concurrent.CountDownLatch?=null
     @Volatile private var sasDecision:String?=null
@@ -336,6 +339,8 @@ class TransferService : Service() {
                     if(kind=="log"){
                         android.util.Log.w("DataBeamNative",payload)
                         log(payload)
+                    } else if(kind=="ticket"){
+                        log("ticket [redacted]")
                     } else if(kind !in listOf("receive-progress","transfer-progress","preparation-progress")) {
                         log("$kind $payload")
                     }
@@ -353,9 +358,12 @@ class TransferService : Service() {
                         }
                         timing.checkpoint(now);timing.save(state)
                         slowRelayAdvisor.update(now,state,crocEnabled)
+                        val curPhase=state.optString("phase")
+                        val largeCrocText=state.optString("mode")=="Croc" && state.optString("text").length>65_536
                         if(state.optString("mode")=="Croc" && state.optString("action")=="receive" && !cancelledPartialPrompt && !state.optBoolean("workingCleaned") &&
                             (state.optJSONArray("payloadNames")?.length() ?: 0)>0)checkpointCroc()
-                        else persist(sync = false)
+                        else if(!largeCrocText || curPhase!=lastPolledPhase)persist(sync = false)
+                        lastPolledPhase=curPhase
                     }
                     notifyTransfer("")
                 }
@@ -430,14 +438,20 @@ class TransferService : Service() {
         if(intent?.action=="pause") {
             val child=process
             val pid=crocPid
-            val canRetainCroc=synchronized(this){
-                state.optString("action")=="receive" && state.optString("mode")=="Croc" &&
+            val paused=synchronized(this){
+                val canRetainCroc=state.optString("action")=="receive" && state.optString("mode")=="Croc" &&
                     state.optString("status")=="running" && !state.has("crocReview")
+                if(canRetainCroc && partialLatch==null && sasLatch==null && child!=null && pid!=null &&
+                    runCatching{android.system.Os.kill(pid,android.system.OsConstants.SIGSTOP)}.isSuccess){
+                    timing.pause(SystemClock.elapsedRealtime());timing.save(state);state.put("connectionRetained",true)
+                    true
+                } else false
             }
-            if(canRetainCroc && partialLatch==null && sasLatch==null && child!=null && pid!=null &&
-                runCatching{android.system.Os.kill(pid,android.system.OsConstants.SIGSTOP)}.isSuccess) {
+            if(paused) {
                 retainedCrocResumeWatchdog?.let(main::removeCallbacks)
-                synchronized(this){timing.pause(SystemClock.elapsedRealtime());timing.save(state);state.put("connectionRetained",true)};update("paused","Paused · connection retained")
+                activeCrocWatchdog?.let(main::removeCallbacks)
+                activeSwitchRelayRunnable?.let(main::removeCallbacks)
+                update("paused","Paused · connection retained")
                 return START_NOT_STICKY
             }
         }
@@ -469,7 +483,7 @@ class TransferService : Service() {
         if(!busy.compareAndSet(false,true)) return START_NOT_STICKY
         // Foreground status precedes loading a large text configuration. Large
         // configs are private temporary files, never large Binder extras.
-        state=JSONObject()
+        synchronized(this){state=JSONObject()}
         val nm=getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL,"Transfers",NotificationManager.IMPORTANCE_LOW))
         if(Build.VERSION.SDK_INT>=29)startForeground(1,notification("Preparing transfer"),ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -477,71 +491,79 @@ class TransferService : Service() {
         stopping.set(false)
         sentSuccessfully.set(false)
         backgroundTimedOut=false
+        lastPolledPhase=""
         NativeBridge.prepare()
         try{
             val name=intent?.getStringExtra("configFile")
-            state=if(name!=null){
+            val parsed=if(name!=null){
                 require(name.matches(Regex("[0-9a-f-]{36}\\.json"))){"Invalid transfer configuration"}
                 val root=File(cacheDir,"start-config").canonicalFile;val config=File(root,name).canonicalFile
                 require(config.parentFile==root){"Invalid transfer configuration"}
                 try{JSONObject(config.readText(Charsets.UTF_8))}finally{config.delete()}
             }else JSONObject(intent?.getStringExtra("config") ?: "{}")
+            synchronized(this){state=parsed}
         }catch(error:Exception){
-            state=JSONObject().put("id",intent?.getStringExtra("sessionId").orEmpty()).put("mode",intent?.getStringExtra("mode").orEmpty())
-                .put("action",intent?.getStringExtra("action").orEmpty()).put("status","interrupted").put("message","Could not open transfer settings: ${error.message}")
+            synchronized(this){
+                state=JSONObject().put("id",intent?.getStringExtra("sessionId").orEmpty()).put("mode",intent?.getStringExtra("mode").orEmpty())
+                    .put("action",intent?.getStringExtra("action").orEmpty()).put("status","interrupted").put("message","Could not open transfer settings: ${error.message}")
+            }
             persist();busy.set(false);stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();return START_NOT_STICKY
         }
         // A requested code lookup belongs to this attempt only. Reopening an
         // interrupted transfer must still find the last accepted code and ticket.
-        val lookupCode=if(state.optString("mode")=="EasySendMe" && state.optString("action")=="receive")
-            EasyReceive.takeRequestedCode(state) else null
-        reviewCrocChanges=state.optBoolean("reviewCrocChanges")
-        resumingCroc=state.optBoolean("resumingCroc")
-        retainedCrocResumeTimedOut=false
-        partialDecision=null
-        partialLatch=null
-        sasDecision=null
-        sasLatch=null
-        cancelledPartialPrompt=false
-        TRANSIENT_START_KEYS.forEach(state::remove)
-        timing=TransferTiming(state.optJSONObject("timing")).apply{resume(SystemClock.elapsedRealtime());save(state)}
-        if(!state.has("saveFolder"))state.put("saveFolder",AppSettings.folder(this)).put("saveFolderLabel",AppSettings.folderLabel(this))
-        if(state.optString("mode")=="Croc" && state.optString("action")=="receive" && !state.has("unwrapCroc")){
-            state.put("unwrapCroc",!state.optBoolean("crocReadyToSave") && AppSettings.unwrapCroc(this))
-        }
-        if(state.optString("mode")!="Croc" && state.optString("action")=="receive" && !state.has("unwrapSendme")){
-            state.put("unwrapSendme",AppSettings.unwrapSendme(this))
-        }
-        clearRelayTrackingLocked()
-        state.put("preparing",false).put("speed",0).put("prepSpeed",0)
-        val priorDone=if(state.optString("mode")=="Croc")state.optLong("done") else 0L
-        val priorTotal=if(state.optString("mode")=="Croc")state.optLong("total") else 0L
-        if(state.optString("mode")=="Croc"){for(key in listOf("overallProgress","done","total","filesDone","filesTotal"))state.remove(key)}
-        if(state.optString("action")=="send") state.remove("ticket")
-        state.put("connectionRetained",false)
-        slowRelayAdvisor.reset()
-        lastSpeedAdvanceMs=0L
-        val (localVpn,delayMode,baseWaitMs)=computeBaseWait(state.optBoolean("peerVpnDetected"))
-        val initialPeerVpn=state.optBoolean("peerVpnDetected")
-        val consumedEscalation=delayMode!=ConnectionDelayMode.THIRTY_SEC &&
-            AppSettings.consumeAutoThirtySecSlot(this,state.optString("action"))
-        val extendedActive=consumedEscalation && baseWaitMs<CrocResumeTimeout.VPN_TIMEOUT_MS
-        val initialWaitMs=if(consumedEscalation) maxOf(baseWaitMs,CrocResumeTimeout.VPN_TIMEOUT_MS) else baseWaitMs
-        state.put("vpnDetected",localVpn)
-            .put("peerVpnDetected",initialPeerVpn)
-            .put("extendedThirtySecActive",extendedActive)
-            .put("connectionWaitMs",initialWaitMs)
-        wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"DataBeam:transfer").apply { acquire(6*60*60*1000L) }
-        wifiLock=runCatching {
-            val mode=if(Build.VERSION.SDK_INT>=29) android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            else @Suppress("DEPRECATION") android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            (applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager).createWifiLock(mode,"DataBeam:transfer").apply {
-                setReferenceCounted(false); acquire()
+        val (lookupCode,priorDone,priorTotal)=synchronized(this){
+            val lookup=if(state.optString("mode")=="EasySendMe" && state.optString("action")=="receive")
+                EasyReceive.takeRequestedCode(state) else null
+            reviewCrocChanges=state.optBoolean("reviewCrocChanges")
+            resumingCroc=state.optBoolean("resumingCroc")
+            retainedCrocResumeTimedOut=false
+            partialDecision=null
+            partialLatch=null
+            sasDecision=null
+            sasLatch=null
+            cancelledPartialPrompt=false
+            TRANSIENT_START_KEYS.forEach(state::remove)
+            timing=TransferTiming(state.optJSONObject("timing")).apply{resume(SystemClock.elapsedRealtime());save(state)}
+            if(!state.has("saveFolder"))state.put("saveFolder",AppSettings.folder(this)).put("saveFolderLabel",AppSettings.folderLabel(this))
+            if(state.optString("mode")=="Croc" && state.optString("action")=="receive" && !state.has("unwrapCroc")){
+                state.put("unwrapCroc",!state.optBoolean("crocReadyToSave") && AppSettings.unwrapCroc(this))
             }
-        }.getOrNull()
-        update("running","Preparing…")
-        main.post(poll)
-        job=Thread {
+            if(state.optString("mode")!="Croc" && state.optString("action")=="receive" && !state.has("unwrapSendme")){
+                state.put("unwrapSendme",AppSettings.unwrapSendme(this))
+            }
+            clearRelayTrackingLocked()
+            state.put("preparing",false).put("speed",0).put("prepSpeed",0)
+            val pDone=if(state.optString("mode")=="Croc")state.optLong("done") else 0L
+            val pTotal=if(state.optString("mode")=="Croc")state.optLong("total") else 0L
+            if(state.optString("mode")=="Croc"){for(key in listOf("overallProgress","done","total","filesDone","filesTotal"))state.remove(key)}
+            if(state.optString("action")=="send") state.remove("ticket")
+            state.put("connectionRetained",false)
+            slowRelayAdvisor.reset()
+            lastSpeedAdvanceMs=0L
+            val initialPeerVpn=state.optBoolean("peerVpnDetected")
+            val (localVpn,delayMode,baseWaitMs)=computeBaseWait(initialPeerVpn)
+            val consumedEscalation=delayMode!=ConnectionDelayMode.THIRTY_SEC &&
+                AppSettings.consumeAutoThirtySecSlot(this,state.optString("action"))
+            val extendedActive=consumedEscalation && baseWaitMs<CrocResumeTimeout.VPN_TIMEOUT_MS
+            val initialWaitMs=if(consumedEscalation) maxOf(baseWaitMs,CrocResumeTimeout.VPN_TIMEOUT_MS) else baseWaitMs
+            state.put("vpnDetected",localVpn)
+                .put("peerVpnDetected",initialPeerVpn)
+                .put("extendedThirtySecActive",extendedActive)
+                .put("connectionWaitMs",initialWaitMs)
+            Triple(lookup,pDone,pTotal)
+        }
+        try {
+            wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"DataBeam:transfer").apply { acquire(6*60*60*1000L) }
+            wifiLock=runCatching {
+                val mode=if(Build.VERSION.SDK_INT>=29) android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                else @Suppress("DEPRECATION") android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                (applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager).createWifiLock(mode,"DataBeam:transfer").apply {
+                    setReferenceCounted(false); acquire()
+                }
+            }.getOrNull()
+            update("running","Preparing…")
+            main.post(poll)
+            job=Thread {
             TransferCleanup.lock.lock()
             var terminal="complete"
             var terminalMessage="Complete"
@@ -621,15 +643,15 @@ class TransferService : Service() {
                         val offer=JSONObject(crocReceipt(config).readText())
                         val (wrapper,rows)=synchronized(this){state.getString("crocWrapper") to JSONObject(state.getJSONObject("crocPending").toString())}
                         synchronized(this){state.put("phase","Saving files").put("crocReadyToSave",true)}
-                        checkpointCroc()
+                        checkpointCroc(force=true,wait=true)
                         val directories=if(synchronized(this){state.optBoolean("crocUnwrapPending")})synchronized(this){JSONObject(state.getJSONObject("publishedDirectories").toString())}
                             else CrocDownloads.publish(this,offer,wrapper,rows){stopping.get()}
                         val unwrap=config.optBoolean("unwrapCroc")
                         if(unwrap){
                             val targets=synchronized(this){state.optJSONObject("crocMoveTargets")?.let{JSONObject(it.toString())} ?: JSONObject()}
-                            snapshotPublished(rows,directories,targets,includeTargets=true,unwrapPending=true)
+                            snapshotPublished(rows,directories,targets,includeTargets=true,unwrapPending=true,durable=true)
                             CrocDownloads.moveOut(this,wrapper,rows,directories,targets,{stopping.get()}){
-                                snapshotPublished(rows,directories,targets,includeTargets=true)
+                                snapshotPublished(rows,directories,targets,includeTargets=true,durable=true)
                             }
                         }
                         val (recordState,recordRev)=recordStateSnapshot{
@@ -660,18 +682,18 @@ class TransferService : Service() {
                                     state.put(key,it)
                                     if(crocFiles)state.put("crocReadyToSave",true)
                                 }
-                                checkpointCroc()
+                                checkpointCroc(force=true,wait=true)
                             }
                         }else null
                         val sourceDigests=mutableMapOf<String,Pair<Long,ByteArray>>()
                         Storage.publishDownloads(this,File(output),published,{stopping.get()},config.optString("saveFolder"),directories,{_,_->
-                            checkpointJsonCopy("publishedDirectories",directories,crocFiles)
+                            checkpointJsonCopy("publishedDirectories",directories,crocFiles,durable=true)
                         },wrapper,topLevelNames,nativeWrapper,sourceDigests){_,_->
-                            checkpointJsonCopy("published",published,crocFiles)
+                            checkpointJsonCopy("published",published,crocFiles,durable=true)
                         }
                         if(unwrap)synchronized(this){state.put(if(crocFiles)"crocMoved" else "nativeMoved",true)}
-                        val receipt=synchronized(this){JSONObject(state.toString())}
-                        TransferCleanup.saved(this,receipt,sourceDigests,{stopping.get()})
+                        val (receipt,receiptRev)=recordStateSnapshot{}
+                        TransferCleanup.saved(this,receipt,sourceDigests,{stopping.get()},expectedSequence=receiptRev)
                         synchronized(this){
                             state.put("workingCleaned",true)
                             state.remove("nativeReadyToSave")
@@ -787,6 +809,13 @@ class TransferService : Service() {
                 }
             }
         }.apply { name="DataBeam transfer";start() }
+        } catch(error:Throwable) {
+            main.removeCallbacks(poll)
+            releaseLocks()
+            busy.set(false)
+            runCatching{stopForeground(STOP_FOREGROUND_REMOVE);stopSelfResult(startId)}
+            throw error
+        }
         return START_NOT_STICKY
     }
     private fun stageSources(c:JSONObject) {
@@ -869,9 +898,10 @@ class TransferService : Service() {
             }
             nativeConfig.put("ticketTimeoutMillis",remaining)
         }
-        val stageBeforeNative=synchronized(this){state.optString("message")}
-        val stagePhaseBeforeNative=synchronized(this){state.optString("phase")}
-        log("run-native action=${c.optString("action")} mode=${c.optString("mode")} timeoutMs=${nativeConfig.optLong("ticketTimeoutMillis",-1)} localVpn=${nativeConfig.optBoolean("localVpn")} cacheBytes=${state.optLong("cachedReceiveBytes")} peerVpn=${state.optBoolean("peerVpnDetected")}")
+        val (stageBeforeNative,stagePhaseBeforeNative,cacheBytesSnap,peerVpnSnap)=synchronized(this){
+            listOf(state.optString("message"),state.optString("phase"),state.optLong("cachedReceiveBytes").toString(),state.optBoolean("peerVpnDetected").toString())
+        }
+        log("run-native action=${c.optString("action")} mode=${c.optString("mode")} timeoutMs=${nativeConfig.optLong("ticketTimeoutMillis",-1)} localVpn=${nativeConfig.optBoolean("localVpn")} cacheBytes=$cacheBytesSnap peerVpn=$peerVpnSnap")
         val result=JSONObject(NativeBridge.run(nativeConfig.toString()))
         if(result.optString("status")=="error"){
             if(result.optBoolean("recommendCroc"))synchronized(this){state.put("suggestCroc",true)}
@@ -898,7 +928,7 @@ class TransferService : Service() {
                 // Remove Sendme blobs once verified export is staged so publishing stays within ~2x peak space.
                 runCatching {
                     val ticketValue=c.optString("ticket")
-                    if(NativeBridge.hash(ticketValue).isNotEmpty())ReceiveCache.delete(File(filesDir,"blobs"),ticketValue)
+                    if(NativeBridge.hash(ticketValue).isNotEmpty())TransferCleanup.deleteUnsharedReceiveCache(this,c.getString("id"),ticketValue)
                     TransferCleanup.remove(filesDir,"blobs/${c.getString("id")}")
                 }
             }
@@ -956,17 +986,17 @@ class TransferService : Service() {
         mutate()
         JSONObject(state.toString()) to stateRevision.incrementAndGet()
     }
-    private fun checkpointJsonCopy(key:String,value:JSONObject,useCheckpoint:Boolean=true){
+    private fun checkpointJsonCopy(key:String,value:JSONObject,useCheckpoint:Boolean=true,durable:Boolean=false){
         synchronized(this){state.put(key,JSONObject(value.toString()))}
-        if(useCheckpoint)checkpointCroc() else persist()
+        if(useCheckpoint)checkpointCroc(force=durable,wait=durable) else persist()
     }
-    private fun snapshotPublished(rows:JSONObject,directories:JSONObject,targets:JSONObject,includeTargets:Boolean=false,unwrapPending:Boolean=false){
+    private fun snapshotPublished(rows:JSONObject,directories:JSONObject,targets:JSONObject,includeTargets:Boolean=false,unwrapPending:Boolean=false,durable:Boolean=false){
         synchronized(this){
             state.put("published",JSONObject(rows.toString())).put("publishedDirectories",JSONObject(directories.toString()))
             if(unwrapPending)state.put("crocUnwrapPending",true)
             if(includeTargets)state.put("crocMoveTargets",JSONObject(targets.toString()))
         }
-        checkpointCroc()
+        checkpointCroc(force=durable,wait=durable)
     }
     private fun resolvePublishWrapper(config:JSONObject,crocFiles:Boolean,nativeWrapper:String,unwrap:Boolean):String {
         if(unwrap)return ""
@@ -979,7 +1009,7 @@ class TransferService : Service() {
                 state.put(key,it)
                 if(crocFiles)state.put("crocReadyToSave",true)
             }
-            checkpointCroc()
+            checkpointCroc(force=true,wait=true)
         }
     }
     private fun computeBaseWait(
@@ -1109,9 +1139,10 @@ class TransferService : Service() {
                 clearRelayTrackingLocked()
             }
         }
+        val allowDohForRelay=customRelayInput.isEmpty() || !RelayDns.isLikelyLocalHostname(relayHost)
         val resolvedRelay=preResolvedRelay ?: if(RelayDns.needsDnsLookup(relayHost)){
             synchronized(this){state.put("phase","Resolving relay DNS").put("message","Looking up Croc relay $relayHost…")};persist()
-            RelayDns.resolveEndpoint(relay,stopped={stopping.get()}){
+            RelayDns.resolveEndpoint(relay,stopped={stopping.get()},allowDoh=allowDohForRelay){
                 synchronized(this){
                     state.put("phase","Resolving relay DNS (DoH)")
                         .put("message","Local DNS timed out; resolving $relayHost via DoH (1.1.1.1 / 8.8.8.8)…")
@@ -1124,7 +1155,7 @@ class TransferService : Service() {
                 };persist()
             }
         } else {
-            RelayDns.resolveEndpoint(relay,stopped={stopping.get()})
+            RelayDns.resolveEndpoint(relay,stopped={stopping.get()},allowDoh=allowDohForRelay)
         }
         check(!stopping.get()){"Stopped"}
         if(!triedResolved.add(resolvedRelay)){
@@ -1229,7 +1260,8 @@ class TransferService : Service() {
         val attemptNetSeq=AtomicLong(networkChangeSeq.get())
         val networkChangedAtMs=AtomicLong(0L)
         val watchdog=Runnable{
-            if(waitingForSender.compareAndSet(true,false) && p.isAlive && !stopping.get()){
+            val retainedPaused=synchronized(this){state.optBoolean("connectionRetained") && state.optString("status")=="paused"}
+            if(!retainedPaused && waitingForSender.compareAndSet(true,false) && p.isAlive && !stopping.get()){
                 val reason=synchronized(this){timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),false,relayHint,isEasyCrocLookup)}
                 timeoutMessage.set(reason)
                 resumeTimedOut.set(true)
@@ -1238,15 +1270,19 @@ class TransferService : Service() {
         }
         val nextRotationTarget=java.util.concurrent.atomic.AtomicReference<Pair<Int,String>?>(null)
         val switchRelayRunnable=Runnable{
+            val retainedPaused=synchronized(this){state.optBoolean("connectionRetained") && state.optString("status")=="paused"}
             val target=nextRotationTarget.get()
             val curDeadline=effectiveDeadlineRef.get()
-            if(target!=null && !peerJoined.get() && !stopping.get() && p.isAlive && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && (curDeadline==null || SystemClock.elapsedRealtime()<curDeadline) && switchingRelay.compareAndSet(false,true)){
+            if(!retainedPaused && target!=null && !peerJoined.get() && !stopping.get() && p.isAlive && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && (curDeadline==null || SystemClock.elapsedRealtime()<curDeadline) && switchingRelay.compareAndSet(false,true)){
                 waitingForSender.set(false)
                 main.removeCallbacks(watchdog)
                 log("No sender waiting on $relay yet; checking compatible relay ${receiveCandidates[target.first]}…")
                 p.destroyForcibly()
             }
         }
+        activeCrocWatchdog=watchdog
+        activeSwitchRelayRunnable=switchRelayRunnable
+        var attemptDeadline=deadline
         effectiveDeadlineRef.get()?.let{main.postDelayed(watchdog,(it-SystemClock.elapsedRealtime()).coerceAtLeast(0L))}
         val sasRejected=AtomicBoolean(false)
         val errors=StringBuffer()
@@ -1373,7 +1409,7 @@ class TransferService : Service() {
                 CrocResumeTimeout.WatchdogAction.RESET_IDLE->{
                     val curDeadline=effectiveDeadlineRef.get()
                     waitingForSender.set(true)
-                    if(curDeadline!=null)rescheduleWatchdog(deadline ?: curDeadline,reconnectingMidTransfer)
+                    if(curDeadline!=null)rescheduleWatchdog(attemptDeadline ?: curDeadline,reconnectingMidTransfer)
                     else main.removeCallbacks(watchdog)
                 }
                 CrocResumeTimeout.WatchdogAction.NONE->{}
@@ -1395,8 +1431,10 @@ class TransferService : Service() {
                     }
                 }
                 if(peerVpn && allowWait){
-                    val extended=effectiveDeadlineRef.updateAndGet{cur->cur?.let{maxOf(it,SystemClock.elapsedRealtime()+CrocResumeTimeout.VPN_TIMEOUT_MS)}}
-                    if(waitingForSender.get() && extended!=null)rescheduleWatchdog(deadline ?: extended,reconnectingMidTransfer)
+                    val targetDeadline=SystemClock.elapsedRealtime()+CrocResumeTimeout.VPN_TIMEOUT_MS
+                    val extended=effectiveDeadlineRef.updateAndGet{cur->cur?.let{maxOf(it,targetDeadline)}}
+                    attemptDeadline=attemptDeadline?.let{maxOf(it,targetDeadline)} ?: extended
+                    if(waitingForSender.get() && extended!=null)rescheduleWatchdog(attemptDeadline ?: extended,reconnectingMidTransfer)
                 }
                 persist(sync=false)
                 return
@@ -1448,7 +1486,7 @@ class TransferService : Service() {
                 persist()
                 return
             }
-            if(managedReceive && downloadMap!=null && line.startsWith("DATABEAM_RESET_V1 ")){
+            if(managedReceive && line.startsWith("DATABEAM_RESET_V1 ")){
                 val token=line.substringAfter(' ').trim()
                 val revision=JSONObject(File(crocReceipt(c).path+".revision").readText())
                 check(token.matches(Regex("[0-9a-f]{32}")) && token==revision.getString("id")){"The saved Croc update changed"}
@@ -1457,14 +1495,14 @@ class TransferService : Service() {
                     state.put("phase","Updating partial files")
                     state.optBoolean("crocDirect")
                 }
-                checkpointCroc()
+                checkpointCroc(force=true,wait=true)
                 if(isDirect){
                     val wrapper=synchronized(this){state.getString("crocWrapper")}
                     val rows=synchronized(this){JSONObject(state.getJSONObject("crocPending").toString())}
                     CrocDownloads.resetRevision(this,wrapper,rows,revision){
-                        checkpointJsonCopy("crocPending",rows)
+                        checkpointJsonCopy("crocPending",rows,durable=true)
                     }
-                    checkpointJsonCopy("crocPending",rows)
+                    checkpointJsonCopy("crocPending",rows,durable=true)
                 }
                 p.outputStream.write("reset $token\n".toByteArray(Charsets.UTF_8))
                 p.outputStream.flush()
@@ -1513,7 +1551,12 @@ class TransferService : Service() {
                             synchronized(this){
                                 for(key in listOf("saveFolder","saveFolderLabel","crocWrapper","crocDirect","crocStaged","crocPending","crocReadyToSave","crocUnwrapPending","crocMoveTargets","published","publishedDirectories","done")){
                                     c.remove(key);state.remove(key)
-                                    if(oldEntry.has(key)){val v=oldEntry.get(key);c.put(key,v);state.put(key,v)}
+                                    if(oldEntry.has(key)){
+                                        val rawVal=oldEntry.get(key)
+                                        val copyForC=if(rawVal is JSONObject)JSONObject(rawVal.toString()) else rawVal
+                                        val copyForState=if(rawVal is JSONObject)JSONObject(rawVal.toString()) else rawVal
+                                        c.put(key,copyForC);state.put(key,copyForState)
+                                    }
                                 }
                                 val oldRecvCode=oldEntry.optString("receiveCode",code)
                                 if(oldEntry.optBoolean("crocReadyToSave") && oldEntry.has("unwrapCroc")){
@@ -1526,7 +1569,7 @@ class TransferService : Service() {
                                     .put("saveFolder",oldEntry.optString("saveFolder"))
                                     .put("saveFolderLabel",oldEntry.optString("saveFolderLabel"))
                             }
-                            checkpointCroc()
+                            checkpointCroc(force=true,wait=true)
                             if(oldEntry.optBoolean("crocReadyToSave")){
                                 switchedReadyToSave.set(true)
                                 abortOffer()
@@ -1552,11 +1595,11 @@ class TransferService : Service() {
                     val paths=try{
                         val wrapper=existingWrapper.ifBlank{CrocDownloads.reserve(this,offer.getString("wrapper"))}
                         synchronized(this){state.put("crocDirect",true).put("crocWrapper",wrapper).put("crocPending",JSONObject(rows.toString()))}
-                        checkpointCroc()
+                        checkpointCroc(force=true,wait=true)
                         val prepared=CrocDownloads.prepare(this,offer,wrapper,rows,{stopping.get()}){
-                            checkpointJsonCopy("crocPending",rows)
+                            checkpointJsonCopy("crocPending",rows,durable=true)
                         }
-                        checkpointJsonCopy("crocPending",rows)
+                        checkpointJsonCopy("crocPending",rows,durable=true)
                         prepared
                     }catch(error:Exception){
                         if(previouslyDirect || stopping.get())throw error
@@ -1566,7 +1609,7 @@ class TransferService : Service() {
                             state.put("crocStaged",true)
                             state.remove("crocDirect");state.remove("crocPending");state.remove("crocWrapper")
                         }
-                        checkpointCroc()
+                        checkpointCroc(force=true,wait=true)
                         direct=false
                         if(!checkStorage(direct))return
                         log("Croc Downloads fallback: ${error.message}")
@@ -1659,6 +1702,8 @@ class TransferService : Service() {
         val exit=try{p.waitFor()}finally{
             if(action=="send"){lastCrocRoomCode=code;lastCrocRoomStoppedAtMs=SystemClock.elapsedRealtime()}
             waitingForSender.set(false);main.removeCallbacks(watchdog);main.removeCallbacks(switchRelayRunnable);main.removeCallbacks(networkWatchRunnable)
+            if(activeCrocWatchdog===watchdog)activeCrocWatchdog=null
+            if(activeSwitchRelayRunnable===switchRelayRunnable)activeSwitchRelayRunnable=null
             err.join();runCatching{p.outputStream.close()};textFile?.delete();downloadMap?.delete();process=null;crocPid=null
             // The child owns the probe directory and may read its receipt on reconnect.
             if(discardProbeAfterExit)runCatching{TransferCleanup.discardProbe(this,attemptId)}
@@ -1770,7 +1815,7 @@ class TransferService : Service() {
                 val (liveVpn,_,liveWaitMs)=computeBaseWait(synchronized(this){state.optBoolean("peerVpnDetected")})
                 NativeBridge.setLocalVpn(liveVpn)
                 synchronized(this){state.put("vpnDetected",liveVpn).put("connectionWaitMs",maxOf(state.optLong("connectionWaitMs",liveWaitMs),liveWaitMs)).remove("route");state.put("code",replacement).put("codeRevision",replacement).put("relayNotice",notice)}
-                log(notice);update("running","Retrying with replacement code…")
+                log("Generated replacement Croc code for $endpoint");update("running","Retrying with replacement code…")
                 return crocAttempt(c,action,text,false,null)
             }
             if(isEasyCrocLookup && !payloadStarted.get()){
@@ -1789,15 +1834,14 @@ class TransferService : Service() {
         android.util.Log.d("TransferService",line)
     }
     private fun update(status:String,message:String) {
-        // Snapshot under the lock; record + notify happen outside it (A6) so
-        // the service monitor is not held across encrypt/record/binder work.
+        // Snapshot under the lock; encrypt, commit, record, and notify happen outside it (A6).
         val (snapshot,rev)=synchronized(this){
             state.put("status",status).put("message",message)
-            val r=stateRevision.incrementAndGet()
-            saveState(this,state,true,r)
-            state.toString() to r
+            state.toString() to stateRevision.incrementAndGet()
         }
-        runCatching{TransferCleanup.record(this,JSONObject(snapshot),allowCap=false,expectedSequence=rev)}
+        val parsed=JSONObject(snapshot)
+        saveState(this,parsed,true,rev)
+        runCatching{TransferCleanup.record(this,parsed,allowCap=false,expectedSequence=rev)}
         notifyTransfer(message)
     }
     private fun notifyTransfer(message:String) {
@@ -1848,7 +1892,12 @@ class TransferService : Service() {
         latch:java.util.concurrent.CountDownLatch,
         clearLatch:()->Unit,
     ) {
-        synchronized(this){state.put(key,prompt).put("phase",phase).put("message",message)}
+        synchronized(this){
+            state.put(key,prompt)
+            if(!(state.optBoolean("connectionRetained") && state.optString("status")=="paused")){
+                state.put("phase",phase).put("message",message)
+            }
+        }
         persist()
         try {
             while(!stopping.get() && p.isAlive && !latch.await(150,java.util.concurrent.TimeUnit.MILLISECONDS)){}

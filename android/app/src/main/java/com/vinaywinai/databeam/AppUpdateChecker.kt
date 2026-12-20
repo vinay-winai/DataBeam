@@ -51,7 +51,7 @@ object AppUpdateChecker {
 
     internal fun sanitizeReleaseUrl(rawUrl: String?): String {
         val trimmed = rawUrl.orEmpty().trim()
-        return if (trimmed.startsWith(ALLOWED_RELEASE_URL_PREFIX)) trimmed else RELEASES_URL
+        return if (trimmed == ALLOWED_RELEASE_URL_PREFIX || trimmed.startsWith("$ALLOWED_RELEASE_URL_PREFIX/")) trimmed else RELEASES_URL
     }
 
     internal fun parseLatestRelease(jsonBody: String, currentVersion: String): AppUpdateInfo? {
@@ -123,7 +123,10 @@ object AppUpdateChecker {
                 if (update != null) {
                     observe(appContext, update.version, update.url)
                 } else {
-                    clearObservedVersion(appContext)
+                    val json = JSONObject(body)
+                    val isStable = !json.optBoolean("draft") && !json.optBoolean("prerelease") &&
+                        parseStableSemver(json.optString("tag_name").trim()) != null
+                    if (isStable && baseSemver(currentVersion) != null) clearObservedVersion(appContext)
                 }
                 nextCheckElapsedMs = SystemClock.elapsedRealtime() + CHECK_INTERVAL_MS
                 onChanged()

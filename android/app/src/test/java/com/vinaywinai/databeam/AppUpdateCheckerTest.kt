@@ -57,4 +57,16 @@ class AppUpdateCheckerTest {
         // Clock jumped backwards relative to stored timestamp -> allow refresh safely.
         assertTrue(AppUpdateChecker.shouldFetch(2_000_000L, 1_000_000L, 0L, 100L))
     }
+
+    @Test
+    fun sanitizeReleaseUrlRequiresPathBoundary() {
+        assertEquals(
+            AppUpdateChecker.RELEASES_URL,
+            AppUpdateChecker.sanitizeReleaseUrl("https://github.com/vinay-winai/DataBeam/releases-other"),
+        )
+        assertEquals(
+            "https://github.com/vinay-winai/DataBeam/releases/tag/v1.2.0",
+            AppUpdateChecker.sanitizeReleaseUrl("https://github.com/vinay-winai/DataBeam/releases/tag/v1.2.0"),
+        )
+    }
 }

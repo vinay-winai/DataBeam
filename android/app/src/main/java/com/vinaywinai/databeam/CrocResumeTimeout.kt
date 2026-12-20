@@ -146,7 +146,7 @@ internal object CrocResumeTimeout {
         if (mode != "Croc" || !payloadStarted || terminalPhase || hasActivePrompt || connectionRetained) {
             return false
         }
-        if (route == "tailcat") {
+        if (route == "derp") {
             return false
         }
         val changedAt = networkChangedAtMs ?: return false

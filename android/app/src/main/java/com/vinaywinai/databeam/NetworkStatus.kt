@@ -66,10 +66,8 @@ object NetworkStatus {
         }.trim().lowercase()
         if (host.isEmpty()) return false
         if (host == "localhost" || host.endsWith(".local")) return true
-        // Avoid DNS lookups on hostnames: only parse numeric IP literals.
-        val isNumericIpv4 = host.all { it.isDigit() || it == '.' }
-        val isNumericIpv6 = host.contains(':')
-        if (!isNumericIpv4 && !isNumericIpv6) return false
+        // Avoid DNS lookups on hostnames or malformed numeric strings.
+        if (!RelayDns.isIpLiteral(host)) return false
         return runCatching {
             val addr = InetAddress.getByName(host)
             if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) {
@@ -172,7 +170,11 @@ object NetworkStatus {
             connection.connectTimeout = 5000
             connection.readTimeout = 10000
             connection.instanceFollowRedirects = false
-            check(connection.responseCode == 200) { httpError(connection.responseCode) }
+            if (connection.responseCode != 200) {
+                runCatching { connection.errorStream?.close() }
+                error(httpError(connection.responseCode))
+            }
+            check(connection.contentLengthLong <= maxBytes) { sizeError }
             val bytes = ByteArrayOutputStream()
             connection.inputStream.use { input ->
                 val buffer = ByteArray(bufferSize)

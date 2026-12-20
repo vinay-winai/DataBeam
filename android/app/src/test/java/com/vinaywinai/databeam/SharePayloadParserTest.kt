@@ -163,4 +163,11 @@ class SharePayloadParserTest {
         assertEquals("text", unknownMime.defaultKind)
         assertEquals("https://example.com/post", unknownMime.textValue)
     }
+
+    @Test fun multiUserMediaStoreUrisAreRecognizedAsMediaStore() {
+        assertTrue(SharePayloadParser.isMediaStoreUri("content://media/external/images/media/1"))
+        assertTrue(SharePayloadParser.isMediaStoreUri("content://0@media/external/images/media/1"))
+        assertTrue(SharePayloadParser.isMediaStoreUri("content://10@media/external/images/media/42"))
+        assertFalse(SharePayloadParser.isMediaStoreUri("content://com.android.chrome.FileProvider/preview/thumb.png"))
+    }
 }

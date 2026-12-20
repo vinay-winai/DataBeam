@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** Resolves Croc relay hostnames, falling back to DoH if local/hotspot DNS stalls. */
 internal object RelayDns {
-    private val ipv4Literal = Regex("^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
+    internal val ipv4Literal = Regex("^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
 
     fun parseEndpoint(endpoint: String): Pair<String, String>? {
         val trimmed = endpoint.trim()
@@ -24,6 +24,8 @@ internal object RelayDns {
             val port = if (rest.startsWith(":")) rest.substring(1) else return null
             return if (port.isNotEmpty()) host to port else null
         }
+        // Bare IPv6 literals contain multiple colons and have no bracketed port.
+        if (trimmed.count { it == ':' } > 1) return null
         val colon = trimmed.lastIndexOf(':')
         if (colon <= 0 || colon >= trimmed.length - 1) return null
         return trimmed.substring(0, colon) to trimmed.substring(colon + 1)
@@ -32,10 +34,47 @@ internal object RelayDns {
     fun formatEndpoint(host: String, port: String): String =
         if (':' in host && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
 
+    internal fun isValidIpv6Literal(raw: String): Boolean {
+        val clean = raw.substringBefore('%')
+        if (clean.isEmpty() || !clean.contains(':')) return false
+        val doubleColon = clean.indexOf("::")
+        if (doubleColon >= 0 && clean.indexOf("::", doubleColon + 2) >= 0) return false
+        if (clean.startsWith(':') && !clean.startsWith("::")) return false
+        if (clean.endsWith(':') && !clean.endsWith("::")) return false
+        val halves = if (doubleColon >= 0) listOf(clean.substring(0, doubleColon), clean.substring(doubleColon + 2)) else listOf(clean)
+        var groups = 0
+        halves.forEachIndexed { halfIdx, part ->
+            if (part.isEmpty()) return@forEachIndexed
+            val tokens = part.split(':')
+            tokens.forEachIndexed { idx, token ->
+                val isLastToken = halfIdx == halves.lastIndex && idx == tokens.lastIndex
+                if (isLastToken && token.contains('.')) {
+                    if (!ipv4Literal.matches(token)) return false
+                    groups += 2
+                } else {
+                    if (token.isEmpty() || token.length > 4) return false
+                    if (!token.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return false
+                    groups += 1
+                }
+            }
+        }
+        return if (doubleColon >= 0) groups < 8 else groups == 8
+    }
+
     fun isIpLiteral(host: String): Boolean {
         val clean = host.trim().removePrefix("[").removeSuffix("]")
-        return ipv4Literal.matches(clean) ||
-            (':' in clean && clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' || it == '%' })
+        return ipv4Literal.matches(clean) || isValidIpv6Literal(clean)
+    }
+
+    fun isLikelyLocalHostname(host: String): Boolean {
+        val clean = host.trim().removePrefix("[").removeSuffix("]").trimEnd('.').lowercase()
+        if (clean.isEmpty() || isIpLiteral(clean)) return false
+        return clean == "localhost" ||
+            '.' !in clean ||
+            clean.endsWith(".local") ||
+            clean.endsWith(".lan") ||
+            clean.endsWith(".internal") ||
+            clean.endsWith(".home.arpa")
     }
 
     fun needsDnsLookup(host: String): Boolean = host.isNotBlank() && !isIpLiteral(host)
@@ -64,16 +103,33 @@ internal object RelayDns {
         preferIpv4(InetAddress.getAllByName(host))
     }.getOrNull()
 
+    private const val MAX_DOH_RESPONSE_BYTES = 64 * 1024
+
     private fun queryDohUrl(url: String, recordType: Int): String? = runCatching {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 2_500
             readTimeout = 2_500
+            instanceFollowRedirects = false
             setRequestProperty("Accept", "application/dns-json")
         }
         try {
             if (conn.responseCode in 200..299) {
-                parseDohAnswer(conn.inputStream.bufferedReader().use { it.readText() }, recordType)
-            } else null
+                if (conn.contentLengthLong > MAX_DOH_RESPONSE_BYTES) return@runCatching null
+                val out = java.io.ByteArrayOutputStream()
+                conn.inputStream.use { input ->
+                    val buffer = ByteArray(4096)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        if (out.size() + n > MAX_DOH_RESPONSE_BYTES) return@runCatching null
+                        out.write(buffer, 0, n)
+                    }
+                }
+                parseDohAnswer(out.toString(Charsets.UTF_8.name()), recordType)
+            } else {
+                runCatching { conn.errorStream?.close() }
+                null
+            }
         } finally {
             conn.disconnect()
         }
@@ -143,6 +199,7 @@ internal object RelayDns {
         sleepMs: (Long) -> Unit = { Thread.sleep(it) },
         systemResolver: (String) -> String? = ::systemLookup,
         dohResolver: (String) -> String? = ::dohLookup,
+        allowDoh: Boolean = true,
         onFallback: () -> Unit = {},
         onDohSuccess: () -> Unit = {},
     ): String? {
@@ -166,6 +223,12 @@ internal object RelayDns {
         resolved.get()?.let { return it }
         if (stopped()) return null
 
+        if (!allowDoh) {
+            while (!stopped() && resolved.get() == null && !systemDone.get() && nowMs() < finalDeadline) {
+                sleepMs(25L)
+            }
+            return resolved.get()
+        }
         onFallback()
         val dohDone = java.util.concurrent.atomic.AtomicBoolean(false)
         val dohResolved = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -193,6 +256,7 @@ internal object RelayDns {
     fun resolveEndpoint(
         endpoint: String,
         stopped: () -> Boolean = { false },
+        allowDoh: Boolean = true,
         onDohSuccess: () -> Unit = { NetworkStatus.recordSlowPath() },
         onFallback: () -> Unit = {},
     ): String {
@@ -200,12 +264,12 @@ internal object RelayDns {
         if (parsed == null) {
             val host = endpoint.trim()
             return if (needsDnsLookup(host)) {
-                resolveHost(host, stopped = stopped, onFallback = onFallback, onDohSuccess = onDohSuccess) ?: endpoint
+                resolveHost(host, stopped = stopped, allowDoh = allowDoh, onFallback = onFallback, onDohSuccess = onDohSuccess) ?: endpoint
             } else endpoint
         }
         val (host, port) = parsed
         if (!needsDnsLookup(host)) return endpoint
-        val ip = resolveHost(host, stopped = stopped, onFallback = onFallback, onDohSuccess = onDohSuccess) ?: return endpoint
+        val ip = resolveHost(host, stopped = stopped, allowDoh = allowDoh, onFallback = onFallback, onDohSuccess = onDohSuccess) ?: return endpoint
         return formatEndpoint(ip, port)
     }
 
@@ -213,7 +277,12 @@ internal object RelayDns {
         val trimmed = endpoint.trim().lowercase()
         if (trimmed.isEmpty()) return false
         val host = parseEndpoint(trimmed)?.first ?: trimmed.trim('[', ']')
-        val clean = host.trim('[', ']')
-        return clean == "localhost" || clean == "::1" || clean == "127.0.0.1" || clean.startsWith("127.")
+        val clean = host.trim('[', ']').trimEnd('.')
+        if (clean == "localhost") return true
+        if (ipv4Literal.matches(clean)) return clean.startsWith("127.")
+        if (!isValidIpv6Literal(clean)) return false
+        return runCatching {
+            InetAddress.getByName(clean).isLoopbackAddress
+        }.getOrDefault(false)
     }
 }

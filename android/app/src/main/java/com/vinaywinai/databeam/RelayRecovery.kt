@@ -828,7 +828,7 @@ object RelayRecovery {
         .put("relays", org.json.JSONArray(pool.relays))
         .put("compat_pool_sizes", org.json.JSONArray(pool.compatPoolSizes))
         .put("esm_relays", org.json.JSONArray(pool.esmRelays))
-        .apply { if (pool.esmRevision > 0) put("esm_revision", pool.esmRevision) }
+        .put("esm_revision", pool.esmRevision)
         .toString()
 
     internal fun shouldFetchManifest(checkedAtWallMs: Long, retryAfterElapsedMs: Long, nowWallMs: Long, nowElapsedMs: Long): Boolean {
@@ -843,12 +843,29 @@ object RelayRecovery {
         return nowWallMs - checkedAtWallMs >= CHECK_INTERVAL_MS
     }
 
+    private val poolLock = Any()
+
     private fun loadCachedPool(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, 0)
         val raw = prefs.getString(KEY_MANIFEST, null) ?: return
         val pool = runCatching { parseManifest(raw) }.getOrNull() ?: return
-        if (pool.revision >= DEFAULT_REVISION && pool.revision >= currentPool.revision) {
-            currentPool = pool
+        synchronized(poolLock) {
+            if (pool.revision < DEFAULT_REVISION) return
+            val current = currentPool
+            val nextPublic = pool.revision >= current.revision
+            val nextEsm = pool.esmRevision >= current.esmRevision
+            if (!nextPublic && !nextEsm) return
+            currentPool = if (nextPublic && nextEsm) pool else current.copy(
+                version = if (nextPublic) pool.version else current.version,
+                revision = if (nextPublic) pool.revision else current.revision,
+                relays = if (nextPublic) pool.relays else current.relays,
+                compatPoolSizes = if (nextPublic) pool.compatPoolSizes else current.compatPoolSizes,
+                overridePublicRelays = if (nextPublic) pool.overridePublicRelays else current.overridePublicRelays,
+                minCompatPoolSize = if (nextPublic) pool.minCompatPoolSize else current.minCompatPoolSize,
+                prevPoolSize = if (nextPublic) pool.prevPoolSize else current.prevPoolSize,
+                esmRelays = if (nextEsm) pool.esmRelays else current.esmRelays,
+                esmRevision = if (nextEsm) pool.esmRevision else current.esmRevision,
+            )
         }
     }
 
@@ -908,20 +925,22 @@ object RelayRecovery {
     private data class Quint<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
 
     private fun fetchAndParsePool(minRevision: Long): Pair<RelayPool, String> {
-        var dnsResult: Result<RelayPool>? = null
-        var manifestResult: Result<RelayPool>? = null
+        val dnsResult = java.util.concurrent.atomic.AtomicReference<Result<RelayPool>?>(null)
+        val manifestResult = java.util.concurrent.atomic.AtomicReference<Result<RelayPool>?>(null)
         val latch = CountDownLatch(2)
         Thread {
-            dnsResult = runCatching { fetchDnsTxtPool(minRevision) }
+            dnsResult.set(runCatching { fetchDnsTxtPool(minRevision) })
             latch.countDown()
         }.apply { isDaemon = true; start() }
         Thread {
-            manifestResult = runCatching { parseManifest(fetchManifestRaw()) }
+            manifestResult.set(runCatching { parseManifest(fetchManifestRaw()) })
             latch.countDown()
         }.apply { isDaemon = true; start() }
         latch.await(16, TimeUnit.SECONDS)
-        val dns = dnsResult?.getOrNull()
-        val manifest = manifestResult?.getOrNull()
+        val dnsRes = dnsResult.get()
+        val manifestRes = manifestResult.get()
+        val dns = dnsRes?.getOrNull()
+        val manifest = manifestRes?.getOrNull()
         val current = currentPool
         return when {
             dns != null && manifest != null -> {
@@ -966,7 +985,7 @@ object RelayRecovery {
                 merged to serializeManifest(merged)
             }
             else -> {
-                val err = dnsResult?.exceptionOrNull() ?: manifestResult?.exceptionOrNull()
+                val err = dnsRes?.exceptionOrNull() ?: manifestRes?.exceptionOrNull()
                 throw (err ?: IllegalStateException("Croc relay directory fetch failed"))
             }
         }
@@ -977,9 +996,12 @@ object RelayRecovery {
         pool: RelayPool,
         rawToPersist: String,
         nowWallMs: Long,
-    ): Boolean {
-        if (pool.revision < DEFAULT_REVISION || pool.revision < currentPool.revision) {
-            return false
+    ): Boolean = synchronized(poolLock) {
+        if (pool.revision < DEFAULT_REVISION ||
+            pool.revision < currentPool.revision ||
+            (pool.revision == currentPool.revision && pool.esmRevision < currentPool.esmRevision)
+        ) {
+            return@synchronized false
         }
         val changed = currentPool != pool
         currentPool = pool
@@ -989,7 +1011,7 @@ object RelayRecovery {
             .putLong(KEY_RETRY_AFTER_WALL_MS, 0L)
             .putLong(KEY_RETRY_AFTER_MS, 0L)
             .apply()
-        return changed
+        changed
     }
 
     fun refreshRelaysAsync(context: Context) {

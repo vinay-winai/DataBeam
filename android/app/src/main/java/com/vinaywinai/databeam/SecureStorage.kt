@@ -109,7 +109,7 @@ object SecureStorage {
             runCatching {
                 val prefs = context.getSharedPreferences(MIGRATION_PREFS, Context.MODE_PRIVATE)
                 val aads = prefs.getStringSet(MIGRATED_AADS_KEY, emptySet())?.toMutableSet() ?: mutableSetOf()
-                if (aads.add(domainAad)) prefs.edit().putStringSet(MIGRATED_AADS_KEY, aads).apply()
+                if (aads.add(domainAad)) prefs.edit().putStringSet(MIGRATED_AADS_KEY, aads).commit()
             }
         }
     }
