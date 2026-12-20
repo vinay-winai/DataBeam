@@ -252,6 +252,6 @@ index 0000000..2105848
 +
 +import "os"
 +
-+func openDataBeamDescriptor(path, _ string) (*os.File, error) {
-+	return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrInvalid}
++func openDataBeamDescriptor(path, _ string) (*os.File, os.FileInfo, error) {
++	return nil, nil, &os.PathError{Op: "open", Path: path, Err: os.ErrInvalid}
 +}
