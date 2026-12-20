@@ -106,10 +106,11 @@ object AppSettings {
 
     @Synchronized private fun writeStore(c:Context,obj:JSONObject,sync:Boolean,failureMessage:String="Could not save settings"):JSONObject {
         val snapshot=JSONObject(obj.toString())
-        val encrypted=SecureStorage.encryptString(c,SETTINGS_AAD,snapshot.toString())
+        val encrypted=SecureStorage.encryptString(c,SETTINGS_AAD,snapshot.toString(),markMigrated=false)
         val p=prefs(c)
         val editor=p.edit().clear().putString(ENCRYPTED_KEY,encrypted)
         if(sync) check(editor.commit()){failureMessage} else editor.apply()
+        SecureStorage.recordMigrated(c,SETTINGS_AAD)
         cachedPrefs=p
         cachedCiphertext=encrypted
         cachedStore=snapshot

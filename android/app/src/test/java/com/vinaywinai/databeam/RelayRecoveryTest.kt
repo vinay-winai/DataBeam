@@ -362,7 +362,29 @@ class RelayRecoveryTest {
             4L,
         )
         assertEquals(24, dns24.relays.size)
-        assertEquals(21, dns24.compatPoolSizes.size)
+        // Without prev/min_compat, pools >8 bound default compat to [N-1, N].
+        assertEquals(listOf(23, 24), dns24.compatPoolSizes)
+
+        // Jumping 6 -> 24 from default pool records actual observed prevPoolSize = 6.
+        val jumped = RelayRecovery.mergePoolSources(dns24, RelayRecovery.parseManifest("""{"version":1,"revision":3,"relays":["1.getcroc.com:9009"]}"""), RelayRecovery.RelayPool())
+        assertEquals(6, jumped.prevPoolSize)
+        assertEquals(listOf(6, 24), jumped.compatPoolSizes)
+
+        // Fresh manifest prev_pool_size hint guides even fresh installs without overriding DoH.
+        val prevHint = RelayRecovery.parseManifest(
+            """{"version":1,"revision":5,"prev_pool_size":10,"relays":["1.getcroc.com:9009"],"esm_relays":["129.225.84.238:9009"]}""",
+        )
+        val hinted = RelayRecovery.mergePoolSources(dns24, prevHint, RelayRecovery.RelayPool())
+        assertEquals(24, hinted.relays.size)
+        assertEquals(10, hinted.prevPoolSize)
+        assertEquals(listOf(10, 24), hinted.compatPoolSizes)
+
+        val exactHint = RelayRecovery.parseManifest(
+            """{"version":1,"revision":5,"prev_pool_size":24,"relays":["1.getcroc.com:9009"]}""",
+        )
+        val exact = RelayRecovery.mergePoolSources(dns24, exactHint, RelayRecovery.RelayPool())
+        assertEquals(24, exact.prevPoolSize)
+        assertEquals(listOf(24), exact.compatPoolSizes)
 
         // Default (override_public_relays omitted/false) keeps DoH authoritative even on higher manifest revision, while min_compat_pool_size retires older sizes.
         val minManifest = RelayRecovery.parseManifest(
@@ -388,7 +410,22 @@ class RelayRecoveryTest {
         val restored = RelayRecovery.mergePoolSources(dns24, cleared, overridden)
         assertFalse(restored.overridePublicRelays)
         assertEquals(24, restored.relays.size)
-        assertEquals(4, restored.compatPoolSizes.first())
+        assertEquals(listOf(23, 24), restored.compatPoolSizes)
+
+        // A4: ESM-only revision bump must NOT inflate public revision and block later public updates.
+        val esmBump = RelayRecovery.parseManifest(
+            """{"version":1,"revision":7,"esm_revision":50,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}""",
+        )
+        val afterEsm = RelayRecovery.mergePoolSources(dns24, esmBump, restored)
+        assertEquals(7L, afterEsm.revision)
+        assertEquals(50L, afterEsm.esmRevision)
+        val laterPublic = RelayRecovery.parseManifest(
+            """{"version":1,"revision":8,"esm_revision":50,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2],"esm_relays":["144.225.84.238:9009"]}""",
+        )
+        val afterPublic = RelayRecovery.mergePoolSources(dns24, laterPublic, afterEsm)
+        assertTrue(afterPublic.overridePublicRelays)
+        assertEquals(8L, afterPublic.revision)
+        assertEquals(50L, afterPublic.esmRevision)
     }
 
     @Test fun settingsCheckBudgetCoversADroppedSynAndTheDnsFallback(){

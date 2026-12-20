@@ -44,6 +44,8 @@ pub struct CrocRelayPool {
     #[serde(default)]
     pub min_compat_pool_size: Option<usize>,
     #[serde(default)]
+    pub prev_pool_size: Option<usize>,
+    #[serde(default)]
     pub esm_relays: Vec<String>,
     #[serde(default = "default_revision")]
     pub esm_revision: u64,
@@ -65,6 +67,7 @@ impl Default for CrocRelayPool {
             compat_pool_sizes: DEFAULT_COMPAT_POOL_SIZES.to_vec(),
             override_public_relays: false,
             min_compat_pool_size: None,
+            prev_pool_size: None,
             esm_relays: DEFAULT_CROC_ESM_RELAYS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -86,6 +89,8 @@ struct RawRelayManifest {
     override_public_relays: bool,
     #[serde(default)]
     min_compat_pool_size: Option<usize>,
+    #[serde(default)]
+    prev_pool_size: Option<usize>,
     #[serde(default)]
     esm_relays: Vec<String>,
     #[serde(default)]
@@ -291,6 +296,11 @@ pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {
             return Err("Croc relay min_compat_pool_size out of range".to_string());
         }
     }
+    if let Some(prev) = parsed.prev_pool_size {
+        if prev == 0 || prev > MAX_RELAYS {
+            return Err("Croc relay prev_pool_size out of range".to_string());
+        }
+    }
     let min_floor = parsed.min_compat_pool_size.unwrap_or(1);
     let mut compat: Vec<usize> = parsed
         .compat_pool_sizes
@@ -300,7 +310,13 @@ pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {
     compat.sort_unstable();
     compat.dedup();
     if compat.is_empty() {
-        compat = compat_pool_sizes_with_min(relays.len(), parsed.min_compat_pool_size);
+        compat = if let Some(min_compat) = parsed.min_compat_pool_size {
+            compat_pool_sizes_with_min(relays.len(), Some(min_compat))
+        } else if let Some(prev) = parsed.prev_pool_size {
+            compat_pool_sizes_for_prev(relays.len(), prev)
+        } else {
+            default_compat_pool_sizes(relays.len())
+        };
     }
     Ok(CrocRelayPool {
         version: parsed.version,
@@ -309,13 +325,56 @@ pub fn parse_manifest(raw: &str) -> Result<CrocRelayPool, String> {
         compat_pool_sizes: compat,
         override_public_relays: parsed.override_public_relays,
         min_compat_pool_size: parsed.min_compat_pool_size,
+        prev_pool_size: parsed.prev_pool_size,
         esm_relays,
         esm_revision: parsed.esm_revision.unwrap_or(parsed.revision),
     })
 }
 
 fn default_compat_pool_sizes(pool_len: usize) -> Vec<usize> {
-    compat_pool_sizes_with_min(pool_len, None)
+    if pool_len <= 8 {
+        compat_pool_sizes_with_min(pool_len, None)
+    } else {
+        vec![pool_len - 1, pool_len]
+    }
+}
+
+fn compat_pool_sizes_for_prev(pool_len: usize, prev: usize) -> Vec<usize> {
+    if prev >= 1 && prev < pool_len {
+        vec![prev, pool_len]
+    } else {
+        vec![pool_len]
+    }
+}
+
+fn resolve_doh_compat(
+    current: &CrocRelayPool,
+    dns: &CrocRelayPool,
+    fresh_min_compat: Option<usize>,
+    fresh_prev_pool: Option<usize>,
+    leaving_override: bool,
+) -> (Vec<usize>, Option<usize>) {
+    let dns_len = dns.relays.len();
+    if let Some(min_compat) = fresh_min_compat {
+        return (
+            compat_pool_sizes_with_min(dns_len, Some(min_compat)),
+            fresh_prev_pool.or(current.prev_pool_size),
+        );
+    }
+    let prev = if let Some(p) = fresh_prev_pool {
+        Some(p)
+    } else if !leaving_override && current.relays.len() != dns_len {
+        Some(current.relays.len())
+    } else if leaving_override {
+        None
+    } else {
+        current.prev_pool_size
+    };
+    let compat = match prev {
+        Some(p) => compat_pool_sizes_for_prev(dns_len, p),
+        None => dns.compat_pool_sizes.clone(),
+    };
+    (compat, prev)
 }
 
 fn compat_pool_sizes_with_min(pool_len: usize, min_compat: Option<usize>) -> Vec<usize> {
@@ -397,6 +456,7 @@ pub fn parse_dns_txt_pool(txt_record: &str, min_revision: u64) -> Result<CrocRel
         compat_pool_sizes: default_compat_pool_sizes(relays.len()),
         override_public_relays: false,
         min_compat_pool_size: None,
+        prev_pool_size: None,
         relays,
         esm_relays: Vec::new(),
         esm_revision: DEFAULT_MANIFEST_REVISION,
@@ -864,11 +924,12 @@ fn merge_pool_sources(
     match (dns_result, manifest_result) {
         (Ok(dns), Ok(manifest)) => {
             let fresh_manifest = manifest.revision >= current.revision;
-            let (override_public_relays, min_compat_pool_size, relays, compat_pool_sizes) =
+            let (override_public_relays, min_compat_pool_size, prev_pool_size, relays, compat_pool_sizes) =
                 if fresh_manifest && manifest.override_public_relays {
                     (
                         true,
                         manifest.min_compat_pool_size,
+                        manifest.prev_pool_size,
                         manifest.relays,
                         manifest.compat_pool_sizes,
                     )
@@ -876,6 +937,7 @@ fn merge_pool_sources(
                     (
                         true,
                         current.min_compat_pool_size,
+                        current.prev_pool_size,
                         current.relays.clone(),
                         current.compat_pool_sizes.clone(),
                     )
@@ -885,22 +947,30 @@ fn merge_pool_sources(
                     } else {
                         current.min_compat_pool_size
                     };
-                    let compat = if min_compat.is_some() {
-                        compat_pool_sizes_with_min(dns.relays.len(), min_compat)
+                    let manifest_prev = if fresh_manifest {
+                        manifest.prev_pool_size
                     } else {
-                        dns.compat_pool_sizes
+                        None
                     };
-                    (false, min_compat, dns.relays, compat)
+                    let (compat, prev) = resolve_doh_compat(
+                        current,
+                        &dns,
+                        min_compat,
+                        manifest_prev,
+                        current.override_public_relays,
+                    );
+                    (false, min_compat, prev, dns.relays, compat)
                 };
             let (esm_relays, esm_revision) = if manifest.esm_revision >= current.esm_revision {
                 (manifest.esm_relays, manifest.esm_revision)
             } else {
                 (current.esm_relays.clone(), current.esm_revision)
             };
+            // Keep public revision strictly independent from esm_revision (A6).
             let next_rev = if fresh_manifest {
-                dns.revision.max(manifest.revision).max(esm_revision)
+                dns.revision.max(manifest.revision)
             } else {
-                dns.revision.max(current.revision).max(esm_revision)
+                dns.revision.max(current.revision)
             };
             Ok(CrocRelayPool {
                 version: dns.version,
@@ -909,20 +979,27 @@ fn merge_pool_sources(
                 compat_pool_sizes,
                 override_public_relays,
                 min_compat_pool_size,
+                prev_pool_size,
                 esm_relays,
                 esm_revision,
             })
         }
         (Ok(dns), Err(_)) => {
-            let (relays, compat_pool_sizes) = if current.override_public_relays {
-                (current.relays.clone(), current.compat_pool_sizes.clone())
+            let (relays, compat_pool_sizes, prev_pool_size) = if current.override_public_relays {
+                (
+                    current.relays.clone(),
+                    current.compat_pool_sizes.clone(),
+                    current.prev_pool_size,
+                )
             } else {
-                let compat = if current.min_compat_pool_size.is_some() {
-                    compat_pool_sizes_with_min(dns.relays.len(), current.min_compat_pool_size)
-                } else {
-                    dns.compat_pool_sizes
-                };
-                (dns.relays, compat)
+                let (compat, prev) = resolve_doh_compat(
+                    current,
+                    &dns,
+                    current.min_compat_pool_size,
+                    None,
+                    false,
+                );
+                (dns.relays, compat, prev)
             };
             Ok(CrocRelayPool {
                 version: dns.version,
@@ -931,19 +1008,21 @@ fn merge_pool_sources(
                 compat_pool_sizes,
                 override_public_relays: current.override_public_relays,
                 min_compat_pool_size: current.min_compat_pool_size,
+                prev_pool_size,
                 esm_relays: current.esm_relays.clone(),
                 esm_revision: current.esm_revision,
             })
         }
         (Err(_), Ok(manifest)) => {
             let fresh_manifest = manifest.revision >= current.revision;
-            let (relays, compat_pool_sizes, override_public_relays, min_compat_pool_size) =
+            let (relays, compat_pool_sizes, override_public_relays, min_compat_pool_size, prev_pool_size) =
                 if fresh_manifest {
                     (
                         manifest.relays,
                         manifest.compat_pool_sizes,
                         manifest.override_public_relays,
                         manifest.min_compat_pool_size,
+                        manifest.prev_pool_size,
                     )
                 } else {
                     (
@@ -951,6 +1030,7 @@ fn merge_pool_sources(
                         current.compat_pool_sizes.clone(),
                         current.override_public_relays,
                         current.min_compat_pool_size,
+                        current.prev_pool_size,
                     )
                 };
             let (esm_relays, esm_revision) = if manifest.esm_revision >= current.esm_revision {
@@ -958,13 +1038,15 @@ fn merge_pool_sources(
             } else {
                 (current.esm_relays.clone(), current.esm_revision)
             };
+            // Keep public revision strictly independent from esm_revision (A6).
             Ok(CrocRelayPool {
                 version: manifest.version,
-                revision: manifest.revision.max(current.revision).max(esm_revision),
+                revision: manifest.revision.max(current.revision),
                 relays,
                 compat_pool_sizes,
                 override_public_relays,
                 min_compat_pool_size,
+                prev_pool_size,
                 esm_relays,
                 esm_revision,
             })
@@ -1261,7 +1343,23 @@ mod tests {
         let txt_record = format!("v=croc1;relays={}", dns_relays.join(","));
         let dns_large = parse_dns_txt_pool(&txt_record, DEFAULT_MANIFEST_REVISION).unwrap();
         assert_eq!(dns_large.relays.len(), 24);
-        assert_eq!(dns_large.compat_pool_sizes.len(), 21);
+        // Without prev/min_compat, pools >8 bound default compat to [N-1, N].
+        assert_eq!(dns_large.compat_pool_sizes, vec![23, 24]);
+
+        // Jumping 6 -> 24 from `current` records actual observed prev_pool_size = 6.
+        let jumped = merge_pool_sources(&current, Ok(dns_large.clone()), Err("offline".into())).unwrap();
+        assert_eq!(jumped.prev_pool_size, Some(6));
+        assert_eq!(jumped.compat_pool_sizes, vec![6, 24]);
+
+        // Fresh manifest prev_pool_size hint guides even fresh installs without overriding DoH.
+        let prev_hint = parse_manifest(
+            r#"{"version":1,"revision":5,"prev_pool_size":10,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}"#,
+        )
+        .unwrap();
+        let hinted = merge_pool_sources(&current, Ok(dns_large.clone()), Ok(prev_hint)).unwrap();
+        assert_eq!(hinted.relays.len(), 24);
+        assert_eq!(hinted.prev_pool_size, Some(10));
+        assert_eq!(hinted.compat_pool_sizes, vec![10, 24]);
 
         // min_compat_pool_size retires older compat sizes without turning off DoH discovery.
         let min_manifest = parse_manifest(
@@ -1287,15 +1385,60 @@ mod tests {
         assert!(manifest_blip.override_public_relays);
         assert_eq!(manifest_blip.relays, vec!["1.getcroc.com:9009", "2.getcroc.com:9009"]);
 
-        // Clearing override_public_relays hands control back to DoH immediately.
+        // Clearing override_public_relays hands control back to DoH immediately (without keeping override len 2 as prev).
         let clear_manifest = parse_manifest(
             r#"{"version":1,"revision":7,"override_public_relays":false,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
         )
         .unwrap();
-        let restored = merge_pool_sources(&manifest_blip, Ok(dns_large), Ok(clear_manifest)).unwrap();
+        let restored = merge_pool_sources(&manifest_blip, Ok(dns_large.clone()), Ok(clear_manifest)).unwrap();
         assert!(!restored.override_public_relays);
         assert_eq!(restored.relays.len(), 24);
-        assert_eq!(restored.compat_pool_sizes.first(), Some(&4));
+        assert_eq!(restored.compat_pool_sizes, vec![23, 24]);
+
+        // A6: ESM-only revision bump must NOT inflate public revision and block later public updates.
+        let esm_bump = parse_manifest(
+            r#"{"version":1,"revision":7,"esm_revision":50,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}"#,
+        )
+        .unwrap();
+        let after_esm = merge_pool_sources(&restored, Ok(dns_large.clone()), Ok(esm_bump)).unwrap();
+        assert_eq!(after_esm.revision, 7);
+        assert_eq!(after_esm.esm_revision, 50);
+        let later_public = parse_manifest(
+            r#"{"version":1,"revision":8,"esm_revision":50,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2],"esm_relays":["144.225.84.238:9009"]}"#,
+        )
+        .unwrap();
+        let after_public = merge_pool_sources(&after_esm, Ok(dns_large), Ok(later_public)).unwrap();
+        assert!(after_public.override_public_relays);
+        assert_eq!(after_public.revision, 8);
+        assert_eq!(after_public.esm_revision, 50);
+        // Manifest-only path also keeps public revision independent from esm_revision.
+        let esm_bump_only = parse_manifest(
+            r#"{"version":1,"revision":8,"esm_revision":99,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
+        )
+        .unwrap();
+        let after_only = merge_pool_sources(&after_public, Err("doh down".into()), Ok(esm_bump_only)).unwrap();
+        assert_eq!(after_only.revision, 8);
+        assert_eq!(after_only.esm_revision, 99);
+        // Explicit prev_pool_size equal to dns_len must be honored instead of inferring current.len().
+        let same_size_hint = parse_manifest(
+            r#"{"version":1,"revision":9,"prev_pool_size":24,"relays":["1.getcroc.com:9009"]}"#,
+        )
+        .unwrap();
+        let dns_large_again = parse_dns_txt_pool(
+            &format!(
+                "v=croc1;relays={}",
+                (1..=24)
+                    .map(|index| format!("{index}.example.org:9009"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            4,
+        )
+        .unwrap();
+        let current_six = CrocRelayPool::default();
+        let exact = merge_pool_sources(&current_six, Ok(dns_large_again), Ok(same_size_hint)).unwrap();
+        assert_eq!(exact.prev_pool_size, Some(24));
+        assert_eq!(exact.compat_pool_sizes, vec![24]);
     }
 
     #[test]
@@ -1309,8 +1452,7 @@ mod tests {
         };
         let full = parse_manifest(&manifest(MAX_RELAYS)).expect("64 relays must be accepted");
         assert_eq!(full.relays.len(), 64);
-        assert_eq!(full.compat_pool_sizes.first(), Some(&4));
-        assert_eq!(full.compat_pool_sizes.last(), Some(&64));
+        assert_eq!(full.compat_pool_sizes, vec![63, 64]);
         assert!(parse_manifest(&manifest(MAX_RELAYS + 1)).is_err());
     }
 

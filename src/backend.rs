@@ -165,9 +165,14 @@ impl WorkerPool {
         guard.total_workers += 1;
         drop(guard);
         let pool_ref = std::sync::Arc::clone(self);
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("databeam-worker".to_string())
-            .spawn(move || pool_ref.worker_loop());
+            .spawn(move || pool_ref.worker_loop())
+            .is_err()
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.total_workers = guard.total_workers.saturating_sub(1);
+        }
     }
 
     #[cfg(test)]
@@ -2265,13 +2270,15 @@ fn read_lines_cr_aware(
                     pos = idx + 1;
                 }
                 None => {
+                    let prev_len = buf.len();
                     buf.extend_from_slice(&chunk[pos..]);
+                    let appended = &buf[prev_len..];
                     pos = chunk.len();
-                    // Prompts don't end in a newline (e.g. "Overwrite? (y/N)").
-                    // Only a buffer ending in ')' can complete "(y/n)", so
-                    // normal progress lines pay one byte check per segment
-                    // instead of a full rescan per appended byte.
-                    if buf.len() >= 9 && buf.last() == Some(&b')') {
+                    // Prompts don't end in a newline (e.g. "Overwrite? (y/N)" or
+                    // "Overwrite a? (y/N) (use --overwrite to omit) "). Scan
+                    // only the newly appended bytes for ')' so normal progress
+                    // lines avoid a full rescan per chunk.
+                    if buf.len() >= 9 && appended.contains(&b')') {
                         let partial = String::from_utf8_lossy(&buf);
                         let lower = strip_ansi(&partial).to_lowercase();
                         if lower.contains("(y/n)")
@@ -2603,33 +2610,43 @@ where
     let (tx, rx) = mpsc::channel();
     let sys_host = host.clone();
     let sys_tx = tx.clone();
-    spawn_worker(move || {
-        let _ = sys_tx.send(LookupOutcome::System(system_lookup(sys_host, port)));
-    });
-    let mut system_finished = false;
-    loop {
-        let Some(remaining) = grace_deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        match rx.recv_timeout(remaining) {
-            Ok(LookupOutcome::System(addrs)) => {
-                system_finished = true;
-                if !addrs.is_empty() {
-                    return sort_addrs_prefer_ipv4(addrs);
-                }
+    // Run DNS lookups outside the shared WorkerPool so probe waves occupying
+    // the pool can never starve nested DNS resolutions.
+    let sys_spawned = thread::Builder::new()
+        .name("databeam-dns".to_string())
+        .spawn(move || {
+            let _ = sys_tx.send(LookupOutcome::System(system_lookup(sys_host, port)));
+        })
+        .is_ok();
+    let mut system_finished = !sys_spawned;
+    if sys_spawned {
+        loop {
+            let Some(remaining) = grace_deadline.checked_duration_since(Instant::now()) else {
                 break;
+            };
+            match rx.recv_timeout(remaining) {
+                Ok(LookupOutcome::System(addrs)) => {
+                    system_finished = true;
+                    if !addrs.is_empty() {
+                        return sort_addrs_prefer_ipv4(addrs);
+                    }
+                    break;
+                }
+                Ok(LookupOutcome::Doh(_)) => {}
+                Err(_) => break,
             }
-            Ok(LookupOutcome::Doh(_)) => {}
-            Err(_) => break,
         }
     }
     let doh_host = host.clone();
     let doh_tx = tx.clone();
-    spawn_worker(move || {
-        let _ = doh_tx.send(LookupOutcome::Doh(doh_lookup(doh_host)));
-    });
+    let doh_spawned = thread::Builder::new()
+        .name("databeam-dns".to_string())
+        .spawn(move || {
+            let _ = doh_tx.send(LookupOutcome::Doh(doh_lookup(doh_host)));
+        })
+        .is_ok();
     drop(tx);
-    let mut pending = 1 + usize::from(!system_finished);
+    let mut pending = usize::from(doh_spawned) + usize::from(!system_finished);
     while pending > 0 {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
@@ -3121,31 +3138,47 @@ fn relay_check_probe_pool_with<P>(
 where
     P: Fn(&str, &AtomicBool) -> (bool, Duration) + Send + Sync + Clone + 'static,
 {
+    const MAX_RELAY_CHECK_CONCURRENCY: usize = 32;
     let total = endpoints.len();
     if total == 0 {
         return Vec::new();
     }
     let (tx, rx) = mpsc::channel();
-    for (index, endpoint) in endpoints.iter().cloned().enumerate() {
+    let next_index = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let endpoints = Arc::new(endpoints.to_vec());
+    let worker_count = total.min(MAX_RELAY_CHECK_CONCURRENCY);
+    for _ in 0..worker_count {
         let tx = tx.clone();
         let cancel = Arc::clone(cancel);
         let probe = probe.clone();
-        let delay = relay_check_stagger_delay(index);
+        let next_index = Arc::clone(&next_index);
+        let endpoints = Arc::clone(&endpoints);
         spawn_worker(move || {
-            let mut remaining = delay;
-            while !remaining.is_zero() {
+            loop {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let step = remaining.min(Duration::from_millis(10));
-                std::thread::sleep(step);
-                remaining -= step;
+                let index = next_index.fetch_add(1, Ordering::Relaxed);
+                let Some(endpoint) = endpoints.get(index) else {
+                    return;
+                };
+                if index < worker_count {
+                    let mut remaining = relay_check_stagger_delay(index);
+                    while !remaining.is_zero() {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let step = remaining.min(Duration::from_millis(10));
+                        std::thread::sleep(step);
+                        remaining -= step;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                let (reachable, _) = probe(endpoint, &cancel);
+                let _ = tx.send((endpoint.clone(), reachable));
             }
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let (reachable, _) = probe(&endpoint, &cancel);
-            let _ = tx.send((endpoint, reachable));
         });
     }
     drop(tx);
@@ -3247,7 +3280,16 @@ fn classify_custom_relay_password_probe(lines: &[String], exited: bool, password
     // every transfer ("dial tcp: lookup tcp/ok: unknown port").
     if let Some(banner) = lines
         .iter()
-        .filter_map(|line| line.trim().strip_prefix("DATABEAM_RELAY_BANNER "))
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed.strip_prefix("DATABEAM_RELAY_BANNER").and_then(|rest| {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    Some(rest)
+                } else {
+                    None
+                }
+            })
+        })
         .last()
     {
         let banner = banner.trim();
@@ -3299,20 +3341,63 @@ fn classify_custom_relay_password_probe(lines: &[String], exited: bool, password
     }
 }
 
+const RELAY_PASSWORD_VERIFY_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn append_bounded_probe_output(text: &mut String, chunk: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(text.len());
+    if remaining == 0 {
+        return;
+    }
+    if chunk.len() <= remaining {
+        text.push_str(chunk);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.push_str(&chunk[..end]);
+    }
+}
+
 pub fn verify_custom_croc_relay_password(
     endpoint: String,
     password: String,
     binary: String,
-) -> mpsc::Receiver<Result<(), String>> {
+) -> (mpsc::Receiver<Result<(), String>>, Arc<AtomicBool>) {
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
     spawn_worker(move || {
-        let result = verify_custom_croc_relay_password_blocking(&endpoint, &password, &binary);
+        let result = verify_custom_croc_relay_password_blocking_with_cancel(
+            &endpoint,
+            &password,
+            &binary,
+            &cancel_worker,
+        );
         let _ = tx.send(result);
     });
-    rx
+    (rx, cancel)
 }
 
+#[cfg(test)]
 fn verify_custom_croc_relay_password_blocking(endpoint: &str, password: &str, binary: &str) -> Result<(), String> {
+    verify_custom_croc_relay_password_blocking_with_cancel(
+        endpoint,
+        password,
+        binary,
+        &AtomicBool::new(false),
+    )
+}
+
+fn verify_custom_croc_relay_password_blocking_with_cancel(
+    endpoint: &str,
+    password: &str,
+    binary: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Verification cancelled.".to_string());
+    }
     let endpoint = crate::croc_relays::validate_custom_relay_endpoint(endpoint)?;
     let password = password.trim();
     if binary.trim().is_empty() {
@@ -3320,12 +3405,18 @@ fn verify_custom_croc_relay_password_blocking(endpoint: &str, password: &str, bi
     }
     let out_dir = std::env::temp_dir().join(format!("databeam-relay-verify-{:x}", rand::random::<u64>()));
     fs::create_dir_all(&out_dir).map_err(|error| format!("Could not verify the relay password: {error}"))?;
-    let result = verify_custom_relay_password_with_dir(&endpoint, password, binary, &out_dir);
+    let result = verify_custom_relay_password_with_dir(&endpoint, password, binary, &out_dir, cancel);
     let _ = fs::remove_dir_all(&out_dir);
     result
 }
 
-fn verify_custom_relay_password_with_dir(endpoint: &str, password: &str, binary: &str, out_dir: &Path) -> Result<(), String> {
+fn verify_custom_relay_password_with_dir(
+    endpoint: &str,
+    password: &str,
+    binary: &str,
+    out_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let code = format!("verifyprobe-{:x}", rand::random::<u32>());
     // Reuse the transfer command builder (flags, progress mode, CROC_PASS /
     // CROC_SECRET handling) instead of duplicating its contract here. Progress
@@ -3388,12 +3479,18 @@ fn verify_custom_relay_password_with_dir(endpoint: &str, password: &str, binary:
         classify_custom_relay_password_probe(&lines, exited, password)
     };
     let mut exited = false;
+    let mut cancelled = false;
     loop {
-        let lower_text = text.to_lowercase();
-        if lower_text.contains("bad password") {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
             break;
         }
-        if lower_text.contains("waiting for sender") && matches!(child.try_wait(), Ok(None)) {
+        if contains_ascii_case_insensitive(&text, b"bad password") {
+            break;
+        }
+        if contains_ascii_case_insensitive(&text, b"waiting for sender")
+            && matches!(child.try_wait(), Ok(None))
+        {
             break;
         }
         match child.try_wait() {
@@ -3411,7 +3508,11 @@ fn verify_custom_relay_password_with_dir(endpoint: &str, password: &str, binary:
             break;
         }
         match chunk_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(chunk) => text.push_str(&chunk),
+            Ok(chunk) => append_bounded_probe_output(
+                &mut text,
+                &chunk,
+                RELAY_PASSWORD_VERIFY_MAX_OUTPUT_BYTES,
+            ),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if matches!(child.try_wait(), Ok(Some(_))) {
@@ -3422,14 +3523,28 @@ fn verify_custom_relay_password_with_dir(endpoint: &str, password: &str, binary:
             }
         }
     }
+    if cancelled {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Verification cancelled.".to_string());
+    }
     // Drain output the engine already emitted before classifying: stdout and
     // stderr arrive on separate reader threads, so the handshake banner line
     // can still be in flight when `waiting for sender...` (or process exit)
     // ends the loop. One quiet 100ms window is enough for the banner, which
     // the engine writes before the waiting status, to land in `text`.
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Verification cancelled.".to_string());
+        }
         match chunk_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(chunk) => text.push_str(&chunk),
+            Ok(chunk) => append_bounded_probe_output(
+                &mut text,
+                &chunk,
+                RELAY_PASSWORD_VERIFY_MAX_OUTPUT_BYTES,
+            ),
             Err(mpsc::RecvTimeoutError::Timeout) => break,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -3989,7 +4104,10 @@ where
             let effective_relay = relay_override.as_deref().or(rotation_relay.as_deref());
             // Endpoint reported once the relay room is joined. ESM attempts
             // keep the old silent behavior (their relay choice is internal).
-            let joined_custom_relay = relay_override.is_some();
+            // Use `custom_relay` (immutable initial classification) rather than
+            // `relay_override.is_some()`, because DNS retry can store a resolved
+            // public relay IP in `relay_override`.
+            let joined_custom_relay = custom_relay;
             let joined_relay = effective_relay.map(str::to_owned).or_else(|| {
                 if custom_relay || easy_sendme {
                     None
@@ -4298,7 +4416,24 @@ where
                     }
                 }
             } else {
-                child.wait()
+                // Keep SIGKILL escalation bound to the owning Child handle (never
+                // a detached bare-PID thread) so a reaped PID cannot be reused
+                // and killed by mistake.
+                let mut cancel_started: Option<Instant> = None;
+                loop {
+                    if cancel2.load(Ordering::Relaxed) {
+                        let start = cancel_started.get_or_insert_with(Instant::now);
+                        if start.elapsed() >= Duration::from_secs(1) {
+                            let _ = child.kill();
+                            break child.wait();
+                        }
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) => thread::sleep(Duration::from_millis(50)),
+                        Err(error) => break Err(error),
+                    }
+                }
             };
             child_exited.store(true, Ordering::Relaxed);
             untrack_child_pid(child.id());
@@ -6354,23 +6489,15 @@ impl ProcessHandle {
 }
 
 /// Kill one process id best-effort (shared by cancel and instant-quit).
-/// On Unix: SIGTERM first, escalating to SIGKILL after 1 s if the process
-/// ignores it (a croc that ignores SIGTERM otherwise strands its worker
-/// past cancel_on_exit's shutdown wait).
+/// On Unix, only send SIGTERM here; callers holding the owning `Child` handle
+/// escalate to `child.kill()` after 1 s so a reaped PID can never be reused
+/// and SIGKILLed from a detached thread.
 fn kill_pid(pid: u32) {
     #[cfg(unix)]
     {
         unsafe {
             libc::kill(pid as i32, libc::SIGTERM);
         }
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(1));
-            unsafe {
-                if libc::kill(pid as i32, 0) == 0 {
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
-            }
-        });
     }
     #[cfg(not(unix))]
     {
@@ -9891,6 +10018,132 @@ mod tests {
             pass_entry,
             Some((std::ffi::OsStr::new("CROC_PASS"), None)),
             "default public relay transfers must remove CROC_PASS from child env"
+        );
+    }
+
+    #[test]
+    fn read_lines_cr_aware_emits_conflict_prompt_without_trailing_paren() {
+        use std::io;
+        use std::sync::{mpsc, Arc};
+        use std::sync::atomic::AtomicBool;
+
+        struct ChunkReader {
+            chunks: std::collections::VecDeque<Vec<u8>>,
+            sent: mpsc::Sender<()>,
+            wait_eof: mpsc::Receiver<()>,
+        }
+        impl io::Read for ChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(chunk) = self.chunks.pop_front() {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    if self.chunks.is_empty() {
+                        let _ = self.sent.send(());
+                    }
+                    Ok(n)
+                } else {
+                    let _ = self.wait_eof.recv();
+                    Ok(0)
+                }
+            }
+        }
+
+        for chunks in [
+            vec![b"Overwrite a.txt? (y/N) (use --overwrite to omit) ".to_vec()],
+            vec![
+                b"Resume a.txt? (y/N".to_vec(),
+                b") (use --overwrite to omit) ".to_vec(),
+            ],
+        ] {
+            let (tx, _rx) = mpsc::channel();
+            let (seen_tx, seen_rx) = mpsc::channel();
+            let (sent_tx, sent_rx) = mpsc::channel();
+            let (eof_tx, eof_rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let reader = ChunkReader {
+                chunks: chunks.into_iter().collect(),
+                sent: sent_tx,
+                wait_eof: eof_rx,
+            };
+            let handle = std::thread::spawn(move || {
+                super::read_lines_cr_aware(
+                    reader,
+                    tx,
+                    move |line, newline, _, _| {
+                        let _ = seen_tx.send((line.to_string(), newline));
+                    },
+                    cancel,
+                );
+            });
+            sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let result = seen_rx.recv_timeout(Duration::from_secs(2));
+            // Always release EOF and join before asserting so failure cleanup stays bounded.
+            let _ = eof_tx.send(());
+            handle.join().unwrap();
+            let (line, newline) =
+                result.expect("prompt must fire before EOF even without trailing ')'");
+            assert!(!newline);
+            assert!(line.contains("(y/N)"));
+        }
+    }
+
+    #[test]
+    fn relay_password_probe_rejects_empty_banner_and_caps_output() {
+        use super::{
+            append_bounded_probe_output, classify_custom_relay_password_probe,
+            contains_ascii_case_insensitive,
+        };
+        for banner_line in ["DATABEAM_RELAY_BANNER", "DATABEAM_RELAY_BANNER   "] {
+            let err = classify_custom_relay_password_probe(
+                &[banner_line.into(), "waiting for sender...".into()],
+                false,
+                "secret",
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("data port"),
+                "empty banner '{banner_line}' must be rejected: {err}"
+            );
+        }
+        assert!(classify_custom_relay_password_probe(
+            &["DATABEAM_RELAY_BANNERFOO".into(), "waiting for sender...".into()],
+            false,
+            "secret",
+        )
+        .is_ok());
+
+        let mut buf = String::new();
+        append_bounded_probe_output(&mut buf, "a😀b", 4);
+        assert_eq!(buf, "a");
+        append_bounded_probe_output(&mut buf, "😀", 10);
+        assert_eq!(buf, "a😀");
+        assert!(contains_ascii_case_insensitive("Error: BAD Password!", b"bad password"));
+        assert!(!contains_ascii_case_insensitive("connecting...", b"bad password"));
+    }
+
+    #[test]
+    fn relay_check_pool_handles_more_than_concurrency_cap() {
+        use super::*;
+        let mut endpoints: Vec<String> =
+            (0..40).map(|i| format!("relay-{i:02}.example:9009")).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a = Arc::clone(&active);
+        let m = Arc::clone(&max_active);
+        let healthy = relay_check_probe_pool_with(&endpoints, &cancel, move |_, _| {
+            let now = a.fetch_add(1, Ordering::SeqCst) + 1;
+            m.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            a.fetch_sub(1, Ordering::SeqCst);
+            (true, Duration::from_millis(20))
+        });
+        endpoints.sort_unstable();
+        assert_eq!(healthy, endpoints);
+        assert!(
+            max_active.load(Ordering::SeqCst) <= 32,
+            "pool exceeded concurrency cap: {}",
+            max_active.load(Ordering::SeqCst)
         );
     }
 }

@@ -55,7 +55,7 @@ object CleanupRegression {
             val paused=directory("received","paused");File(paused,"partial").writeText("keep partial")
             val pausedBlob=directory("blobs","paused");File(pausedBlob,"data").writeText("keep blobs")
             val pausedState=record("paused",daysOld=0).put("status","paused").put("cacheBase",pausedBlob.absolutePath)
-            fake.getSharedPreferences("transfer",0).edit().putString("state",pausedState.toString()).commit()
+            TransferService.saveState(fake,pausedState,sync=true)
             val expired=directory("blobs","expired");File(expired,"data").writeBytes(ByteArray(8192){3});record("expired")
             check(AppSettings.cleanupDays(fake)==7){"Auto-clear should default to one week"}
             AppSettings.setCleanupDays(fake,0)
@@ -90,7 +90,7 @@ object CleanupRegression {
 
             val old=directory("outgoing","old");val oldFile=File(old,"source").apply{writeText("restart source")};record("old","send","stopped",daysOld=0)
             val sender=record("new","send","stopped",JSONArray().put(oldFile.absolutePath),daysOld=0)
-            fake.getSharedPreferences("transfer",0).edit().putString("state",sender.toString()).commit()
+            TransferService.saveState(fake,sender,sync=true)
             TransferCleanup.scan(fake,migrate=false);check(!old.exists()){"Inactive sender copies were retained for a removed restart action"}
             val failedBlob=directory("blobs","new");File(failedBlob,"data").writeText("stopped sender blob")
             val senderText=directory("received","new");File(senderText,"text").writeText("stopped Croc text")
@@ -107,7 +107,7 @@ object CleanupRegression {
             TransferCleanup.record(fake,easy)
             val newer=JSONObject(easy.toString()).put("id","newer-easy").put("ticket","").put("done",0)
             TransferCleanup.record(fake,newer)
-            fake.getSharedPreferences("transfer",0).edit().putString("state",newer.toString()).commit()
+            TransferService.saveState(fake,newer,sync=true)
             val reopened=TransferCleanup.recoverEasyReceive(fake,TransferService.state(fake))
             check(reopened.optString("id")=="original-easy")
             check(EasyReceive.reuseSavedTicket(reopened,NativeBridge::hash) && !EasyReceive.needsLookup(reopened))

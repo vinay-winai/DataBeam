@@ -139,11 +139,15 @@ object TransferCleanup {
             if(tmp.exists())tmp.delete()
         }
     }
+    private val recordSequenceById=mutableMapOf<String,Long>()
+
     fun saveReceivedText(c:Context,id:String,rawText:String):SavedReceivedText? {
         if(!validId.matches(id))return null
         val (bounded,bytes,truncated)=truncateUtf8Bytes(rawText,MAX_HISTORY_TEXT_BYTES)
-        val envelope=SecureStorage.encryptString(c,textAad(id),bounded)
+        val aad=textAad(id)
+        val envelope=SecureStorage.encryptString(c,aad,bounded,markMigrated=false)
         synchronized(this){writeAtomicUtf8(textFile(c,id),envelope)}
+        SecureStorage.recordMigrated(c,aad)
         val preview=textTitle(bounded).orEmpty()
         return SavedReceivedText(bytes.toLong(),truncated,preview)
     }
@@ -162,6 +166,7 @@ object TransferCleanup {
         val textSidecar=textFile(c,id)
         val textTmp=File(dir,"${textSidecar.name}.tmp")
         return synchronized(this){
+            recordSequenceById[id]=Long.MAX_VALUE
             recordCache.remove(receipt.absolutePath)
             receiptTmp.delete()
             textTmp.delete()
@@ -200,30 +205,52 @@ object TransferCleanup {
         }
         return value
     }
-    private fun writeEncryptedRecordAtomic(c:Context,file:File,id:String,jsonText:String):String {
-        val encoded=SecureStorage.encryptString(c,"databeam:transfer-record:$id:v1",jsonText)
+    private fun writeEncryptedRecordAtomic(
+        c:Context,
+        file:File,
+        id:String,
+        jsonText:String,
+        expectedSequence:Long?=null,
+    ):String? {
+        val aad="databeam:transfer-record:$id:v1"
+        val encoded=SecureStorage.encryptString(c,aad,jsonText,markMigrated=false)
         val temp=File(file.parentFile,"$id.tmp")
-        synchronized(this){
+        val committed=synchronized(this){
+            if(expectedSequence!=null){
+                val prev=recordSequenceById[id] ?: Long.MIN_VALUE
+                if(expectedSequence<prev)return@synchronized false
+            }
             FileOutputStream(temp).use { fos ->
                 fos.write(encoded.toByteArray(Charsets.UTF_8))
                 fos.flush()
                 fos.fd.sync()
             }
             check(moveReplacingAtomically(temp,file)){"Cannot record transfer cleanup state"}
+            if(expectedSequence!=null)recordSequenceById[id]=expectedSequence
             recordCache[file.absolutePath]=encoded to jsonText
+            true
         }
+        if(!committed)return null
+        SecureStorage.recordMigrated(c,aad)
         return encoded
     }
 
-    fun record(c:Context,state:JSONObject,status:String=state.optString("status"),allowCap:Boolean=true) {
-        val value=buildRecordPayload(state,status) ?: return
+    fun record(
+        c:Context,
+        state:JSONObject,
+        status:String=state.optString("status"),
+        allowCap:Boolean=true,
+        expectedSequence:Long?=null,
+    ):Boolean {
+        val value=buildRecordPayload(state,status) ?: return false
         val id=value.getString("id")
         val jsonText=value.toString()
         val file=File(catalog(c),"$id.json")
-        writeEncryptedRecordAtomic(c,file,id,jsonText)
+        if(writeEncryptedRecordAtomic(c,file,id,jsonText,expectedSequence)==null)return false
         if(allowCap && status !in listOf("running","stopping") && AppSettings.historyCapEnabled(c) && (catalog(c).list{_,name->name.endsWith(".json")}?.size ?: 0)>HISTORY_CAP_PER_DIRECTION){
             capHistory(c)
         }
+        return true
     }
 
     private fun isUnsavedReceiveExport(entry:JSONObject):Boolean {

@@ -241,4 +241,25 @@ class TransferCleanupTest {
         val remainingFiles=File(ctx.filesDir,"transfer-records").list()?.toList().orEmpty()
         assertTrue("Expected empty transfer-records after clearCompleted, found $remainingFiles",remainingFiles.isEmpty())
     }
+
+    @Test fun recordSequenceGuardDropsStaleSnapshotsAndPreventsResurrectionAfterDelete(){
+        val ctx=installFakeContext()
+        val id="seq_guard_1"
+        val complete=org.json.JSONObject()
+            .put("id",id).put("action","receive").put("mode","Croc")
+            .put("status","complete").put("workingCleaned",true).put("done",100).put("total",100)
+        val staleRunning=org.json.JSONObject()
+            .put("id",id).put("action","receive").put("mode","Croc")
+            .put("status","running").put("done",50).put("total",100)
+
+        assertTrue(TransferCleanup.record(ctx,complete,"complete",allowCap=false,expectedSequence=5L))
+        assertFalse(TransferCleanup.record(ctx,staleRunning,"running",allowCap=false,expectedSequence=4L))
+        val afterStale=TransferCleanup.receiveHistory(ctx).single{it.optString("id")==id}
+        assertEquals("complete",afterStale.optString("status"))
+        assertEquals(100L,afterStale.optLong("done"))
+
+        assertTrue(TransferCleanup.clearCompleted(ctx,"receive")>0)
+        assertFalse(TransferCleanup.record(ctx,staleRunning,"running",allowCap=false,expectedSequence=99L))
+        assertTrue(TransferCleanup.receiveHistory(ctx).none{it.optString("id")==id})
+    }
 }

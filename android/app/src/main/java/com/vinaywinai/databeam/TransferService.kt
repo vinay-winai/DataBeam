@@ -46,23 +46,27 @@ class TransferService : Service() {
         private val stateRevision=AtomicLong(0L)
         private var lastCommittedRevision=0L
 
-        fun saveState(c: Context, state: JSONObject, sync: Boolean = true, revision: Long = stateRevision.incrementAndGet()) {
+        fun saveState(c: Context, state: JSONObject, sync: Boolean = true, revision: Long = stateRevision.incrementAndGet()): Boolean {
             // Never persist the in-memory log tail (dead payload, A5): strip
             // a legacy "log" key from the snapshot being written.
             val jsonText=if(state.has("log")){
                 val copy=JSONObject(state.toString());copy.remove("log");copy.toString()
             } else state.toString()
-            val encrypted=SecureStorage.encryptString(c,TRANSFER_STATE_AAD,jsonText)
+            val encrypted=SecureStorage.encryptString(c,TRANSFER_STATE_AAD,jsonText,markMigrated=false)
             val prefs=c.getSharedPreferences("transfer",0)
-            synchronized(stateCacheLock){
-                if(revision<lastCommittedRevision)return
+            val committed=synchronized(stateCacheLock){
+                if(revision<lastCommittedRevision)return@synchronized false
                 val editor=prefs.edit().putString("state",encrypted)
-                if(sync)editor.commit() else editor.apply()
+                val ok=if(sync)editor.commit() else {editor.apply();true}
+                if(!ok)return@synchronized false
                 lastCommittedRevision=revision
                 lastStatePrefs=prefs
                 lastStateRaw=encrypted
                 lastDecryptedStateJson=jsonText
+                true
             }
+            if(committed)SecureStorage.recordMigrated(c,TRANSFER_STATE_AAD)
+            return committed
         }
         // Guarded variant for read-modify-write transitions in state(): only
         // commits if the stored raw is still the one the caller read, so a
@@ -72,18 +76,21 @@ class TransferService : Service() {
             val jsonText=if(state.has("log")){
                 val copy=JSONObject(state.toString());copy.remove("log");copy.toString()
             } else state.toString()
-            val encrypted=SecureStorage.encryptString(c,TRANSFER_STATE_AAD,jsonText)
+            val encrypted=SecureStorage.encryptString(c,TRANSFER_STATE_AAD,jsonText,markMigrated=false)
             val prefs=c.getSharedPreferences("transfer",0)
-            synchronized(stateCacheLock){
-                if(revision<lastCommittedRevision)return
-                if(prefs.getString("state",null)!=expectedRaw)return
+            val committed=synchronized(stateCacheLock){
+                if(revision<lastCommittedRevision)return@synchronized false
+                if(prefs.getString("state",null)!=expectedRaw)return@synchronized false
                 val editor=prefs.edit().putString("state",encrypted)
-                if(sync)editor.commit() else editor.apply()
+                val ok=if(sync)editor.commit() else {editor.apply();true}
+                if(!ok)return@synchronized false
                 lastCommittedRevision=revision
                 lastStatePrefs=prefs
                 lastStateRaw=encrypted
                 lastDecryptedStateJson=jsonText
+                true
             }
+            if(committed)SecureStorage.recordMigrated(c,TRANSFER_STATE_AAD)
         }
         fun clearState(c: Context, sync: Boolean = true) {
             val revision=stateRevision.incrementAndGet()
@@ -663,13 +670,13 @@ class TransferService : Service() {
                                 checkpointCroc()
                             }
                         }
-                        val recordState=synchronized(this){
+                        val (recordState,recordRev)=synchronized(this){
                             state.put("published",JSONObject(rows.toString())).put("publishedDirectories",JSONObject(directories.toString())).put("workingCleaned",true)
                             if(unwrap)state.put("crocMoved",true).put("crocMoveTargets",state.optJSONObject("crocMoveTargets") ?: JSONObject())
                             state.remove("crocUnwrapPending")
-                            JSONObject(state.toString())
+                            JSONObject(state.toString()) to stateRevision.incrementAndGet()
                         }
-                        TransferCleanup.record(this,recordState,"complete")
+                        TransferCleanup.record(this,recordState,"complete",expectedSequence=recordRev)
                         TransferCleanup.remove(filesDir,"received/${config.getString("id")}")
                         CrocBatchReview.clear(this,config.getString("id"))
                         synchronized(this){state.remove("crocPending");state.remove("crocReadyToSave");state.remove("code");state.remove("receiveCode")}
@@ -785,13 +792,14 @@ class TransferService : Service() {
                         terminalMessage="Files sent successfully. Sharing ended automatically."
                     }
                     if(!cancelledPartialPrompt){
-                        synchronized(this){
+                        val (recordState,recordRev)=synchronized(this){
                             state.put("connectionRetained",false)
                             if(state.optString("mode")=="Croc" && terminal!="complete" && !state.optBoolean("overallProgress") && priorTotal>0L){
                                 state.put("done",priorDone).put("total",priorTotal)
                             }
+                            JSONObject(state.toString()) to stateRevision.incrementAndGet()
                         }
-                        TransferCleanup.record(this,synchronized(this){JSONObject(state.toString())},terminal,allowCap=(terminal=="complete" && synchronized(this){state.optBoolean("isText")}))
+                        TransferCleanup.record(this,recordState,terminal,allowCap=(terminal=="complete" && recordState.optBoolean("isText")),expectedSequence=recordRev)
                     }
                     if(finalAction=="send" && finalId.isNotEmpty())TransferCleanup.remove(filesDir,"blobs/$finalId")
                     if(finalAction=="send" && finalId.isNotEmpty() && (terminal=="complete" || sentSuccessfully.get())){
@@ -885,7 +893,11 @@ class TransferService : Service() {
         }
         c.put("cache",cache.apply{mkdirs()}.absolutePath)
         c.put("output",File(filesDir,"received/${c.getString("id")}").apply{mkdirs()}.absolutePath)
-        synchronized(this){state.put("output",c.getString("output")).put("cacheBase",c.getString("cache"))};TransferCleanup.record(this,synchronized(this){JSONObject(state.toString())})
+        val (initRecord,initRev)=synchronized(this){
+            state.put("output",c.getString("output")).put("cacheBase",c.getString("cache"))
+            JSONObject(state.toString()) to stateRevision.incrementAndGet()
+        }
+        TransferCleanup.record(this,initRecord,expectedSequence=initRev)
         val nativeConfig=JSONObject(c.toString()).apply {
             remove("log")
             put("localVpn",synchronized(this@TransferService){state.optBoolean("vpnDetected")})
@@ -939,12 +951,15 @@ class TransferService : Service() {
                 state.put("output",root.absolutePath).put("nativeReadyToSave",true)
                 if(wrapped)state.put("nativeWrapper",saved.name) else state.remove("nativeWrapper")
             }
-            checkpointCroc(force=true)
-            // Remove Sendme blobs once verified export is staged so publishing stays within ~2x peak space.
-            runCatching {
-                val ticketValue=c.optString("ticket")
-                if(NativeBridge.hash(ticketValue).isNotEmpty())ReceiveCache.delete(File(filesDir,"blobs"),ticketValue)
-                TransferCleanup.remove(filesDir,"blobs/${c.getString("id")}")
+            // Wait for the durable staged-export checkpoint before removing
+            // Sendme blobs so a crash cannot leave neither blobs nor marker.
+            if(checkpointCroc(force=true,wait=true)){
+                // Remove Sendme blobs once verified export is staged so publishing stays within ~2x peak space.
+                runCatching {
+                    val ticketValue=c.optString("ticket")
+                    if(NativeBridge.hash(ticketValue).isNotEmpty())ReceiveCache.delete(File(filesDir,"blobs"),ticketValue)
+                    TransferCleanup.remove(filesDir,"blobs/${c.getString("id")}")
+                }
             }
         }
     }
@@ -954,27 +969,36 @@ class TransferService : Service() {
     private fun crocReceipt(c:JSONObject):File {
         return CrocBatchReview.receipt(this,c.getString("id"))
     }
-    private fun checkpointCroc(force:Boolean=false){
+    private fun checkpointCroc(force:Boolean=false,wait:Boolean=false):Boolean {
         // Snapshot under the lock, persist off-thread (A3/A6): encrypt +
         // commit + record fsync must not run on the main/stderr thread.
         // Throttled to 500 ms: per-file prepare/publish callbacks land here
-        // very frequently; the revision guard in saveState drops snapshots
-        // that a newer commit has already superseded.
+        // very frequently; the revision guard in saveState and
+        // TransferCleanup.record drops snapshots superseded by newer commits.
         val snapshot:String
         val revision:Long
         synchronized(this){
             val now=SystemClock.elapsedRealtime()
-            if(!force && now-lastCheckpointMs<500L)return
+            if(!force && now-lastCheckpointMs<500L)return false
             lastCheckpointMs=now
             snapshot=state.toString()
             revision=stateRevision.incrementAndGet()
         }
-        checkpointExecutor.execute{
+        val task=java.util.concurrent.Callable {
             runCatching{
                 val parsed=JSONObject(snapshot)
-                saveState(this@TransferService,parsed,true,revision)
-                TransferCleanup.record(this@TransferService,parsed)
-            }
+                if(!saveState(this@TransferService,parsed,true,revision)){
+                    false
+                } else {
+                    TransferCleanup.record(this@TransferService,parsed,expectedSequence=revision)
+                }
+            }.getOrDefault(false)
+        }
+        return if(wait){
+            runCatching{checkpointExecutor.submit(task).get()}.getOrDefault(false)
+        } else {
+            checkpointExecutor.execute{task.call()}
+            true
         }
     }
 
@@ -1848,12 +1872,13 @@ class TransferService : Service() {
     private fun update(status:String,message:String) {
         // Snapshot under the lock; record + notify happen outside it (A6) so
         // the service monitor is not held across encrypt/record/binder work.
-        val snapshot:String
-        synchronized(this){
-            state.put("status",status).put("message",message);persist()
-            snapshot=state.toString()
+        val (snapshot,rev)=synchronized(this){
+            state.put("status",status).put("message",message)
+            val r=stateRevision.incrementAndGet()
+            saveState(this,state,true,r)
+            state.toString() to r
         }
-        runCatching{TransferCleanup.record(this,JSONObject(snapshot),allowCap=false)}
+        runCatching{TransferCleanup.record(this,JSONObject(snapshot),allowCap=false,expectedSequence=rev)}
         notifyTransfer(message)
     }
     private fun notifyTransfer(message:String) {

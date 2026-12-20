@@ -471,4 +471,34 @@ class SecureStorageTest {
         AppSettings.deleteCustomRelay(ctx, personal.id)
         assertEquals("", AppSettings.relay(ctx))
     }
+
+    @Test fun deferredMigrationMarkerOnlyRecordsAfterPersistenceAndConcurrentUpdatesKeepAllAads() {
+        val ctx = fakeContext()
+        val aad = "databeam:deferred-migration:v1"
+        SecureStorage.encryptString(ctx, aad, "payload", markMigrated = false)
+        // Before persistence calls recordMigrated, legacy plaintext is still accepted.
+        val (plain, wasEncrypted) = SecureStorage.decryptIfEnvelope(ctx, aad, "{\"legacy\":true}")
+        assertFalse(wasEncrypted)
+        assertEquals("{\"legacy\":true}", plain)
+
+        SecureStorage.recordMigrated(ctx, aad)
+        assertTrue(runCatching {
+            SecureStorage.decryptIfEnvelope(ctx, aad, "{\"legacy\":true}")
+        }.isFailure)
+
+        val count = 24
+        val threads = (0 until count).map { idx ->
+            Thread {
+                SecureStorage.recordMigrated(ctx, "databeam:concurrent:$idx:v1")
+            }.also { it.start() }
+        }
+        threads.forEach { it.join() }
+        for (idx in 0 until count) {
+            val concurrentAad = "databeam:concurrent:$idx:v1"
+            assertTrue(
+                "Expected $concurrentAad to remain recorded after concurrent updates",
+                runCatching { SecureStorage.decryptIfEnvelope(ctx, concurrentAad, "{\"legacy\":true}") }.isFailure,
+            )
+        }
+    }
 }

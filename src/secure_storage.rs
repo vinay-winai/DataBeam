@@ -178,11 +178,29 @@ pub(crate) fn is_encrypted_file(path: &Path) -> bool {
         .is_some_and(|bytes| try_parse_envelope_checked(&bytes).ok().flatten().is_some())
 }
 
+#[derive(Deserialize)]
+struct EnvelopeKeyProbe {
+    #[serde(default)]
+    databeam_enc: Option<serde::de::IgnoredAny>,
+}
+
+fn contains_envelope_key(bytes: &[u8]) -> bool {
+    // Fast path: our writer always emits a literal "databeam_enc" key.
+    if bytes.windows(14).any(|w| w == b"\"databeam_enc\"") {
+        return true;
+    }
+    // JSON string escapes require '\' (e.g. "\u0064atabeam_enc"). Without one,
+    // the literal byte probe above is exact; with one, probe with serde using
+    // IgnoredAny so escaped keys are decoded without allocating a DOM.
+    if !bytes.contains(&b'\\') || !bytes.contains(&b'{') {
+        return false;
+    }
+    serde_json::from_slice::<EnvelopeKeyProbe>(bytes)
+        .is_ok_and(|probe| probe.databeam_enc.is_some())
+}
+
 fn try_parse_envelope_checked(bytes: &[u8]) -> io::Result<Option<EncryptedEnvelope>> {
-    // Cheap probe without building a serde_json DOM (which cloned every
-    // string, then from_value cloned them again): our writer always emits a
-    // literal "databeam_enc" key, so absence means legacy plaintext.
-    if !bytes.windows(14).any(|w| w == b"\"databeam_enc\"") {
+    if !contains_envelope_key(bytes) {
         return Ok(None);
     }
     let env = serde_json::from_slice::<EncryptedEnvelope>(bytes).map_err(|e| {
@@ -1084,5 +1102,39 @@ mod tests {
         )
         .unwrap();
         assert!(dir_has_encrypted_json(&key_dir));
+    }
+
+    #[test]
+    fn escaped_envelope_key_cannot_bypass_envelope_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            br#"{"\u0064atabeam_enc":2,"alg":"none","value":"spoof"}"#,
+        )
+        .unwrap();
+        let err = read_encrypted_or_legacy_json::<DefaultingRecord>(
+            dir.path(),
+            &path,
+            b"databeam:settings:v1",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("envelope"),
+            "escaped databeam_enc must fail as an envelope error: {err}"
+        );
+
+        let dir_plain = tempfile::tempdir().unwrap();
+        let plain_path = dir_plain.path().join("settings.json");
+        fs::write(&plain_path, br#"{"secret":"C:\\Users\\demo"}"#).unwrap();
+        let (record, was_legacy) = read_encrypted_or_legacy_json::<DefaultingRecord>(
+            dir_plain.path(),
+            &plain_path,
+            b"databeam:settings:v1",
+        )
+        .unwrap();
+        assert!(was_legacy);
+        assert_eq!(record.secret, "C:\\Users\\demo");
     }
 }

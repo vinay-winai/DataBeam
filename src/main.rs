@@ -439,6 +439,14 @@ struct CrocPartialPromptState {
     responder: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<backend::CrocPartialDecision>>>>,
 }
 
+struct RelayPasswordVerifyJob {
+    edit_id: Option<String>,
+    endpoint: String,
+    password: String,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: mpsc::Receiver<Result<(), String>>,
+}
+
 struct DataBeamApp {
     view: AppView,
     selected_tool: SelectedTool,
@@ -507,7 +515,7 @@ struct DataBeamApp {
     croc_relay_editor_error: Option<String>,
     croc_relay_help_open: bool,
     croc_custom_relay_check_rx: Option<(String, mpsc::Receiver<Result<bool, String>>)>,
-    croc_relay_verify_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    croc_relay_verify_job: Option<RelayPasswordVerifyJob>,
     croc_custom_relay_health: HashMap<String, Result<bool, String>>,
     pending_croc_clipboard_code: Option<String>,
     sendme_blob_dir_mode: SendmeBlobDirMode,
@@ -1090,7 +1098,7 @@ impl Default for DataBeamApp {
             croc_relay_editor_error: None,
             croc_relay_help_open: false,
             croc_custom_relay_check_rx: None,
-            croc_relay_verify_rx: None,
+            croc_relay_verify_job: None,
             croc_custom_relay_health: HashMap::new(),
             pending_croc_clipboard_code: None,
             sendme_blob_dir_mode: SendmeBlobDirMode::DownloadDir,
@@ -6367,25 +6375,22 @@ impl DataBeamApp {
                 }
             }
         }
-        if let Some(rx) = self.croc_relay_verify_rx.take() {
-            match rx.try_recv() {
+        if let Some(job) = self.croc_relay_verify_job.take() {
+            match job.rx.try_recv() {
                 Ok(Ok(())) => {
-                    self.croc_relay_verify_rx = None;
-                    if let Err(err) = self.save_custom_croc_relay_draft() {
+                    if let Err(err) = self.save_verified_custom_croc_relay(job.edit_id, job.endpoint, job.password) {
                         self.croc_relay_editor_error = Some(err);
                     }
                 }
                 Ok(Err(err)) => {
-                    self.croc_relay_verify_rx = None;
                     self.croc_relay_editor_error = Some(err);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.croc_relay_verify_rx = None;
                     self.croc_relay_editor_error =
                         Some("Relay password verification could not complete. Try again.".to_string());
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.croc_relay_verify_rx = Some(rx);
+                    self.croc_relay_verify_job = Some(job);
                 }
             }
         }
@@ -6403,7 +6408,7 @@ impl DataBeamApp {
         self.poll_relay_checks();
         if self.croc_relay_check_rx.is_some()
             || self.croc_custom_relay_check_rx.is_some()
-            || self.croc_relay_verify_rx.is_some()
+            || self.croc_relay_verify_job.is_some()
             || self.sendme_relay_check_rx.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
@@ -6638,7 +6643,7 @@ impl DataBeamApp {
                                 "Add custom Croc relay"
                             };
                             ui.label(RichText::new(title).strong().size(11.5));
-                            let relay_fields_enabled = self.croc_relay_verify_rx.is_none();
+                            let relay_fields_enabled = self.croc_relay_verify_job.is_none();
                             ui.horizontal(|ui| {
                                 ui.label("Relay address");
                                 ui.add_enabled(
@@ -6678,7 +6683,7 @@ impl DataBeamApp {
                                 ui.label(RichText::new(error).size(11.0).color(p.warning_text));
                             }
                             ui.horizontal(|ui| {
-                                let verifying = self.croc_relay_verify_rx.is_some();
+                                let verifying = self.croc_relay_verify_job.is_some();
                                 if ui
                                     .add_enabled(
                                         !verifying,
@@ -7272,7 +7277,14 @@ impl DataBeamApp {
             .filter(|endpoint| croc_relays::is_loopback_relay_endpoint(endpoint))
     }
 
+    fn cancel_custom_croc_relay_verification(&mut self) {
+        if let Some(job) = self.croc_relay_verify_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn open_custom_croc_relay_editor(&mut self, existing: Option<&SavedCustomCrocRelay>) {
+        self.cancel_custom_croc_relay_verification();
         self.croc_relay_editor_open = true;
         self.croc_relay_draft_show_password = false;
         self.croc_relay_editor_error = None;
@@ -7288,7 +7300,7 @@ impl DataBeamApp {
     }
 
     fn close_custom_croc_relay_editor(&mut self) {
-        self.croc_relay_verify_rx = None;
+        self.cancel_custom_croc_relay_verification();
         self.croc_relay_editor_open = false;
         self.croc_relay_help_open = false;
         self.croc_relay_edit_id = None;
@@ -7314,20 +7326,46 @@ impl DataBeamApp {
     }
 
     /// Save-time verification: the draft is only persisted after the relay has
-    /// accepted the entered password (see `poll_relay_checks`).
+    /// accepted the entered password (see `poll_relay_checks`). Captures the
+    /// verified `(edit_id, endpoint, password)` snapshot so mutable draft state
+    /// can never substitute unverified credentials.
     fn start_custom_croc_relay_verification(&mut self) -> Result<(), String> {
         let (endpoint, password) = self.validate_custom_croc_relay_draft()?;
         let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
             return Err("Croc engine is unavailable, so the relay password cannot be verified.".to_string());
         };
+        self.cancel_custom_croc_relay_verification();
         self.croc_relay_editor_error = None;
-        self.croc_relay_verify_rx = Some(backend::verify_custom_croc_relay_password(endpoint, password, binary));
+        let (rx, cancel) =
+            backend::verify_custom_croc_relay_password(endpoint.clone(), password.clone(), binary);
+        self.croc_relay_verify_job = Some(RelayPasswordVerifyJob {
+            edit_id: self.croc_relay_edit_id.clone(),
+            endpoint,
+            password,
+            cancel,
+            rx,
+        });
         Ok(())
     }
 
+    #[cfg(test)]
     fn save_custom_croc_relay_draft(&mut self) -> Result<(), String> {
         let (endpoint, password) = self.validate_custom_croc_relay_draft()?;
         let edit_id = self.croc_relay_edit_id.clone();
+        self.save_verified_custom_croc_relay(edit_id, endpoint, password)
+    }
+
+    fn save_verified_custom_croc_relay(
+        &mut self,
+        edit_id: Option<String>,
+        endpoint: String,
+        password: String,
+    ) -> Result<(), String> {
+        if self.croc_saved_relays.iter().any(|entry| {
+            entry.endpoint.eq_ignore_ascii_case(&endpoint) && edit_id.as_deref() != Some(entry.id.as_str())
+        }) {
+            return Err(format!("Relay {endpoint} is already in your saved list."));
+        }
         if let Some(id) = edit_id {
             if let Some(entry) = self.croc_saved_relays.iter_mut().find(|entry| entry.id == id) {
                 entry.endpoint = endpoint;

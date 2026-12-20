@@ -438,18 +438,20 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_supportsSendmeF
 }
 
 fn run(c: Config) -> anyhow::Result<Value> {
-    // Consume-and-clear: a cancel() issued before this run (B15 sticky flag)
-    // applies to this run once, then cannot pre-cancel later runs. cancel()
-    // also sets the live CANCEL flag below, so mid-run cancels still land.
-    let cancel = Arc::new(AtomicBool::new(STOP_REQUESTED.swap(false, Ordering::SeqCst)));
-    {
+    // Consume-and-clear under CANCEL lock so cancel() cannot race between
+    // swapping STOP_REQUESTED and publishing the live cancel flag (and a
+    // cancel during an active run never leaves STOP_REQUESTED set for the
+    // next run).
+    let cancel = {
         let mut current = CANCEL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(
             current.is_none(),
             "Another native operation is still running"
         );
+        let cancel = Arc::new(AtomicBool::new(STOP_REQUESTED.swap(false, Ordering::SeqCst)));
         *current = Some(cancel.clone());
-    }
+        cancel
+    };
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -574,14 +576,14 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_poll(
 }
 #[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_cancel(_: JNIEnv, _: JClass) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-    if let Some(c) = CANCEL
+    let current = CANCEL
         .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = current.as_ref() {
         c.store(true, Ordering::Relaxed);
+    } else {
+        STOP_REQUESTED.store(true, Ordering::SeqCst);
     }
 }
 
@@ -641,6 +643,10 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_setLocalVpn(
 #[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_prepare(_: JNIEnv, _: JClass) {
     ensure_tracing_initialized();
+    let _current = CANCEL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     EVENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).clear();
 }

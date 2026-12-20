@@ -74,7 +74,12 @@ object SecureStorage {
         }.getOrDefault(false)
     }
 
-    fun encryptString(context: Context, domainAad: String, plaintext: String): String {
+    fun encryptString(
+        context: Context,
+        domainAad: String,
+        plaintext: String,
+        markMigrated: Boolean = true,
+    ): String {
         val aad = domainAad.toByteArray(StandardCharsets.UTF_8)
         val payload = engine().encrypt(context, aad, plaintext.toByteArray(StandardCharsets.UTF_8))
         val enc = Base64.getEncoder()
@@ -84,25 +89,28 @@ object SecureStorage {
             .put("iv", enc.encodeToString(payload.iv))
             .put("ct", enc.encodeToString(payload.ciphertext))
             .toString()
-        recordMigrated(context, domainAad)
+        if (markMigrated) recordMigrated(context, domainAad)
         return envelope
     }
 
     // Legacy-plaintext migration record (B7, mirrors desktop secure_storage):
     // each AAD (settings/state singletons; per-record for history files) is
-    // recorded the first time an envelope is written for it. Afterwards,
-    // plaintext presented for that AAD is rejected instead of trusted, so an
-    // attacker who can write app storage cannot strip an envelope and have
-    // crafted plaintext accepted. AADs never yet encrypted (not-yet-migrated
-    // legacy siblings) are still accepted and migrate on next write.
+    // recorded after an encrypted write persists for it. Afterwards, plaintext
+    // presented for that AAD is rejected instead of trusted, so an attacker
+    // who can write app storage cannot strip an envelope and have crafted
+    // plaintext accepted. AADs never yet encrypted (not-yet-migrated legacy
+    // siblings) are still accepted and migrate on next write.
     private const val MIGRATION_PREFS = "databeam_storage_migration"
     private const val MIGRATED_AADS_KEY = "migrated_aads"
+    private val migrationPrefsLock = Any()
 
-    private fun recordMigrated(context: Context, domainAad: String) {
-        runCatching {
-            val prefs = context.getSharedPreferences(MIGRATION_PREFS, Context.MODE_PRIVATE)
-            val aads = prefs.getStringSet(MIGRATED_AADS_KEY, emptySet())?.toMutableSet() ?: mutableSetOf()
-            if (aads.add(domainAad)) prefs.edit().putStringSet(MIGRATED_AADS_KEY, aads).apply()
+    internal fun recordMigrated(context: Context, domainAad: String) {
+        synchronized(migrationPrefsLock) {
+            runCatching {
+                val prefs = context.getSharedPreferences(MIGRATION_PREFS, Context.MODE_PRIVATE)
+                val aads = prefs.getStringSet(MIGRATED_AADS_KEY, emptySet())?.toMutableSet() ?: mutableSetOf()
+                if (aads.add(domainAad)) prefs.edit().putStringSet(MIGRATED_AADS_KEY, aads).apply()
+            }
         }
     }
 
