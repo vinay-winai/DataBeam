@@ -27,7 +27,7 @@ object ShareEntryRegression {
                 val matches=context.packageManager.queryIntentActivities(Intent(action).setType(if(action==Intent.ACTION_PROCESS_TEXT)"text/plain" else "*/*").setPackage(context.packageName),0)
                 check(matches.any{it.activityInfo.name.endsWith(".ShareActivity") && it.loadLabel(context.packageManager).toString()=="Send with DataBeam"}){"Share target missing for $action"}
             }
-            prefs.edit().putString("state",JSONObject().put("id","share-test-prior").put("action","receive").put("mode","Sendme").put("status","complete").toString()).commit()
+            TransferService.saveState(context,JSONObject().put("id","share-test-prior").put("action","receive").put("mode","Sendme").put("status","complete"),sync=true)
             val text="Shared text\nUnicode: αβγ"
             var activity=open(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text))
             fun checkText(a:Activity){runner.runOnMainSync{
@@ -75,7 +75,19 @@ object ShareEntryRegression {
             val third=document("third","report (1).txt","original suffix")
             val fourth=document("fourth","REPORT.txt","case-only name")
             activity=open(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM,first).putExtra(Intent.EXTRA_TEXT,"caption must not replace the attachment"))
-            runner.runOnMainSync{check((field(activity,"sources") as List<*>).size==1);check((field(activity,"message") as EditText).text.isEmpty());check(field(activity,"tab")=="send")}
+            runner.runOnMainSync{
+                check((field(activity,"sources") as List<*>).size==1)
+                check((field(activity,"message") as EditText).text.isEmpty())
+                check(field(activity,"tab")=="send")
+                val chip=field(activity,"shareSwitchChip") as Button
+                check(chip.visibility==android.view.View.VISIBLE && chip.text=="Switch to text"){"Expected Switch to text chip, got vis=${chip.visibility} text='${chip.text}'"}
+                chip.performClick()
+                check(field(activity,"sendKind")=="text")
+                check((field(activity,"message") as EditText).text.toString()=="caption must not replace the attachment")
+                check(chip.text=="Switch to file(s)")
+                chip.performClick()
+                check(field(activity,"sendKind")=="files")
+            }
             val staged=java.io.File(context.cacheDir,"share-entry-stage-${UUID.randomUUID()}").apply{mkdirs()}
             try {
                 fun stageBatch(batch:List<Uri>):Map<String,String> {

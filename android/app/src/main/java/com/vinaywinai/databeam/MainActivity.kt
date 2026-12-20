@@ -190,7 +190,11 @@ class MainActivity:ComponentActivity() {
     private lateinit var contentSwitch:LinearLayout
     private lateinit var filesChoice:Button
     private lateinit var textChoice:Button
+    private lateinit var shareSwitchChip:Button
     private var sendKind="files"
+    private var shareHasAlternate=false
+    private var shareAlternateText=""
+    private var shareAttachmentMimes:List<String?> = emptyList()
     private var pendingStartId=""
     private var pendingStartAtMs=0L
     private var pendingCrocRestartId=""
@@ -384,6 +388,9 @@ class MainActivity:ComponentActivity() {
         val compatCleared=TransferCleanup.ensureCompatEpoch(this)
         RelayRecovery.ensureInitializedAsync(applicationContext)
         sendKind=savedInstanceState?.getString("sendKind") ?: "files"
+        shareHasAlternate=savedInstanceState?.getBoolean("shareHasAlternate") ?: false
+        shareAlternateText=savedInstanceState?.getString("shareAlternateText") ?: ""
+        shareAttachmentMimes=savedInstanceState?.getStringArrayList("shareAttachmentMimes")?.map{it.ifEmpty{null}} ?: emptyList()
         val current=TransferService.state(this)
         if(savedInstanceState==null && current.optString("action")=="send" && current.optString("status") in listOf("interrupted","stopped") && !current.optBoolean("browserSend") && current.optString("mode") in listOf("Croc","EasySendMe") && current.optString("code").isNotEmpty())
             AppSettings.setCode(this,current.optString("mode"),current.optString("code"))
@@ -552,9 +559,28 @@ class MainActivity:ComponentActivity() {
         contentSwitch=row(sendPanel).apply{(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(10)}
         filesChoice=button(contentSwitch,"Files"){if(sendKind!="files")clearSendSasToken();sendKind="files";updatePanels()}
         textChoice=button(contentSwitch,"Text"){if(sendKind!="text")clearSendSasToken();sendKind="text";updatePanels()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
+        shareSwitchChip=button(sendPanel,""){
+            if(!shareHasAlternate || sources.isEmpty() || shareAlternateText.isBlank())return@button
+            clearSendSasToken()
+            val textMode=selectedMode()=="Croc" && sendKind=="text"
+            if(textMode){
+                sendKind="files"
+            } else {
+                // Match acceptShare() and Quick Actions: selectMode("Croc")
+                // enables Croc temporarily when it is hidden in Settings.
+                selectMode("Croc")
+                sendKind="text"
+                if(message.text.isBlank())message.setText(shareAlternateText)
+            }
+            updatePanels()
+        }.apply{
+            textSize=12f
+            visibility=View.GONE
+            layoutParams=LinearLayout.LayoutParams(-2,dp(34)).apply{bottomMargin=dp(8)}
+        }
         fileSelectionPanel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;sendPanel.addView(this)}
         selection=label(fileSelectionPanel,"No files selected")
-        clearFiles=button(fileSelectionPanel,"Clear all"){sources.clear();restartedNames.clear();clearSendSasToken();if(!TransferService.isBusy())setVerifySasChecked(true,false);refreshSelection()}.apply{
+        clearFiles=button(fileSelectionPanel,"Clear all"){sources.clear();restartedNames.clear();shareHasAlternate=false;shareAlternateText="";shareAttachmentMimes=emptyList();clearSendSasToken();if(!TransferService.isBusy())setVerifySasChecked(true,false);refreshSelection()}.apply{
             textSize=12f;layoutParams=LinearLayout.LayoutParams(-2,dp(36)).apply{gravity=Gravity.END;bottomMargin=dp(6)}
         }
         selectionList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;fileSelectionPanel.addView(this)}
@@ -607,7 +633,7 @@ class MainActivity:ComponentActivity() {
             val clear=clearInputButton(box,clearDescription,if(multiline)Gravity.TOP else Gravity.CENTER_VERTICAL,action)
             return Triple(box,field,clear)
         }
-        val (msgBox,msgInput,msgClear)=fieldWithClear(sendPanel,"Text to send","Clear text",multiline=true){message.setText("")}
+        val (msgBox,msgInput,msgClear)=fieldWithClear(sendPanel,"Text to send","Clear text",multiline=true){shareHasAlternate=false;shareAlternateText="";message.setText("")}
         (msgBox.layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(8)
         messageRow=msgBox;message=msgInput;clearText=msgClear
         message.setText(savedInstanceState?.getString("message") ?: "")
@@ -1829,6 +1855,14 @@ class MainActivity:ComponentActivity() {
         val croc=selectedMode()=="Croc"
         contentSwitch.visibility=if(croc)View.VISIBLE else View.GONE
         val textMode=croc && sendKind=="text"
+        val showShareSwitch=shareHasAlternate && sources.isNotEmpty() && shareAlternateText.isNotBlank()
+        shareSwitchChip.visibility=if(showShareSwitch)View.VISIBLE else View.GONE
+        if(showShareSwitch){
+            val attachments=sources.mapIndexed{idx,uri->
+                SharePayloadParser.Attachment(uri.toString(),shareAttachmentMimes.getOrNull(idx))
+            }
+            shareSwitchChip.text=SharePayloadParser.switchLabel(if(textMode)"text" else "files",attachments,shareAlternateText)
+        }
         fileSelectionPanel.visibility=if(textMode)View.GONE else View.VISIBLE
         messageRow.visibility=if(textMode)View.VISIBLE else View.GONE
         message.visibility=messageRow.visibility
@@ -2080,7 +2114,7 @@ class MainActivity:ComponentActivity() {
         val image=ImageView(this).apply{setImageBitmap(bitmap);adjustViewBounds=true;setPadding(dp(12),dp(12),dp(12),dp(12));setBackgroundColor(Color.WHITE)}
         qrDialog?.dismiss();qrDialog=AlertDialog.Builder(this).setTitle("${TransferService.state(this).optString("mode")} sharing QR").setView(image).setPositiveButton("Close",null).show()
     }
-    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimes",ArrayList(shareAttachmentMimes.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
     private fun launch(action:String) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
@@ -3003,7 +3037,7 @@ class MainActivity:ComponentActivity() {
         if(configurationLocked()){Toast.makeText(this,"Finish or pause the transfer before changing files",Toast.LENGTH_SHORT).show();return}
         val incoming=mutableListOf<Uri>()
         data.clipData?.let{for(i in 0 until it.itemCount)incoming.add(it.getItemAt(i).uri)} ?: data.data?.let{incoming.add(it)}
-        if(incoming.isNotEmpty())clearSendSasToken()
+        if(incoming.isNotEmpty()){clearSendSasToken();shareHasAlternate=false;shareAlternateText="";shareAttachmentMimes=emptyList()}
         sources.addAll(incoming.distinct().filter{it !in sources})
         incoming.forEach{restartedNames.remove(it)}
         sources.forEach{runCatching{contentResolver.takePersistableUriPermission(it,Intent.FLAG_GRANT_READ_URI_PERMISSION)}}
@@ -3026,21 +3060,27 @@ class MainActivity:ComponentActivity() {
         if(i.action==Intent.ACTION_SEND_MULTIPLE)rawIncoming.addAll(i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: arrayListOf())
         else i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let{rawIncoming.add(it)}
         if(rawIncoming.isEmpty())i.clipData?.let{clip->for(index in 0 until clip.itemCount)clip.getItemAt(index).uri?.let{rawIncoming.add(it)}}
-        val incoming=rawIncoming.filterNot(::isInternalAppFileUri)
+        val incoming=rawIncoming.filterNot(::isInternalAppFileUri).distinct()
         val text=i.getCharSequenceExtra(if(i.action==Intent.ACTION_PROCESS_TEXT)Intent.EXTRA_PROCESS_TEXT else Intent.EXTRA_TEXT)?.toString()
             ?: if(rawIncoming.isEmpty())i.clipData?.getItemAt(0)?.text?.toString().orEmpty() else ""
         if(incoming.isEmpty() && text.isBlank())return
         if(configurationLocked()){Toast.makeText(this,"Finish or pause the transfer before changing files",Toast.LENGTH_LONG).show();return}
         clearSendSasToken()
-        sources.clear();sources.addAll(incoming.distinct())
+        sources.clear();sources.addAll(incoming)
         if(i.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION!=0){
             sources.forEach{runCatching{contentResolver.takePersistableUriPermission(it,Intent.FLAG_GRANT_READ_URI_PERMISSION)}}
         }
         restartedNames.clear()
-        if(sources.isEmpty()){
-            sendKind="text";selectMode("Croc");message.setText(text)
+        val attachments=sources.map{uri->
+            SharePayloadParser.Attachment(uri.toString(),runCatching{contentResolver.getType(uri)}.getOrNull())
+        }
+        val decision=SharePayloadParser.decide(i.type,attachments,text)
+        shareHasAlternate=decision.hasBoth
+        shareAlternateText=decision.alternateText
+        shareAttachmentMimes=attachments.map{it.resolvedMime}
+        if(decision.defaultKind=="text"){
+            sendKind="text";selectMode("Croc");message.setText(decision.textValue)
         } else {
-            // Some apps attach a caption too. Sending files must not silently switch to text.
             sendKind="files";message.setText("")
         }
         refreshSelection();selectTab("send")
