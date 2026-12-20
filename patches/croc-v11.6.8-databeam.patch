@@ -134,29 +134,31 @@ index d2141df..1d0082e 100644
  	answer = strings.ToLower(strings.TrimSpace(answer))
  	return answer == "y" || answer == "yes"
 diff --git a/src/comm/comm.go b/src/comm/comm.go
-index 370acb3..aaf0856 100644
+index 370acb3..c448c80 100644
 --- a/src/comm/comm.go
 +++ b/src/comm/comm.go
-@@ -38,8 +38,16 @@ const messageBodyReadTimeout = 10 * time.Minute
+@@ -38,8 +38,18 @@ const messageBodyReadTimeout = 10 * time.Minute
  
  // Comm is some basic TCP communication
  type Comm struct {
 -	connection net.Conn
 -	writeMu    sync.Mutex
-+	connection   net.Conn
-+	writeMu      sync.Mutex
-+	writeTimeout time.Duration
++	connection        net.Conn
++	writeMu           sync.Mutex
++	writeTimeout      time.Duration
++	lastWriteDeadline time.Time
 +}
 +
 +// SetWriteTimeout sets a per-message write deadline applied to subsequent writes.
 +func (c *Comm) SetWriteTimeout(timeout time.Duration) {
 +	c.writeMu.Lock()
 +	c.writeTimeout = timeout
++	c.lastWriteDeadline = time.Time{}
 +	c.writeMu.Unlock()
  }
  
  // NewConnection gets a new comm to a tcp address
-@@ -202,11 +210,33 @@ func (c *Comm) Write(b []byte) (n int, err error) {
+@@ -202,11 +212,42 @@ func (c *Comm) Write(b []byte) (n int, err error) {
  }
  
  func (c *Comm) writeWithLimit(b []byte, maxMessageSize int) (n int, err error) {
@@ -170,27 +172,36 @@ index 370acb3..aaf0856 100644
  	c.writeMu.Lock()
  	defer c.writeMu.Unlock()
 +	if timeout > 0 {
-+		if err = c.connection.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
++		deadline := time.Now().Add(timeout)
++		if err = c.connection.SetWriteDeadline(deadline); err != nil {
 +			return 0, fmt.Errorf("error setting write deadline: %w", err)
 +		}
++		c.lastWriteDeadline = deadline
 +		if c.writeTimeout != timeout {
 +			defer func() {
 +				restore := 3 * time.Hour
 +				if c.writeTimeout > 0 {
 +					restore = c.writeTimeout
 +				}
-+				_ = c.connection.SetWriteDeadline(time.Now().Add(restore))
++				next := time.Now().Add(restore)
++				_ = c.connection.SetWriteDeadline(next)
++				c.lastWriteDeadline = next
 +			}()
 +		}
 +	} else if c.writeTimeout > 0 {
-+		if err = c.connection.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
-+			return 0, fmt.Errorf("error setting write deadline: %w", err)
++		now := time.Now()
++		if c.lastWriteDeadline.IsZero() || c.lastWriteDeadline.Sub(now) < c.writeTimeout/2 {
++			deadline := now.Add(c.writeTimeout)
++			if err = c.connection.SetWriteDeadline(deadline); err != nil {
++				return 0, fmt.Errorf("error setting write deadline: %w", err)
++			}
++			c.lastWriteDeadline = deadline
 +		}
 +	}
  	var header [8]byte
  	copy(header[:4], MAGIC_BYTES)
  	binary.LittleEndian.PutUint32(header[4:], uint32(len(b)))
-@@ -224,6 +254,12 @@ func (c *Comm) writeWithLimit(b []byte, maxMessageSize int) (n int, err error) {
+@@ -224,6 +265,12 @@ func (c *Comm) writeWithLimit(b []byte, maxMessageSize int) (n int, err error) {
  	return
  }
  
@@ -203,7 +214,7 @@ index 370acb3..aaf0856 100644
  func validateMessageSize(size, maxMessageSize int) error {
  	if size > maxMessageSize {
  		return fmt.Errorf("%w: %d > %d", ErrMessageTooLarge, size, maxMessageSize)
-@@ -243,13 +279,6 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
+@@ -243,13 +290,6 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
  	if maxMessageSize < 0 || uint64(maxMessageSize) > uint64(^uint32(0)) {
  		return nil, 0, nil, fmt.Errorf("invalid maximum message size %d", maxMessageSize)
  	}
@@ -217,7 +228,7 @@ index 370acb3..aaf0856 100644
  	if err = c.connection.SetReadDeadline(readDeadline); err != nil {
  		err = fmt.Errorf("error setting read deadline: %w", err)
  		return
-@@ -261,6 +290,10 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
+@@ -261,6 +301,10 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
  		log.Debugf("initial read error: %v", err)
  		return
  	}
@@ -228,7 +239,7 @@ index 370acb3..aaf0856 100644
  	if !bytes.Equal(header[:4], MAGIC_BYTES) {
  		err = fmt.Errorf("initial bytes are not magic: %x", header[:4])
  		return
-@@ -297,6 +330,33 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
+@@ -297,6 +341,33 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
  	return
  }
  
@@ -359,7 +370,7 @@ index 0000000..7a694c9
 +LICENSE
 \ No newline at end of file
 diff --git a/src/croc/bundle.go b/src/croc/bundle.go
-index 662bf02..4e98f64 100644
+index 662bf02..46099a0 100644
 --- a/src/croc/bundle.go
 +++ b/src/croc/bundle.go
 @@ -648,6 +648,7 @@ func (c *Client) finishReceivedBundle(unit *bundleReceiveUnit) error {
@@ -381,19 +392,22 @@ index 662bf02..4e98f64 100644
  	// Render only original names and sizes. The payload ID and temporary filename
  	// never become visible in normal output, including sender progress.
  	var mu sync.Mutex
-@@ -827,7 +832,14 @@ func (c *Client) newBundleProgress(indices []int, offsets []int64) func(int64, i
+@@ -826,8 +831,17 @@ func (c *Client) newBundleProgress(indices []int, offsets []int64) func(int64, i
+ 	return func(position int64, length int) {
  		mu.Lock()
  		defer mu.Unlock()
++		end := position + int64(length)
  		for i := range indices {
 -			done[i] += max(int64(0), min(offsets[i]+sizes[i], position+int64(length))-max(offsets[i], position))
-+			delta := max(int64(0), min(offsets[i]+sizes[i], position+int64(length))-max(offsets[i], position))
-+			done[i] += delta
-+			if c.dataBeamTransfer != nil {
-+				c.dataBeamTransfer.advance(indices[i], delta)
++			delta := min(offsets[i]+sizes[i], end) - max(offsets[i], position)
++			if delta > 0 {
++				done[i] += delta
 +			}
-+			if c.dataBeamRate != nil {
-+				c.dataBeamRate.add(delta)
-+			}
++		}
++		if c.dataBeamTransfer != nil {
++			c.dataBeamTransfer.advanceSpan(indices, offsets, sizes, position, length)
++		} else if c.dataBeamRate != nil {
++			c.dataBeamRate.add(int64(length))
  		}
  		for current < last && done[current] == sizes[current] {
  			current++
@@ -410,7 +424,7 @@ index 8e96b79..a07b1c5 100644
  	defer c.connectionsMu.Unlock()
  	if c.selectedDataTransport.Load() == selectedTransportTailcat {
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 46904a0..0e9ba9c 100644
+index 46904a0..fbd223d 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
 @@ -79,12 +79,20 @@ const (
@@ -730,7 +744,7 @@ index 46904a0..0e9ba9c 100644
  	case <-c.stop.ctx.Done():
  		return c.stop.ctx.Err()
  	}
-@@ -1805,6 +1946,71 @@ func (c *Client) lookupLocalIPs() ([]string, error) {
+@@ -1805,6 +1946,73 @@ func (c *Client) lookupLocalIPs() ([]string, error) {
  	return utils.GetLocalIPs()
  }
  
@@ -768,14 +782,16 @@ index 46904a0..0e9ba9c 100644
 +	}
 +	probeCtx, cancelProbes := context.WithTimeout(ctx, localCandidateConnectTimeout)
 +	defer cancelProbes()
-+	results := make(chan localCandidateDialResult, len(candidates))
++	done := make(chan struct{})
++	defer close(done)
++	results := make(chan localCandidateDialResult)
 +	for _, serverTry := range candidates {
 +		go func(addr string) {
 +			conn, banner, externalIP, err := connectFn(probeCtx, addr)
 +			res := localCandidateDialResult{conn: conn, banner: banner, externalIP: externalIP, addr: addr, err: err}
 +			select {
 +			case results <- res:
-+			case <-probeCtx.Done():
++			case <-done:
 +				if conn != nil {
 +					conn.Close()
 +				}
@@ -802,7 +818,7 @@ index 46904a0..0e9ba9c 100644
  func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
  	room := c.nextReconnectRoom
  	if room == "" {
-@@ -1814,26 +2020,58 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
+@@ -1814,26 +2022,58 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
  	if len(candidates) == 0 {
  		return fmt.Errorf("missing relay control address")
  	}
@@ -864,7 +880,7 @@ index 46904a0..0e9ba9c 100644
  			reconnectErrors = append(reconnectErrors, fmt.Sprintf("%s: %v", address, err))
  			continue
  		}
-@@ -1847,6 +2085,12 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
+@@ -1847,6 +2087,12 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
  		c.ExternalIP = ipaddr
  		return nil
  	}
@@ -877,7 +893,7 @@ index 46904a0..0e9ba9c 100644
  	return fmt.Errorf("could not reconnect to any relay: %s", strings.Join(reconnectErrors, "; "))
  }
  
-@@ -1861,6 +2105,7 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
+@@ -1861,6 +2107,7 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
  	}); err != nil {
  		return err
  	}
@@ -885,7 +901,7 @@ index 46904a0..0e9ba9c 100644
  	log.Debug("exchanged reconnect header message")
  	c.setReceiveStatus(receiveStatusWaitingForSender)
  	return nil
-@@ -1978,12 +2223,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -1978,12 +2225,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  			}
  			log.Debug("exchanged header message")
  			c.markSenderRouteReady()
@@ -900,7 +916,7 @@ index 46904a0..0e9ba9c 100644
  		}()
  	} else {
  		c.markExternalIPReady()
-@@ -2002,17 +2247,17 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -2002,17 +2249,17 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  	} else {
  		log.Debugf("error from errchan: %v", c.redactError(err))
  		if strings.Contains(err.Error(), "could not secure channel") {
@@ -921,7 +937,7 @@ index 46904a0..0e9ba9c 100644
  }
  
  func showReceiveCommandQrCode(command string) {
-@@ -2279,39 +2524,19 @@ func (c *Client) Receive() (err error) {
+@@ -2279,39 +2526,19 @@ func (c *Client) Receive() (err error) {
  		if len(ips) > 1 {
  			port := ips[0]
  			ips = ips[1:]
@@ -973,7 +989,7 @@ index 46904a0..0e9ba9c 100644
  				log.Debugf("local connection established to %s", serverTry)
  				log.Debugf("banner: %s", banner2)
  				// reset to the local port
-@@ -2321,7 +2546,6 @@ func (c *Client) Receive() (err error) {
+@@ -2321,7 +2548,6 @@ func (c *Client) Receive() (err error) {
  				c.ExternalIP = externalIP
  				c.connection(0).Close()
  				c.setConnection(0, conn)
@@ -981,7 +997,7 @@ index 46904a0..0e9ba9c 100644
  			}
  		}
  	}
-@@ -2409,13 +2633,23 @@ func (c *Client) transfer() (err error) {
+@@ -2409,13 +2635,23 @@ func (c *Client) transfer() (err error) {
  			Version:  pakekey.ProtocolVersion,
  			Bytes:    c.pakeInitiator,
  			Bytes2:   []byte(c.Options.Curve),
@@ -1006,7 +1022,7 @@ index 46904a0..0e9ba9c 100644
  	type controlResult struct {
  		data []byte
  		err  error
-@@ -2471,6 +2705,12 @@ controlLoop:
+@@ -2471,6 +2707,12 @@ controlLoop:
  				break controlLoop
  			}
  			continue
@@ -1019,7 +1035,7 @@ index 46904a0..0e9ba9c 100644
  		case <-attempt.ctx.Done():
  			err = context.Cause(attempt.ctx)
  			break controlLoop
-@@ -2499,10 +2739,16 @@ controlLoop:
+@@ -2499,10 +2741,16 @@ controlLoop:
  			case reportedErr := <-attempt.errc:
  				err = reportedErr
  			default:
@@ -1039,7 +1055,7 @@ index 46904a0..0e9ba9c 100644
  				}
  			}
  			break
-@@ -2511,6 +2757,12 @@ controlLoop:
+@@ -2511,6 +2759,12 @@ controlLoop:
  			log.Trace("got ping")
  			continue
  		}
@@ -1052,7 +1068,7 @@ index 46904a0..0e9ba9c 100644
  		done, err = c.processMessage(data, attempt)
  		if err != nil {
  			log.Debugf("failed to process transfer frame (%d bytes)", len(data))
-@@ -2899,6 +3151,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
+@@ -2899,6 +3153,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
  	if m.Version != pakekey.ProtocolVersion {
  		return incompatiblePakeVersionError{got: m.Version}
  	}
@@ -1060,7 +1076,7 @@ index 46904a0..0e9ba9c 100644
  	c.peerSAS = supportsFeature(m.Features, sas.Feature)
  	c.tailcat.peerCapable = supportsFeature(m.Features, tailcatFeature)
  	c.tailcat.peerRequired = supportsFeature(m.Features, tailcatRequiredFeature)
-@@ -2955,7 +3208,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
+@@ -2955,7 +3210,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
  			Version:  pakekey.ProtocolVersion,
  			Bytes:    c.pakeResponder,
  			Bytes2:   salt,
@@ -1069,7 +1085,7 @@ index 46904a0..0e9ba9c 100644
  		})
  		if err != nil {
  			return pakeHandshakeError{err: err}
-@@ -3161,6 +3414,9 @@ func (c *Client) finishDataTransportActivation() error {
+@@ -3161,6 +3416,9 @@ func (c *Client) finishDataTransportActivation() error {
  		return nil
  	}
  	log.Debug("peer endpoint metadata will use existing transfer messages")
@@ -1079,7 +1095,7 @@ index 46904a0..0e9ba9c 100644
  	c.updateLifecycle(func(state *transferLifecycle) { state.ChannelSecured = true })
  	c.markStartup("transport-ready")
  	if !c.Options.IsSender {
-@@ -3186,6 +3442,9 @@ func (c *Client) processExternalIP(m message.Message) (done bool, err error) {
+@@ -3186,6 +3444,9 @@ func (c *Client) processExternalIP(m message.Message) (done bool, err error) {
  	}
  	c.ExternalIPConnected = preferredPeerIP(c.ExternalIPConnected, m.Message)
  	log.Debug("peer endpoint metadata exchange completed")
@@ -1089,7 +1105,7 @@ index 46904a0..0e9ba9c 100644
  	c.updateLifecycle(func(state *transferLifecycle) { state.ChannelSecured = true })
  	c.markStartup("transport-ready")
  	if !c.Options.IsSender {
-@@ -3229,6 +3488,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
+@@ -3229,6 +3490,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
  	case message.TypeBundleRequest, message.TypeBundleOffer, message.TypeBundleReady, message.TypeBundleDone, message.TypeBundleClosed:
  		err = bundleVisibleError(c.processBundleMessage(m, attempt))
  	case message.TypeFinished:
@@ -1097,7 +1113,7 @@ index 46904a0..0e9ba9c 100644
  		err = message.Send(c.connection(0), c.Key, message.Message{
  			Type: message.TypeFinished,
  		})
-@@ -3481,6 +3741,7 @@ func (c *Client) recipientInitializeFile() (err error) {
+@@ -3481,6 +3743,7 @@ func (c *Client) recipientInitializeFile() (err error) {
  
  func (c *Client) recipientGetFileReady(finished bool) (err error) {
  	if finished {
@@ -1105,7 +1121,7 @@ index 46904a0..0e9ba9c 100644
  		// TODO: do the last finishing stuff
  		log.Debug("finished")
  		err = message.Send(c.connection(0), c.Key, message.Message{
-@@ -3800,6 +4061,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+@@ -3800,6 +4063,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
  }
  
  func (c *Client) setBar() {
@@ -1113,7 +1129,7 @@ index 46904a0..0e9ba9c 100644
  	description := fmt.Sprintf("%-*s", c.longestFilename, c.FilesToTransfer[c.FilesToTransferCurrentNum].Name)
  	folder, _ := filepath.Split(c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderRemote)
  	if folder == "./" {
-@@ -3817,6 +4079,13 @@ func (c *Client) setBar() {
+@@ -3817,6 +4081,13 @@ func (c *Client) setBar() {
  		c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
  		models.TCP_BUFFER_SIZE/2,
  	)
@@ -1127,7 +1143,7 @@ index 46904a0..0e9ba9c 100644
  	if byteToDo > 0 {
  		bytesDone := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size - byteToDo
  		log.Debug(byteToDo)
-@@ -3946,6 +4215,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+@@ -3946,6 +4217,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
  			return
  		}
  		c.TotalSent += int64(len(data[8:]))
@@ -1135,20 +1151,19 @@ index 46904a0..0e9ba9c 100644
  		c.TotalChunksTransferred++
  		finished := c.TotalChunksTransferred == c.CurrentFileChunkCount ||
  			c.TotalSent == c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
-@@ -3955,6 +4225,12 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+@@ -3955,6 +4227,11 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
  		c.receiveMutex.Unlock()
  
  		c.addProgress(int64(len(data[8:])))
 +		if c.dataBeamTransfer != nil {
 +			c.dataBeamTransfer.advance(fileIndex, int64(len(data[8:])))
-+		}
-+		if c.dataBeamRate != nil {
++		} else if c.dataBeamRate != nil {
 +			c.dataBeamRate.add(int64(len(data[8:])))
 +		}
  		if finished {
  			log.Debug("finished receiving!")
  			if err = receiveFile.Close(); err != nil {
-@@ -4021,6 +4297,7 @@ func chunkFits(size int64, position uint64, payloadLength int) error {
+@@ -4021,6 +4298,7 @@ func chunkFits(size int64, position uint64, payloadLength int) error {
  }
  
  func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *requestedChunkQueue, attempt *transferAttemptState) {
@@ -1156,14 +1171,13 @@ index 46904a0..0e9ba9c 100644
  	defer func() {
  		if r := recover(); r != nil {
  			attempt.report(fmt.Errorf("send data panic: %v", r))
-@@ -4098,6 +4375,12 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
+@@ -4098,6 +4376,11 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
  				queue.progress(readingPos, n)
  			} else {
  				c.addProgress(int64(n))
 +				if c.dataBeamTransfer != nil {
 +					c.dataBeamTransfer.advance(fileIndex, int64(n))
-+				}
-+				if c.dataBeamRate != nil {
++				} else if c.dataBeamRate != nil {
 +					c.dataBeamRate.add(int64(n))
 +				}
  			}
@@ -1473,10 +1487,10 @@ index 0000000..208427a
 +}
 diff --git a/src/croc/databeam_preparation.go b/src/croc/databeam_preparation.go
 new file mode 100644
-index 0000000..76c2492
+index 0000000..966602d
 --- /dev/null
 +++ b/src/croc/databeam_preparation.go
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,154 @@
 +package croc
 +
 +import (
@@ -1553,8 +1567,13 @@ index 0000000..76c2492
 +	}
 +	w.points = append(w.points, dataBeamRatePoint{now, bytes})
 +	cutoff := now.Add(-time.Second)
-+	for len(w.points) > 1 && !w.points[1].at.After(cutoff) {
-+		w.points = w.points[1:]
++	drop := 0
++	for drop+1 < len(w.points) && !w.points[drop+1].at.After(cutoff) {
++		drop++
++	}
++	if drop > 0 {
++		copy(w.points, w.points[drop:])
++		w.points = w.points[:len(w.points)-drop]
 +	}
 +	first := w.points[0]
 +	start := first.at
@@ -1960,10 +1979,10 @@ index 0000000..695cd69
 +}
 diff --git a/src/croc/databeam_transfer.go b/src/croc/databeam_transfer.go
 new file mode 100644
-index 0000000..88dcd1a
+index 0000000..cafc9f5
 --- /dev/null
 +++ b/src/croc/databeam_transfer.go
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,200 @@
 +package croc
 +
 +import (
@@ -1983,6 +2002,8 @@ index 0000000..88dcd1a
 +	sizes, done []int64
 +	resolved    []bool
 +	total, wire int64
++	totalDone   int64
++	filesDone   int
 +	rate        dataBeamRateWindow
 +	last        time.Time
 +	pending     *time.Timer
@@ -2002,6 +2023,41 @@ index 0000000..88dcd1a
 +	return p
 +}
 +
++func (p *dataBeamTransfer) setResolvedLocked(index int, val bool) {
++	if p.resolved[index] == val {
++		return
++	}
++	p.resolved[index] = val
++	if val {
++		p.filesDone++
++	} else {
++		p.filesDone--
++	}
++}
++
++func (p *dataBeamTransfer) setDoneLocked(index int, next int64) {
++	p.totalDone += next - p.done[index]
++	p.done[index] = next
++	p.setResolvedLocked(index, next == p.sizes[index])
++}
++
++func (p *dataBeamTransfer) advanceLocked(index int, n int64) bool {
++	if index < 0 || index >= len(p.sizes) || n <= 0 {
++		return false
++	}
++	p.wire += n
++	prev := p.done[index]
++	add := min(n, p.sizes[index]-prev)
++	p.done[index] = prev + add
++	p.totalDone += add
++	justDone := !p.resolved[index] && p.done[index] == p.sizes[index]
++	if justDone {
++		p.resolved[index] = true
++		p.filesDone++
++	}
++	return justDone
++}
++
 +func (p *dataBeamTransfer) begin(index int, credited int64) {
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
@@ -2009,24 +2065,47 @@ index 0000000..88dcd1a
 +		return
 +	}
 +	for i := 0; i < index; i++ {
-+		p.done[i] = p.sizes[i]
-+		p.resolved[i] = true
++		p.setDoneLocked(i, p.sizes[i])
 +	}
-+	p.done[index] = max(0, min(credited, p.sizes[index]))
-+	p.resolved[index] = p.done[index] == p.sizes[index]
++	p.setDoneLocked(index, max(0, min(credited, p.sizes[index])))
 +	p.emit(true)
 +}
 +
 +func (p *dataBeamTransfer) advance(index int, n int64) {
-+	p.mu.Lock()
-+	defer p.mu.Unlock()
-+	if index < 0 || index >= len(p.sizes) || n <= 0 {
++	if n <= 0 {
 +		return
 +	}
-+	p.wire += n
-+	p.done[index] += min(n, p.sizes[index]-p.done[index])
-+	p.resolved[index] = p.done[index] == p.sizes[index]
-+	p.emit(p.resolved[index])
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if index < 0 || index >= len(p.sizes) {
++		return
++	}
++	justDone := p.advanceLocked(index, n)
++	p.emit(justDone)
++}
++
++func (p *dataBeamTransfer) advanceSpan(indices []int, offsets, sizes []int64, position int64, length int) {
++	if length <= 0 || len(indices) == 0 {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	end := position + int64(length)
++	progressed := false
++	anyDone := false
++	for i, fileIdx := range indices {
++		delta := min(offsets[i]+sizes[i], end) - max(offsets[i], position)
++		if delta <= 0 {
++			continue
++		}
++		progressed = true
++		if p.advanceLocked(fileIdx, delta) {
++			anyDone = true
++		}
++	}
++	if progressed {
++		p.emit(anyDone)
++	}
 +}
 +
 +func (p *dataBeamTransfer) finish() {
@@ -2041,6 +2120,8 @@ index 0000000..88dcd1a
 +		p.done[i] = p.sizes[i]
 +		p.resolved[i] = true
 +	}
++	p.totalDone = p.total
++	p.filesDone = len(p.sizes)
 +	p.emit(true)
 +}
 +
@@ -2071,21 +2152,13 @@ index 0000000..88dcd1a
 +		p.pending = nil
 +	}
 +	p.last = now
-+	var done int64
-+	filesDone := 0
-+	for i, n := range p.done {
-+		done += n
-+		if p.resolved[i] {
-+			filesDone++
-+		}
-+	}
 +	event := struct {
 +		Done       int64   `json:"done"`
 +		Total      int64   `json:"total"`
 +		Speed      float64 `json:"speed_bps"`
 +		FilesDone  int     `json:"files_done"`
 +		FilesTotal int     `json:"files_total"`
-+	}{done, p.total, p.rate.observe(p.wire, now), filesDone, len(p.sizes)}
++	}{p.totalDone, p.total, p.rate.observe(p.wire, now), p.filesDone, len(p.sizes)}
 +	data, err := json.Marshal(event)
 +	if err == nil {
 +		fmt.Fprintf(p.writer, "\nDATABEAM_TRANSFER_V1 %s\n", data)

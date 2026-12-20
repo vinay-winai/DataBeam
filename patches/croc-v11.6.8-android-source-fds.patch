@@ -1,5 +1,5 @@
 diff --git a/src/croc/bundle.go b/src/croc/bundle.go
-index 989e991..e94a718 100644
+index 9e771f9..903ced8 100644
 --- a/src/croc/bundle.go
 +++ b/src/croc/bundle.go
 @@ -24,6 +24,7 @@ import (
@@ -29,10 +29,10 @@ index 989e991..e94a718 100644
  		after, statErr := file.Stat()
  		closeErr := file.Close()
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index ea2a245..9c9c5c6 100644
+index e7d41a9..430f13a 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -1490,7 +1490,7 @@ const compressionSampleSize = 256 << 10
+@@ -1568,7 +1568,7 @@ const compressionSampleSize = 256 << 10
  // same sample budget spread across five windows, so a quiet intro or a header
  // does not select compression for an otherwise incompressible media file.
  func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []byte) {
@@ -41,7 +41,7 @@ index ea2a245..9c9c5c6 100644
  	if err != nil {
  		return true, compressedOutput
  	}
-@@ -1517,7 +1517,7 @@ func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []b
+@@ -1595,7 +1595,7 @@ func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []b
  		}
  		return compressible > windows/2, compressedOutput
  	}
@@ -50,7 +50,7 @@ index ea2a245..9c9c5c6 100644
  	if err != nil && err != io.EOF {
  		return true, compressedOutput
  	}
-@@ -3874,7 +3874,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+@@ -4069,7 +4069,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
  		if err = c.validateSourceUnchanged(c.FilesToTransferCurrentNum); err != nil {
  			return err
  		}
@@ -73,10 +73,10 @@ index 43f2919..b5158dd 100644
  		return nil, err
  	}
 diff --git a/src/utils/databeam_source_adapter.go b/src/utils/databeam_source_adapter.go
-index 2ba2cae..1272c1a 100644
+index 2ba2cae..e4ac8ea 100644
 --- a/src/utils/databeam_source_adapter.go
 +++ b/src/utils/databeam_source_adapter.go
-@@ -1,34 +1,56 @@
+@@ -1,34 +1,60 @@
  package utils
  
  import (
@@ -96,8 +96,11 @@ index 2ba2cae..1272c1a 100644
 -// the declared private source tree represent regular bytes, not symlink text.
 +// Only aliases beneath the app's private source tree can represent provider files.
 +func dataBeamSourceAlias(path string) string {
++	if runtime.GOOS != "android" {
++		return ""
++	}
 +	root := os.Getenv("DATABEAM_ANDROID_SOURCE_ROOT")
-+	if runtime.GOOS != "android" || !filepath.IsAbs(root) {
++	if !filepath.IsAbs(root) {
 +		return ""
 +	}
 +	abs, err := filepath.Abs(path)
@@ -114,7 +117,8 @@ index 2ba2cae..1272c1a 100644
 +
 +func DataBeamOpenSource(path string) (*os.File, error) {
 +	if id, ok := strings.CutPrefix(dataBeamSourceAlias(path), "databeam-fd:"); ok {
-+		return openDataBeamDescriptor(path, id)
++		file, _, err := openDataBeamDescriptor(path, id)
++		return file, err
 +	}
 +	return os.Open(path)
 +}
@@ -142,12 +146,12 @@ index 2ba2cae..1272c1a 100644
 -    return os.Lstat(path)
 +	target := dataBeamSourceAlias(path)
 +	if id, ok := strings.CutPrefix(target, "databeam-fd:"); ok {
-+		file, err := openDataBeamDescriptor(path, id)
++		file, info, err := openDataBeamDescriptor(path, id)
 +		if err != nil {
 +			return nil, err
 +		}
-+		defer file.Close()
-+		return file.Stat()
++		_ = file.Close()
++		return info, nil
 +	}
 +	prefix := "/proc/" + strconv.Itoa(os.Getppid()) + "/fd/"
 +	if id, ok := strings.CutPrefix(target, prefix); ok {
@@ -162,7 +166,7 @@ index 2ba2cae..1272c1a 100644
  }
 diff --git a/src/utils/databeam_source_fd_android.go b/src/utils/databeam_source_fd_android.go
 new file mode 100644
-index 0000000..fc6d366
+index 0000000..2ab8c70
 --- /dev/null
 +++ b/src/utils/databeam_source_fd_android.go
 @@ -0,0 +1,70 @@
@@ -180,9 +184,9 @@ index 0000000..fc6d366
 +	"golang.org/x/sys/unix"
 +)
 +
-+func openDataBeamDescriptor(path, id string) (*os.File, error) {
-+	fail := func(reason error) (*os.File, error) {
-+		return nil, fmt.Errorf("could not read selected Android file %q: %w", path, reason)
++func openDataBeamDescriptor(path, id string) (*os.File, os.FileInfo, error) {
++	fail := func(reason error) (*os.File, os.FileInfo, error) {
++		return nil, nil, fmt.Errorf("could not read selected Android file %q: %w", path, reason)
 +	}
 +	requested, err := strconv.ParseUint(id, 10, 31)
 +	broker := os.Getenv("DATABEAM_ANDROID_SOURCE_BROKER")
@@ -234,7 +238,7 @@ index 0000000..fc6d366
 +		file.Close()
 +		return fail(os.ErrInvalid)
 +	}
-+	return file, nil
++	return file, info, nil
 +}
 diff --git a/src/utils/databeam_source_fd_other.go b/src/utils/databeam_source_fd_other.go
 new file mode 100644

@@ -1,8 +1,38 @@
+diff --git a/src/cli/cli.go b/src/cli/cli.go
+index 7dad36c..99e0d95 100644
+--- a/src/cli/cli.go
++++ b/src/cli/cli.go
+@@ -208,6 +208,7 @@ func newApp() *cli.App {
+ 		&cli.BoolFlag{Name: "ask", Usage: "make sure sender and recipient are prompted"},
+ 		&cli.BoolFlag{Name: "confirm", Usage: "require both users to compare two verification words before transfer"},
+ 		&cli.BoolFlag{Name: "local", Usage: "force to use only local connections"},
++		&cli.BoolFlag{Name: "no-local", Usage: "disable local relay discovery when receiving"},
+ 		&cli.BoolFlag{Name: "ignore-stdin", Usage: "ignore piped stdin"},
+ 		&cli.BoolFlag{Name: "overwrite", Usage: "do not prompt to overwrite or resume"},
+ 		&cli.BoolFlag{Name: "rename", Usage: "receive files that already exist under a new name instead of prompting"},
+@@ -1068,6 +1069,9 @@ func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, rememb
+ 	if !c.IsSet("local") {
+ 		options.OnlyLocal = remembered.OnlyLocal
+ 	}
++	if !c.IsSet("no-local") {
++		options.DisableLocal = remembered.DisableLocal
++	}
+ 	if !c.IsSet("relay") && strings.HasPrefix(remembered.RelayAddress, "non-default:") {
+ 		rememberedAddr := strings.TrimPrefix(remembered.RelayAddress, "non-default:")
+ 		options.RelayAddress = strings.TrimSpace(rememberedAddr)
+@@ -1116,6 +1120,7 @@ func receive(c *cli.Context) (err error) {
+ 		EnableSASResume:   os.Getenv("DATABEAM_CROC_SAS_GATE") == "1",
+ 		RelayPassword:     determinePass(c),
+ 		OnlyLocal:         c.Bool("local"),
++		DisableLocal:      c.Bool("no-local"),
+ 		IP:                c.String("ip"),
+ 		Overwrite:         c.Bool("overwrite"),
+ 		Rename:            c.Bool("rename"),
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 1244cc4..338241a 100644
+index 7b2c04a..e7d41a9 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -312,6 +312,7 @@ type Client struct {
+@@ -320,6 +320,7 @@ type Client struct {
  	receiveMutex             *sync.Mutex
  	receiveRootMu            sync.Mutex
  	receiveRoot              *receivefs.Root
@@ -10,7 +40,7 @@ index 1244cc4..338241a 100644
  	fread                    *os.File
  	numfinished              int
  	quit                     chan bool
-@@ -362,19 +363,20 @@ type Chunk struct {
+@@ -371,19 +372,20 @@ type Chunk struct {
  
  // FileInfo registers the information about the file
  type FileInfo struct {
@@ -44,7 +74,7 @@ index 1244cc4..338241a 100644
  
  	// declined is set on the receiver when the user refuses to overwrite
  	// or resume the file, so nothing was written for it.
-@@ -2813,6 +2815,9 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
+@@ -2983,6 +2985,9 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
  		return true, err
  	}
  	c.Options.SendingText = senderInfo.SendingText
@@ -54,7 +84,7 @@ index 1244cc4..338241a 100644
  	c.TotalNumberOfContents = 0
  	if c.FilesToTransfer != nil {
  		for _, file := range c.FilesToTransfer {
-@@ -3575,6 +3580,9 @@ func (c *Client) recipientInitializeFile() (err error) {
+@@ -3752,6 +3757,9 @@ func (c *Client) recipientInitializeFile() (err error) {
  
  func (c *Client) recipientGetFileReady(finished bool) (err error) {
  	if finished {
@@ -66,10 +96,10 @@ index 1244cc4..338241a 100644
  		log.Debug("finished")
 diff --git a/src/croc/databeam_managed_receive.go b/src/croc/databeam_managed_receive.go
 new file mode 100644
-index 0000000..2396f67
+index 0000000..9d1337b
 --- /dev/null
 +++ b/src/croc/databeam_managed_receive.go
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,203 @@
 +package croc
 +
 +import (
@@ -221,6 +251,7 @@ index 0000000..2396f67
 +		return err
 +	}
 +	c.dataBeamVerifying()
++	copyBuf := make([]byte, 256*1024)
 +	for _, item := range r.Entries {
 +		if item.Kind != "file" {
 +			continue
@@ -237,7 +268,7 @@ index 0000000..2396f67
 +		var digest []byte
 +		if item.Size > 0 && r.Strong {
 +			h := sha256.New()
-+			_, err = io.Copy(h, managedVerifyReader{ctx: c.clientContext().Done(), reader: f})
++			_, err = io.CopyBuffer(h, managedVerifyReader{ctx: c.clientContext().Done(), reader: f}, copyBuf)
 +			digest = h.Sum(nil)
 +		} else if item.Size > 0 && !r.Strong && len(item.Digest) > 0 {
 +			digest, err = receiveFileHash(c.clientContext(), f, r.Algorithm, false)
@@ -332,6 +363,28 @@ index 97d3d16..732f085 100644
  	return nil
  }
  
+diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
+index 581de7b..487f4de 100644
+--- a/src/croc/relay_dial.go
++++ b/src/croc/relay_dial.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net"
++	"os"
+ 	"slices"
+ 	"time"
+ 
+@@ -141,6 +142,9 @@ func (c *Client) connectRelayControlContextWithLocalProbe(ctx context.Context, v
+ 		connection.Close()
+ 		return relayControlResult{}, context.Canceled
+ 	}
++	if os.Getenv("DATABEAM_CROC_PROBE_BANNER") == "1" {
++		fmt.Fprintf(os.Stderr, "\nDATABEAM_RELAY_BANNER %s\n", banner)
++	}
+ 	return relayControlResult{
+ 		connection: connection,
+ 		address:    address,
 diff --git a/src/utils/ctx.go b/src/utils/ctx.go
 index e2b2171..43f2919 100644
 --- a/src/utils/ctx.go
@@ -390,57 +443,3 @@ index e2b2171..43f2919 100644
  // imoHashV2Offsets returns the ordered sample starts used by imohash-v2. Small
  // files are represented by one complete-file window. Large files use sixteen
  // evenly spaced windows, including the beginning and end of the file.
-diff --git a/src/cli/cli.go b/src/cli/cli.go
---- a/src/cli/cli.go
-+++ b/src/cli/cli.go
-@@ -210,5 +210,6 @@
- 		&cli.BoolFlag{Name: "confirm", Usage: "require both users to compare two verification words before transfer"},
- 		&cli.BoolFlag{Name: "local", Usage: "force to use only local connections"},
-+		&cli.BoolFlag{Name: "no-local", Usage: "disable local relay discovery when receiving"},
- 		&cli.BoolFlag{Name: "ignore-stdin", Usage: "ignore piped stdin"},
- 		&cli.BoolFlag{Name: "overwrite", Usage: "do not prompt to overwrite or resume"},
- 		&cli.BoolFlag{Name: "rename", Usage: "receive files that already exist under a new name instead of prompting"},
-@@ -1070,6 +1071,9 @@
- 	if !c.IsSet("local") {
- 		options.OnlyLocal = remembered.OnlyLocal
- 	}
-+	if !c.IsSet("no-local") {
-+		options.DisableLocal = remembered.DisableLocal
-+	}
- 	if !c.IsSet("relay") && strings.HasPrefix(remembered.RelayAddress, "non-default:") {
- 		rememberedAddr := strings.TrimPrefix(remembered.RelayAddress, "non-default:")
- 		options.RelayAddress = strings.TrimSpace(rememberedAddr)
-@@ -1119,5 +1123,6 @@
- 		RelayPassword:     determinePass(c),
- 		OnlyLocal:         c.Bool("local"),
-+		DisableLocal:      c.Bool("no-local"),
- 		IP:                c.String("ip"),
- 		Overwrite:         c.Bool("overwrite"),
- 		Rename:            c.Bool("rename"),
-diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
---- a/src/croc/relay_dial.go
-+++ b/src/croc/relay_dial.go
-@@ -5,6 +5,7 @@ import (
- 	"context"
- 	"errors"
- 	"fmt"
- 	"net"
-+	"os"
- 	"slices"
- 	"time"
-@@ -140,12 +140,15 @@ func (c *Client) connectRelayControlContextWithLocalProbe(ctx context.Context, verifyLocalPorts bool, addresses ...string) (relayControlResult, error) {
- 	if !closeStopped {
- 		connection.Close()
- 		return relayControlResult{}, context.Canceled
- 	}
-+	if os.Getenv("DATABEAM_CROC_PROBE_BANNER") == "1" {
-+		fmt.Fprintf(os.Stderr, "\nDATABEAM_RELAY_BANNER %s\n", banner)
-+	}
- 	return relayControlResult{
- 		connection: connection,
- 		address:    address,
- 		banner:     banner,
- 		externalIP: externalIP,
- 		capability: capability,
- 	}, nil
- }

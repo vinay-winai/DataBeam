@@ -1,5 +1,5 @@
 diff --git a/src/croc/databeam_managed_receive.go b/src/croc/databeam_managed_receive.go
-index 99e3f94..afd1a99 100644
+index a67be1e..adf891d 100644
 --- a/src/croc/databeam_managed_receive.go
 +++ b/src/croc/databeam_managed_receive.go
 @@ -15,6 +15,8 @@ import (
@@ -110,14 +110,14 @@ index 99e3f94..afd1a99 100644
 +		return err
 +	}
  	c.dataBeamVerifying()
+ 	copyBuf := make([]byte, 256*1024)
  	for _, item := range r.Entries {
- 		if item.Kind != "file" {
 diff --git a/src/croc/databeam_revision.go b/src/croc/databeam_revision.go
 new file mode 100644
-index 0000000..695e8f2
+index 0000000..e0aaa19
 --- /dev/null
 +++ b/src/croc/databeam_revision.go
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,464 @@
 +package croc
 +
 +import (
@@ -163,6 +163,9 @@ index 0000000..695e8f2
 +	for _, item := range offer.Entries {
 +		items[item.Path] = item
 +		for parent := path.Dir(item.Path); parent != "."; parent = path.Dir(parent) {
++			if _, exists := items[parent]; exists {
++				break
++			}
 +			items[parent] = managedItem{Path: parent, Kind: "directory"}
 +		}
 +	}
@@ -285,18 +288,22 @@ index 0000000..695e8f2
 +		return errors.New(timeoutMsg)
 +	}
 +	defer conn.SetReadDeadline(time.Time{})
-+	const maxControlFrame = 64 * 1024 * 1024
++	const maxControlFrame = 1 * 1024 * 1024
++	const pollInterval = 25 * time.Millisecond
 +	var header [8]byte
 +	used := 0
 +	var body []byte
++	bodyBuf := make([]byte, 0, 256)
 +	bodyUsed := 0
++	var lastPoll time.Time
 +	for time.Now().Before(end) {
 +		if c.stop != nil {
 +			if err := c.ctxErr(); err != nil {
 +				return err
 +			}
 +		}
-+		if used == 0 && body == nil {
++		if used == 0 && body == nil && (lastPoll.IsZero() || time.Since(lastPoll) >= pollInterval) {
++			lastPoll = time.Now()
 +			done, pollErr := poll()
 +			if pollErr != nil || done {
 +				return pollErr
@@ -335,7 +342,10 @@ index 0000000..695e8f2
 +			if frameLen <= 0 || frameLen > maxControlFrame {
 +				return errors.New(unexpectedMsg)
 +			}
-+			body = make([]byte, frameLen)
++			if cap(bodyBuf) < frameLen {
++				bodyBuf = make([]byte, frameLen)
++			}
++			body = bodyBuf[:frameLen]
 +			bodyUsed = 0
 +			used = 0
 +			continue
@@ -574,7 +584,7 @@ index 0000000..695e8f2
 +}
 diff --git a/src/croc/databeam_revision_test.go b/src/croc/databeam_revision_test.go
 new file mode 100644
-index 0000000..9806011
+index 0000000..03055cb
 --- /dev/null
 +++ b/src/croc/databeam_revision_test.go
 @@ -0,0 +1,303 @@
@@ -882,7 +892,7 @@ index 0000000..9806011
 +	})
 +}
 diff --git a/src/receivefs/root.go b/src/receivefs/root.go
-index 804f19d..754cfc5 100644
+index bc0b05a..16b3fb6 100644
 --- a/src/receivefs/root.go
 +++ b/src/receivefs/root.go
 @@ -39,6 +39,10 @@ func OpenRoot(name string) (*Root, error) {
