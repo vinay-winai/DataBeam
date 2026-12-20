@@ -3907,7 +3907,7 @@ where
                 *last = Some(resolved);
             }
         };
-        const MAX_ROTATION_HOPS: u32 = 30;
+        const MAX_ROTATION_HOPS: u32 = 12;
         let mut announced_rotation = false;
         let _ = tx.send(TransferMsg::Started);
         if code.is_none() {
