@@ -48,30 +48,31 @@ if ! sudo test -f /etc/croc/personal-relay.env; then
 fi
 sudo chmod 600 /etc/croc/personal-relay.env
 
-sudo install -m 644 "${SCRIPT_DIR}/croc-esm-relay.service" /etc/systemd/system/croc-esm-relay.service
-sudo install -m 644 "${SCRIPT_DIR}/croc-personal-relay.service" /etc/systemd/system/croc-personal-relay.service
+if sudo test -f /etc/systemd/system/croc-esm.service && ! sudo test -f /etc/systemd/system/croc-esm-relay.service; then
+  ESM_UNIT="croc-esm"
+else
+  ESM_UNIT="croc-esm-relay"
+fi
+if sudo test -f /etc/systemd/system/croc-personal.service && ! sudo test -f /etc/systemd/system/croc-personal-relay.service; then
+  PERSONAL_UNIT="croc-personal"
+else
+  PERSONAL_UNIT="croc-personal-relay"
+fi
+
+sudo install -m 644 "${SCRIPT_DIR}/croc-esm-relay.service" "/etc/systemd/system/${ESM_UNIT}.service"
+sudo install -m 644 "${SCRIPT_DIR}/croc-personal-relay.service" "/etc/systemd/system/${PERSONAL_UNIT}.service"
 sudo systemctl daemon-reload
 
 echo "[4/5] Applying idempotent OCI iptables rules (50 KB cap ONLY on TCP 9010)..."
 apply_family_rules() {
   local ipt="$1"
   local mask="$2"
-  # Clean prior DataBeam rules if re-run so setup.sh stays idempotent.
-  while sudo "$ipt" -C INPUT -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset 2>/dev/null; do
-    sudo "$ipt" -D INPUT -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset
-  done
-  for RULE in \
-    "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m connlimit --connlimit-above 16 --connlimit-mask ${mask} -j DROP" \
-    "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m hashlimit --hashlimit-name croc_esm_rate --hashlimit-mode srcip --hashlimit-above 20/min --hashlimit-burst 30 -j DROP" \
-    "-p tcp --dport 9009:9010 -j ACCEPT" \
-    "-p tcp --dport 9109:9113 -m conntrack --ctstate NEW -m connlimit --connlimit-above 32 --connlimit-mask ${mask} -j DROP" \
-    "-p tcp --dport 9109:9113 -m conntrack --ctstate NEW -m hashlimit --hashlimit-name croc_personal_rate --hashlimit-mode srcip --hashlimit-above 60/min --hashlimit-burst 60 -j DROP" \
-    "-p tcp --dport 9109:9113 -j ACCEPT"
-  do
-    # shellcheck disable=SC2086
-    while sudo "$ipt" -C INPUT $RULE 2>/dev/null; do
-      sudo "$ipt" -D INPUT $RULE
-    done
+  # Remove prior DataBeam rules by line number so normalized hashlimit syntax
+  # (e.g. 60/min vs 1/sec) never leaves duplicates across reruns.
+  local stale_lines
+  stale_lines="$(sudo "$ipt" -L INPUT -n --line-numbers | awk '/tcp dpts?:(9009:9010|9010|9109:9113)( |$)/{print $1}' | sort -rn)"
+  for num in $stale_lines; do
+    sudo "$ipt" -D INPUT "$num"
   done
 
   # 50 KB cap on data port 9010 MUST sit at index 1 BEFORE OCI's RELATED,ESTABLISHED rule
@@ -107,21 +108,23 @@ fi
 sudo netfilter-persistent save
 
 echo "[5/5] Starting relay services..."
-sudo systemctl enable --now croc-esm-relay
+sudo systemctl enable "${ESM_UNIT}"
+sudo systemctl restart "${ESM_UNIT}"
 set +e
 sudo grep -q 'CHANGE_THIS_TO_A_LONG_RANDOM_PASSWORD' /etc/croc/personal-relay.env
 PLACEHOLDER_RC=$?
 set -e
 if [ "${PLACEHOLDER_RC}" -eq 0 ]; then
-  echo "NOTE: croc-personal-relay was NOT enabled because /etc/croc/personal-relay.env still uses the placeholder password."
-  echo "Set a real password, then run: sudo systemctl enable --now croc-personal-relay"
+  echo "NOTE: ${PERSONAL_UNIT} was NOT enabled because /etc/croc/personal-relay.env still uses the placeholder password."
+  echo "Set a real password, then run: sudo systemctl enable --now ${PERSONAL_UNIT}"
 elif [ "${PLACEHOLDER_RC}" -eq 1 ]; then
-  sudo systemctl enable --now croc-personal-relay
+  sudo systemctl enable "${PERSONAL_UNIT}"
+  sudo systemctl restart "${PERSONAL_UNIT}"
 else
   echo "ERROR: Could not read /etc/croc/personal-relay.env (grep exit ${PLACEHOLDER_RC})." >&2
   exit 1
 fi
 
 echo "Done. Check status with:"
-echo "  sudo systemctl status croc-esm-relay croc-personal-relay --no-pager"
+echo "  sudo systemctl status ${ESM_UNIT} ${PERSONAL_UNIT} --no-pager"
 echo "  sudo iptables -L INPUT -n -v --line-numbers"
