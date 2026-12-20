@@ -7037,7 +7037,10 @@ impl DataBeamApp {
         let mut secs = self
             .connection_delay_mode
             .wait_secs_for(self.vpn_detected, slow_path);
-        if self.connection_delay_mode != ConnectionDelayMode::SevenSec && self.peer_vpn_detected {
+        if self.connection_delay_mode != ConnectionDelayMode::SevenSec
+            && self.transfer_state == TransferState::Running
+            && self.peer_vpn_detected
+        {
             secs = secs.max(VPN_CONNECTION_TIMEOUT_SECS);
         }
         let escalated = self.connection_delay_mode != ConnectionDelayMode::ThirtySec
@@ -7102,35 +7105,54 @@ impl DataBeamApp {
             self.view == AppView::Send
         };
         let wait_secs = if running {
+            let local_base = self
+                .connection_delay_mode
+                .wait_secs_for(self.vpn_detected, !self.vpn_detected && (self.slow_link_check)());
+            if self.vpn_detected || self.active_transfer_extended_timeout {
+                self.active_transfer_wait_secs.max(local_base)
+            } else {
+                local_base
+            }
+        } else {
+            self.connection_delay_mode
+                .wait_secs_for(self.vpn_detected, !self.vpn_detected && (self.slow_link_check)())
+        };
+        if self.vpn_detected {
+            let wait_tag = if wait_secs >= VPN_CONNECTION_TIMEOUT_SECS {
+                "30s wait"
+            } else {
+                "7s wait"
+            };
+            Some(format!("VPN detected · {wait_tag}"))
+        } else if self.connection_delay_mode == ConnectionDelayMode::ThirtySec {
+            None
+        } else if running && self.active_transfer_extended_timeout {
+            Some("30s timeout active (auto-extended)".to_string())
+        } else {
+            let remaining = self.direction_thirty_sec_remaining(is_send);
+            (remaining > 0).then(|| {
+                let unit = if remaining == 1 { "transfer" } else { "transfers" };
+                format!("30s timeout active ({remaining} {unit} left)")
+            })
+        }
+    }
+
+    fn peer_vpn_status_badge(&self) -> Option<String> {
+        if !self.peer_vpn_detected || self.transfer_state == TransferState::Idle {
+            return None;
+        }
+        let wait_secs = if self.transfer_state == TransferState::Running {
             self.active_transfer_wait_secs
                 .max(self.connection_wait_duration().as_secs())
         } else {
-            self.connection_wait_duration().as_secs()
+            self.active_transfer_wait_secs
         };
         let wait_tag = if wait_secs >= VPN_CONNECTION_TIMEOUT_SECS {
             "30s wait"
         } else {
             "7s wait"
         };
-        match (self.vpn_detected, self.peer_vpn_detected) {
-            (true, true) => Some(format!("Local & Peer VPN · {wait_tag}")),
-            (true, false) => Some(format!("VPN detected · {wait_tag}")),
-            (false, true) => Some(format!("Peer VPN detected · {wait_tag}")),
-            (false, false) => {
-                if self.connection_delay_mode == ConnectionDelayMode::ThirtySec {
-                    return None;
-                }
-                if running && self.active_transfer_extended_timeout {
-                    Some("30s timeout active (auto-extended)".to_string())
-                } else {
-                    let remaining = self.direction_thirty_sec_remaining(is_send);
-                    (remaining > 0).then(|| {
-                        let unit = if remaining == 1 { "transfer" } else { "transfers" };
-                        format!("30s timeout active ({remaining} {unit} left)")
-                    })
-                }
-            }
-        }
+        Some(format!("Peer VPN detected · {wait_tag}"))
     }
 
     fn sync_custom_croc_relay_cache(&mut self) {
@@ -9301,7 +9323,7 @@ impl DataBeamApp {
                 ui.add_space(4.0);
                 self.render_sas_verify_checkbox(ui, true, !self.croc_browser_send);
                 if !self.croc_browser_send {
-                    self.show_custom_relay_active_row(ui, 4.0, 0.0);
+                    self.show_custom_relay_active_row(ui, 6.0, 2.0);
                 }
             });
         });
@@ -9312,27 +9334,52 @@ impl DataBeamApp {
             return;
         };
         let p = Palette::for_ui(ui);
+        let accent = self.engine_color();
+        let can_turn_off = self.transfer_state != TransferState::Running;
         if top_space > 0.0 {
             ui.add_space(top_space);
         }
         let mut turn_off = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("Custom relay active: {active_relay}"))
-                    .size(11.0)
-                    .color(p.text_secondary),
-            );
-            if ui
-                .add_enabled(
-                    self.transfer_state != TransferState::Running,
-                    egui::Button::new("Turn off custom relay"),
-                )
-                .on_hover_text("Use public relays from the next transfer on")
-                .clicked()
-            {
-                turn_off = true;
-            }
-        });
+        egui::Frame::NONE
+            .fill(p.bg_card_hover)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.2, accent);
+                    ui.label(
+                        RichText::new("Custom relay")
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(active_relay)
+                            .size(11.5)
+                            .monospace()
+                            .color(p.text_primary),
+                    );
+                    ui.spacing_mut().button_padding = egui::vec2(9.0, 3.0);
+                    let hover = if can_turn_off {
+                        "Use public relays from the next transfer on"
+                    } else {
+                        "Finish the current transfer to change relays"
+                    };
+                    if ui
+                        .add_enabled(
+                            can_turn_off,
+                            egui::Button::new(RichText::new("Turn off custom relay").size(11.0)),
+                        )
+                        .on_hover_text(hover)
+                        .on_disabled_hover_text(hover)
+                        .clicked()
+                    {
+                        turn_off = true;
+                    }
+                });
+            });
         if turn_off {
             self.turn_off_custom_croc_relay();
         }
@@ -9973,7 +10020,7 @@ impl DataBeamApp {
             }
 
             if self.selected_tool == SelectedTool::Croc {
-                self.show_custom_relay_active_row(ui, 0.0, 3.0);
+                self.show_custom_relay_active_row(ui, 6.0, 4.0);
             }
             ui.add_space(3.0);
             if self.selected_tool == SelectedTool::EazySendme {
@@ -10238,7 +10285,7 @@ impl DataBeamApp {
                     {
                         done = ((effective_progress as f64) * total as f64) as u64;
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let phase = (self.animation_time * 3.0) as usize % 4;
                         ui.label(
                             RichText::new(["◐", "◓", "◑", "◒"][phase])
@@ -10292,6 +10339,9 @@ impl DataBeamApp {
                             self.croc_route,
                             false,
                         );
+                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                            status_badge(ui, &peer_badge, WARNING);
+                        }
                     });
                     if matches!(
                         self.transfer_phase,
@@ -10477,6 +10527,9 @@ impl DataBeamApp {
                             self.croc_route,
                             true,
                         );
+                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                            status_badge(ui, &peer_badge, WARNING);
+                        }
                     });
                 }
                 TransferState::Failed(e) => {
@@ -10492,6 +10545,9 @@ impl DataBeamApp {
                                     .color(p.text_muted)
                                     .size(11.0),
                             );
+                        }
+                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                            status_badge(ui, &peer_badge, WARNING);
                         }
                     });
                 }
@@ -16022,7 +16078,11 @@ mod parse_tests {
         app.poll_transfer();
         assert!(app.peer_vpn_detected);
         assert_eq!(app.connection_wait_duration().as_secs(), 30);
-        assert_eq!(app.vpn_status_badge().as_deref(), Some("Peer VPN detected · 30s wait"));
+        assert_eq!(app.vpn_status_badge(), None);
+        assert_eq!(
+            app.peer_vpn_status_badge().as_deref(),
+            Some("Peer VPN detected · 30s wait")
+        );
         assert!(
             app.ticket_verification_deadline
                 .unwrap()
@@ -16031,12 +16091,26 @@ mod parse_tests {
         );
 
         app.vpn_detected = true;
-        assert_eq!(app.vpn_status_badge().as_deref(), Some("Local & Peer VPN · 30s wait"));
+        assert_eq!(
+            app.vpn_status_badge().as_deref(),
+            Some("VPN detected · 30s wait")
+        );
+        assert_eq!(
+            app.peer_vpn_status_badge().as_deref(),
+            Some("Peer VPN detected · 30s wait")
+        );
 
         app.connection_delay_mode = ConnectionDelayMode::SevenSec;
         app.active_transfer_wait_secs = NORMAL_CONNECTION_TIMEOUT_SECS;
         assert_eq!(app.connection_wait_duration().as_secs(), 7);
-        assert_eq!(app.vpn_status_badge().as_deref(), Some("Local & Peer VPN · 7s wait"));
+        assert_eq!(
+            app.vpn_status_badge().as_deref(),
+            Some("VPN detected · 7s wait")
+        );
+        assert_eq!(
+            app.peer_vpn_status_badge().as_deref(),
+            Some("Peer VPN detected · 7s wait")
+        );
 
         let parsed = super::parse_croc_receive_input(
             "https://getcroc.com/?code=custom%2B123&relay=3.getcroc.com%3A9009&vpn=1",
@@ -16546,7 +16620,7 @@ mod parse_tests {
     }
 
     #[test]
-    fn vpn_badge_appears_only_in_the_header_not_the_transfer_card() {
+    fn local_vpn_badge_stays_in_header_and_peer_vpn_badge_stays_on_transfer_card() {
         let mut app = DataBeamApp::default();
         app.selected_tool = SelectedTool::Croc;
         app.view = AppView::Receive;
@@ -16554,15 +16628,20 @@ mod parse_tests {
         app.transfer_is_send = Some(false);
         app.transfer_phase = TransferPhase::WaitingForReceiver;
         app.vpn_detected = true;
+        app.peer_vpn_detected = true;
         app.ticket_verification_deadline =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(7));
 
         let card = transfer_card_labels(&mut app);
         assert!(
-            !card.iter().any(|(text, _)| text.contains("VPN")
-                || text.contains("30s wait")
+            card.iter().any(|(text, _)| text == "Peer VPN detected · 30s wait"),
+            "the transfer card must show the peer VPN badge near progress: {card:?}"
+        );
+        assert!(
+            !card.iter().any(|(text, _)| text.starts_with("VPN detected")
+                || text.contains("Local & Peer VPN")
                 || text.contains("30s timeout")),
-            "the transfer card must not repeat the header's VPN/timeout badge: {card:?}"
+            "the transfer card must not show the local header VPN/timeout badge: {card:?}"
         );
 
         let labels = render_themed_labels(egui::vec2(520.0, 560.0), |ui_ctx| {
@@ -16571,18 +16650,31 @@ mod parse_tests {
                 app.show_transfer_status(ui);
             });
         });
-        let vpn_badges: Vec<_> = labels
+        let local_badges: Vec<_> = labels
             .iter()
-            .filter(|(text, _)| text.contains("VPN detected") || text.contains("Local & Peer VPN"))
+            .filter(|(text, _)| text.starts_with("VPN detected") || text.contains("Local & Peer VPN"))
+            .collect();
+        let peer_badges: Vec<_> = labels
+            .iter()
+            .filter(|(text, _)| text.starts_with("Peer VPN detected"))
             .collect();
         assert_eq!(
-            vpn_badges.len(),
+            local_badges.len(),
             1,
-            "the VPN badge must render once (header only): {labels:?}"
+            "local VPN badge must render once (header only): {labels:?}"
+        );
+        assert_eq!(
+            peer_badges.len(),
+            1,
+            "peer VPN badge must render once (transfer card only): {labels:?}"
         );
         assert!(
-            vpn_badges[0].0.contains("30s wait"),
-            "badge must keep its wait label: {vpn_badges:?}"
+            local_badges[0].0 == "VPN detected · 30s wait",
+            "header badge must be local-only: {local_badges:?}"
+        );
+        assert!(
+            peer_badges[0].0 == "Peer VPN detected · 30s wait",
+            "card badge must be peer-only: {peer_badges:?}"
         );
     }
 

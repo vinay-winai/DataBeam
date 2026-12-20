@@ -90,23 +90,18 @@ object NetworkStatus {
     }
 
     fun vpnBadgeText(vpnDetected: Boolean, delayMode: ConnectionDelayMode): String? =
-        vpnBadgeText(localVpnDetected = vpnDetected, delayMode = delayMode, peerVpnDetected = false)
+        vpnBadgeText(localVpnDetected = vpnDetected, delayMode = delayMode)
 
     fun vpnBadgeText(
         localVpnDetected: Boolean,
         delayMode: ConnectionDelayMode,
-        peerVpnDetected: Boolean = false,
-        effectiveWaitSeconds: Int = delayMode.waitSeconds(
-            localVpnDetected || (peerVpnDetected && delayMode != ConnectionDelayMode.SEVEN_SEC),
-        ),
+        effectiveWaitSeconds: Int = delayMode.waitSeconds(localVpnDetected),
         extendedActive: Boolean = false,
         extendedRemainingCount: Int = 0,
     ): String? {
         val waitTag = if (effectiveWaitSeconds >= 30) "30s wait" else "7s wait"
         return when {
-            localVpnDetected && peerVpnDetected -> "Local & Peer VPN · $waitTag"
             localVpnDetected -> "VPN detected · $waitTag"
-            peerVpnDetected -> "Peer VPN detected · $waitTag"
             delayMode == ConnectionDelayMode.THIRTY_SEC -> null
             extendedActive -> "30s timeout active (auto-extended)"
             extendedRemainingCount > 0 -> {
@@ -115,6 +110,18 @@ object NetworkStatus {
             }
             else -> null
         }
+    }
+
+    fun peerVpnBadgeText(
+        peerVpnDetected: Boolean,
+        delayMode: ConnectionDelayMode,
+        effectiveWaitSeconds: Int = delayMode.waitSeconds(
+            peerVpnDetected && delayMode != ConnectionDelayMode.SEVEN_SEC,
+        ),
+    ): String? {
+        if (!peerVpnDetected) return null
+        val waitTag = if (effectiveWaitSeconds >= 30) "30s wait" else "7s wait"
+        return "Peer VPN detected · $waitTag"
     }
 
     fun isSevenSecTimeoutFailure(

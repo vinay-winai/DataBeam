@@ -241,6 +241,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var detail:TextView
     private lateinit var transferPanel:LinearLayout
     private lateinit var route:TextView
+    private lateinit var peerVpnBadge:TextView
     private lateinit var transferDirection:TextView
     private lateinit var newTransfer:Button
     private lateinit var clearTransferNote:TextView
@@ -767,6 +768,9 @@ class MainActivity:ComponentActivity() {
         transferDirection=label(transfer,"",12f).apply{setTextColor(Color.LTGRAY)}
         status=label(transfer,"",20f).apply{setTextIsSelectable(true)}
         route=label(transfer,"",12f).apply{setTextColor(accent)}
+        peerVpnBadge=label(transfer,"",12f).apply{
+            setTextColor(Color.rgb(255,205,110));visibility=View.GONE
+        }
         detail=label(transfer,"").apply{setTextColor(Color.LTGRAY)}
         bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
@@ -3046,20 +3050,21 @@ class MainActivity:ComponentActivity() {
         val actionName=if(isSend)"send" else "receive"
         val extendedActive=running && s.optBoolean("extendedThirtySecActive")
         val remaining=AppSettings.autoThirtySecRemaining(this,actionName)
-        val baseWaitSeconds=delayMode.waitSeconds(
-            vpnDetected=liveVpn || (peerVpn && delayMode!=ConnectionDelayMode.SEVEN_SEC),
-            slowPath=!liveVpn && NetworkStatus.isSlowPathRecent(),
-        )
-        val effectiveWaitSeconds=when {
-            running -> maxOf(baseWaitSeconds,(s.optLong("connectionWaitMs",7_000L)/1_000L).toInt())
-            remaining>0 && delayMode!=ConnectionDelayMode.THIRTY_SEC -> maxOf(baseWaitSeconds,30)
-            else -> baseWaitSeconds
+        val headerWaitSeconds=when {
+            running -> maxOf(
+                delayMode.waitSeconds(vpnDetected=liveVpn,slowPath=!liveVpn && NetworkStatus.isSlowPathRecent()),
+                if(liveVpn || extendedActive)(s.optLong("connectionWaitMs",7_000L)/1_000L).toInt() else 0,
+            )
+            remaining>0 && delayMode!=ConnectionDelayMode.THIRTY_SEC -> maxOf(
+                delayMode.waitSeconds(vpnDetected=liveVpn,slowPath=!liveVpn && NetworkStatus.isSlowPathRecent()),
+                30,
+            )
+            else -> delayMode.waitSeconds(vpnDetected=liveVpn,slowPath=!liveVpn && NetworkStatus.isSlowPathRecent())
         }
         val headerBadge=NetworkStatus.vpnBadgeText(
             localVpnDetected=liveVpn,
             delayMode=delayMode,
-            peerVpnDetected=peerVpn,
-            effectiveWaitSeconds=effectiveWaitSeconds,
+            effectiveWaitSeconds=headerWaitSeconds,
             extendedActive=extendedActive,
             extendedRemainingCount=remaining,
         )
@@ -3067,6 +3072,20 @@ class MainActivity:ComponentActivity() {
         if(headerVpnBadge.text.toString()!=nextText)headerVpnBadge.text=nextText
         val nextVis=if(headerBadge!=null)View.VISIBLE else View.GONE
         if(headerVpnRow.visibility!=nextVis)headerVpnRow.visibility=nextVis
+        val peerWaitSeconds=if(hasCard && s.has("connectionWaitMs")) {
+            (s.optLong("connectionWaitMs",7_000L)/1_000L).toInt()
+        } else {
+            delayMode.waitSeconds(vpnDetected=peerVpn && delayMode!=ConnectionDelayMode.SEVEN_SEC)
+        }
+        val cardPeerBadge=NetworkStatus.peerVpnBadgeText(
+            peerVpnDetected=peerVpn,
+            delayMode=delayMode,
+            effectiveWaitSeconds=peerWaitSeconds,
+        )
+        val nextPeerText=cardPeerBadge.orEmpty()
+        if(peerVpnBadge.text.toString()!=nextPeerText)peerVpnBadge.text=nextPeerText
+        val nextPeerVis=if(cardPeerBadge!=null)View.VISIBLE else View.GONE
+        if(peerVpnBadge.visibility!=nextPeerVis)peerVpnBadge.visibility=nextPeerVis
     }
     override fun onStart(){
         super.onStart()

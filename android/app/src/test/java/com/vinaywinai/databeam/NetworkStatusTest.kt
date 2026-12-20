@@ -39,17 +39,18 @@ class NetworkStatusTest {
         assertEquals("VPN detected · 30s wait", NetworkStatus.vpnBadgeText(vpnDetected = true, ConnectionDelayMode.AUTO))
         assertEquals("VPN detected · 7s wait", NetworkStatus.vpnBadgeText(vpnDetected = true, ConnectionDelayMode.SEVEN_SEC))
 
+        assertNull(NetworkStatus.peerVpnBadgeText(peerVpnDetected = false, delayMode = ConnectionDelayMode.AUTO))
         assertEquals(
             "Peer VPN detected · 30s wait",
-            NetworkStatus.vpnBadgeText(localVpnDetected = false, delayMode = ConnectionDelayMode.AUTO, peerVpnDetected = true),
+            NetworkStatus.peerVpnBadgeText(peerVpnDetected = true, delayMode = ConnectionDelayMode.AUTO),
         )
         assertEquals(
-            "Local & Peer VPN · 30s wait",
-            NetworkStatus.vpnBadgeText(localVpnDetected = true, delayMode = ConnectionDelayMode.AUTO, peerVpnDetected = true),
+            "VPN detected · 30s wait",
+            NetworkStatus.vpnBadgeText(localVpnDetected = true, delayMode = ConnectionDelayMode.AUTO),
         )
         assertEquals(
             "Peer VPN detected · 7s wait",
-            NetworkStatus.vpnBadgeText(localVpnDetected = false, delayMode = ConnectionDelayMode.SEVEN_SEC, peerVpnDetected = true),
+            NetworkStatus.peerVpnBadgeText(peerVpnDetected = true, delayMode = ConnectionDelayMode.SEVEN_SEC),
         )
         assertEquals(
             "30s timeout active (2 transfers left)",

@@ -10,6 +10,7 @@ Repository instructions for automated agents working in DataBeam. See [CONTRIBUT
 - **Custom Croc relay:** Treat a selected custom relay as a privacy pin — never silently fall back to public relays. Save-time password verification is mandatory; Settings "Check" stays TCP-only.
 - **Engine patches:** After editing anything in `patches/`, rerun `python scripts/prepare_croc.py --target host` (desktop bundle) and `python android/scripts/build.py --sdk <path> --croc-only` (Android `libcroc.so`) so builds do not fail or ship stale bundles.
 - **Code quality:** Keep changes minimal, performant, and free of unused code or unnecessary duplication.
+- **Desktop UI glyphs:** Do not rely on unverified Unicode/geometric symbols (e.g. `●`, `✓`) in Desktop egui strings — the bundled font renders missing glyphs as hollow boxes. Use painted shapes (`ui.painter()`) or plain ASCII text, and confirm visually in a screenshot.
 
 ## Real-Device & E2E Testing
 
