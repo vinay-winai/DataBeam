@@ -396,6 +396,8 @@ object UiGauntletRegression {
                 c.cleanupTestSessions(sessions)
             }
         } catch (t: Throwable) {
+            exitCode = 1
+            out.remove("result")
             out.putString("error", t.stackTraceToString())
         }
         runner.finish(exitCode, out)

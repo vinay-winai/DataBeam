@@ -103,21 +103,21 @@ def main() -> int:
     adb("shell", "am", "start", "-n", ACTIVITY, timeout=20)
     nodes = dump_nodes()
 
-    # Header VPN badge check (always visible on the opening screen).
+    # Open Send before checking header VPN badges (an active transfer opens on Transfer).
+    send_tab = find_node(nodes, lambda n: n["text"].strip().lower() == "send" and n["clickable"])
+    if send_tab:
+        tap(send_tab)
+        nodes = dump_nodes()
     texts = [n["text"] for n in nodes if n["text"]]
     header_hits = [t for t in texts if "VPN detected" in t or "Local & Peer VPN" in t or "Peer VPN" in t]
-    if args.expect_vpn == "none":
-        assert not header_hits, f"Expected no VPN badge, saw: {header_hits}"
-        print("PASS header VPN badge (none): ['<none>']", flush=True)
-    elif args.expect_vpn == "local":
-        assert any("VPN detected" in t and "Peer" not in t for t in header_hits), f"Expected local VPN badge, saw: {header_hits}"
-        assert not any("Peer VPN" in t for t in header_hits), f"Header leaked peer VPN badge: {header_hits}"
-        print(f"PASS header VPN badge (local): {header_hits}", flush=True)
+    has_local = any("VPN detected" in t and "Peer" not in t for t in header_hits)
+    has_peer_leak = any("Peer VPN" in t for t in header_hits)
+    assert not has_peer_leak, f"Header leaked peer VPN badge: {header_hits}"
+    if args.expect_vpn in ("none", "peer"):
+        assert not has_local, f"Expected no local VPN badge for {args.expect_vpn}, saw: {header_hits}"
     else:
-        if args.expect_vpn == "both":
-            assert any("VPN detected" in t and "Peer" not in t for t in header_hits), f"Expected separate local VPN badge, saw: {header_hits}"
-        assert not any("Peer VPN" in t for t in header_hits), f"Header leaked peer VPN badge: {header_hits}"
-        # Peer VPN badge lives on the Transfer card, not the Send tab.
+        assert has_local, f"Expected local VPN badge for {args.expect_vpn}, saw: {header_hits}"
+    if args.expect_vpn in ("peer", "both"):
         transfer_tab = find_node(nodes, lambda n: n["text"].strip().lower() == "transfer" and n["clickable"])
         if transfer_tab:
             tap(transfer_tab)
@@ -127,14 +127,15 @@ def main() -> int:
         ttexts = [n["text"] for n in tnodes if n["text"]]
         peer_hits = [t for t in ttexts if "Peer VPN detected" in t]
         assert peer_hits, f"Expected peer VPN badge on Transfer tab, saw: {ttexts}"
-        print(f"PASS split VPN badge ({args.expect_vpn}): header={header_hits} transfer={peer_hits}", flush=True)
-        nodes = tnodes
+        print(f"PASS split VPN badge ({args.expect_vpn}): header={header_hits or ['<none>']} transfer={peer_hits}", flush=True)
+        send_tab = find_node(tnodes, lambda n: n["text"].strip().lower() == "send" and n["clickable"])
+        if send_tab:
+            tap(send_tab)
+            nodes = dump_nodes()
+    else:
+        print(f"PASS header VPN badge ({args.expect_vpn}): {header_hits or ['<none>']}", flush=True)
 
     # Check Croc Send tab custom relay badge (switch via Quick Actions if currently on another engine).
-    send_tab = find_node(nodes, lambda n: n["text"].strip().lower() == "send" and n["clickable"])
-    if send_tab:
-        tap(send_tab)
-        nodes = dump_nodes()
     initial_engine = next(
         (n["text"].strip() for n in nodes if n["class"].endswith("TextView") and n["text"].strip() in ("Croc", "Sendme", "EasySendMe")),
         None,

@@ -7112,17 +7112,17 @@ impl DataBeamApp {
         } else {
             self.view == AppView::Send
         };
-        let local_base = self
-            .connection_delay_mode
-            .wait_secs_for(self.vpn_detected, !self.vpn_detected && (self.slow_link_check)());
         let wait_secs = if running {
+            let local_base = self
+                .connection_delay_mode
+                .wait_secs_for(self.vpn_detected, !self.vpn_detected && (self.slow_link_check)());
             if self.vpn_detected || self.active_transfer_extended_timeout {
                 self.active_transfer_wait_secs.max(local_base)
             } else {
                 local_base
             }
         } else {
-            local_base
+            self.effective_wait_for_direction(is_send, true, false).0
         };
         if self.vpn_detected {
             let wait_tag = if wait_secs >= VPN_CONNECTION_TIMEOUT_SECS {

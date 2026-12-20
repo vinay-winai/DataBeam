@@ -59,9 +59,11 @@ pub(crate) fn isolated_cache_dir() -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
         return None;
     }
-    path.parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join("cache"))
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::env::current_dir().ok()?,
+    };
+    Some(dir.join("cache"))
 }
 
 fn croc_config_dir() -> PathBuf {
