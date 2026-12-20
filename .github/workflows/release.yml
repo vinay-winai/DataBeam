@@ -66,7 +66,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.27.2'
+          go-version: '1.27.4'
           cache: false
 
       - name: Install Python
@@ -77,7 +77,38 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Cache prepared Croc payload
+        id: croc-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/croc-bundle/x86_64-pc-windows-msvc
+            target/croc-build/*.zip
+          key: croc-x86_64-pc-windows-msvc-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          restore-keys: |
+            croc-x86_64-pc-windows-msvc-1.27.4-
+
+      - name: Locate Go caches
+        id: go-env
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go modules and build cache
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-
+
       - name: Build patched Croc engine
+        if: steps.croc-cache.outputs.cache-hit != 'true'
         run: python scripts/prepare_croc.py --target x86_64-pc-windows-msvc
 
       - name: Update Cargo version
@@ -100,8 +131,104 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-macos:
+    name: Build Binary (macos-${{ matrix.arch }})
+    if: github.event_name == 'push' || github.event.inputs.target == 'all' || github.event.inputs.target == 'macos-universal' || github.event.inputs.target == 'macos-linux'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            rust_target: x86_64-apple-darwin
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Cache prepared Croc payload
+        id: croc-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/croc-bundle/${{ matrix.rust_target }}
+            target/croc-build/*.zip
+          key: croc-${{ matrix.rust_target }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          restore-keys: |
+            croc-${{ matrix.rust_target }}-1.27.4-
+
+      - name: Locate Go caches
+        id: go-env
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go modules and build cache
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-
+
+      - name: Build patched Croc engine
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        run: python scripts/prepare_croc.py --target ${{ matrix.rust_target }}
+
+      - name: Update Cargo version
+        run: python scripts/set_release_version.py
+
+      - name: Build release binary
+        run: cargo build --locked --release --features release-single-instance --target ${{ matrix.rust_target }}
+
+      - name: Verify non-Windows policy and macOS architecture checks
+        if: matrix.arch == 'aarch64'
+        run: |
+          cargo test --locked --features release-single-instance --bin databeam -- \
+            non_windows_ \
+            macos_lipo_
+
+      - name: Upload macOS binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-binary-${{ matrix.arch }}
+          path: target/${{ matrix.rust_target }}/release/databeam
+          retention-days: 1
+          if-no-files-found: error
+
   build-macos-universal:
     name: Build Assets (macos-universal)
+    needs:
+      - build-macos
     if: github.event_name == 'push' || github.event.inputs.target == 'all' || github.event.inputs.target == 'macos-universal' || github.event.inputs.target == 'macos-linux'
     runs-on: macos-15
 
@@ -113,40 +240,37 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-
-      - name: Install Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.27.2'
-          cache: false
+          targets: aarch64-apple-darwin
 
       - name: Install Python
         uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Build patched Croc engines for both architectures
-        run: python scripts/prepare_croc.py --target aarch64-apple-darwin --target x86_64-apple-darwin
-
       - name: Update Cargo version
         run: python scripts/set_release_version.py
 
-      - name: Build release binaries
-        run: |
-          cargo build --locked --release --features release-single-instance --target aarch64-apple-darwin
-          cargo build --locked --release --features release-single-instance --target x86_64-apple-darwin
+      - name: Download macOS aarch64 binary
+        uses: actions/download-artifact@v6
+        with:
+          name: macos-binary-aarch64
+          path: target/aarch64-apple-darwin/release
 
-      - name: Verify non-Windows platform policy
-        run: cargo test --locked --features release-single-instance --bin databeam non_windows_
+      - name: Download macOS x64 binary
+        uses: actions/download-artifact@v6
+        with:
+          name: macos-binary-x64
+          path: target/x86_64-apple-darwin/release
 
-      - name: Verify macOS updater architecture checks
-        run: cargo test --locked --bin databeam macos_lipo_
+      - name: Cache cargo-bundle
+        id: cargo-bundle-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-bundle
+          key: cargo-bundle-${{ runner.os }}-${{ runner.arch }}-0.12.0
 
       - name: Install cargo-bundle
+        if: steps.cargo-bundle-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-bundle --version 0.12.0 --locked
 
       - name: Package macOS universal app bundle
@@ -154,6 +278,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          chmod +x target/aarch64-apple-darwin/release/databeam target/x86_64-apple-darwin/release/databeam
           cargo bundle --release --features release-single-instance --target aarch64-apple-darwin --format osx --binary-path target/aarch64-apple-darwin/release/databeam
 
           app_path="target/aarch64-apple-darwin/release/bundle/osx/DataBeam.app"
@@ -210,7 +335,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.27.2'
+          go-version: '1.27.4'
           cache: false
 
       - name: Install Python
@@ -221,7 +346,38 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Cache prepared Croc payload
+        id: croc-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/croc-bundle/${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
+            target/croc-build/*.zip
+          key: croc-${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          restore-keys: |
+            croc-${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}-1.27.4-
+
+      - name: Locate Go caches
+        id: go-env
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go modules and build cache
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-
+
       - name: Build patched Croc engine
+        if: steps.croc-cache.outputs.cache-hit != 'true'
         run: python scripts/prepare_croc.py --target ${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
 
       - name: Install Linux build dependencies
@@ -253,13 +409,23 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release --features release-single-instance
 
+      - name: Cache cargo-bundle
+        id: cargo-bundle-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-bundle
+          key: cargo-bundle-${{ runner.os }}-${{ runner.arch }}-0.12.0
+
       - name: Install cargo-bundle
+        if: steps.cargo-bundle-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-bundle --version 0.12.0 --locked
 
-      - name: Verify non-Windows platform policy
+      - name: Verify Linux release policy and updater tests
         run: |
-          cargo test --locked --features release-single-instance --bin databeam non_windows_
-          cargo test --locked --features release-single-instance --bin databeam app_update::install::tests
+          cargo test --locked --features release-single-instance --bin databeam -- \
+            non_windows_ \
+            app_update::install::tests \
+            correct_assets_are_selected_on_all_shipping_platforms
 
       - name: Package Linux ${{ matrix.arch }} AppImage
         shell: bash
@@ -281,9 +447,6 @@ jobs:
           cp "${appimage_path}" "dist/${appimage_name}"
           (cd dist && zsyncmake -u "${appimage_name}" "${appimage_name}")
           test -s "dist/${appimage_name}.zsync"
-
-      - name: Verify updater asset selection
-        run: cargo test --locked --bin databeam correct_assets_are_selected_on_all_shipping_platforms
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v6
@@ -311,7 +474,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.27.2'
+          go-version: '1.27.4'
           cache: false
 
       - name: Install Python
@@ -323,6 +486,15 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "android/native -> android/native/target"
+
+      - name: Cache Android SDK packages
+        uses: actions/cache@v6
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-36
+            /usr/local/lib/android/sdk/build-tools/36.0.0
+            /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: android-sdk-linux-p36-bt36.0.0-ndk28.2.13676358
 
       - name: Configure JDK 17 and Android SDK packages
         shell: bash
@@ -342,21 +514,25 @@ jobs:
           echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
 
-          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "${SDKMANAGER}" ]; then
-            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f -executable 2>/dev/null | head -n 1 || true)"
-          fi
-          if [ -z "${SDKMANAGER}" ]; then
-            echo "Android cmdline-tools sdkmanager not found under ${SDK_ROOT}" >&2
-            exit 1
-          fi
+          missing=()
+          [ -x "${SDK_ROOT}/platform-tools/adb" ] || missing+=("platform-tools")
+          [ -f "${SDK_ROOT}/platforms/android-36/android.jar" ] || missing+=("platforms;android-36")
+          [ -x "${SDK_ROOT}/build-tools/36.0.0/apksigner" ] || missing+=("build-tools;36.0.0")
+          [ -x "${SDK_ROOT}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" ] || missing+=("ndk;28.2.13676358")
 
-          yes | "${SDKMANAGER}" --licenses >/dev/null || true
-          "${SDKMANAGER}" --install \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;28.2.13676358"
+          if [ "${#missing[@]}" -gt 0 ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "${SDKMANAGER}" ]; then
+              SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f -executable 2>/dev/null | head -n 1 || true)"
+            fi
+            if [ -z "${SDKMANAGER}" ]; then
+              echo "Android cmdline-tools sdkmanager not found under ${SDK_ROOT}" >&2
+              exit 1
+            fi
+
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --install "${missing[@]}"
+          fi
 
           test -x "${SDK_ROOT}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           test -x "${SDK_ROOT}/build-tools/36.0.0/apksigner"
@@ -364,8 +540,45 @@ jobs:
       - name: Update release version
         run: python scripts/set_release_version.py
 
+      - name: Cache Android Croc engine
+        id: android-croc-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            android/app/src/main/jniLibs/arm64-v8a/libcroc.so
+            android/.tools/croc/*.zip
+          key: android-croc-arm64-1.27.4-ndk28.2.13676358-${{ hashFiles('android/croc-engine.json', 'android/scripts/build.py', 'patches/**') }}
+          restore-keys: |
+            android-croc-arm64-1.27.4-ndk28.2.13676358-
+
+      - name: Locate Go caches
+        id: go-env
+        if: steps.android-croc-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go modules and build cache
+        if: steps.android-croc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-android-${{ hashFiles('android/croc-engine.json', 'patches/**') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-android-
+
       - name: Build native Android engines
-        run: python android/scripts/build.py --sdk "${ANDROID_HOME}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.android-croc-cache.outputs.cache-hit }}" = "true" ] && [ -s "android/app/src/main/jniLibs/arm64-v8a/libcroc.so" ]; then
+            python android/scripts/build.py --sdk "${ANDROID_HOME}" --rust-only
+          else
+            python android/scripts/build.py --sdk "${ANDROID_HOME}"
+          fi
 
       - name: Cache Gradle artifacts
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -377,7 +590,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x android/gradlew
-          ./android/gradlew -p android testDebugUnitTest --no-daemon --console=plain
+          ./android/gradlew -p android testDebugUnitTest --console=plain
 
       - name: Stage Android release signing configuration
         env:
@@ -432,7 +645,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./android/gradlew -p android assembleRelease --no-daemon --console=plain
+          ./android/gradlew -p android assembleRelease --console=plain
 
       - name: Verify signed APK and stage artifact
         shell: bash
@@ -466,6 +679,7 @@ jobs:
     runs-on: ubuntu-22.04
     needs:
       - build-windows-x64
+      - build-macos
       - build-macos-universal
       - build-linux
       - build-android

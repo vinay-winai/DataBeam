@@ -7,6 +7,10 @@ on:
       - develop
     paths-ignore:
       - 'docs/**'
+      - 'release-notes/**'
+      - 'investigations/**'
+      - 'android/**'
+      - '*.md'
   pull_request:
 
 permissions:
@@ -38,7 +42,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.27.2'
+          go-version: '1.27.4'
           cache: false
 
       - name: Install Python
@@ -49,7 +53,38 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Cache prepared Croc payload
+        id: croc-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/croc-bundle
+            target/croc-build/*.zip
+          key: croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          restore-keys: |
+            croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-
+
+      - name: Locate Go caches
+        id: go-env
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go modules and build cache
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-
+
       - name: Build patched Croc payload and test keepalive handling
+        if: steps.croc-cache.outputs.cache-hit != 'true'
         run: python scripts/prepare_croc.py --target host
 
       - name: Install Linux build dependencies
@@ -69,9 +104,6 @@ jobs:
             libxkbcommon-dev \
             libxrandr-dev \
             mesa-common-dev
-
-      - name: Check
-        run: cargo check --locked
 
       - name: Test
         run: cargo test --locked

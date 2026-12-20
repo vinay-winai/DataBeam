@@ -27,7 +27,9 @@ def main():
     tailcat.add_argument('--tailcat', action='store_true', help='Build libcroc.so with Tailcat/DERP support (default)')
     tailcat.add_argument('--no-tailcat', dest='tailcat', action='store_false', help='Build a classic Croc engine for compatibility testing')
     parser.set_defaults(tailcat=True)
-    parser.add_argument('--croc-only',action='store_true',help='Rebuild only libcroc.so when libdatabeam_android.so is already staged')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--croc-only',action='store_true',help='Rebuild only libcroc.so when libdatabeam_android.so is already staged')
+    mode.add_argument('--rust-only',action='store_true',help='Rebuild only libdatabeam_android.so when libcroc.so is already staged')
     args=parser.parse_args()
     ndk=args.sdk/'ndk'/args.ndk_version
     prebuilt=ndk/'toolchains/llvm/prebuilt'/('windows-x86_64' if os.name=='nt' else 'linux-x86_64')
@@ -45,6 +47,11 @@ def main():
         run(['cargo','build','--manifest-path',ANDROID/'native/Cargo.toml','--locked',
              '--features','descriptor-sources','--target','aarch64-linux-android','--release'],env=env,cwd=ROOT)
         shutil.copy2(ANDROID/'native/target/aarch64-linux-android/release/libdatabeam_android.so',output)
+    if args.rust_only:
+        if not (output / 'libcroc.so').is_file():
+            raise SystemExit('--rust-only requires libcroc.so to already exist in jniLibs/arm64-v8a')
+        print('Native Rust engine built; reused existing libcroc.so.')
+        return
     recipe=json.loads((ANDROID/'croc-engine.json').read_text())
     work=ANDROID/'.tools/croc';work.mkdir(parents=True,exist_ok=True)
     archive=work/(recipe['upstream_tag']+'.zip')
