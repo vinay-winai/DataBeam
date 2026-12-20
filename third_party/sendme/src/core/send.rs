@@ -1173,7 +1173,7 @@ async fn show_provide_progress_with_logging(
         finished: usize,
         started: bool,
         payload_completed: bool,
-        payload_failed: bool,
+        pending_failure: Option<&'static str>,
         generation: u64,
         last_request: Option<Instant>,
     }
@@ -1189,13 +1189,15 @@ async fn show_provide_progress_with_logging(
             state.finished = 0;
             state.started = false;
             state.payload_completed = false;
-            state.payload_failed = false;
+            state.pending_failure = None;
             state.generation = state.generation.wrapping_add(1);
             state.last_request = None;
         }
 
-        fn reset(&self) {
-            Self::reset_locked(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        fn record_failure_locked(state: &mut CycleState, event: &'static str) {
+            if state.pending_failure.is_none() || event == "transfer-interrupted" {
+                state.pending_failure = Some(event);
+            }
         }
 
         fn mark_started(&self) -> bool {
@@ -1508,7 +1510,7 @@ async fn show_provide_progress_with_logging(
 
                                             request_completed = true;
 
-                                            let (completed, active, should_wait, gen_before_wait) = {
+                                            let (completed, active, should_wait, pending_failure, gen_before_wait) = {
                                                 let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
                                                 if !cycle_accounted {
                                                     st.finished += 1;
@@ -1517,17 +1519,25 @@ async fn show_provide_progress_with_logging(
                                                 if payload_started {
                                                     st.payload_completed = true;
                                                 }
-                                                if st.payload_failed {
-                                                    if st.finished >= st.requests {
+                                                if st.pending_failure.is_some() {
+                                                    let failure = if st.finished >= st.requests {
+                                                        let ev = st.pending_failure;
                                                         TransferCycle::reset_locked(&mut st);
-                                                    }
-                                                    (st.finished, st.requests, false, st.generation)
+                                                        ev
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (st.finished, st.requests, false, failure, st.generation)
                                                 } else {
-                                                    (st.finished, st.requests, st.payload_completed, st.generation)
+                                                    (st.finished, st.requests, st.payload_completed, None, st.generation)
                                                 }
                                             };
 
-                                            if should_wait && completed >= active && current_receiver() {
+                                            if let Some(ev) = pending_failure {
+                                                if current_receiver() {
+                                                    emit_event(&app_handle_task, ev);
+                                                }
+                                            } else if should_wait && completed >= active && current_receiver() {
                                                 tokio::time::sleep(Duration::from_millis(500)).await;
 
                                                 // Always acquire progress_tracker before cycle.state to avoid lock cycles.
@@ -1541,7 +1551,7 @@ async fn show_provide_progress_with_logging(
                                                         .last_request
                                                         .is_some_and(|time| time.elapsed() < Duration::from_millis(500));
                                                     if st.payload_completed
-                                                        && !st.payload_failed
+                                                        && st.pending_failure.is_none()
                                                         && st.generation == gen_before_wait
                                                         && st.finished >= st.requests
                                                         && !has_active_transfers
@@ -1577,28 +1587,30 @@ async fn show_provide_progress_with_logging(
 
                                             request_completed = true;
 
-                                            let should_emit = {
+                                            let drained_failure = {
                                                 let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
                                                 if !cycle_accounted {
                                                     st.finished += 1;
                                                     cycle_accounted = true;
                                                 }
                                                 if payload_started {
-                                                    st.payload_failed = true;
+                                                    TransferCycle::record_failure_locked(&mut st, terminal_event);
                                                 }
-                                                if (payload_started || st.payload_failed) && st.finished >= st.requests {
-                                                    let emit_failure = payload_started;
+                                                if st.pending_failure.is_some() && st.finished >= st.requests {
+                                                    let ev = st.pending_failure;
                                                     TransferCycle::reset_locked(&mut st);
-                                                    emit_failure
+                                                    ev
                                                 } else {
-                                                    false
+                                                    None
                                                 }
                                             };
 
                                             // Size discovery deliberately stops reading once
                                             // it has the sizes. Its reset is not payload loss.
-                                            if should_emit && current_receiver() {
-                                                emit_event(&app_handle_task, terminal_event);
+                                            if let Some(ev) = drained_failure {
+                                                if current_receiver() {
+                                                    emit_event(&app_handle_task, ev);
+                                                }
                                             }
                                         }
                                     }
@@ -1615,26 +1627,32 @@ async fn show_provide_progress_with_logging(
 
                                 emit_progress_event(&app_handle_task, done_bytes, total_bytes, speed_bps);
 
-                                {
+                                // Losing the update stream is not a successful
+                                // payload completion, regardless of byte counts.
+                                let terminal_event = failure_event();
+                                let drained_failure = {
                                     let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
                                     if !cycle_accounted {
                                         st.finished += 1;
                                         cycle_accounted = true;
                                     }
                                     if payload_started {
-                                        st.payload_failed = true;
+                                        TransferCycle::record_failure_locked(&mut st, terminal_event);
                                     }
-                                    if st.payload_failed && st.finished >= st.requests {
+                                    if payload_started && terminal_event == "transfer-interrupted" {
                                         TransferCycle::reset_locked(&mut st);
+                                        Some(terminal_event)
+                                    } else if st.pending_failure.is_some() && st.finished >= st.requests {
+                                        let ev = st.pending_failure;
+                                        TransferCycle::reset_locked(&mut st);
+                                        ev
+                                    } else {
+                                        None
                                     }
-                                }
-                                // Losing the update stream is not a successful
-                                // payload completion, regardless of byte counts.
-                                let terminal_event = failure_event();
-                                if payload_started && current_receiver() {
-                                    emit_event(&app_handle_task, terminal_event);
-                                    if terminal_event == "transfer-interrupted" {
-                                        cycle.reset();
+                                };
+                                if let Some(ev) = drained_failure {
+                                    if current_receiver() {
+                                        emit_event(&app_handle_task, ev);
                                     }
                                 }
                             }

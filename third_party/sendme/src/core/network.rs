@@ -24,7 +24,7 @@ const SYSTEM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bound concurrent un-cancellable OS `getaddrinfo` calls so prolonged DNS stalls
 /// cannot exhaust Tokio's blocking pool (filesystem I/O shares it).
-const MAX_CONCURRENT_SYSTEM_LOOKUPS: usize = 4;
+const MAX_CONCURRENT_SYSTEM_LOOKUPS: usize = 8;
 
 /// When the OS resolver already resolved the host for another address family (for instance,
 /// returning IPv4-only on an IPv4-only VPN), cap how long we still wait on a stalled primary
@@ -243,9 +243,9 @@ impl ResilientDnsResolver {
                     let _ = tx.send(Some(res));
                 });
                 rx
-            } else if let Some(existing) = map.get(&host) {
-                // All OS resolver slots are busy; reuse the pending lookup instead
-                // of spawning unbounded blocking getaddrinfo threads.
+            } else if let Some(existing) = map.get(&host).filter(|entry| entry.net_rev == net_rev) {
+                // All OS resolver slots are busy; reuse only a same-revision
+                // pending lookup instead of spawning unbounded blocking threads.
                 existing.rx.clone()
             } else {
                 return Err(Arc::new(std::io::Error::new(
