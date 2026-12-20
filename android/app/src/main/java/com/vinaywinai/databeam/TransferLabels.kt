@@ -12,7 +12,7 @@ object TransferLabels {
             else if(selectionRetained)"To resume, send the same selected files or folder again."
             else "To resume, reselect the exact same files or folder and start a new transfer."
         val receiver=if(s.optString("mode")=="Croc" && s.optBoolean("browserSend"))"Share your new browser link or QR with the receiver."
-            else if(s.optString("mode")=="Croc")"Share your current Croc code so the receiver can resume from Receive history."
+            else if(s.optString("mode")=="Croc")"Share your current Croc code so the receiver can resume from History → Incoming."
             else "Share the new code or ticket with the receiver so they can continue using saved data."
         return "$retry $receiver"
     }
@@ -89,7 +89,7 @@ object TransferLabels {
                 raw.startsWith("Sharing stopped when the app closed.")->interruptedMessage(s)
                 raw.contains("Clear the transfer card",ignoreCase=true) || raw.startsWith("Not enough ",ignoreCase=true)->raw
                 raw.contains("didn’t provide a ticket for the saved files",ignoreCase=true)->"$raw\nTap Resume → Sender restarted once they share the original files again."
-                receiving && (raw.contains("invalid ticket",ignoreCase=true) || raw.contains("did not supply",ignoreCase=true))->"$raw\nConfirm both devices use ${s.optString("mode")}. Paste the correct code or ticket, then tap Receive."
+                receiving && (raw.contains("invalid ticket",ignoreCase=true) || raw.contains("did not supply",ignoreCase=true))->"$raw\nConfirm both devices use ${s.optString("mode")}. Paste the correct code or ticket, then tap Start download."
                 receiving->"$raw\n${receiveRetry(s)}"
                 else->"$raw\n${senderRetry(s,selectionRetained)}"
             }
@@ -135,8 +135,8 @@ object TransferLabels {
         else if(s.optString("mode")=="Sendme")"Saved data is kept. Tap Resume. Choose Resume session while it is still sharing, or Sender restarted after they share the same files again."
         else if(s.optBoolean("connectionRetained"))"Tap Resume to continue the current connection, or choose Sender restarted to enter a new code."
         else if(s.optJSONArray("payloadNames")?.length()?.let{it>0}==true)
-            "Saved partial data is kept. Open Receive history and tap Resume, or ask the sender to share the same files again."
-        else "Confirm the Croc code and ask the sender to keep sharing, then try Receive again."
+            "Saved partial data is kept. Open History → Incoming and tap Resume, or ask the sender to share the same files again."
+        else "Confirm the Croc code and ask the sender to keep sharing, then try Start download again."
 
     fun receiveTimeoutReason(
         mode:String,

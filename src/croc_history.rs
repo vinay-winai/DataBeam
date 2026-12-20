@@ -487,7 +487,7 @@ pub fn pending_review(history: &Path, entry_id: &str) -> Option<BatchReview> {
 
 pub fn answer_review(history: &Path, entry_id: &str, review_id: &str, apply: bool) -> io::Result<()> {
     if !pending_review(history, entry_id).is_some_and(|review| review.id == review_id) {
-        return Err(io::Error::other("The file review has ended. Open Receive history to resume again."));
+        return Err(io::Error::other("The file review has ended. Open Transfer history to resume again."));
     }
     let mut file = tempfile::NamedTempFile::new_in(history)?;
     write!(file, "{} {review_id}", if apply { "apply" } else { "keep" })?;

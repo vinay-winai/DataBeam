@@ -155,7 +155,7 @@ class TransferService : Service() {
             // template above, which must never be mutated in place.
             if(!wasBusy && !busy.get() && saved.optString("status") in listOf("running","stopping","stopped","interrupted") && TransferLabels.senderFinished(saved)){
                 val transitioned=JSONObject(saved.toString())
-                transitioned.put("connectionRetained",false).put("status","complete").put("message","Files sent successfully. Sharing has ended. Tap Share again to start a new session.")
+                transitioned.put("connectionRetained",false).put("status","complete").put("message","Files sent successfully. Sharing has ended. Tap Share files again to start a new session.")
                 saveStateIfUnchanged(c,transitioned,raw,sync=true);return transitioned
             }
             if(!wasBusy && !busy.get() && (saved.optString("status") in listOf("running","stopping") || (saved.optString("status")=="paused" && saved.optBoolean("connectionRetained")))) {
@@ -751,7 +751,7 @@ class TransferService : Service() {
                     }
                 }
                 if(terminal=="stopped" && senderDone){
-                    terminal="complete";terminalMessage="Files sent successfully. Sharing has ended. Tap Share again to start a new session."
+                    terminal="complete";terminalMessage="Files sent successfully. Sharing has ended. Tap Share files again to start a new session."
                 }
             } finally {
                 runCatching{outgoingSources?.close()};outgoingSources=null

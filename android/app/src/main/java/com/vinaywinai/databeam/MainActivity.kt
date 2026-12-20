@@ -615,7 +615,7 @@ class MainActivity:ComponentActivity() {
         mode=object:Spinner(this@MainActivity){
             override fun performClick():Boolean {
                 if(count<=1){
-                    showTopToast("Only 1 engine is enabled, enable others in settings")
+                    showTopToast("Only 1 engine is enabled. Enable others in Settings.")
                     return true
                 }
                 return super.performClick()
@@ -788,8 +788,8 @@ class MainActivity:ComponentActivity() {
         openReceived=button(transfer,"Open folder",true){openReceivedFolder()}
         endPaused=button(transfer,"End transfer"){pendingCrocRestartId="";startService(Intent(this,TransferService::class.java).setAction("stop"))}
         newTransfer=button(transfer,"Clear transfer card"){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};pendingCrocRestartId="";TransferService.clearState(this,sync=false);previous="";renderedSession="";code.setText("");render()}
-        clearTransferNote=label(transfer,"Clears this card. Saved files remain.",12f).apply{setTextColor(Color.LTGRAY)}
-        sendmeFallback=button(transfer,"Use Sendme instead"){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and press Send.")}
+        clearTransferNote=label(transfer,"Clears this card. Saved files and history remain.",12f).apply{setTextColor(Color.LTGRAY)}
+        sendmeFallback=button(transfer,"Use Sendme instead"){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and tap Share files.")}
         crocFallback=button(transfer,"Use Croc instead"){selectMode("Croc");code.setText("");alert("Croc selected. Ask the sender for a Croc code and enter it to receive.")}
         receivedTextTitle=label(transfer,"Received text",12f)
         receivedText=label(transfer,"").apply{setTextIsSelectable(true)}
@@ -922,7 +922,7 @@ class MainActivity:ComponentActivity() {
         if(raw.isEmpty())return null
         return if(selected=="Croc") {
             when {
-                isSend && raw.endsWith("esm",ignoreCase=true)->"Choose a Croc code phrase that doesn’t end with esm."
+                isSend && raw.endsWith("esm",ignoreCase=true)->"Choose a Croc code that ends with something other than esm."
                 raw.codePointCount(0,raw.length)<7->if(isSend)"Custom Croc code must be at least 7 characters." else "Croc code must be at least 7 characters."
                 else->null
             }
@@ -1172,7 +1172,7 @@ class MainActivity:ComponentActivity() {
         },LinearLayout.LayoutParams(0,-2,1f))
         settingsProfileInfo=infoButton(profileHeader,"About settings profile",44,38){
             AlertDialog.Builder(this@MainActivity).setTitle("Settings profile")
-                .setMessage("Switch to Pro only if you understand all the settings.")
+                .setMessage("Pro shows all engines and sets Croc routing to Prefer Direct. Switching back to Casual resets transfer defaults and deletes saved custom Croc relays.")
                 .setPositiveButton("Close",null).show()
         }
         val profileRow=LinearLayout(this).apply{
@@ -1285,7 +1285,7 @@ class MainActivity:ComponentActivity() {
         sendmeEngineToggle=toggle("Sendme");crocEngineToggle=toggle("Croc")
         easySendMeEngineToggle=toggle("EasySendMe")
         label(transfers,"Quick actions, QR codes, and saved transfers can still use hidden engines.").textSize=12f
-        label(transfers,"EasySendMe requires Croc and Sendme.").textSize=12f
+        label(transfers,"EasySendMe uses Croc and Sendme internally.").textSize=12f
         fun <T> singleChoiceSettingButton(
             parent:LinearLayout,title:String,items:()->List<T>,labelOf:(T)->String,currentIndex:(List<T>)->Int,
             errorFallback:String="Could not save $title",onSelect:(T)->Unit,
@@ -1318,11 +1318,11 @@ class MainActivity:ComponentActivity() {
         singleChoiceSettingButton(
             transfers,"Croc file routing",{CrocRoutePreference.entries},{it.label},{AppSettings.crocRoutePreference(this).ordinal},
         ){AppSettings.setCrocRoutePreference(this,it)}
-        label(transfers,"Prefer Direct tries Tailcat at any size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.").textSize=12f
+        label(transfers,"Auto uses Tailcat remotely for 128 MiB+. Prefer Direct tries Tailcat at any size. Prefer Relay (keep LAN) keeps LAN Direct. Always Relay skips Direct.").textSize=12f
         singleChoiceSettingButton(
             transfers,"Connection wait timeout",{ConnectionDelayMode.entries},{it.label},{AppSettings.connectionDelayMode(this).ordinal},
         ){AppSettings.setConnectionDelayMode(this,it);updateVpnBadges()}
-        label(transfers,"Auto uses 7s normally and 30s on VPN or slow paths. Choose 30s if the other device is on a slow or VPN connection.").textSize=12f
+        label(transfers,"Auto uses 7s normally, or 30s on local/peer VPN, slow paths, or for 3 transfers after a 7s timeout.").textSize=12f
         settingSwitch(transfers,"Skip identical files when sending",AppSettings.skipDuplicateFiles(this)){
             AppSettings.setSkipDuplicateFiles(this,it)
         }
@@ -1434,7 +1434,7 @@ class MainActivity:ComponentActivity() {
                 body.addView(this)
             }
             TextView(this).apply{
-                text="Known public Croc relays allow a blank password; personal/private relays require a matching password on both devices. Saving verifies the password with the relay first."
+                text="Public and loopback Croc relays allow a blank password; private relays require a matching password on both devices. Saving verifies the password first."
                 textSize=12f
                 setPadding(0,dp(4),0,dp(4))
                 body.addView(this)
@@ -1530,15 +1530,17 @@ class MainActivity:ComponentActivity() {
             dynamicRelaySettingsViews.add(noneRadio)
             for(entry in saved){
                 val rowRadio=android.widget.RadioButton(this).apply{
-                    val isPublic=RelayRecovery.isKnownPublicRelay(entry.endpoint) || RelayDns.isLoopbackEndpoint(entry.endpoint)
+                    val isPublic=RelayRecovery.isKnownPublicRelay(entry.endpoint)
+                    val isLoopback=RelayDns.isLoopbackEndpoint(entry.endpoint)
                     val tag=when{
                         entry.password.isNotBlank()->"(Password set)"
                         isPublic->"(Default password)"
+                        isLoopback->"(No password)"
                         else->"(Password required)"
                     }
                     text="${entry.endpoint} $tag"
                     isChecked=entry.id==activeId
-                    setTextColor(if(!isPublic && entry.password.isBlank())Color.rgb(255,205,110) else ink)
+                    setTextColor(if(!isPublic && !isLoopback && entry.password.isBlank())Color.rgb(255,205,110) else ink)
                     buttonTintList=tintOf()
                     setOnClickListener{
                         if(configurationLocked())return@setOnClickListener
@@ -1607,7 +1609,7 @@ class MainActivity:ComponentActivity() {
             }
         }
         renderCustomRelaysList()
-        label(relays,"Applies strictly to non-browser Croc transfers. Send to browser and EasySendMe always use public/ESM relays.").textSize=12f
+        label(relays,"Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).").textSize=12f
         val results=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
         val check=button(relays,"Check Croc public relays",styled=false){}
         check.setOnClickListener{
@@ -1660,7 +1662,7 @@ class MainActivity:ComponentActivity() {
         settingsConfiguration.add(button(panel,"Reset to defaults",styled=false){
             require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
             AlertDialog.Builder(this).setTitle("Reset settings?")
-                .setMessage("Restore the default engines, routing, download location, and other preferences. Transfer history, saved files, and partial downloads are kept.")
+                .setMessage("Restores default preferences, deletes saved custom Croc relays, and clears 2FA checkboxes. Transfer history, saved files, and partial downloads are kept.")
                 .setNegativeButton("Cancel",null).setPositiveButton("Reset"){_,_->
                     runCatching{
                         require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
@@ -1709,7 +1711,7 @@ class MainActivity:ComponentActivity() {
                         if(report.reclaimed>0)Toast.makeText(this,"Freed ${ProgressEvents.size(report.reclaimed)} of saved working copies",Toast.LENGTH_LONG).show()
                         return@onSuccess
                     }
-                    val message="Freed ${ProgressEvents.size(report.reclaimed)} automatically.\nIncomplete transfer data: ${ProgressEvents.size(bytes)}.\nKept for the current resume/restart: ${ProgressEvents.size(report.protectedBytes)}.\n\nDeleting incomplete data removes older transfer caches and temporary copies. Those older transfers will need their sources again. Files saved to Downloads or your chosen folder stay intact.\n\nTo remove the current transfer's saved resume data too, clear its transfer card first, then check storage again."
+                    val message="Freed ${ProgressEvents.size(report.reclaimed)} automatically.\nIncomplete transfer data: ${ProgressEvents.size(bytes)}.\nKept for resume/restart: ${ProgressEvents.size(report.protectedBytes)}.\n\nDeleting removes older caches and temporary copies; saved files stay intact.\n\nTo remove protected resume data, delete its entry in History → Incoming first."
                     val dialog=AlertDialog.Builder(this).setTitle("Transfer storage").setMessage(message).setNegativeButton("Keep",null)
                     if(available.isNotEmpty())dialog.setNeutralButton("Continue transfer"){_,_->continueSavedReceive(available)}
                     if(candidates.isNotEmpty())dialog.setPositiveButton("Delete incomplete data"){_,_->
@@ -2689,7 +2691,7 @@ class MainActivity:ComponentActivity() {
         val saved=prompt.optLong("saved")
         val updated=prompt.optLong("updatedAt").takeIf{it>0L}?.let{"\nSaved ${formatTimestamp(it)}"}.orEmpty()
         val detail=if(readyToSave)
-            "$summary\n\nA completed download (${ProgressEvents.size(total)}) matching these file hashes is waiting in receive history.$updated"
+            "$summary\n\nA completed download (${ProgressEvents.size(total)}) matching these file hashes is waiting in History → Incoming.$updated"
         else
             "$summary\n\nAn incomplete Croc receive matching these file hashes is in history (${ProgressEvents.size(saved)} of ${ProgressEvents.size(total)} saved).$updated"
         fun choose(choice:String){
@@ -2822,7 +2824,7 @@ class MainActivity:ComponentActivity() {
         shownSlowRelayPromptId=id
         slowRelayDialog?.dismiss()
         slowRelayDialog=AlertDialog.Builder(this).setTitle("Slow relay transfer")
-            .setMessage("This relay transfer has been under 500 KiB/s for 2 minutes. If your network speed is higher than this, try Croc from Quick actions.")
+            .setMessage("This relay transfer has been under 500 KiB/s for 2 minutes. If your network speed is higher than this, try Croc relay from Quick actions.")
             .setPositiveButton("OK",null)
             .create().also{dialog->
                 dialog.setOnDismissListener{if(slowRelayDialog===dialog)slowRelayDialog=null}

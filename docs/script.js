@@ -178,7 +178,9 @@ function updateDownloadLinks() {
         btnText.textContent = "Download for Windows";
     } else if (gUserOS === "mac" && (macUnivAsset || macAarchAsset)) {
         autoUrl = macUnivAsset || macAarchAsset;
-        statusText.textContent = `${versionPrefix} (macOS Universal)`;
+        statusText.textContent = macUnivAsset
+            ? `${versionPrefix} (macOS Universal)`
+            : `${versionPrefix} (macOS Apple Silicon)`;
         btnText.textContent = "Download for macOS";
         if (secStatus && macAarchAsset) {
             secStatus.style.display = "block";

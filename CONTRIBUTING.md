@@ -46,7 +46,7 @@ Unit tests alone are not enough when modifying **transfer protocols/engines, Cro
 
 - **PC / Desktop live Croc tests** (using the prepared bundled `croc` binary):
   ```bash
-  DATABEAM_CROC_TEST_BINARY=target/croc-bundle/<rust-target>/croc cargo test --locked -- --ignored
+  DATABEAM_CROC_TEST_BINARY=target/croc-bundle/<rust-target>/croc cargo test --locked -- --ignored  # croc.exe on Windows
   ```
   Add `DATABEAM_CROC_TEST_REQUIRE_DIRECT=1` when verifying LAN direct behavior, and run two-peer/UI verification when touching GUI or file/text handoff flows.
 - **Android real-device instrumentation & PC <-> Android E2E** (always test against `.preview` via `-Ppreview=true` so user release data stays intact):
@@ -59,13 +59,14 @@ Unit tests alone are not enough when modifying **transfer protocols/engines, Cro
 ## Release Workflow (Maintainer Only)
 
 1. Update versions & notes:
-   - Sync `Cargo.toml` / `Cargo.lock`: `python scripts/set_release_version.py <version>`
-   - Bump `versionCode` and `versionName` in `android/app/build.gradle.kts`
+   - Sync `Cargo.toml`, `Cargo.lock`, and `android/app/build.gradle.kts` `versionName`: `python scripts/set_release_version.py <version>`
+   - Bump `versionCode` in `android/app/build.gradle.kts`
    - Add `release-notes/v<version>.md`
-2. Run full Desktop + Android checks and device tests; build & verify signed `DataBeam_android-arm64.apk` (`apksigner verify`) and `app-release.aab` (`jarsigner -verify`).
+2. Run full Desktop + Android checks and device tests; build & verify signed `DataBeam_android-arm64.apk` (`apksigner verify`) and `app-release.aab` (`jarsigner -verify`) if building locally.
 3. Commit and push to `main`.
 4. Run `.github/workflows/release.yml` (uses `cargo-bundle` pinned in the workflow):
-   - **When shipping Android APK too:** Dispatch `Release` (`target=all`, `tag=v<version>`, `prerelease=true`), wait for desktop jobs (`windows-x64`, `macos-universal`, `linux-x64`, `linux-arm64`), upload `DataBeam_android-arm64.apk` + updated `SHA256SUMS.txt`, uncheck pre-release, and set as **Latest**.
+   - **Full release (Desktop + Android APK):** Dispatch `Release` (`target=all`, `tag=v<version>`, `prerelease=true` if staging first); `build-android` builds, signs, verifies, uploads `DataBeam_android-arm64.apk`, and merges `SHA256SUMS.txt` alongside desktop jobs (`windows-x64`, `macos-universal`, `linux-x64`, `linux-arm64`). When verified, uncheck pre-release and set as **Latest**.
+   - **Android-only release:** Dispatch `Release` with `target=android-arm64` and `tag=v<version>`.
    - **Desktop-only tag release:** Push `v<version>` to trigger `Release` directly as **Latest**.
    - **Rebuild existing release:** Dispatch `Release` with `target=all` and `replace_existing=true`.
 5. Update `# News` in `troubleshoot.md` and push to `main` (`[skip ci]`).

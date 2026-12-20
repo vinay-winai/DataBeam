@@ -208,6 +208,7 @@ object UiGauntletRegression {
             }
             runner.waitForIdleSync()
             check(waitText("Reset settings?")) { "Missing Reset settings? dialog" }
+            check(waitText("deletes saved custom Croc relays")) { "Missing Reset custom-relay warning copy" }
             check(waitText("Transfer history, saved files, and partial downloads are kept.")) { "Missing Reset warning copy" }
             check(waitDialogButton("Cancel").performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
             runner.waitForIdleSync()

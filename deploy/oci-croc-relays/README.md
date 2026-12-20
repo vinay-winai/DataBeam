@@ -27,12 +27,12 @@ In **OCI Console → Networking → Virtual Cloud Networks → subnet → Defaul
 - **For OCI Ampere A1 (`aarch64` ARM64):**
   ```powershell
   python scripts/prepare_croc.py --target aarch64-unknown-linux-gnu --output dist/oci-arm64
-  scp -i $KEY dist/oci-arm64/croc ubuntu@${VM_IP}:~/croc
+  scp -i $KEY dist/oci-arm64/aarch64-unknown-linux-gnu/croc ubuntu@${VM_IP}:~/croc
   ```
 - **For temporary OCI AMD Micro (`x86_64`):**
   ```powershell
   python scripts/prepare_croc.py --target x86_64-unknown-linux-gnu --output dist/oci-amd64
-  scp -i $KEY dist/oci-amd64/croc ubuntu@${VM_IP}:~/croc
+  scp -i $KEY dist/oci-amd64/x86_64-unknown-linux-gnu/croc ubuntu@${VM_IP}:~/croc
   ```
 
 Copy this deployment directory (`deploy/oci-croc-relays`) to the VM as well, then run:
@@ -52,5 +52,5 @@ CROC_PERSONAL_PASS='your-strong-secret' ./deploy/oci-croc-relays/setup.sh
 2. Verify ESM relay `50 KB` cap (`9009/9010`) manually:
    - Small `--text` ticket share via `--relay <VM_IP>:9009` succeeds.
    - Sending a >100 KB file via `--relay <VM_IP>:9009` with `--transport relay` is rejected once `9010` crosses 50 KB.
-3. Add personal relay `<VM_IP>:9109` + password in DataBeam **Settings → Relays** (`Check` shows `Reachable`), select it on both devices, and send files/text.
+3. Add personal relay `<VM_IP>:9109` + password in DataBeam **Settings → Relays** (saving verifies the password against the relay; `Check` performs a TCP-only reachability check and shows `Reachable`), select it on both devices, and send files/text.
 4. Once `croc-esm-relay` is permanently hosted on your reserved OCI IPv4, add `"<VM_IP>:9009"` to `"esm_relays"` in [`docs/croc-relays.json`](../../docs/croc-relays.json) and bump `"revision"` to publish it to EasySendMe clients.

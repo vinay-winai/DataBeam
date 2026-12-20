@@ -5832,7 +5832,7 @@ impl DataBeamApp {
                 if !self.eazysendme_random_code
                     && easy_sendme_code(&new_easy_sendme_code(&self.eazysendme_custom_code)).is_none()
                 {
-                    self.show_toast("Enter an EasySendMe code with at least 7 characters and no spaces.".to_string(), WARNING);
+                    self.show_toast("Enter an EasySendMe code with at least 7 characters and no spaces or URLs.".to_string(), WARNING);
                     return;
                 }
                 if self.get_tool_binary(&Tool::Croc).is_none() {
@@ -6005,7 +6005,12 @@ impl DataBeamApp {
             }
         }
         if self.receive_code.trim().is_empty() {
-            self.show_toast("Code phrase is not entered".to_string(), WARNING);
+            let msg = if self.selected_tool == SelectedTool::Sendme {
+                "Ticket is not entered"
+            } else {
+                "Code phrase is not entered"
+            };
+            self.show_toast(msg.to_string(), WARNING);
             return;
         }
         let croc_relay_config = if self.selected_tool == SelectedTool::Croc {
@@ -6398,7 +6403,7 @@ impl DataBeamApp {
                             &ConnectionDelayMode::ALL,
                             &mut self.connection_delay_mode,
                             ConnectionDelayMode::label,
-                            "How long Receive and relay reconnects wait before timing out. Auto uses 7s normally and 30s on VPN or slow paths; choose 30s if the other device is on a slow or VPN connection.",
+                            "How long Receive and relay reconnects wait before timing out. Auto uses 7s normally and 30s on local/peer VPN, slow paths, or for the next 3 transfers after a 7s timeout; choose 30s if the other device is on a slow or VPN connection.",
                         ) {
                             self.clear_thirty_sec_escalations();
                             self.mark_settings_dirty();
@@ -6610,7 +6615,7 @@ impl DataBeamApp {
                                 }
                             });
                             ui.label(
-                                RichText::new("Known public Croc relays allow blank password; private/personal relays require a matching password on both devices. Saving verifies the password with the relay first.")
+                                RichText::new("Known public and loopback Croc relays allow blank password; private/personal relays require a matching password on both devices. Saving verifies the password with the relay first.")
                                     .size(10.5)
                                     .color(p.text_muted),
                             );
@@ -6654,12 +6659,12 @@ impl DataBeamApp {
                             });
                     }
                     ui.label(
-                        RichText::new("Applies strictly to non-browser Croc transfers. Send to browser and EasySendMe always use public/ESM relays.")
+                        RichText::new("Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).")
                             .size(11.0)
                             .color(p.text_muted),
                     );
                     ui.separator();
-                    ui.label(RichText::new("Checks reachability from this PC.").size(11.0).color(p.text_muted));
+                    ui.label(RichText::new("Checks reachability from this device.").size(11.0).color(p.text_muted));
                     if ui.add_enabled(self.croc_relay_check_rx.is_none(), egui::Button::new("Check Croc public relays")).clicked()
                         && self.ensure_online_for_action()
                     {
@@ -6801,7 +6806,7 @@ impl DataBeamApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label("DataBeam found incomplete temporary Sendme/EazySendme downloads.");
+                ui.label("DataBeam found incomplete temporary Sendme/EasySendMe downloads.");
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!(
                     "Found {} folder(s) using {}.",
@@ -7995,7 +8000,7 @@ impl DataBeamApp {
                 let (engine_color, engine_name) = match self.selected_tool {
                     SelectedTool::Croc => (CROC_COLOR, "🐊 croc"),
                     SelectedTool::Sendme => (SENDME_COLOR, "📡 sendme"),
-                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "⚡ eazysendme"),
+                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "⚡ easysendme"),
                 };
                 let mut tools_on_second_row = true;
                 ui.horizontal_wrapped(|ui| {
@@ -9271,7 +9276,7 @@ impl DataBeamApp {
                                 egui::TextEdit::singleline(&mut self.croc_custom_code)
                                     .id(egui::Id::new("croc_custom_code_input"))
                                     .desired_width(220.0)
-                                    .hint_text("More than 6 characters"),
+                                    .hint_text("At least 7 characters"),
                             ).changed() {
                                 self.clear_send_sas_resume_token();
                             }
@@ -9285,7 +9290,7 @@ impl DataBeamApp {
                         let custom_len = self.croc_custom_code.trim().chars().count();
                         if custom_len > 0 && custom_len <= 6 {
                             ui.label(
-                                RichText::new("Custom code must be more than 6 characters.")
+                                RichText::new("Custom code must be at least 7 characters.")
                                     .size(10.0)
                                     .color(p.warning_text),
                             );
@@ -9312,7 +9317,7 @@ impl DataBeamApp {
                         }
 
                         ui.label(
-                            RichText::new("Must use more than 6 characters.")
+                            RichText::new("At least 7 characters; cannot end with esm.")
                                 .size(10.0)
                                 .color(p.text_muted),
                         );
@@ -9472,7 +9477,7 @@ impl DataBeamApp {
             });
             ui.label(
                 RichText::new(
-                    "Used for Sendme/EazySendme staging. Receives using the downloads folder move files in place (~1x space) and fall back to OS temp if unsupported; sends use OS temp unless a Custom folder is chosen.",
+                    "Used for Sendme/EasySendMe staging. Receives using the downloads folder move files in place (~1x space) and fall back to OS temp if unsupported; sends use OS temp unless a Custom folder is chosen.",
                 )
                 .color(p.text_muted)
                 .size(10.0),
@@ -9558,7 +9563,7 @@ impl DataBeamApp {
                         self.mark_settings_dirty();
                     }
                     if self.eazysendme_random_code {
-                        ui.label(RichText::new("A three-word code with an esm suffix is generated when you send.").size(11.0).color(p.text_muted));
+                        ui.label(RichText::new("A three-word code with an -esm suffix is generated when you send.").size(11.0).color(p.text_muted));
                         if let Some(RecentCodeAction::Pick(code)) = show_recent_codes_ui(
                             ui,
                             egui::Id::new("eazy_recent_codes"),
@@ -9602,7 +9607,7 @@ impl DataBeamApp {
                         && easy_sendme_code(&new_easy_sendme_code(custom_trimmed)).is_none()
                     {
                         ui.label(
-                            RichText::new("Custom code must be >6 chars with no spaces or URLs.")
+                            RichText::new("Custom code must be at least 7 characters with no spaces or URLs.")
                                 .size(10.0)
                                 .color(p.warning_text),
                         );
@@ -9626,7 +9631,7 @@ impl DataBeamApp {
                         None => {}
                     }
                     ui.label(
-                        RichText::new("Must use more than 6 characters.")
+                        RichText::new("At least 7 characters with no spaces or URLs.")
                             .size(10.0)
                             .color(p.text_muted),
                     );
@@ -9841,7 +9846,7 @@ impl DataBeamApp {
                     SelectedTool::EazySendme => (
                         EAZYSENDME_COLOR,
                         format!(
-                            "⚡ EazySend{}",
+                            "⚡ EasySendMe{}",
                             if self.send_items.len() > 1 {
                                 format!(" {} items", self.send_items.len())
                             } else {
@@ -9946,6 +9951,7 @@ impl DataBeamApp {
                     &mut self.eazysendme_auto_retry,
                     RichText::new("Auto-retry on failure").size(12.0),
                 )
+                .on_hover_text("Automatically retries connection failures up to 3 times (resets to enabled on launch).")
                 .changed()
             {
                 self.mark_settings_dirty();
@@ -10087,7 +10093,7 @@ impl DataBeamApp {
                     ui.label(RichText::new(msg).color(color).size(10.0));
                 });
             } else if self.selected_tool == SelectedTool::Croc {
-                ui.label(RichText::new("Resume interrupted downloads from Transfer history.")
+                ui.label(RichText::new("Resume interrupted downloads from Transfer history (or re-enter the code to resume matching partial files).")
                     .color(p.text_muted).size(10.0));
             } else {
                 ui.label(
@@ -10296,9 +10302,9 @@ impl DataBeamApp {
                             TransferPhase::Preparing => if self.croc_status_detail.is_empty() { "Preparing…" } else { self.croc_status_detail },
                             TransferPhase::WaitingForReceiver => {
                                 if sendme_serve_mode {
-                                    "Broadcast mode: waiting for receivers..."
+                                    "Broadcast mode: waiting for receivers…"
                                 } else {
-                                    "Waiting for receiver..."
+                                    "Waiting for receiver…"
                                 }
                             }
                             TransferPhase::Transferring => {
@@ -10310,9 +10316,9 @@ impl DataBeamApp {
                                     }
                                 } else {
                                     if sendme_serve_mode {
-                                        "Broadcast mode active..."
+                                        "Broadcast mode active…"
                                     } else {
-                                        "Uploading on sender..."
+                                        "Uploading on sender…"
                                     }
                                 }
                             }
@@ -10392,11 +10398,11 @@ impl DataBeamApp {
                             | TransferPhase::EazyWaitingForPeer
                             | TransferPhase::WaitingForReceiver => {
                                 let label = match self.transfer_phase {
-                                    TransferPhase::EazySharingTicket => "Sharing ticket via Croc...",
-                                    TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)...",
-                                    TransferPhase::WaitingForReceiver => "Waiting for receiver...",
+                                    TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
+                                    TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
+                                    TransferPhase::WaitingForReceiver => "Waiting for receiver…",
                                     _ if !self.croc_status_detail.is_empty() => self.croc_status_detail,
-                                    _ => "Preparing ...",
+                                    _ => "Preparing…",
                                 };
                                 ui.label(RichText::new(label).size(10.0).color(p.text_secondary));
                                 if total > 0 {
@@ -12047,7 +12053,7 @@ mod parse_tests {
                 assert!(paths >= 3, "the history icon should have a drawn outline and hands");
                 let bounds = |name: &str| labels.iter().find(|(text, _)| text.ends_with(name))
                     .unwrap_or_else(|| panic!("missing {name} at width {width} (vpn={vpn_on}), header labels: {labels:?}")).1;
-                let engine = bounds("eazysendme");
+                let engine = bounds("easysendme");
                 let settings = bounds("⚙");
                 assert!(screen.contains_rect(engine) && screen.contains_rect(settings));
                 for name in ["Home", "Send", "Receive", "?"] {
@@ -14931,7 +14937,12 @@ mod parse_tests {
             app.view = AppView::Receive;
             app.receive_code.clear();
             app.start_receive(false);
-            assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Code phrase is not entered"));
+            let want = if tool == SelectedTool::Sendme {
+                "Ticket is not entered"
+            } else {
+                "Code phrase is not entered"
+            };
+            assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some(want));
         }
     }
 
@@ -16945,7 +16956,7 @@ mod parse_tests {
             "Custom Croc relays",
             "None (Auto public relays)",
             "+ Add custom relay",
-            "Applies strictly to non-browser Croc transfers.",
+            "Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).",
             "Check Croc public relays",
             "Check Sendme public relay",
         ] {
@@ -17192,7 +17203,7 @@ mod parse_tests {
         app.start_send(false);
         assert_eq!(
             app.toast_msg.as_ref().map(|t| t.0.as_str()),
-            Some("Enter an EasySendMe code with at least 7 characters and no spaces.")
+            Some("Enter an EasySendMe code with at least 7 characters and no spaces or URLs.")
         );
 
         app.selected_tool = SelectedTool::Croc;

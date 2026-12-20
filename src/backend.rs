@@ -1393,7 +1393,7 @@ pub fn croc_network_change_message(is_send: bool) -> &'static str {
     if is_send {
         "Network or VPN changed mid-transfer — the live Croc connection was interrupted. Click Retry (or New) to start a fresh transfer."
     } else {
-        "Network or VPN changed mid-transfer — the live Croc connection was interrupted. Saved partial data (if any) is kept in Transfer history to Continue previous, or start a new transfer."
+        "Network or VPN changed mid-transfer — the live Croc connection was interrupted. Saved partial data (if any) is kept in Transfer history to Resume, or start a new transfer."
     }
 }
 

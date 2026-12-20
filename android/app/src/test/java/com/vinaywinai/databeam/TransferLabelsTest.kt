@@ -53,7 +53,7 @@ class TransferLabelsTest {
     }
     @Test fun failedCrocFilesKeepTheirCodeWhileTextRemainsEditable(){
         val s=state("send","stopped").put("mode","Croc")
-        assertTrue(TransferLabels.message(s).contains("resume from Receive history"))
+        assertTrue(TransferLabels.message(s).contains("resume from History → Incoming"))
         assertTrue(TransferLabels.message(s).contains("reselect the exact same files"))
         s.put("text","generated text")
         assertTrue(TransferLabels.message(s).contains("Tap Resend to share the same text again"))
@@ -72,7 +72,7 @@ class TransferLabelsTest {
         assertEquals("Receive interrupted · Different files",TransferLabels.title(mismatch))
         assertTrue(TransferLabels.message(mismatch).contains("Sender restarted"))
         val invalid=state("receive","interrupted").put("message","Sender did not supply a valid Sendme ticket")
-        assertTrue(TransferLabels.message(invalid).contains("tap Receive"))
+        assertTrue(TransferLabels.message(invalid).contains("tap Start download"))
         assertFalse(TransferLabels.message(invalid).contains("tap Resume"))
         val space=state("receive","interrupted").put("message","Not enough free space for Sendme (needs 200.0 MiB; 150.0 MiB available). Switch to Croc instead, which only needs 100.0 MiB.")
         assertEquals("Not enough free space for Sendme (needs 200.0 MiB; 150.0 MiB available). Switch to Croc instead, which only needs 100.0 MiB.",TransferLabels.message(space))

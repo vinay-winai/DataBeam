@@ -219,7 +219,7 @@ fn select_update(
             "databeam_linux-arm64.AppImage".into(),
             format!("databeam_{}_linux-arm64.AppImage", release.tag_name),
         ],
-        ("linux", _, false) => return Err("DEB updates are no longer published. Download the AppImage from https://vinay-winai.github.io/DataBeam/ and switch to it manually.".into()),
+        ("linux", _, false) => return Err("DEB updates are no longer published. Download the AppImage from https://wisesloth.pages.dev/DataBeam/ and switch to it manually.".into()),
         _ => return Err("Automatic updates are unavailable for this platform.".into()),
     };
     let kind = match (os, arch, appimage) {
