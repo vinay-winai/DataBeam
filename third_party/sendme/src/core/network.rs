@@ -22,6 +22,10 @@ const PRIMARY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// already failed or returned empty so blackholed VPN DNS cannot stall indefinitely.
 const SYSTEM_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Bound concurrent un-cancellable OS `getaddrinfo` calls so prolonged DNS stalls
+/// cannot exhaust Tokio's blocking pool (filesystem I/O shares it).
+const MAX_CONCURRENT_SYSTEM_LOOKUPS: usize = 4;
+
 /// When the OS resolver already resolved the host for another address family (for instance,
 /// returning IPv4-only on an IPv4-only VPN), cap how long we still wait on a stalled primary
 /// resolver for this family so callers using `join!(v4, v6)` do not stall for the full timeout.
@@ -102,6 +106,7 @@ struct ResilientDnsResolver {
     primary: iroh::dns::DnsResolver,
     system: Arc<dyn SystemDnsLookup>,
     inflight: InflightLookupMap,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// Builds an `iroh::dns::DnsResolver` that stays responsive when a VPN's recursive
@@ -115,6 +120,7 @@ pub fn build_resilient_dns_resolver() -> iroh::dns::DnsResolver {
         primary,
         system: Arc::new(OsSystemDnsLookup),
         inflight: Arc::default(),
+        permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SYSTEM_LOOKUPS)),
     })
 }
 
@@ -188,6 +194,7 @@ impl ResilientDnsResolver {
     async fn lookup_system_shared(
         system: Arc<dyn SystemDnsLookup>,
         inflight: InflightLookupMap,
+        permits: Arc<tokio::sync::Semaphore>,
         host: String,
     ) -> SystemLookupResult {
         static LOOKUP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -211,7 +218,7 @@ impl ResilientDnsResolver {
                 entry.net_rev == net_rev && entry.started_at.elapsed() < SYSTEM_LOOKUP_TIMEOUT
             }) {
                 existing.rx.clone()
-            } else {
+            } else if let Ok(permit) = permits.try_acquire_owned() {
                 let id = LOOKUP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = watch::channel(None);
                 map.insert(
@@ -226,6 +233,7 @@ impl ResilientDnsResolver {
                 let inflight_done = inflight.clone();
                 let host_done = host.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _guard = InflightGuard {
                         inflight: inflight_done,
                         host: host_done.clone(),
@@ -235,6 +243,15 @@ impl ResilientDnsResolver {
                     let _ = tx.send(Some(res));
                 });
                 rx
+            } else if let Some(existing) = map.get(&host) {
+                // All OS resolver slots are busy; reuse the pending lookup instead
+                // of spawning unbounded blocking getaddrinfo threads.
+                existing.rx.clone()
+            } else {
+                return Err(Arc::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "OS DNS lookup concurrency limit reached",
+                )));
             }
         };
         loop {
@@ -264,11 +281,12 @@ impl ResilientDnsResolver {
         let primary = self.primary.clone();
         let system = self.system.clone();
         let inflight = self.inflight.clone();
+        let permits = self.permits.clone();
         Box::pin(async move {
             let primary_fut = primary_fn(primary, host.clone());
             let system_host = host.clone();
             let system_fut = async move {
-                let all_addrs = Self::lookup_system_shared(system, inflight, system_host)
+                let all_addrs = Self::lookup_system_shared(system, inflight, permits, system_host)
                     .await
                     .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))?;
                 if all_addrs.is_empty() {
@@ -483,6 +501,7 @@ mod tests {
             primary: iroh::dns::DnsResolver::custom(primary),
             system: Arc::new(system),
             inflight: Arc::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SYSTEM_LOOKUPS)),
         })
     }
 

@@ -1173,6 +1173,7 @@ async fn show_provide_progress_with_logging(
         finished: usize,
         started: bool,
         payload_completed: bool,
+        payload_failed: bool,
         generation: u64,
         last_request: Option<Instant>,
     }
@@ -1188,6 +1189,7 @@ async fn show_provide_progress_with_logging(
             state.finished = 0;
             state.started = false;
             state.payload_completed = false;
+            state.payload_failed = false;
             state.generation = state.generation.wrapping_add(1);
             state.last_request = None;
         }
@@ -1515,7 +1517,14 @@ async fn show_provide_progress_with_logging(
                                                 if payload_started {
                                                     st.payload_completed = true;
                                                 }
-                                                (st.finished, st.requests, st.payload_completed, st.generation)
+                                                if st.payload_failed {
+                                                    if st.finished >= st.requests {
+                                                        TransferCycle::reset_locked(&mut st);
+                                                    }
+                                                    (st.finished, st.requests, false, st.generation)
+                                                } else {
+                                                    (st.finished, st.requests, st.payload_completed, st.generation)
+                                                }
                                             };
 
                                             if should_wait && completed >= active && current_receiver() {
@@ -1532,6 +1541,7 @@ async fn show_provide_progress_with_logging(
                                                         .last_request
                                                         .is_some_and(|time| time.elapsed() < Duration::from_millis(500));
                                                     if st.payload_completed
+                                                        && !st.payload_failed
                                                         && st.generation == gen_before_wait
                                                         && st.finished >= st.requests
                                                         && !has_active_transfers
@@ -1573,9 +1583,13 @@ async fn show_provide_progress_with_logging(
                                                     st.finished += 1;
                                                     cycle_accounted = true;
                                                 }
-                                                if payload_started && st.finished >= st.requests {
+                                                if payload_started {
+                                                    st.payload_failed = true;
+                                                }
+                                                if (payload_started || st.payload_failed) && st.finished >= st.requests {
+                                                    let emit_failure = payload_started;
                                                     TransferCycle::reset_locked(&mut st);
-                                                    true
+                                                    emit_failure
                                                 } else {
                                                     false
                                                 }
@@ -1601,10 +1615,18 @@ async fn show_provide_progress_with_logging(
 
                                 emit_progress_event(&app_handle_task, done_bytes, total_bytes, speed_bps);
 
-                                if !cycle_accounted {
+                                {
                                     let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.finished += 1;
-                                    cycle_accounted = true;
+                                    if !cycle_accounted {
+                                        st.finished += 1;
+                                        cycle_accounted = true;
+                                    }
+                                    if payload_started {
+                                        st.payload_failed = true;
+                                    }
+                                    if st.payload_failed && st.finished >= st.requests {
+                                        TransferCycle::reset_locked(&mut st);
+                                    }
                                 }
                                 // Losing the update stream is not a successful
                                 // payload completion, regardless of byte counts.
