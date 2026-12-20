@@ -53,7 +53,18 @@ fn active_croc_cache_dir_name() -> String {
     format!("croc-{SUPPORTED_CROC_VERSION}-{}", std::env::consts::ARCH)
 }
 
+pub(crate) fn isolated_cache_dir() -> Option<PathBuf> {
+    let custom = std::env::var_os("DATABEAM_SETTINGS_FILE")?;
+    let path = PathBuf::from(custom);
+    (!path.as_os_str().is_empty())
+        .then(|| path.parent().map(|dir| dir.join("cache")))
+        .flatten()
+}
+
 fn croc_config_dir() -> PathBuf {
+    if let Some(cache) = isolated_cache_dir() {
+        return cache.join("croc-config");
+    }
     let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
     base.join("databeam").join("croc-config")
 }
@@ -4850,8 +4861,14 @@ pub fn croc_receive_ticket(
     mut opts: CrocReceiveOptions,
     binary_path: &str,
 ) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
-    let parent = dirs::cache_dir().unwrap_or_else(std::env::temp_dir)
-        .join("databeam").join("ticket-receive");
+    let parent = isolated_cache_dir()
+        .map(|cache| cache.join("ticket-receive"))
+        .unwrap_or_else(|| {
+            dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("databeam")
+                .join("ticket-receive")
+        });
     fs::create_dir_all(&parent)
         .map_err(|error| format!("Create ticket cache folder: {error}"))?;
     let directory = tempfile::Builder::new()

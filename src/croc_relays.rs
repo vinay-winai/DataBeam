@@ -593,6 +593,9 @@ struct CachedRelayState {
 }
 
 fn cache_path() -> PathBuf {
+    if let Some(cache) = crate::backend::isolated_cache_dir() {
+        return cache.join("croc-relays.json");
+    }
     let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
     base.join("databeam").join("croc-relays.json")
 }

@@ -16789,4 +16789,419 @@ mod parse_tests {
             .unwrap()
             .contains("different/custom relay"));
     }
+
+    fn click_label_in_ui(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        target: &str,
+        mut ui_fn: impl FnMut(&egui::Context),
+    ) -> (Vec<(String, egui::Rect)>, Vec<(String, egui::Rect)>) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        // Brand-new egui::Window instances run a sizing pass on frame 1 with no painted shapes.
+        let mut before = Vec::new();
+        let mut rect = None;
+        for _ in 0..3 {
+            let pass = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                &mut ui_fn,
+            );
+            before = extract_test_labels(&pass);
+            if let Some((_, found)) = before.iter().find(|(text, _)| text == target) {
+                rect = Some(*found);
+                break;
+            }
+        }
+        let rect = rect.unwrap_or_else(|| panic!("button/label {target:?} not found in {before:?}"));
+        let events = pointer_click_events(rect.center());
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            &mut ui_fn,
+        );
+        // Settle one extra frame so newly opened/closed egui::Window modals reflect the click.
+        let settled = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut ui_fn,
+        );
+        (before, extract_test_labels(&settled))
+    }
+
+    #[test]
+    fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
+        use super::{
+            backend, croc_history, CrocPartialPromptState, CrocSasPromptState, EngineInfoTab,
+            SendItem, SendmeBlobDirMode, Tool, ToolStatus,
+        };
+        // Strictly isolated temp config/history/draft dir — never touches real user settings or Downloads.
+        let env = TestSettingsEnv::new();
+        let size = egui::vec2(720.0, 960.0);
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+
+        let mut app = DataBeamApp::default();
+        app.online_check = || true;
+        app.vpn_check = || false;
+        app.net_snapshot_check = || super::vpn::NetworkSnapshot::default();
+        app.tool_statuses = vec![
+            ToolStatus { tool: Tool::Croc, available: true, version: Some("11.6.9-databeam".into()), path: Some("croc".into()) },
+            ToolStatus { tool: Tool::Sendme, available: true, version: Some("0.37.1".into()), path: Some("sendme".into()) },
+        ];
+        app.sendme_blob_dir_mode = SendmeBlobDirMode::Custom;
+        app.sendme_blob_custom_dir = Some(env.path().join("blob-cache"));
+        app.receive_output_dir = Some(env.path().join("downloads"));
+
+        let has = |labels: &[(String, egui::Rect)], needle: &str| {
+            labels.iter().any(|(text, _)| text.contains(needle))
+        };
+        let render_home = |c: &egui::Context, a: &mut DataBeamApp| {
+            c.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui_ctx| {
+                a.show_top_bar(ui_ctx);
+                egui::CentralPanel::default().show(ui_ctx, |ui| a.show_home(ui));
+                a.show_engine_info_modal(ui_ctx);
+            })
+        };
+
+        // 1. Home view, Engine info modal (Pros -> Cons -> Close), and all Quick Actions.
+        let home_labels = extract_test_labels(&render_home(&ctx, &mut app));
+        for expected in ["DataBeam", "Engine", "Croc", "Sendme", "Quick Actions", "Croc files", "Croc text", "Send to browser", "EasySendMe", "Sendme Broadcast"] {
+            assert!(has(&home_labels, expected), "Home missing {expected:?}: {home_labels:?}");
+        }
+        let (_, info_labels) = click_label_in_ui(&ctx, size, "i", |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_home(ui));
+            app.show_engine_info_modal(ui_ctx);
+        });
+        assert!(app.engine_info_open, "Engine info modal did not open");
+        assert!(has(&info_labels, "About transfer engines") && has(&info_labels, "Pros") && has(&info_labels, "Cons"));
+        let (_, cons_labels) = click_label_in_ui(&ctx, size, "Cons", |ui_ctx| app.show_engine_info_modal(ui_ctx));
+        assert_eq!(app.engine_info_tab, EngineInfoTab::Cons);
+        assert!(has(&cons_labels, "Default relay/direct path is fixed at start"));
+        click_label_in_ui(&ctx, size, "Close", |ui_ctx| app.show_engine_info_modal(ui_ctx));
+        assert!(!app.engine_info_open, "Engine info modal did not close");
+
+        for (action, want_tool, want_view, want_browser, want_text, want_one_shot) in [
+            ("Croc files", SelectedTool::Croc, AppView::Send, false, false, true),
+            ("Croc text", SelectedTool::Croc, AppView::Send, false, true, true),
+            ("Send to browser", SelectedTool::Croc, AppView::Send, true, false, true),
+            ("EasySendMe", SelectedTool::EazySendme, AppView::Send, false, false, true),
+            ("Sendme Broadcast", SelectedTool::Sendme, AppView::Send, false, false, false),
+        ] {
+            app.view = AppView::Home;
+            click_label_in_ui(&ctx, size, action, |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| app.show_home(ui));
+            });
+            assert_eq!(app.selected_tool, want_tool, "Quick Action {action} tool mismatch");
+            assert_eq!(app.view, want_view, "Quick Action {action} view mismatch");
+            assert_eq!(app.croc_browser_send, want_browser, "Quick Action {action} browser flag mismatch");
+            assert_eq!(app.croc_text_mode, want_text, "Quick Action {action} text flag mismatch");
+            assert_eq!(app.sendme_one_shot, want_one_shot, "Quick Action {action} broadcast flag mismatch");
+        }
+
+        // 2. Settings sections, custom relay editor/help modal, validation copy, Croc-only strip, and isolated destructive delete.
+        app.view = AppView::Settings;
+        let settings_labels = extract_test_labels(&ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui_ctx| {
+                egui::CentralPanel::default().show(ui_ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| app.show_settings_page(ui, ui_ctx));
+                });
+            },
+        ));
+        for expected in [
+            "Settings",
+            "How to use DataBeam",
+            "Appearance",
+            "Theme",
+            "Transfers",
+            "Croc file routing",
+            "Connection wait timeout",
+            "Skip identical files when sending",
+            "Auto-copy Croc code to clipboard",
+            "Files and storage",
+            "Window and tray",
+            "Relays",
+        ] {
+            assert!(has(&settings_labels, expected), "Settings missing {expected:?}: {settings_labels:?}");
+        }
+        // Expand Relays and exercise + Add custom relay -> How to use -> validation errors -> Save -> Edit -> Delete.
+        let tall_size = egui::vec2(720.0, 1800.0);
+        let tall_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, tall_size);
+        let render_settings_tall = |a: &mut DataBeamApp, ui_ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| a.show_settings_page(ui, ui_ctx));
+        };
+        click_label_in_ui(&ctx, tall_size, "Relays", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+        let relay_labels = extract_test_labels(&ctx.run(
+            egui::RawInput { screen_rect: Some(tall_screen), ..Default::default() },
+            |ui_ctx| render_settings_tall(&mut app, ui_ctx),
+        ));
+        for expected in [
+            "Custom Croc relays",
+            "None (Auto public relays)",
+            "+ Add custom relay",
+            "Applies strictly to non-browser Croc transfers.",
+            "Check Croc public relays",
+            "Check Sendme public relay",
+        ] {
+            assert!(has(&relay_labels, expected), "Relays missing {expected:?}: {relay_labels:?}");
+        }
+        click_label_in_ui(&ctx, tall_size, "+ Add custom relay", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+        assert!(app.croc_relay_editor_open);
+        click_label_in_ui(&ctx, tall_size, "How to use", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+        assert!(app.croc_relay_help_open);
+        let help_labels = extract_test_labels(&ctx.run(
+            egui::RawInput { screen_rect: Some(tall_screen), ..Default::default() },
+            |ui_ctx| render_settings_tall(&mut app, ui_ctx),
+        ));
+        for example in ["Custom relay address", "host:port", "relay.example.com:9009", "192.168.1.50:9009", "[2001:db8::1]:9009", "localhost:9009"] {
+            assert!(has(&help_labels, example), "Relay help modal missing {example:?}");
+        }
+        app.croc_relay_help_open = false;
+        // Trigger private-relay missing-password error via Save button.
+        app.croc_relay_draft_endpoint = "10.0.0.5:9109".to_string();
+        app.croc_relay_draft_password.clear();
+        click_label_in_ui(&ctx, tall_size, "Save", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+        assert!(
+            app.croc_relay_editor_error.as_deref().is_some_and(|e| e.to_lowercase().contains("password")),
+            "Expected password-required error, got {:?}", app.croc_relay_editor_error
+        );
+        // Save a valid relay into isolated TestSettingsEnv, toggle Show/Hide, Edit, then verify Croc-only strip & mid-transfer disable.
+        app.croc_relay_draft_password = "ephemeral-test-value".to_string();
+        app.save_custom_croc_relay_draft().unwrap();
+        assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.5:9109"));
+
+        app.view = AppView::Send;
+        app.selected_tool = SelectedTool::Croc;
+        app.croc_browser_send = false;
+        let croc_send_labels = render_themed_labels(size, |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+        });
+        assert!(has(&croc_send_labels, "Custom relay") && has(&croc_send_labels, "10.0.0.5:9109") && has(&croc_send_labels, "Turn off custom relay"));
+        // EasySendMe and Send to browser hide the custom relay strip.
+        app.selected_tool = SelectedTool::EazySendme;
+        let esm_labels = render_themed_labels(size, |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+        });
+        assert!(!has(&esm_labels, "Turn off custom relay"));
+        app.selected_tool = SelectedTool::Croc;
+        app.croc_browser_send = true;
+        let browser_labels = render_themed_labels(size, |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+        });
+        assert!(!has(&browser_labels, "Turn off custom relay"));
+        // Mid-transfer guard: Turn off custom relay stays disabled while running.
+        app.croc_browser_send = false;
+        app.transfer_state = TransferState::Running;
+        click_label_in_ui(&ctx, size, "Turn off custom relay", |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+        });
+        assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.5:9109"), "Turn off custom relay must be blocked while Running");
+        // Idle click turns custom relay off without deleting saved entry.
+        app.transfer_state = TransferState::Idle;
+        click_label_in_ui(&ctx, size, "Turn off custom relay", |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+        });
+        assert_eq!(app.custom_croc_relay(), None);
+        assert_eq!(app.croc_saved_relays.len(), 1);
+        // Destructive delete inside isolated settings removes the saved entry only in temp dir.
+        app.view = AppView::Settings;
+        click_label_in_ui(&ctx, tall_size, "Delete", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+        assert!(app.croc_saved_relays.is_empty());
+
+        // 3. Modals & Prompts: 2FA SAS, Continue previous (partial + ready_to_save), Review updated files, Resume Croc receive, Cleanup, Confirm, Text popup.
+        let (sas_tx, sas_rx) = mpsc::channel();
+        app.croc_sas_prompt = Some(CrocSasPromptState {
+            words: ["amber".into(), "falcon".into()],
+            session: "abcdef1234567890".into(),
+            responder: std::sync::Arc::new(std::sync::Mutex::new(Some(sas_tx))),
+        });
+        let (sas_labels, _) = click_label_in_ui(&ctx, size, "Words match — Continue", |ui_ctx| app.render_croc_sas_prompt(ui_ctx));
+        for expected in ["Verify 2FA code words", "amber   falcon", "Session: abcdef123456", "Words match — Continue", "Do not match — Reject"] {
+            assert!(has(&sas_labels, expected), "SAS modal missing {expected:?}: {sas_labels:?}");
+        }
+        assert_eq!(sas_rx.try_recv().ok(), Some(true));
+        assert!(app.croc_sas_prompt.is_none());
+
+        for ready in [false, true] {
+            let (ptx, prx) = mpsc::channel();
+            app.croc_partial_prompt = Some(CrocPartialPromptState {
+                summary: "bundle.bin".into(),
+                total_bytes: 1024 * 1024,
+                saved_bytes: 512 * 1024,
+                ready_to_save: ready,
+                created_at_epoch_secs: 1_766_000_000,
+                responder: std::sync::Arc::new(std::sync::Mutex::new(Some(ptx))),
+            });
+            let button = if ready { "Save previous" } else { "Continue previous" };
+            let (partial_labels, _) = click_label_in_ui(&ctx, size, button, |ui_ctx| app.render_croc_partial_prompt(ui_ctx));
+            assert!(has(&partial_labels, "Continue previous transfer?") && has(&partial_labels, "Start new") && has(&partial_labels, "Cancel"));
+            assert_eq!(prx.try_recv().ok(), Some(backend::CrocPartialDecision::ContinuePrevious));
+        }
+
+        // Seed real Croc history entry + pending review strictly inside TestSettingsEnv (32-hex IDs).
+        let history_dir = DataBeamApp::croc_history_path().unwrap();
+        std::fs::create_dir_all(&history_dir).unwrap();
+        let entry_id = "0123456789abcdef0123456789abcdef".to_string();
+        let review_id = "fedcba9876543210fedcba9876543210".to_string();
+        std::fs::write(
+            history_dir.join(format!("{entry_id}.offer.review")),
+            serde_json::json!({
+                "id": review_id,
+                "replaced": ["edit.bin"],
+                "added": ["added.bin"],
+                "removed": ["old.bin"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        app.transfer_state = TransferState::Running;
+        app.history_review_entry = Some(entry_id.clone());
+        let (review_labels, _) = click_label_in_ui(&ctx, size, "Apply changes and resume", |ui_ctx| app.show_croc_history(ui_ctx));
+        for expected in ["Review updated Croc files", "Replace", "edit.bin", "Add", "added.bin", "Remove", "old.bin", "Keep partial files", "Apply changes and resume"] {
+            assert!(has(&review_labels, expected), "Review modal missing {expected:?}: {review_labels:?}");
+        }
+        assert!(app.history_review_entry.is_none());
+        app.transfer_state = TransferState::Idle;
+
+        // Resume Croc receive modal with -esm warning wording.
+        app.history_resume = Some(
+            serde_json::from_str::<croc_history::ReceiveEntry>(
+                &serde_json::json!({
+                    "id": entry_id,
+                    "destination": env.path().join("downloads"),
+                    "original_code": "orig-code-123",
+                    "code": "orig-code-123",
+                    "done": 512,
+                    "total": 1024,
+                    "complete": false,
+                    "ready_to_save": false,
+                    "updated": 1_766_000_000
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        );
+        app.cached_resume_can_change_code = Some((entry_id, true));
+        app.history_code = "wrong-mode-code-esm".to_string();
+        let (resume_labels, _) = click_label_in_ui(&ctx, size, "Cancel", |ui_ctx| app.show_croc_history(ui_ctx));
+        for expected in ["Resume Croc receive", "That is an EasySendMe code (-esm)", "Verify 2 code words", "Resume", "Cancel"] {
+            assert!(has(&resume_labels, expected), "Resume modal missing {expected:?}: {resume_labels:?}");
+        }
+        assert!(app.history_resume.is_none());
+
+        // Incomplete Downloads Detected modal (deletes only temp dir inside TestSettingsEnv).
+        let fake_partial = env.path().join(".sendme-recv-gauntlet");
+        std::fs::create_dir_all(&fake_partial).unwrap();
+        std::fs::write(fake_partial.join("part.bin"), vec![1u8; 4096]).unwrap();
+        app.cleanup_targets = vec![fake_partial.clone()];
+        app.cleanup_bytes = 4096;
+        app.cleanup_prompt_open = true;
+        let (cleanup_labels, _) = click_label_in_ui(&ctx, size, "Delete Files", |ui_ctx| app.render_cleanup_popup(ui_ctx));
+        for expected in ["Incomplete Downloads Detected", "1 folder(s)", "Continue transfer", "Delete Files"] {
+            assert!(has(&cleanup_labels, expected), "Cleanup modal missing {expected:?}: {cleanup_labels:?}");
+        }
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Deleted incomplete downloads"));
+
+        // History confirm modal & Received text popup.
+        let mut confirm_choice = None;
+        let (confirm_labels, _) = click_label_in_ui(&ctx, size, "Clear", |ui_ctx| {
+            let res = DataBeamApp::show_history_confirm_modal(
+                ui_ctx,
+                "Clear completed history?",
+                "Saved files remain on disk.",
+                "Clear",
+                false,
+            );
+            if res.is_some() {
+                confirm_choice = res;
+            }
+        });
+        assert!(has(&confirm_labels, "Clear completed history?") && has(&confirm_labels, "Saved files remain on disk."));
+        assert_eq!(confirm_choice, Some(true));
+
+        let render_settled = |c: &egui::Context, mut ui_fn: Box<dyn FnMut(&egui::Context) + '_>| {
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                let pass = c.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    &mut ui_fn,
+                );
+                out = extract_test_labels(&pass);
+            }
+            out
+        };
+        app.croc_text_popup_open = true;
+        app.croc_received_text = None;
+        let empty_text_labels = render_settled(&ctx, Box::new(|ui_ctx| app.render_croc_text_popup(ui_ctx)));
+        assert!(has(&empty_text_labels, "Received text") && has(&empty_text_labels, "No text received yet"));
+        app.croc_received_text = Some("Hello gauntlet text".into());
+        let text_labels = render_settled(&ctx, Box::new(|ui_ctx| app.render_croc_text_popup(ui_ctx)));
+        assert!(has(&text_labels, "Hello gauntlet text"));
+
+        // 4. Validation & guard toasts (exact strings).
+        app.toast_msg = None;
+        app.selected_tool = SelectedTool::Croc;
+        app.croc_browser_send = false;
+        app.croc_text_mode = false;
+        app.send_items.clear();
+        app.start_send(false);
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Add files first"));
+
+        app.croc_text_mode = true;
+        app.croc_text_value.clear();
+        app.croc_use_custom_code = false;
+        app.start_send(false);
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Enter text to send in text mode"));
+
+        app.croc_use_custom_code = true;
+        app.croc_custom_code.clear();
+        app.start_send(false);
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Custom code phrase is not entered"));
+
+        app.croc_custom_code = "bad-code-esm".into();
+        app.start_send(false);
+        assert_eq!(
+            app.toast_msg.as_ref().map(|t| t.0.as_str()),
+            Some("Choose a Croc code that ends with something other than esm.")
+        );
+
+        app.selected_tool = SelectedTool::EazySendme;
+        app.eazysendme_random_code = false;
+        app.eazysendme_custom_code = "a b".into();
+        app.send_items = vec![SendItem { path: env.path().join("dummy.txt"), size: Some(1), is_dir: false }];
+        app.start_send(false);
+        assert_eq!(
+            app.toast_msg.as_ref().map(|t| t.0.as_str()),
+            Some("Enter an EasySendMe code with at least 7 characters and no spaces.")
+        );
+
+        app.selected_tool = SelectedTool::Croc;
+        app.receive_code.clear();
+        app.start_receive(false);
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Code phrase is not entered"));
+
+        app.selected_tool = SelectedTool::EazySendme;
+        app.receive_code = "bad".into();
+        app.start_receive(false);
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Enter the sender’s EasySendMe code."));
+
+        app.app_updater.installing = true;
+        app.start_send(false);
+        assert_eq!(
+            app.toast_msg.as_ref().map(|t| t.0.as_str()),
+            Some("DataBeam is updating. Transfers will be available after restart.")
+        );
+        app.app_updater.installing = false;
+    }
 }

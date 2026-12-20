@@ -26,6 +26,7 @@ class SmokeInstrumentation:Instrumentation(){
    args.getString("restart_e2e")?.let{RestartE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    args.getString("croc_sas_e2e")?.let{CrocSasE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    if(args.getString("ui_controls_test")=="true"){UiControlsRegression.run(this);return}
+   if(args.getString("ui_gauntlet_test")=="true"){UiGauntletRegression.run(this);return}
    if(args.getString("storage_test")=="true"){StorageRegression.run(this);return}
    if(args.getString("share_test")=="true"){ShareEntryRegression.run(this);return}
    if(args.getString("camera_decoder_test")=="true"){CameraQrRegression.run(this);return}

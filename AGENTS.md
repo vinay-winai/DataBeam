@@ -15,6 +15,9 @@ Repository instructions for automated agents working in DataBeam. See [CONTRIBUT
 ## Real-Device & E2E Testing
 
 - **Test package:** Always test Android against `com.vinaywinai.databeam.preview` (`-Ppreview=true`). Do not modify or clear the release app (`com.vinaywinai.databeam`).
+- **Isolate destructive & UI gauntlet tests:**
+  - **Android:** Run only on the debug `.preview` package (`com.vinaywinai.databeam.preview`), which has its own private `shared_prefs`, `files/`, `cache/`, and Keystore sandbox separate from release. Always back up/restore `.preview` `shared_prefs` anyway because `/sdcard/Download/DataBeam` is shared public storage and only exact test-named payloads/URIs may be deleted.
+  - **Desktop:** A plain debug build (`target/debug/databeam.exe`) **shares** the release app's config/history/cache directories by default. Always run destructive or UI gauntlet tests via headless `cargo test` (`TestSettingsEnv` / `SettingsFileGuard`) or a debug build with `DATABEAM_SETTINGS_FILE=<temp-dir>\settings.json` (which isolates `settings.json`, `unfinished-send.json`, `compat-epoch`, `croc-receives/`, and cache subdirectories `cache/croc-config/`, `cache/ticket-receive/`, and `cache/croc-relays.json`). Do not point tests at the user's real config or Downloads folder, and run destructive resets only inside that isolated directory.
 - **Preserve user state:** Back up and restore `shared_prefs` (especially `settings.xml`, which holds the user's saved custom relay) around tests that touch settings. Restore VPN toggles to their starting state when done.
 - **Always clean up test payloads after the final test:**
   - **Android:** Delete published test payloads in `/sdcard/Download/DataBeam` (prefer MediaStore URIs from `state.published`, or exact test-named entries — never touch unrelated user files) plus `files/received/<id>` and `files/smoke-fixture.bin` in the preview app's private storage.
