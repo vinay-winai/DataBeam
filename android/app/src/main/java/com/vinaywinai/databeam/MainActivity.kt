@@ -3050,16 +3050,14 @@ class MainActivity:ComponentActivity() {
         val actionName=if(isSend)"send" else "receive"
         val extendedActive=running && s.optBoolean("extendedThirtySecActive")
         val remaining=AppSettings.autoThirtySecRemaining(this,actionName)
+        val localBase=delayMode.waitSeconds(vpnDetected=liveVpn,slowPath=!liveVpn && NetworkStatus.isSlowPathRecent())
         val headerWaitSeconds=when {
             running -> maxOf(
-                delayMode.waitSeconds(vpnDetected=liveVpn,slowPath=!liveVpn && NetworkStatus.isSlowPathRecent()),
+                localBase,
                 if(liveVpn || extendedActive)(s.optLong("connectionWaitMs",7_000L)/1_000L).toInt() else 0,
             )
-            remaining>0 && delayMode!=ConnectionDelayMode.THIRTY_SEC -> maxOf(
-                delayMode.waitSeconds(vpnDetected=liveVpn,slowPath=!liveVpn && NetworkStatus.isSlowPathRecent()),
-                30,
-            )
-            else -> delayMode.waitSeconds(vpnDetected=liveVpn,slowPath=!liveVpn && NetworkStatus.isSlowPathRecent())
+            remaining>0 && delayMode!=ConnectionDelayMode.THIRTY_SEC -> maxOf(localBase,30)
+            else -> localBase
         }
         val headerBadge=NetworkStatus.vpnBadgeText(
             localVpnDetected=liveVpn,

@@ -7107,18 +7107,17 @@ impl DataBeamApp {
         } else {
             self.view == AppView::Send
         };
+        let local_base = self
+            .connection_delay_mode
+            .wait_secs_for(self.vpn_detected, !self.vpn_detected && (self.slow_link_check)());
         let wait_secs = if running {
-            let local_base = self
-                .connection_delay_mode
-                .wait_secs_for(self.vpn_detected, !self.vpn_detected && (self.slow_link_check)());
             if self.vpn_detected || self.active_transfer_extended_timeout {
                 self.active_transfer_wait_secs.max(local_base)
             } else {
                 local_base
             }
         } else {
-            self.connection_delay_mode
-                .wait_secs_for(self.vpn_detected, !self.vpn_detected && (self.slow_link_check)())
+            local_base
         };
         if self.vpn_detected {
             let wait_tag = if wait_secs >= VPN_CONNECTION_TIMEOUT_SECS {
@@ -16863,16 +16862,15 @@ mod parse_tests {
         let has = |labels: &[(String, egui::Rect)], needle: &str| {
             labels.iter().any(|(text, _)| text.contains(needle))
         };
-        let render_home = |c: &egui::Context, a: &mut DataBeamApp| {
-            c.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui_ctx| {
-                a.show_top_bar(ui_ctx);
-                egui::CentralPanel::default().show(ui_ctx, |ui| a.show_home(ui));
-                a.show_engine_info_modal(ui_ctx);
-            })
-        };
-
         // 1. Home view, Engine info modal (Pros -> Cons -> Close), and all Quick Actions.
-        let home_labels = extract_test_labels(&render_home(&ctx, &mut app));
+        let home_labels = extract_test_labels(&ctx.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui_ctx| {
+                app.show_top_bar(ui_ctx);
+                egui::CentralPanel::default().show(ui_ctx, |ui| app.show_home(ui));
+                app.show_engine_info_modal(ui_ctx);
+            },
+        ));
         for expected in ["DataBeam", "Engine", "Croc", "Sendme", "Quick Actions", "Croc files", "Croc text", "Send to browser", "EasySendMe", "Sendme Broadcast"] {
             assert!(has(&home_labels, expected), "Home missing {expected:?}: {home_labels:?}");
         }
@@ -16973,8 +16971,15 @@ mod parse_tests {
             app.croc_relay_editor_error.as_deref().is_some_and(|e| e.to_lowercase().contains("password")),
             "Expected password-required error, got {:?}", app.croc_relay_editor_error
         );
-        // Save a valid relay into isolated TestSettingsEnv, toggle Show/Hide, Edit, then verify Croc-only strip & mid-transfer disable.
-        app.croc_relay_draft_password = "ephemeral-test-value".to_string();
+        // Save a valid relay into isolated TestSettingsEnv, then verify Croc-only strip & mid-transfer disable.
+        let temp_relay_pass = std::env::var("DATABEAM_TEST_CUSTOM_RELAY_PASSWORD").unwrap_or_else(|_| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            format!("{:x}-{nanos:x}", std::process::id())
+        });
+        app.croc_relay_draft_password = temp_relay_pass;
         app.save_custom_croc_relay_draft().unwrap();
         assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.5:9109"));
 
@@ -17127,7 +17132,11 @@ mod parse_tests {
         assert!(has(&confirm_labels, "Clear completed history?") && has(&confirm_labels, "Saved files remain on disk."));
         assert_eq!(confirm_choice, Some(true));
 
-        let render_settled = |c: &egui::Context, mut ui_fn: Box<dyn FnMut(&egui::Context) + '_>| {
+        fn render_settled<F: FnMut(&egui::Context)>(
+            c: &egui::Context,
+            screen: egui::Rect,
+            mut ui_fn: F,
+        ) -> Vec<(String, egui::Rect)> {
             let mut out = Vec::new();
             for _ in 0..2 {
                 let pass = c.run(
@@ -17140,13 +17149,13 @@ mod parse_tests {
                 out = extract_test_labels(&pass);
             }
             out
-        };
+        }
         app.croc_text_popup_open = true;
         app.croc_received_text = None;
-        let empty_text_labels = render_settled(&ctx, Box::new(|ui_ctx| app.render_croc_text_popup(ui_ctx)));
+        let empty_text_labels = render_settled(&ctx, screen, |ui_ctx| app.render_croc_text_popup(ui_ctx));
         assert!(has(&empty_text_labels, "Received text") && has(&empty_text_labels, "No text received yet"));
         app.croc_received_text = Some("Hello gauntlet text".into());
-        let text_labels = render_settled(&ctx, Box::new(|ui_ctx| app.render_croc_text_popup(ui_ctx)));
+        let text_labels = render_settled(&ctx, screen, |ui_ctx| app.render_croc_text_popup(ui_ctx));
         assert!(has(&text_labels, "Hello gauntlet text"));
 
         // 4. Validation & guard toasts (exact strings).

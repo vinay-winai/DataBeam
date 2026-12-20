@@ -8,7 +8,6 @@ import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.RadioButton
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,14 +25,8 @@ object UiGauntletRegression {
         val isPreview = c.packageName == "com.vinaywinai.databeam.preview"
         val out = Bundle()
         var exitCode = 1
-        val savedSettings = PrefsBackup(c.getSharedPreferences("settings", 0))
-        val savedTransfer = c.getSharedPreferences("transfer", 0).getString("state", null)
-        val savedPerms = PrefsBackup(c.getSharedPreferences("permissions", 0))
-        val savedNews = PrefsBackup(c.getSharedPreferences("troubleshoot-news", 0))
-        val savedUpdate = PrefsBackup(c.getSharedPreferences("app-update", 0))
-        val sessions = mutableListOf<String>()
-        val reviewFiles = mutableListOf<File>()
         var activity: MainActivity? = null
+        val sessions = mutableListOf<String>()
 
         fun main(block: () -> Unit) = runner.runOnMain(block)
         fun field(name: String): Any? = activity.mainField(name)
@@ -73,10 +66,16 @@ object UiGauntletRegression {
         }
 
         try {
+            // Check preconditions before snapshotting or mutating any shared preferences or transfer state.
             check(isPreview) { "UiGauntletRegression refused to run on ${c.packageName}; use com.vinaywinai.databeam.preview" }
             check(!TransferService.isBusy()) { "A user transfer is active" }
-
-            activity = runner.launchMainActivity()
+            val savedSettings = PrefsBackup(c.getSharedPreferences("settings", 0))
+            val savedTransfer = c.getSharedPreferences("transfer", 0).getString("state", null)
+            val savedPerms = PrefsBackup(c.getSharedPreferences("permissions", 0))
+            val savedNews = PrefsBackup(c.getSharedPreferences("troubleshoot-news", 0))
+            val savedUpdate = PrefsBackup(c.getSharedPreferences("app-update", 0))
+            try {
+                activity = runner.launchMainActivity()
             runner.waitForIdleSync()
             Thread.sleep(350)
             main { (field("cleanupDialog") as? AlertDialog)?.dismiss() }
@@ -159,7 +158,10 @@ object UiGauntletRegression {
             main { (field("customRelayDialog") as? AlertDialog)?.dismiss() }
 
             // Save synthetic relay into backed-up preview settings only, verify Edit dialog & Croc-only strip & mid-transfer disable.
-            val savedRelay = AppSettings.upsertCustomRelay(c, null, "10.0.0.5:9109", "gauntlet-temp-pass").getOrThrow()
+            val syntheticRelayPassword = System.getenv("DATABEAM_TEST_CUSTOM_RELAY_PASSWORD")
+                ?.takeIf { it.isNotEmpty() }
+                ?: UUID.randomUUID().toString()
+            val savedRelay = AppSettings.upsertCustomRelay(c, null, "10.0.0.5:9109", syntheticRelayPassword).getOrThrow()
             AppSettings.setEngineEnabled(c, "Croc", true)
             AppSettings.setEngineEnabled(c, "EasySendMe", true)
             main {
@@ -270,7 +272,7 @@ object UiGauntletRegression {
 
                 // 4c. Review updated Croc files dialog (tokenFormat requires 32 lowercase hex chars).
                 val reviewToken = "0123456789abcdef0123456789abcdef"
-                val reviewFile = File(c.filesDir, "croc-resume/$nonce.json.review").apply {
+                File(c.filesDir, "croc-resume/$nonce.json.review").apply {
                     parentFile?.mkdirs()
                     writeText(
                         JSONObject()
@@ -281,7 +283,6 @@ object UiGauntletRegression {
                             .toString(),
                     )
                 }
-                reviewFiles.add(reviewFile)
                 val reviewState = JSONObject()
                     .put("id", nonce)
                     .put("mode", "Croc")
@@ -372,28 +373,29 @@ object UiGauntletRegression {
                 }
             }
 
-            out.putString(
-                "result",
-                "PASS Android UI gauntlet: Settings pickers, custom relay editor/help/validation, Croc-only strip & mid-transfer lock, Reset confirm, 2FA/Partial/Review/Resume/SlowRelay dialogs, split VPN badges",
-            )
-            exitCode = 0
+                out.putString(
+                    "result",
+                    "PASS Android UI gauntlet: Settings pickers, custom relay editor/help/validation, Croc-only strip & mid-transfer lock, Reset confirm, 2FA/Partial/Review/Resume/SlowRelay dialogs, split VPN badges",
+                )
+                exitCode = 0
+            } finally {
+                main {
+                    for (name in listOf("customRelayDialog", "crocSasDialog", "crocPartialDialog", "crocReviewDialog", "crocHistoryDialog", "slowRelayDialog", "cleanupDialog")) {
+                        (field(name) as? AlertDialog)?.dismiss()
+                    }
+                    activity?.finish()
+                }
+                runner.waitForIdleSync()
+                sessions.forEach { CrocBatchReview.clear(c, it) }
+                restoreTransferState(c, savedTransfer, clearFirst = false)
+                savedSettings.restore()
+                savedPerms.restore()
+                savedNews.restore()
+                savedUpdate.restore()
+                c.cleanupTestSessions(sessions)
+            }
         } catch (t: Throwable) {
             out.putString("error", t.stackTraceToString())
-        } finally {
-            main {
-                for (name in listOf("customRelayDialog", "crocSasDialog", "crocPartialDialog", "crocReviewDialog", "crocHistoryDialog", "slowRelayDialog", "cleanupDialog")) {
-                    (field(name) as? AlertDialog)?.dismiss()
-                }
-                activity?.finish()
-            }
-            runner.waitForIdleSync()
-            reviewFiles.forEach { runCatching { it.delete() } }
-            restoreTransferState(c, savedTransfer, clearFirst = false)
-            savedSettings.restore()
-            savedPerms.restore()
-            savedNews.restore()
-            savedUpdate.restore()
-            c.cleanupTestSessions(sessions)
         }
         runner.finish(exitCode, out)
     }

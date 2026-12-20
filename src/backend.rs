@@ -56,9 +56,12 @@ fn active_croc_cache_dir_name() -> String {
 pub(crate) fn isolated_cache_dir() -> Option<PathBuf> {
     let custom = std::env::var_os("DATABEAM_SETTINGS_FILE")?;
     let path = PathBuf::from(custom);
-    (!path.as_os_str().is_empty())
-        .then(|| path.parent().map(|dir| dir.join("cache")))
-        .flatten()
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("cache"))
 }
 
 fn croc_config_dir() -> PathBuf {

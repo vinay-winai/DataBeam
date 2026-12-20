@@ -62,12 +62,8 @@ def adb_run(*args: str, timeout: int = 30, check: bool = True) -> subprocess.Com
 def mobile_vpn_active() -> bool:
     proc = adb_run("shell", "dumpsys", "connectivity", timeout=20, check=False)
     for line in proc.stdout.splitlines():
-        if "NetworkAgentInfo{" in line or "Transports:" in line:
-            if "VPN" in line and "NOT_VPN" not in line and "CONNECTED" in line:
-                return True
-        if "Transports: VPN" in line and "Capabilities:" in line and "NOT_VPN" not in line:
-            if "VALIDATED" in line or "INTERNET" in line:
-                return True
+        if "NetworkAgentInfo{" in line and "VPN" in line and "NOT_VPN" not in line and "CONNECTED" in line:
+            return True
     # Reliable fallback: check active tun/vpn interfaces on Android.
     ip_proc = adb_run("shell", "ip", "addr", "show", timeout=15, check=False)
     for line in ip_proc.stdout.splitlines():
@@ -88,8 +84,12 @@ def make_code(prefix: str) -> str:
         counter += 1
 
 
+def _fixture_block() -> bytes:
+    return bytes(i % 251 for i in range(32768)) * 32
+
+
 def write_fixture(path: Path, mib: int) -> str:
-    block = bytes(i % 251 for i in range(32768)) * 32
+    block = _fixture_block()
     digest = hashlib.sha256()
     with path.open("wb") as f:
         for _ in range(mib):
@@ -99,7 +99,7 @@ def write_fixture(path: Path, mib: int) -> str:
 
 
 def expected_fixture_sha256(mib: int) -> str:
-    block = bytes(i % 251 for i in range(32768)) * 32
+    block = _fixture_block()
     digest = hashlib.sha256()
     for _ in range(mib):
         digest.update(block)
@@ -142,12 +142,31 @@ def parse_pc_log(text: str) -> dict:
     }
 
 
-def cleanup_phone_case(case_id: str, state: dict, delete_fixture: bool) -> None:
-    published = state.get("published")
-    if isinstance(published, dict):
-        for uri in published.values():
-            if isinstance(uri, str) and uri.startswith("content://"):
-                adb_run("shell", "content", "delete", "--uri", uri, timeout=20, check=False)
+def cleanup_phone_case(case_id: str, state: dict | None, delete_fixture: bool) -> None:
+    if isinstance(state, dict) and state.get("id") == case_id:
+        uris: set[str] = set()
+        for key in ("published", "crocPending"):
+            mapping = state.get(key)
+            if isinstance(mapping, dict):
+                for uri in mapping.values():
+                    if isinstance(uri, str) and re.fullmatch(
+                        r"content://media/(external|external_primary)/downloads/\d+", uri
+                    ):
+                        uris.add(uri)
+        for uri in uris:
+            adb_run("shell", "content", "delete", "--uri", uri, timeout=20, check=False)
+        wrapper = state.get("crocWrapper", "")
+        if (
+            isinstance(wrapper, str)
+            and wrapper.endswith("_databeam")
+            and re.fullmatch(r"[A-Za-z0-9_.() -]+", wrapper)
+        ):
+            adb_run(
+                "shell",
+                shlex.join(["rmdir", f"/sdcard/Download/DataBeam/{wrapper}"]),
+                timeout=20,
+                check=False,
+            )
     targets = [f"files/received/{case_id}"]
     if delete_fixture:
         targets.append("files/smoke-fixture.bin")
@@ -446,7 +465,9 @@ def run_case(
                 pass
         # Always delete test payloads regardless of --keep-artifacts (per AGENTS.md).
         # --keep-artifacts retains only pc.log / phone.log diagnostic logs.
-        cleanup_phone_case(case_id, state, delete_fixture=(direction == "send"))
+        # Only pass state-derived URIs when state belongs to this exact case_id.
+        matching_state = state if state.get("id") == case_id else None
+        cleanup_phone_case(case_id, matching_state, delete_fixture=(direction == "send"))
         if keep_artifacts:
             fixture_path.unlink(missing_ok=True)
             shutil.rmtree(dest_dir, ignore_errors=True)

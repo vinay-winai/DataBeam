@@ -103,30 +103,49 @@ def main() -> int:
     adb("shell", "am", "start", "-n", ACTIVITY, timeout=20)
     nodes = dump_nodes()
 
-    # Header VPN badge check.
+    # Header VPN badge check (always visible on the opening screen).
     texts = [n["text"] for n in nodes if n["text"]]
-    vpn_hits = [t for t in texts if "VPN detected" in t or "Local & Peer VPN" in t or "Peer VPN" in t]
+    header_hits = [t for t in texts if "VPN detected" in t or "Local & Peer VPN" in t or "Peer VPN" in t]
     if args.expect_vpn == "none":
-        assert not vpn_hits, f"Expected no VPN badge, saw: {vpn_hits}"
+        assert not header_hits, f"Expected no VPN badge, saw: {header_hits}"
+        print("PASS header VPN badge (none): ['<none>']", flush=True)
     elif args.expect_vpn == "local":
-        assert any("VPN detected" in t and "Peer" not in t for t in vpn_hits), f"Expected local VPN badge, saw: {vpn_hits}"
-    elif args.expect_vpn == "peer":
-        assert any("Peer VPN detected" in t for t in vpn_hits), f"Expected peer VPN badge, saw: {vpn_hits}"
-    elif args.expect_vpn == "both":
-        assert any("VPN detected" in t and "Peer" not in t for t in vpn_hits), f"Expected separate local VPN badge, saw: {vpn_hits}"
-        assert any("Peer VPN detected" in t for t in vpn_hits), f"Expected separate peer VPN badge, saw: {vpn_hits}"
-    print(f"PASS header VPN badge ({args.expect_vpn}): {vpn_hits or ['<none>']}", flush=True)
+        assert any("VPN detected" in t and "Peer" not in t for t in header_hits), f"Expected local VPN badge, saw: {header_hits}"
+        assert not any("Peer VPN" in t for t in header_hits), f"Header leaked peer VPN badge: {header_hits}"
+        print(f"PASS header VPN badge (local): {header_hits}", flush=True)
+    else:
+        if args.expect_vpn == "both":
+            assert any("VPN detected" in t and "Peer" not in t for t in header_hits), f"Expected separate local VPN badge, saw: {header_hits}"
+        assert not any("Peer VPN" in t for t in header_hits), f"Header leaked peer VPN badge: {header_hits}"
+        # Peer VPN badge lives on the Transfer card, not the Send tab.
+        transfer_tab = find_node(nodes, lambda n: n["text"].strip().lower() == "transfer" and n["clickable"])
+        if transfer_tab:
+            tap(transfer_tab)
+            tnodes = dump_nodes()
+        else:
+            tnodes = nodes
+        ttexts = [n["text"] for n in tnodes if n["text"]]
+        peer_hits = [t for t in ttexts if "Peer VPN detected" in t]
+        assert peer_hits, f"Expected peer VPN badge on Transfer tab, saw: {ttexts}"
+        print(f"PASS split VPN badge ({args.expect_vpn}): header={header_hits} transfer={peer_hits}", flush=True)
+        nodes = tnodes
 
     # Check Croc Send tab custom relay badge (switch via Quick Actions if currently on another engine).
     send_tab = find_node(nodes, lambda n: n["text"].strip().lower() == "send" and n["clickable"])
     if send_tab:
         tap(send_tab)
         nodes = dump_nodes()
+    initial_engine = next(
+        (n["text"].strip() for n in nodes if n["class"].endswith("TextView") and n["text"].strip() in ("Croc", "Sendme", "EasySendMe")),
+        None,
+    )
     quick = find_node(nodes, lambda n: "Quick" in n["desc"] or "Quick actions" in n["text"])
+    switched_engine = False
     if quick and args.expect_custom_relay:
         tap(quick)
         esm = find_node(dump_nodes(), lambda n: n["text"].strip() == "EasySendMe")
         if esm:
+            switched_engine = True
             tap(esm)
             enodes = dump_nodes()
             etexts = [n["text"] for n in enodes if n["text"]]
@@ -141,6 +160,7 @@ def main() -> int:
             tap(q2)
             croc_text = find_node(dump_nodes(), lambda n: n["text"].strip() == "Send text")
             if croc_text:
+                switched_engine = True
                 tap(croc_text)
     nodes = dump_nodes()
     if args.screenshot_dir:
@@ -151,6 +171,20 @@ def main() -> int:
         off_btn = any(t.strip() == "Turn off custom relay" for t in send_texts)
         assert custom_hit and off_btn, f"Expected Croc custom relay badge & off button; got badge={custom_hit} off_btn={off_btn}"
         print(f"PASS Croc Send shows custom relay badge and Turn off button ({args.expect_custom_relay})", flush=True)
+    if switched_engine and not args.check_settings and initial_engine in ("Sendme", "EasySendMe", "Croc"):
+        recv_tab = find_node(nodes, lambda n: n["text"].strip().lower() == "receive" and n["clickable"])
+        if recv_tab:
+            tap(recv_tab)
+            rnodes = dump_nodes()
+            rq = find_node(rnodes, lambda n: "Quick" in n["desc"] or "Quick actions" in n["text"])
+            if rq:
+                tap(rq)
+                target = find_node(dump_nodes(), lambda n: n["text"].strip() == initial_engine)
+                if target:
+                    tap(target)
+            st = find_node(dump_nodes(), lambda n: n["text"].strip().lower() == "send" and n["clickable"])
+            if st:
+                tap(st)
 
     if args.check_settings:
         prefs_backup: dict[str, bytes | None] = {}
@@ -241,19 +275,38 @@ def main() -> int:
             if send_tab:
                 tap(send_tab)
         finally:
-            adb("shell", "am", "force-stop", APP, check=False)
+            restore_errors: list[str] = []
+            fs = adb("shell", "am", "force-stop", APP, check=False)
+            if fs.returncode:
+                restore_errors.append(f"force-stop failed (rc={fs.returncode}): {(fs.stdout + fs.stderr).strip()}")
             for name, data in prefs_backup.items():
                 if data is None:
-                    adb("shell", "run-as", APP, "rm", "-f", f"shared_prefs/{name}", check=False)
+                    rm_pref = adb("shell", "run-as", APP, "rm", "-f", f"shared_prefs/{name}", check=False)
+                    if rm_pref.returncode:
+                        restore_errors.append(
+                            f"rm {name} failed (rc={rm_pref.returncode}): {(rm_pref.stdout + rm_pref.stderr).strip()}"
+                        )
+                        continue
                 else:
-                    subprocess.run(
+                    write = subprocess.run(
                         [ADB, "shell", "run-as", APP, "tee", f"shared_prefs/{name}"],
                         input=data,
                         capture_output=True,
                         timeout=20,
                         check=False,
                     )
-                adb("shell", "run-as", APP, "rm", "-f", f"shared_prefs/{name}.bak", check=False)
+                    if write.returncode:
+                        err = (write.stdout + write.stderr).decode("utf-8", "replace").strip()
+                        restore_errors.append(f"restore {name} failed (rc={write.returncode}): {err}")
+                        # Keep .bak intact when restoring the preference file failed.
+                        continue
+                rm_bak = adb("shell", "run-as", APP, "rm", "-f", f"shared_prefs/{name}.bak", check=False)
+                if rm_bak.returncode:
+                    restore_errors.append(
+                        f"rm {name}.bak failed (rc={rm_bak.returncode}): {(rm_bak.stdout + rm_bak.stderr).strip()}"
+                    )
+            if restore_errors:
+                raise RuntimeError("Failed to restore Android preferences:\n" + "\n".join(restore_errors))
 
     return 0
 

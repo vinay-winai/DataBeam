@@ -56,6 +56,7 @@ def main():
             snapshots[name] = read.stdout
 
     procs, handles, ports, sessions, states = [], [], [], [], []
+    passed = False
     relay_ports = (39669, 39670)
     relay = f'127.0.0.1:{relay_ports[0]}'
 
@@ -414,6 +415,7 @@ def main():
         assert f'download_hash_{rev_added.name}={rev_added_hash}' in rev_out, rev_out[-2000:]
         assert rev_state.get('firstPayloadDone', 0) >= 8 * 1024 * 1024, 'Revised 2FA history resume started from zero'
         print(f"PASS 6/6 showCrocResume + 2FA + changed payload triggered BOTH 2FA (sas_count=1) and review popup (resumed at {rev_state.get('firstPayloadDone')} bytes)", flush=True)
+        passed = True
     finally:
         for p in reversed(procs):
             stop(p)
@@ -443,6 +445,14 @@ def main():
             adb('shell', 'run-as', APP, 'rm', '-f', 'shared_prefs/' + name + '.bak', check=False)
         for handle in handles:
             handle.close()
+        if passed:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            for item in work.iterdir():
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+                elif item.suffix != '.log':
+                    item.unlink(missing_ok=True)
         print('Original phone state and Downloads cleaned.', flush=True)
 
 
