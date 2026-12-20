@@ -552,6 +552,9 @@ struct DataBeamApp {
     /// cleared per transfer. Croc mode only — never set from the EazySendme
     /// ticket leg (that leg's path says nothing about the sendme data leg).
     croc_route: Option<CrocRoute>,
+    /// Shown once croc has joined the relay room: names the relay endpoint
+    /// (with the peer-setup reminder for a custom relay).
+    croc_custom_relay_notice: Option<String>,
     sendme_route: Option<SendmeRoute>,
     transfer_phase: TransferPhase,
     preparing_progress: f32,
@@ -1122,6 +1125,7 @@ impl Default for DataBeamApp {
             croc_received_text: None,
             croc_expect_text_payload: false,
             croc_route: None,
+            croc_custom_relay_notice: None,
             sendme_route: None,
             transfer_phase: TransferPhase::Preparing,
             preparing_progress: 0.0,
@@ -2841,6 +2845,7 @@ impl DataBeamApp {
         self.croc_received_text = None;
         self.croc_expect_text_payload = false;
         self.croc_route = None;
+        self.croc_custom_relay_notice = None;
         self.sendme_route = None;
         self.transfer_phase = TransferPhase::Preparing;
         self.preparing_progress = 0.0;
@@ -4564,9 +4569,48 @@ impl DataBeamApp {
                             TransferMsg::CrocRoute(route) => {
                                 if self.selected_tool == SelectedTool::Croc && self.croc_route != route {
                                     self.croc_route = route;
+                                    if route == Some(backend::CrocRoute::Direct) {
+                                        // Payload is going direct/local: the
+                                        // relay-room notice no longer applies.
+                                        self.croc_custom_relay_notice = None;
+                                    }
                                     if let Some(route) = route {
                                         self.transfer_log.push(format!("Route: {}", route.label()));
                                     }
+                                }
+                            }
+                            TransferMsg::CrocRelayJoined(endpoint) => {
+                                // The relay room is joined. With a custom relay the
+                                // rendezvous now depends on the peer using the same
+                                // custom relay (and password); with a public relay
+                                // both sides derive it from the code, so the peer
+                                // needs no setup — the notice just names the relay.
+                                if self.selected_tool == SelectedTool::Croc {
+                                    let is_custom = match (
+                                        self.custom_croc_relay().as_deref()
+                                            .and_then(croc_relays::normalize_relay_for_match),
+                                        croc_relays::normalize_relay_for_match(&endpoint),
+                                    ) {
+                                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+                                        _ => false,
+                                    };
+                                    let message = if is_custom {
+                                        if self.active_transfer_is_send() {
+                                            format!("Sending via custom relay {endpoint} — make sure the receiver selected the same custom relay (and password).")
+                                        } else {
+                                            format!("Waiting via custom relay {endpoint} — make sure the sender selected the same custom relay (and password).")
+                                        }
+                                    } else if self.active_transfer_is_send() {
+                                        format!("Sending via public relay {endpoint}")
+                                    } else {
+                                        format!("Waiting via public relay {endpoint}")
+                                    };
+                                    if self.croc_custom_relay_notice.as_deref()
+                                        != Some(message.as_str())
+                                    {
+                                        self.transfer_log.push(message.clone());
+                                    }
+                                    self.croc_custom_relay_notice = Some(message);
                                 }
                             }
                             TransferMsg::PeerVpn(active) => {
@@ -4615,6 +4659,9 @@ impl DataBeamApp {
                                 {
                                     if let Some(route) = parse_croc_direction(&line) {
                                         self.croc_route = Some(route);
+                                        if route == backend::CrocRoute::Direct {
+                                            self.croc_custom_relay_notice = None;
+                                        }
                                         self.transfer_log.push(format!(
                                             "Route: {}",
                                             route.label()
@@ -5440,6 +5487,7 @@ impl DataBeamApp {
                                 };
                                 self.transfer_end_time = None;
                                 self.croc_route = None;
+                                self.croc_custom_relay_notice = None;
                                 self.sendme_route = None;
                                 self.croc_status_detail = "";
                                 self.transfer_speed_bps = None;
@@ -6660,7 +6708,7 @@ impl DataBeamApp {
                                 ui.add_space(4.0);
                                 ui.label("Valid examples:");
                                 for example in ["relay.example.com:9009", "192.168.1.50:9009", "myrelay:9009", "[2001:db8::1]:9009", "localhost:9009"] {
-                                    ui.monospace(format!("✓ {example}"));
+                                    ui.monospace(format!("· {example}"));
                                 }
                             });
                     }
@@ -7303,6 +7351,17 @@ impl DataBeamApp {
     fn select_saved_custom_croc_relay(&mut self, relay_id: Option<String>) {
         self.croc_active_relay_id = relay_id;
         self.sync_custom_croc_relay_cache();
+        self.mark_settings_dirty();
+    }
+
+    /// Turn the custom relay off (public relays from the next transfer on).
+    /// Covers both the saved-relay selection and the legacy free-text relay;
+    /// a running transfer keeps the endpoint it started with.
+    fn turn_off_custom_croc_relay(&mut self) {
+        self.croc_active_relay_id = None;
+        self.croc_custom_relay.clear();
+        self.sync_custom_croc_relay_cache();
+        self.croc_custom_relay_notice = None;
         self.mark_settings_dirty();
     }
 
@@ -9182,11 +9241,27 @@ impl DataBeamApp {
                 if !self.croc_browser_send {
                     if let Some(active_relay) = self.custom_croc_relay() {
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Custom relay active: {active_relay}"))
-                                .size(11.0)
-                                .color(p.text_secondary),
-                        );
+                        let mut turn_off = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Custom relay active: {active_relay}"))
+                                    .size(11.0)
+                                    .color(p.text_secondary),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.transfer_state != TransferState::Running,
+                                    egui::Button::new("Turn off custom relay"),
+                                )
+                                .on_hover_text("Use public relays from the next transfer on")
+                                .clicked()
+                            {
+                                turn_off = true;
+                            }
+                        });
+                        if turn_off {
+                            self.turn_off_custom_croc_relay();
+                        }
                     }
                 }
             });
@@ -9816,11 +9891,27 @@ impl DataBeamApp {
 
             if self.selected_tool == SelectedTool::Croc {
                 if let Some(active_relay) = self.custom_croc_relay() {
-                    ui.label(
-                        RichText::new(format!("Custom relay active: {active_relay}"))
-                            .size(11.0)
-                            .color(p.text_secondary),
-                    );
+                    let mut turn_off = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Custom relay active: {active_relay}"))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
+                        if ui
+                            .add_enabled(
+                                self.transfer_state != TransferState::Running,
+                                egui::Button::new("Turn off custom relay"),
+                            )
+                            .on_hover_text("Use public relays from the next transfer on")
+                            .clicked()
+                        {
+                            turn_off = true;
+                        }
+                    });
+                    if turn_off {
+                        self.turn_off_custom_croc_relay();
+                    }
                     ui.add_space(3.0);
                 }
             }
@@ -10153,6 +10244,14 @@ impl DataBeamApp {
                             }
                         }
                     });
+                    if matches!(
+                        self.transfer_phase,
+                        TransferPhase::Preparing | TransferPhase::WaitingForReceiver
+                    ) {
+                        if let Some(notice) = &self.croc_custom_relay_notice {
+                            ui.label(RichText::new(notice).color(p.text_secondary).size(11.0));
+                        }
+                    }
                     if self.ticket_verification_deadline.is_some() && !self.ticket_verification_status.is_empty() {
                         ui.label(RichText::new(self.ticket_verification_status).color(p.text_secondary).size(12.0));
                     }
@@ -11837,8 +11936,8 @@ mod parse_tests {
         normalize_sendme_ticket, parse_croc_bar_frame, parse_croc_file_counter_progress,
         parse_croc_total_size_hint, parse_go_duration, parse_payload_progress,
         parse_sendme_imported_size_hint, parse_sendme_item_index, parse_sendme_total_files_hint,
-        parse_stage_progress, AppView, DataBeamApp, SelectedTool, TransferMsg, TransferPhase,
-        TransferState,
+        parse_stage_progress, AppView, DataBeamApp, SavedCustomCrocRelay, SelectedTool,
+        TransferMsg, TransferPhase, TransferState,
     };
     use eframe::egui::Color32;
     use super::{TICKET_VERIFICATION_GUIDANCE, TICKET_VERIFICATION_TIMEOUT};
@@ -12423,6 +12522,82 @@ mod parse_tests {
             ));
             assert!(app.transfer_log.iter().any(|line| line == error));
         }
+    }
+
+    #[test]
+    fn croc_relay_joined_shows_custom_relay_notice_by_direction() {
+        use super::CrocRoute;
+        for (view, send, expected) in [
+            (
+                AppView::Send,
+                true,
+                "Sending via custom relay relay.example.com:9009 — make sure the receiver selected the same custom relay (and password).",
+            ),
+            (
+                AppView::Receive,
+                false,
+                "Waiting via custom relay relay.example.com:9009 — make sure the sender selected the same custom relay (and password).",
+            ),
+        ] {
+            let mut app = DataBeamApp::default();
+            app.selected_tool = SelectedTool::Croc;
+            app.view = view;
+            app.croc_custom_relay = "relay.example.com:9009".to_string();
+            let (tx, rx) = mpsc::channel();
+            app.transfer_rx = Some(rx);
+            tx.send(TransferMsg::Started).unwrap();
+            tx.send(TransferMsg::CrocRelayJoined("relay.example.com:9009".to_string()))
+                .unwrap();
+            app.poll_transfer();
+            assert_eq!(app.croc_custom_relay_notice.as_deref(), Some(expected), "send={send}");
+            assert!(app.transfer_log.iter().any(|line| line == expected));
+        }
+        // Without a custom relay the joined event names the public relay the
+        // code derived (no peer-setup hint: both sides derive it themselves).
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Send;
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Started).unwrap();
+        tx.send(TransferMsg::CrocRelayJoined("1.getcroc.com:9009".to_string()))
+            .unwrap();
+        app.poll_transfer();
+        assert_eq!(
+            app.croc_custom_relay_notice.as_deref(),
+            Some("Sending via public relay 1.getcroc.com:9009")
+        );
+        // A direct/local route makes the relay-room notice stale: it clears.
+        tx.send(TransferMsg::CrocRoute(Some(CrocRoute::Direct)))
+            .unwrap();
+        app.poll_transfer();
+        assert_eq!(app.croc_custom_relay_notice, None);
+    }
+
+    #[test]
+    fn turn_off_custom_relay_clears_saved_selection_and_legacy_relay() {
+        // Saved-relay selection.
+        let mut app = DataBeamApp::default();
+        app.croc_saved_relays.push(SavedCustomCrocRelay {
+            id: "relay-1".to_string(),
+            endpoint: "relay.example.com:9009".to_string(),
+            password: "secret".to_string(),
+        });
+        app.croc_active_relay_id = Some("relay-1".to_string());
+        app.sync_custom_croc_relay_cache();
+        assert!(app.custom_croc_relay().is_some());
+        app.turn_off_custom_croc_relay();
+        assert_eq!(app.croc_active_relay_id, None);
+        assert_eq!(app.custom_croc_relay(), None);
+        // The saved entry itself is kept; only the selection is off.
+        assert_eq!(app.croc_saved_relays.len(), 1);
+
+        // Legacy free-text relay (no saved relays).
+        let mut app = DataBeamApp::default();
+        app.croc_custom_relay = "relay.example.com:9009".to_string();
+        assert!(app.custom_croc_relay().is_some());
+        app.turn_off_custom_croc_relay();
+        assert_eq!(app.custom_croc_relay(), None);
     }
 
     #[test]

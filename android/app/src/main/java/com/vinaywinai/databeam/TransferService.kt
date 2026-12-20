@@ -524,6 +524,8 @@ class TransferService : Service() {
             state.put("unwrapSendme",AppSettings.unwrapSendme(this))
         }
         state.remove("route");state.remove("senderRoutes")
+        state.remove("customRelay");state.remove("customRelayJoined")
+        state.remove("publicRelay");state.remove("publicRelayJoined")
         state.remove("timingConcurrent")
         state.put("preparing",false).put("speed",0).put("prepSpeed",0)
         state.remove("firstPayloadDone")
@@ -1085,7 +1087,19 @@ class TransferService : Service() {
         val downloadMap=if(action=="receive" && c.optString("mode")=="Croc" && android.os.Build.VERSION.SDK_INT>=29)
             File(cacheDir,"croc-downloads-${c.getString("id")}.json") else null
         val relayHost=RelayDns.parseEndpoint(relay)?.first ?: relay
-        synchronized(this){state.put("relayHost",relayHost)}
+        synchronized(this){
+            state.put("relayHost",relayHost)
+            if(c.optString("mode")=="Croc" && customRelayInput.isNotEmpty()){
+                state.put("customRelay",customRelayInput).put("customRelayJoined",false)
+                state.remove("publicRelay");state.remove("publicRelayJoined")
+            } else if(c.optString("mode")=="Croc"){
+                state.remove("customRelay");state.remove("customRelayJoined")
+                state.put("publicRelay",relay).put("publicRelayJoined",false)
+            } else {
+                state.remove("customRelay");state.remove("customRelayJoined")
+                state.remove("publicRelay");state.remove("publicRelayJoined")
+            }
+        }
         val resolvedRelay=preResolvedRelay ?: if(RelayDns.needsDnsLookup(relayHost)){
             synchronized(this){state.put("phase","Resolving relay DNS").put("message","Looking up Croc relay $relayHost…")};persist()
             RelayDns.resolveEndpoint(relay,stopped={stopping.get()}){
@@ -1563,6 +1577,12 @@ class TransferService : Service() {
                 p.outputStream.flush()
                 persist(sync = false);return
             }
+            if(line.trim()=="DATABEAM_RELAY_JOINED_V1" && c.optString("mode")=="Croc"){
+                synchronized(this){
+                    if(customRelayInput.isNotEmpty())state.put("customRelayJoined",true)
+                    else state.put("publicRelayJoined",true)
+                };persistObserveThrottled();return
+            }
             if(c.optString("mode")=="Croc")ProgressEvents.croc(line)?.let{event->
                 synchronized(this){
                     event.preparation?.let{sample->state.put("preparing",true).put("phase","Preparing files").put("prepDone",sample.done).put("prepTotal",sample.total).put("prepSpeed",sample.speed);lastSpeedAdvanceMs=SystemClock.elapsedRealtime()}
@@ -1602,9 +1622,17 @@ class TransferService : Service() {
             }
             if(c.optString("mode")=="Croc"){
                 TransferRoute.crocEvent(line)?.let{route->
-                    synchronized(this){state.put("route",route)};explicitRoute.set(true);persistObserveThrottled();return
+                    synchronized(this){
+                        state.put("route",route)
+                        if(route=="direct"){state.put("customRelayJoined",false);state.put("publicRelayJoined",false)}
+                    };explicitRoute.set(true);persistObserveThrottled();return
                 }
-                if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->synchronized(this){state.put("route",route)};persistObserveThrottled()}
+                if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->
+                    synchronized(this){
+                        state.put("route",route)
+                        if(route=="direct"){state.put("customRelayJoined",false);state.put("publicRelayJoined",false)}
+                    };persistObserveThrottled()
+                }
             }
             if(c.optString("mode")=="Croc")ProgressEvents.crocPhase(line)?.let{phase->synchronized(this){state.put("phase",phase).put("preparing",false)};persistObserveThrottled()}
             else if(c.optString("mode")=="EasySendMe" && action=="receive"){

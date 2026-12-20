@@ -17,6 +17,12 @@ object TransferLabels {
         return "$retry $receiver"
     }
     fun broadcast(s:JSONObject)=s.optString("action")=="send" && s.optString("mode")=="Sendme" && s.optBoolean("broadcast")
+    /** Custom relay endpoint once croc has actually joined its room; null before that. */
+    private fun customRelayHint(s:JSONObject):String?=
+        if(s.optString("mode")=="Croc" && s.optBoolean("customRelayJoined")) s.optString("customRelay").takeIf{it.isNotEmpty()} else null
+    /** Public relay endpoint once croc has actually joined its room; null before that. */
+    private fun publicRelayHint(s:JSONObject):String?=
+        if(s.optString("mode")=="Croc" && s.optBoolean("publicRelayJoined")) s.optString("publicRelay").takeIf{it.isNotEmpty()} else null
     fun autoEnd(s:JSONObject)=s.optString("action")=="send" && s.optString("mode") in listOf("Sendme","EasySendMe") &&
         !broadcast(s) && s.optJSONObject("timing")?.optBoolean("complete")==true
     fun senderFinished(s:JSONObject)=s.optString("action")=="send" &&
@@ -92,11 +98,14 @@ object TransferLabels {
                 s.optBoolean("troubleshooting")->"Checking which public relays are reachable. Please wait for the result."
                 senderFinished(s)->if(broadcast(s))"Files sent successfully. Broadcast stays open for other receivers. Tap Stop sharing when finished."
                 else "Files sent successfully. Ending sharing automatically."
-                s.optString("phase")=="Waiting for receiver"->
-                    if(s.optString("mode")=="Croc" && s.optBoolean("browserSend"))
+                s.optString("phase")=="Waiting for receiver"->{
+                    val base=if(s.optString("mode")=="Croc" && s.optBoolean("browserSend"))
                         "Share the browser link below or tap Show QR for the receiving device."
                     else
                         "On the receiving device, select ${s.optString("mode")}, choose Receive and enter this ${if(s.optString("mode")=="Sendme")"ticket" else "code"}."
+                    customRelayHint(s)?.let{"$base\nSending via custom relay $it — make sure the receiver selected the same custom relay (and password)."}
+                        ?: publicRelayHint(s)?.let{"$base\nSending via public relay $it."} ?: base
+                }
                 s.optString("phase") in listOf("Resolving relay DNS","Resolving relay DNS (DoH)")->
                     if(raw.isNotBlank()) raw else "Looking up Croc relay IP${if(relayHost.isNotEmpty())" ($relayHost)" else ""}…"
                 s.optString("phase") in listOf("Connecting","Connecting to relay")->
@@ -104,7 +113,10 @@ object TransferLabels {
                     else if(receiving) "Connecting to Croc relay${if(relayHost.isNotEmpty())" ($relayHost)" else ""}. Keep the sender sharing."
                     else "Connecting to Croc relay${if(relayHost.isNotEmpty())" ($relayHost)" else ""}…"
                 s.optString("phase")=="Finding sender"->"Connected to the Croc relay; waiting for the sender to join this code."
-                s.optString("phase")=="Waiting for sender"->"Joined the relay room; waiting for the sender to offer files."
+                s.optString("phase")=="Waiting for sender"->
+                    customRelayHint(s)?.let{"Waiting via custom relay $it — make sure the sender selected the same custom relay (and password)."}
+                        ?: publicRelayHint(s)?.let{"Waiting via public relay $it."}
+                        ?: "Joined the relay room; waiting for the sender to offer files."
                 s.optString("phase")=="Authenticating code"->"Sender found on relay; verifying the shared code."
                 s.optString("phase")=="Opening transfer channels"->"Code verified; testing direct LAN/P2P and relay channels."
                 s.optString("phase")=="Reading file list"->"Connected to sender; reading file list and checking saved data."

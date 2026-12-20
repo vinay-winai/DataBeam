@@ -271,7 +271,10 @@ class MainActivity:ComponentActivity() {
     private lateinit var receiveCodeHint:TextView
     private lateinit var sendRelayBadge:TextView
     private lateinit var receiveRelayBadge:TextView
+    private lateinit var sendRelayOff:Button
+    private lateinit var receiveRelayOff:Button
     private var customRelayDialog:AlertDialog?=null
+    private lateinit var renderCustomRelaysList:()->Unit
     private val customRelayHealth=linkedMapOf<String,Result<Boolean>>()
     private val dynamicRelaySettingsViews=mutableListOf<View>()
     private var checkingCustomRelayId:String?=null
@@ -659,6 +662,7 @@ class MainActivity:ComponentActivity() {
         sendRelayBadge=label(sendPanel,"",12f).apply{
             setTextColor(Color.LTGRAY);visibility=View.GONE
         }
+        sendRelayOff=button(sendPanel,"Turn off custom relay"){turnOffCustomRelay()}.apply{visibility=View.GONE}
         receivePanel=card(layout)
         receiveInputTitle=label(receivePanel,"Enter the sender’s code",17f)
         val (_,receiveInput,receiveClear)=fieldWithClear(receivePanel,"Paste a code or Sendme ticket","Clear receive code"){code.setText("")}
@@ -703,6 +707,7 @@ class MainActivity:ComponentActivity() {
         receiveRelayBadge=label(receivePanel,"",12f).apply{
             setTextColor(Color.LTGRAY);visibility=View.GONE
         }
+        receiveRelayOff=button(receivePanel,"Turn off custom relay"){turnOffCustomRelay()}.apply{visibility=View.GONE}
         transferEmpty=label(layout,"No active or recent transfer").apply{setTextColor(Color.LTGRAY);visibility=View.GONE}
         val transfer=card(layout);transferPanel=transfer;transfer.visibility=View.GONE
         transferDirection=label(transfer,"",12f).apply{setTextColor(Color.LTGRAY)}
@@ -1338,7 +1343,6 @@ class MainActivity:ComponentActivity() {
             orientation=LinearLayout.VERTICAL
             relays.addView(this,LinearLayout.LayoutParams(-1,-2))
         }
-        lateinit var renderCustomRelaysList:()->Unit
         fun openCustomRelayEditor(existing:AppSettings.SavedCustomCrocRelay?){
             customRelayDialog?.dismiss()
             val body=LinearLayout(this).apply{
@@ -1771,6 +1775,15 @@ class MainActivity:ComponentActivity() {
         message.highlightColor=highlight
         refreshSelection()
     }
+    private fun turnOffCustomRelay(){
+        if(TransferService.isBusy()){
+            Toast.makeText(this,"Finish or stop the current transfer first",Toast.LENGTH_SHORT).show();return
+        }
+        AppSettings.selectCustomRelay(this,null)
+        renderCustomRelaysList()
+        updatePanels()
+        Toast.makeText(this,"Custom relay turned off — using public relays",Toast.LENGTH_SHORT).show()
+    }
     private fun updatePanels(){
         val selected=selectedMode()
         updateAccent(selected)
@@ -1827,11 +1840,19 @@ class MainActivity:ComponentActivity() {
             val showSendRelay=selectedMode()=="Croc" && !browserSend && activeCustomRelay.isNotEmpty()
             sendRelayBadge.visibility=if(showSendRelay)View.VISIBLE else View.GONE
             sendRelayBadge.text=if(showSendRelay)"Custom relay active: $activeCustomRelay" else ""
+            if(::sendRelayOff.isInitialized){
+                sendRelayOff.visibility=if(showSendRelay)View.VISIBLE else View.GONE
+                sendRelayOff.isEnabled=!TransferService.isBusy()
+            }
         }
         if(::receiveRelayBadge.isInitialized){
             val showRecvRelay=selectedMode()=="Croc" && activeCustomRelay.isNotEmpty()
             receiveRelayBadge.visibility=if(showRecvRelay)View.VISIBLE else View.GONE
             receiveRelayBadge.text=if(showRecvRelay)"Custom relay active: $activeCustomRelay" else ""
+            if(::receiveRelayOff.isInitialized){
+                receiveRelayOff.visibility=if(showRecvRelay)View.VISIBLE else View.GONE
+                receiveRelayOff.isEnabled=!TransferService.isBusy()
+            }
         }
         updatePrimaryLabel()
     }
