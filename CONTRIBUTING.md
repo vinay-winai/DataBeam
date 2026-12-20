@@ -69,4 +69,4 @@ Unit tests alone are not enough when modifying **transfer protocols/engines, Cro
    - **Android-only release:** Dispatch `Release` with `target=android-arm64` and `tag=v<version>`.
    - **Desktop-only tag release:** Push `v<version>` to trigger `Release` directly as **Latest**.
    - **Rebuild existing release:** Dispatch `Release` with `target=all` and `replace_existing=true`.
-5. Update `# News` in `troubleshoot.md` and push to `main` (`[skip ci]`).
+5. Replace the single release-note entry under `# News` in `troubleshoot.md` (do not append/keep previous version entries) and push to `main` (`[skip ci]`).

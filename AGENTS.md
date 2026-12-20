@@ -5,6 +5,11 @@ Repository instructions for automated agents working in DataBeam. See [CONTRIBUT
 ## Standing Rules
 
 - **Git & releases:** Commit locally only. Never push, tag, or publish a release unless explicitly asked.
+- **Full release flow (when explicitly requested):**
+  1. Ensure checks are green, `troubleshoot.md` `# News` **replaces** the previous version entry with only the new release notes (never append/keep old version entries), and `release-notes/v<version>.md` matches the release.
+  2. Rebuild native engines if `patches/`, `android/native/`, or `third_party/sendme/` changed (`python scripts/prepare_croc.py --target host` and `python android/scripts/build.py --sdk <path>` / `--croc-only`) before packaging.
+  3. Commit and push `main`, then tag & push `v<version>` so `.github/workflows/release.yml` builds and publishes Desktop + Android APK + `SHA256SUMS.txt`.
+  4. Build and verify the signed, optimized Play Store AAB (`android/gradlew.bat bundleRelease`, `jarsigner -verify`) and provide the AAB path, SHA-256, and concise Play Store release notes.
 - **Secrets:** Never hardcode, log, or commit relay passwords, tokens, or keys. Pass test credentials via ephemeral environment variables (e.g. `DATABEAM_TEST_CUSTOM_RELAY_PASSWORD`) or use existing saved encrypted app settings.
 - **Packaging:** Linux packaging is AppImage-only (Flatpak support is removed).
 - **Custom Croc relay:** Treat a selected custom relay as a privacy pin — never silently fall back to public relays. Save-time password verification is mandatory; Settings "Check" stays TCP-only.
