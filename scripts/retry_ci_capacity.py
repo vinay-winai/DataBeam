@@ -1,4 +1,4 @@
-"""Retry CI jobs whose GitHub-hosted runner was never acquired."""
+"""Retry CI or Release jobs whose GitHub-hosted runner was never acquired."""
 
 import json
 import os
@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 CAPACITY_ERROR = "The job was not acquired by Runner of type hosted even after multiple attempts"
 FAILED = {"failure", "cancelled"}
+ALLOWED_WORKFLOWS = {".github/workflows/ci.yml", ".github/workflows/release.yml"}
 
 
 def api(path, *, method="GET", paginate=False):
@@ -22,11 +23,12 @@ def api(path, *, method="GET", paginate=False):
 
 
 def retry_path(run):
+    workflow_path = run["path"].split("@", 1)[0]
     if (
         run["status"] != "completed"
         or run["conclusion"] not in FAILED
         or run["run_attempt"] != 1
-        or run["path"].split("@", 1)[0] != ".github/workflows/ci.yml"
+        or workflow_path not in ALLOWED_WORKFLOWS
     ):
         return None
 
@@ -50,15 +52,32 @@ def retry_path(run):
 
     if not capacity_jobs or len(capacity_jobs) != len(failed_jobs):
         return None
+    if workflow_path == ".github/workflows/release.yml":
+        # Re-run failed jobs plus any skipped dependent packaging/publish jobs.
+        return f"{run_path}/rerun-failed-jobs"
     if len(capacity_jobs) == 1:
         return f"actions/jobs/{capacity_jobs[0]['id']}/rerun"
     return f"{run_path}/rerun-failed-jobs"
 
 
+def ref_matches_sha(ref_path, expected_sha):
+    ref_obj = api(ref_path)["object"]
+    if ref_obj["type"] == "tag":
+        return api(f"git/tags/{ref_obj['sha']}")["object"]["sha"] == expected_sha
+    return ref_obj["sha"] == expected_sha
+
+
 def still_current(run):
+    workflow_path = run["path"].split("@", 1)[0]
+    ref_name = quote(run["head_branch"], safe="/")
+    if workflow_path == ".github/workflows/release.yml":
+        if run["event"] == "push":
+            return ref_matches_sha(f"git/ref/tags/{ref_name}", run["head_sha"])
+        if run["event"] == "workflow_dispatch":
+            return ref_matches_sha(f"git/ref/heads/{ref_name}", run["head_sha"])
+        return False
     if run["event"] == "push":
-        branch = quote(run["head_branch"], safe="/")
-        return api(f"git/ref/heads/{branch}")["object"]["sha"] == run["head_sha"]
+        return ref_matches_sha(f"git/ref/heads/{ref_name}", run["head_sha"])
     if run["event"] == "pull_request":
         for entry in run["pull_requests"]:
             pull = api(f"pulls/{entry['number']}")
