@@ -695,12 +695,14 @@ struct DataBeamApp {
     net_snapshot_check: fn() -> vpn::NetworkSnapshot,
     slow_link_check: fn() -> bool,
     history_cache_dirty: bool,
+    history_cache_generation: u64,
     history_cache_dir: Option<PathBuf>,
     history_cache_loaded_at: Option<Instant>,
     // Off-thread history load (finding 9): decrypting every entry used to
     // run synchronously on the UI thread in ensure_history_cache.
     history_load_rx: Option<
         std::sync::mpsc::Receiver<(
+            u64,
             PathBuf,
             Vec<(croc_history::ReceiveEntry, String)>,
             Vec<croc_history::SendEntry>,
@@ -1258,6 +1260,7 @@ impl Default for DataBeamApp {
             #[cfg(not(test))]
             slow_link_check: backend::is_slow_network_link_recent,
             history_cache_dirty: true,
+            history_cache_generation: 0,
             history_cache_dir: None,
             history_cache_loaded_at: None,
             history_load_rx: None,
@@ -2201,23 +2204,27 @@ impl DataBeamApp {
 
     fn invalidate_history_cache(&mut self) {
         self.history_cache_dirty = true;
+        self.history_cache_generation = self.history_cache_generation.wrapping_add(1);
     }
 
-    fn ensure_history_cache(&mut self, directory: &Path, force_running_refresh: bool) {
+    fn ensure_history_cache(&mut self, ctx: &egui::Context, directory: &Path, force_running_refresh: bool) {
         // Apply a finished off-thread load first (unless the directory has
         // since changed, in which case the result is stale and dropped).
         if self.history_load_in_flight {
             let ready = self.history_load_rx.as_ref().and_then(|rx| {
                 rx.try_recv().ok()
             });
-            if let Some((loaded_dir, receives, sends)) = ready {
+            if let Some((loaded_gen, loaded_dir, receives, sends)) = ready {
                 self.history_load_rx = None;
                 self.history_load_in_flight = false;
                 if loaded_dir == directory {
                     self.cached_receive_history = receives;
                     self.cached_send_history = sends;
                     self.history_cache_dir = Some(directory.to_path_buf());
-                    self.history_cache_dirty = false;
+                    // Preserve any invalidation that arrived while this load ran.
+                    if loaded_gen == self.history_cache_generation {
+                        self.history_cache_dirty = false;
+                    }
                     self.history_cache_loaded_at = Some(Instant::now());
                 }
             } else {
@@ -2230,6 +2237,7 @@ impl DataBeamApp {
         if self.history_cache_dirty || dir_changed || running_refresh {
             #[cfg(test)]
             {
+                let _ = ctx;
                 // Tests assert synchronous cache semantics; production loads
                 // on a worker (finding 9).
                 let receive_entries = croc_history::entries(directory);
@@ -2252,6 +2260,8 @@ impl DataBeamApp {
                 self.history_load_rx = Some(rx);
                 self.history_load_in_flight = true;
                 let dir = directory.to_path_buf();
+                let generation = self.history_cache_generation;
+                let wake = ctx.clone();
                 backend::spawn_worker(move || {
                     let receives: Vec<(croc_history::ReceiveEntry, String)> =
                         croc_history::entries(&dir)
@@ -2262,7 +2272,8 @@ impl DataBeamApp {
                             })
                             .collect();
                     let sends = croc_history::send_entries(&dir.join("send"));
-                    let _ = tx.send((dir, receives, sends));
+                    let _ = tx.send((generation, dir, receives, sends));
+                    wake.request_repaint();
                 });
             }
         }
@@ -6839,7 +6850,7 @@ impl DataBeamApp {
         }
         let mut close_modal = false;
         if let Some(history) = Self::croc_history_path() {
-            self.ensure_history_cache(&history, false);
+            self.ensure_history_cache(ctx, &history, false);
         }
         let target_set: std::collections::HashSet<&PathBuf> = self.cleanup_targets.iter().collect();
         let entries: Vec<_> = self.cached_receive_history.iter()
@@ -7608,8 +7619,15 @@ impl DataBeamApp {
     fn run_frame_with_native_minimized(&mut self, ctx: &egui::Context, _native_minimized: Option<bool>) {
         self.animation_time = ctx.input(|i| i.time);
         self.theme_watcher.poll(ctx, self.theme_mode);
-        if self.settings_dirty_at.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(400)) {
-            self.persist_user_settings();
+        if let Some(dirty_at) = self.settings_dirty_at {
+            let debounce = std::time::Duration::from_millis(400);
+            let elapsed = dirty_at.elapsed();
+            if elapsed >= debounce {
+                self.persist_user_settings();
+            } else {
+                // Schedule a wake so idle settings changes flush on time.
+                ctx.request_repaint_after(debounce - elapsed);
+            }
         }
         // One-shot launch repair: a poisoned persisted rect (saved while
         // tiny/iconic) would otherwise open small every launch. A static
@@ -8494,7 +8512,7 @@ impl DataBeamApp {
         }
         let mut action: Option<HistoryAction> = None;
 
-        self.ensure_history_cache(&directory, busy);
+        self.ensure_history_cache(ui.ctx(), &directory, busy);
         match self.history_tab {
             croc_history::HistoryDirection::Receive => {
                 if self.cached_receive_history.iter().any(|(e, _)| e.complete) {
@@ -15224,7 +15242,8 @@ mod parse_tests {
         std::fs::create_dir_all(&dest).unwrap();
 
         let mut app = DataBeamApp::default();
-        app.ensure_history_cache(&history, false);
+        let ctx = egui::Context::default();
+        app.ensure_history_cache(&ctx, &history, false);
         assert!(!app.history_cache_dirty);
         assert!(app.cached_receive_history.is_empty());
 
@@ -15252,15 +15271,16 @@ mod parse_tests {
         app.transfer_state = TransferState::Running;
         app.cancel_transfer();
         assert!(app.history_cache_dirty, "cancel_transfer must invalidate history cache");
-        app.ensure_history_cache(&history, false);
+        app.ensure_history_cache(&ctx, &history, false);
         assert_eq!(app.cached_receive_history.len(), 1);
         assert_eq!(app.cached_receive_history[0].0.id, id);
+        let ctx_fail = egui::Context::default();
 
         // fail_transfer must also invalidate cache even without an active_send_entry.
         app.transfer_state = TransferState::Running;
         app.fail_transfer("Simulated error".into());
         assert!(app.history_cache_dirty, "fail_transfer must invalidate history cache");
-        app.ensure_history_cache(&history, false);
+        app.ensure_history_cache(&ctx_fail, &history, false);
         assert!(!app.history_cache_dirty);
 
         // TransferMsg::Completed on Croc receive must invalidate cache.

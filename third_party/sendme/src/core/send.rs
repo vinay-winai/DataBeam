@@ -352,28 +352,48 @@ struct PreparationProgress {
 }
 
 impl PreparationProgress {
-    fn emit(&mut self, app_handle: &AppHandle, force: bool) {
+    fn take_emit(&mut self, force: bool) -> Option<(u64, u64, i64)> {
         let now = Instant::now();
         if !force
             && self
                 .last_emit
                 .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
         {
-            return;
+            return None;
         }
         self.last_emit = Some(now);
-        if let Some(handle) = app_handle {
-            let speed = self.rate.observe(self.done, now);
-            let payload = format!("{}:{}:{}", self.done, self.total, (speed * 1000.0) as i64);
+        let speed = self.rate.observe(self.done, now);
+        Some((self.done, self.total, (speed * 1000.0) as i64))
+    }
+
+    fn emit_payload(app_handle: &AppHandle, snapshot: Option<(u64, u64, i64)>) {
+        if let (Some(handle), Some((done, total, speed_milli))) = (app_handle, snapshot) {
+            let payload = format!("{done}:{total}:{speed_milli}");
             let _ = handle.emit_event_with_payload("preparation-progress", &payload);
         }
     }
 
-    fn advance(&mut self, offset: u64, previous: &mut u64, item_size: u64, app_handle: &AppHandle) {
+    fn emit(&mut self, app_handle: &AppHandle, force: bool) {
+        let snapshot = self.take_emit(force);
+        Self::emit_payload(app_handle, snapshot);
+    }
+
+    fn advance_take_emit(
+        &mut self,
+        offset: u64,
+        previous: &mut u64,
+        item_size: u64,
+    ) -> Option<(u64, u64, i64)> {
         let offset = offset.min(item_size).max(*previous);
         self.done = self.done.saturating_add(offset - *previous).min(self.total);
         *previous = offset;
-        self.emit(app_handle, false);
+        self.take_emit(false)
+    }
+
+    #[cfg(test)]
+    fn advance(&mut self, offset: u64, previous: &mut u64, item_size: u64, app_handle: &AppHandle) {
+        let snapshot = self.advance_take_emit(offset, previous, item_size);
+        Self::emit_payload(app_handle, snapshot);
     }
 }
 
@@ -450,12 +470,12 @@ async fn import(
                         iroh_blobs::api::blobs::AddProgressItem::CopyProgress(_) => {}
                         iroh_blobs::api::blobs::AddProgressItem::CopyDone => {}
                         iroh_blobs::api::blobs::AddProgressItem::OutboardProgress(offset) => {
-                            progress.lock().unwrap().advance(
+                            let snapshot = progress.lock().unwrap().advance_take_emit(
                                 offset,
                                 &mut item_done,
                                 item_size,
-                                app_handle,
                             );
+                            PreparationProgress::emit_payload(app_handle, snapshot);
                             // One event per file, after hashing has actually begun.
                             if offset > 0 && !reported_import {
                                 emit_event_with_payload(
@@ -470,12 +490,12 @@ async fn import(
                             anyhow::bail!("error importing {}: {}", name, cause);
                         }
                         iroh_blobs::api::blobs::AddProgressItem::Done(tt) => {
-                            progress.lock().unwrap().advance(
+                            let snapshot = progress.lock().unwrap().advance_take_emit(
                                 item_size,
                                 &mut item_done,
                                 item_size,
-                                app_handle,
                             );
+                            PreparationProgress::emit_payload(app_handle, snapshot);
                             break tt;
                         }
                     }

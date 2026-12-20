@@ -1416,7 +1416,17 @@ impl CrocTransferWatch {
         }
     }
 
+    #[cfg(test)]
     fn observe_line(&mut self, line: &str, now: Instant) -> bool {
+        self.observe_line_with_progress(line, now, None)
+    }
+
+    fn observe_line_with_progress(
+        &mut self,
+        line: &str,
+        now: Instant,
+        preparsed_progress: Option<Option<&CrocProgress>>,
+    ) -> bool {
         let cleaned = strip_ansi(line);
         let trimmed = cleaned.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -1444,29 +1454,35 @@ impl CrocTransferWatch {
             || lower.contains("saving files")
         {
             self.verifying_or_saving = true;
-        } else if let Some(json) = trimmed.strip_prefix("DATABEAM_TRANSFER_V1 ") {
-            if let Ok(progress) = serde_json::from_str::<CrocProgress>(json) {
-                if progress.done <= progress.total && progress.files_done <= progress.files_total {
-                    self.payload_started = true;
-                    let completed_receive = self.is_receive
-                        && progress.total > 0
-                        && progress.done == progress.total
-                        && progress.files_done >= progress.files_total;
-                    if self.last_done.is_none_or(|prev| progress.done > prev) {
-                        self.last_done = Some(progress.done);
-                        self.last_progress_at = Some(now);
-                        self.verifying_or_saving = completed_receive;
-                        // Ignore a brief buffered TCP write flush (<2s) right after a network/VPN change
-                        // so we do not erase the 5s stall watchdog; sustained progress >=2s later clears it.
-                        if self
-                            .pending_change_at
-                            .is_some_and(|changed_at| now.saturating_duration_since(changed_at) >= Duration::from_secs(2))
-                        {
-                            self.pending_change_at = None;
-                        }
-                    } else if completed_receive {
-                        self.verifying_or_saving = true;
+        } else if trimmed.starts_with("DATABEAM_TRANSFER_V1 ") {
+            let owned;
+            let progress = match preparsed_progress {
+                Some(parsed) => parsed,
+                None => {
+                    owned = parse_croc_transfer_event(trimmed);
+                    owned.as_ref()
+                }
+            };
+            if let Some(progress) = progress {
+                self.payload_started = true;
+                let completed_receive = self.is_receive
+                    && progress.total > 0
+                    && progress.done == progress.total
+                    && progress.files_done >= progress.files_total;
+                if self.last_done.is_none_or(|prev| progress.done > prev) {
+                    self.last_done = Some(progress.done);
+                    self.last_progress_at = Some(now);
+                    self.verifying_or_saving = completed_receive;
+                    // Ignore a brief buffered TCP write flush (<2s) right after a network/VPN change
+                    // so we do not erase the 5s stall watchdog; sustained progress >=2s later clears it.
+                    if self
+                        .pending_change_at
+                        .is_some_and(|changed_at| now.saturating_duration_since(changed_at) >= Duration::from_secs(2))
+                    {
+                        self.pending_change_at = None;
                     }
+                } else if completed_receive {
+                    self.verifying_or_saving = true;
                 }
             }
         }
@@ -4314,11 +4330,20 @@ where
                                     let _ = tx.send(TransferMsg::Code(code));
                                 }
                             }
+                            // Parse DATABEAM_TRANSFER_V1 JSON once per line and share it
+                            // between the stall watchdog and the UI emitter.
+                            let parsed_progress = line
+                                .contains("DATABEAM_TRANSFER_V1 ")
+                                .then(|| parse_croc_transfer_event(strip_ansi(line).trim()));
                             if !is_stdout {
                                 let should_probe = {
                                     let now = Instant::now();
                                     let mut watch = transfer_watch.lock().unwrap_or_else(|e| e.into_inner());
-                                    let interrupted = watch.observe_line(line, now);
+                                    let interrupted = watch.observe_line_with_progress(
+                                        line,
+                                        now,
+                                        parsed_progress.as_ref().map(|p| p.as_ref()),
+                                    );
                                     interrupted && watch.should_probe_now(now, true)
                                 };
                                 if should_probe {
@@ -4327,7 +4352,13 @@ where
                                     }
                                 }
                             }
-                            parse_croc_output(line, tx, cancel, !announce_code);
+                            parse_croc_output_with_progress(
+                                line,
+                                tx,
+                                cancel,
+                                !announce_code,
+                                parsed_progress,
+                            );
                         },
                         cancel,
                     )
@@ -6188,11 +6219,31 @@ fn croc_preparation_summary(line: &str) -> bool {
         && matches!(unit, "B" | "kB" | "KB" | "MB" | "GB" | "TB" | "PB" | "EB"))
 }
 
+fn parse_croc_transfer_event(trimmed: &str) -> Option<CrocProgress> {
+    let json = trimmed.strip_prefix("DATABEAM_TRANSFER_V1 ")?;
+    let progress = serde_json::from_str::<CrocProgress>(json).ok()?;
+    (progress.done <= progress.total
+        && progress.files_done <= progress.files_total
+        && progress.speed_bps.is_finite()
+        && progress.speed_bps >= 0.0)
+        .then_some(progress)
+}
+
 fn parse_croc_output(
     line: &str,
     tx: &mpsc::Sender<TransferMsg>,
     cancel: &Arc<AtomicBool>,
     publish_code: bool,
+) {
+    parse_croc_output_with_progress(line, tx, cancel, publish_code, None);
+}
+
+fn parse_croc_output_with_progress(
+    line: &str,
+    tx: &mpsc::Sender<TransferMsg>,
+    cancel: &Arc<AtomicBool>,
+    publish_code: bool,
+    preparsed_progress: Option<Option<CrocProgress>>,
 ) {
     let cleaned = strip_ansi(line);
     let trimmed = cleaned.trim();
@@ -6213,12 +6264,13 @@ fn parse_croc_output(
         return;
     }
     if trimmed == "DATABEAM_VERIFY_V1" { let _ = tx.send(TransferMsg::CrocVerifying); return; }
-    if let Some(json) = trimmed.strip_prefix("DATABEAM_TRANSFER_V1 ") {
-        if let Ok(progress) = serde_json::from_str::<CrocProgress>(json) {
-            if progress.done <= progress.total && progress.files_done <= progress.files_total
-                && progress.speed_bps.is_finite() && progress.speed_bps >= 0.0 {
-                let _ = tx.send(TransferMsg::CrocProgress(progress));
-            }
+    if trimmed.starts_with("DATABEAM_TRANSFER_V1 ") {
+        let progress = match preparsed_progress {
+            Some(parsed) => parsed,
+            None => parse_croc_transfer_event(trimmed),
+        };
+        if let Some(progress) = progress {
+            let _ = tx.send(TransferMsg::CrocProgress(progress));
         }
         return;
     }

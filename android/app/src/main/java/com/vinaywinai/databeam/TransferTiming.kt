@@ -1,7 +1,6 @@
 package com.vinaywinai.databeam
 
 import org.json.JSONObject
-import java.util.Locale
 
 /** Monotonic active time. Only accumulated durations survive process death. */
 class TransferTiming(saved:JSONObject?=null) {
@@ -44,10 +43,11 @@ class TransferTiming(saved:JSONObject?=null) {
     fun save(state:JSONObject){state.put("timing",JSONObject().put("elapsedMs",elapsed).put("payloadMs",payload).put("bytes",bytes).put("started",started).put("complete",complete).apply{completedElapsed?.let{put("completedElapsedMs",it)}})}
 
     companion object {
+        private fun pad2(value:Long):String = if(value<10)"0$value" else value.toString()
         fun duration(ms:Long):String {
             val seconds=ms.coerceAtLeast(0)/1000
-            return if(seconds>=3600)String.format(Locale.ROOT,"%d:%02d:%02d",seconds/3600,seconds/60%60,seconds%60)
-            else String.format(Locale.ROOT,"%d:%02d",seconds/60,seconds%60)
+            return if(seconds>=3600)"${seconds/3600}:${pad2(seconds/60%60)}:${pad2(seconds%60)}"
+            else "${seconds/60}:${pad2(seconds%60)}"
         }
         fun elapsedText(state:JSONObject):String=state.optJSONObject("timing")?.let{
             // Older native sender sessions did not retain their completion time.

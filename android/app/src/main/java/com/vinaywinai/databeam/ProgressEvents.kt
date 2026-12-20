@@ -47,17 +47,26 @@ object ProgressEvents {
             else->null
         }
     }.getOrNull()
+    private fun formatOneDecimal(value:Double):String {
+        val scaled=(value*10.0).roundToLong()
+        return "${scaled/10}.${kotlin.math.abs(scaled%10)}"
+    }
+    private fun formatTwoDecimals(value:Double):String {
+        val scaled=(value*100.0).roundToLong()
+        val frac=kotlin.math.abs(scaled%100)
+        return "${scaled/100}.${if(frac<10)"0$frac" else "$frac"}"
+    }
     fun size(bytes:Long):String=when {
-        bytes>=1073741824L->"%.2f GiB".format(bytes/1073741824.0)
-        bytes>=1048576L->"%.1f MiB".format(bytes/1048576.0)
-        bytes>=1024->"%.1f KiB".format(bytes/1024.0)
+        bytes>=1073741824L->"${formatTwoDecimals(bytes/1073741824.0)} GiB"
+        bytes>=1048576L->"${formatOneDecimal(bytes/1048576.0)} MiB"
+        bytes>=1024->"${formatOneDecimal(bytes/1024.0)} KiB"
         else->"$bytes B"
     }
     fun percent(done:Long,total:Long,filesDone:Int=0,filesTotal:Int=0)=if(total>0)(done.toDouble()/total*100).toInt().coerceIn(0,100) else if(filesTotal>0)(filesDone.toDouble()/filesTotal*100).toInt().coerceIn(0,100) else 0
     fun permille(done:Long,total:Long,filesDone:Int=0,filesTotal:Int=0)=if(total>0)(done.toDouble()/total*1000).toInt().coerceIn(0,1000) else if(filesTotal>0)(filesDone.toDouble()/filesTotal*1000).toInt().coerceIn(0,1000) else 0
     fun percentLabel(done:Long,total:Long,filesDone:Int=0,filesTotal:Int=0):String {
         val ratio=if(total>0)(done.toDouble()/total).coerceIn(0.0,1.0) else if(filesTotal>0)(filesDone.toDouble()/filesTotal).coerceIn(0.0,1.0) else return "0%"
-        return if(total>0)"%.1f%%".format(ratio*100.0) else "${(ratio*100.0).toInt()}%"
+        return if(total>0)"${formatOneDecimal(ratio*100.0)}%" else "${(ratio*100.0).toInt()}%"
     }
     fun crocPhase(line:String):String? {
         val clean=line.replace(ansiRegex,"").trim().lowercase()

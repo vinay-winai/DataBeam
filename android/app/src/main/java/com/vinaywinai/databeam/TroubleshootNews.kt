@@ -19,7 +19,7 @@ object TroubleshootNews {
         val preferences=prefs(c)
         val latest=preferences.getString("latest",null)
         val seen=GuideNews.initialSeen(preferences.getString("seen",null),latest,baseline)
-        if(!preferences.contains("seen"))preferences.edit().putString("seen",seen).commit()
+        if(!preferences.contains("seen"))preferences.edit().putString("seen",seen).apply()
         return GuideNews(seen,latest)
     }
     fun hasUnread(c:Context)=load(c).hasUnread()

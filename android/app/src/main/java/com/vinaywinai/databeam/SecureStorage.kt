@@ -95,11 +95,11 @@ object SecureStorage {
 
     // Legacy-plaintext migration record (B7, mirrors desktop secure_storage):
     // each AAD (settings/state singletons; per-record for history files) is
-    // recorded after an encrypted write persists for it. Afterwards, plaintext
-    // presented for that AAD is rejected instead of trusted, so an attacker
-    // who can write app storage cannot strip an envelope and have crafted
-    // plaintext accepted. AADs never yet encrypted (not-yet-migrated legacy
-    // siblings) are still accepted and migrate on next write.
+    // recorded after an encrypted write persists for it. While this record is
+    // intact, plaintext presented for that AAD is rejected instead of trusted
+    // (accidental-downgrade / partial-migration protection), while AADs never
+    // yet encrypted still migrate on next write. It does not defend against
+    // an attacker who can delete or edit app storage SharedPreferences.
     private const val MIGRATION_PREFS = "databeam_storage_migration"
     private const val MIGRATED_AADS_KEY = "migrated_aads"
     private val migrationPrefsLock = Any()

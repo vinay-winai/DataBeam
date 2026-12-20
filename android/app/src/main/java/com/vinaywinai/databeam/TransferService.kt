@@ -117,7 +117,7 @@ class TransferService : Service() {
                     if(prefs===lastStatePrefs && raw==lastParsedStateRaw) lastParsedState else null
                 }
                 if(template!=null){
-                    template
+                    JSONObject(template.toString())
                 } else {
                     val cached=synchronized(stateCacheLock){
                         if(prefs===lastStatePrefs && raw==lastStateRaw) lastDecryptedStateJson else null
@@ -126,7 +126,7 @@ class TransferService : Service() {
                         runCatching{JSONObject(cached)}.getOrDefault(JSONObject()).also{parsed->
                             synchronized(stateCacheLock){
                                 lastParsedStateRaw=raw
-                                lastParsedState=parsed
+                                lastParsedState=JSONObject(parsed.toString())
                             }
                         }
                     } else {
@@ -144,7 +144,7 @@ class TransferService : Service() {
                                         lastStateRaw=raw
                                         lastDecryptedStateJson=text
                                         lastParsedStateRaw=raw
-                                        lastParsedState=parsed
+                                        lastParsedState=JSONObject(parsed.toString())
                                     }
                                 }
                             } ?: JSONObject()
@@ -260,7 +260,6 @@ class TransferService : Service() {
     @Volatile private var backgroundTimedOut=false
     private var wake: PowerManager.WakeLock? = null
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
-    private var multicast: android.net.wifi.WifiManager.MulticastLock? = null
     private var state = JSONObject()
     private var job: Thread? = null
     private var lastProgressNotice=0L
@@ -717,16 +716,18 @@ class TransferService : Service() {
                                 checkpointCroc()
                             }
                         }else null
+                        val sourceDigests=mutableMapOf<String,Pair<Long,ByteArray>>()
+                        val verifiedUris=mutableMapOf<String,String>()
                         Storage.publishDownloads(this,File(output),published,{stopping.get()},config.optString("saveFolder"),directories,{_,_->
                             synchronized(this){state.put("publishedDirectories",JSONObject(directories.toString()))}
                             if(crocFiles)checkpointCroc() else persist()
-                        },wrapper,topLevelNames,nativeWrapper){_,_->
+                        },wrapper,topLevelNames,nativeWrapper,sourceDigests,verifiedUris){_,_->
                             synchronized(this){state.put("published",JSONObject(published.toString()))}
                             if(crocFiles)checkpointCroc() else persist()
                         }
                         if(unwrap)synchronized(this){state.put(if(crocFiles)"crocMoved" else "nativeMoved",true)}
                         val receipt=synchronized(this){JSONObject(state.toString())}
-                        TransferCleanup.saved(this,receipt)
+                        TransferCleanup.saved(this,receipt,sourceDigests,verifiedUris)
                         synchronized(this){
                             state.put("workingCleaned",true)
                             state.remove("nativeReadyToSave")
@@ -832,7 +833,7 @@ class TransferService : Service() {
                         }
                         timing.pause(SystemClock.elapsedRealtime());timing.save(state)
                     }
-                    wake?.let { if(it.isHeld) it.release() };wifiLock?.let { if(it.isHeld) runCatching { it.release() } };wifiLock=null;multicast?.let{if(it.isHeld)it.release()}
+                    wake?.let { if(it.isHeld) it.release() };wifiLock?.let { if(it.isHeld) runCatching { it.release() } };wifiLock=null
                     if(cancelledPartialPrompt){
                         clearState(this@TransferService,sync=true)
                     }else{
@@ -1936,7 +1937,6 @@ class TransferService : Service() {
     private fun releaseLocks() {
         wake?.let{if(it.isHeld)runCatching{it.release()}}
         wifiLock?.let{if(it.isHeld)runCatching{it.release()}};wifiLock=null
-        multicast?.let{if(it.isHeld)runCatching{it.release()}}
     }
     override fun onTimeout(startId:Int,fgsType:Int) {
         backgroundTimedOut=true

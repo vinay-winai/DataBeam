@@ -997,10 +997,11 @@ class MainActivity:ComponentActivity() {
         if(persist)AppSettings.setVerifySas(this,if(send)"send" else "receive",checked)
     }
     private var lastAppliedLocked:Boolean?=null
-    private fun lockConfiguration(locked:Boolean,state:JSONObject?=null){
+    private fun lockConfiguration(locked:Boolean,state:JSONObject?=null,force:Boolean=false){
         // The panel tree-walk is pure churn when the locked state did not
         // change (constant during a running transfer); validation still runs.
-        if(lastAppliedLocked==locked){updateValidationAndPrimary(state);return}
+        // Rebuilt screens (e.g. showSettings) pass force=true.
+        if(!force && lastAppliedLocked==locked){updateValidationAndPrimary(state);return}
         lastAppliedLocked=locked
         quickActions.isEnabled=!locked;quickActions.alpha=if(locked).45f else 1f
         quickBack.isEnabled=!locked;quickBack.alpha=if(locked).45f else 1f
@@ -1682,7 +1683,7 @@ class MainActivity:ComponentActivity() {
         @Suppress("DEPRECATION") val version=packageManager.getPackageInfo(packageName,0).versionName.orEmpty()
         label(panel,"v$version").apply{textSize=12f;contentDescription="Version $version";setTextColor(Color.LTGRAY);setPadding(0,dp(14),0,dp(4))}
         selectTab("settings")
-        lockConfiguration(configurationLocked())
+        lockConfiguration(configurationLocked(),force=true)
         if(hasExpandedLowerSection)scrollToBottom()
     }
     private fun showStorageCleanup(manual:Boolean){
@@ -1845,6 +1846,7 @@ class MainActivity:ComponentActivity() {
         if(selected!="Croc"){browserSend=false;quickCrocRelayKeepLan=false}
         browserGuidance.visibility=if(tab=="send" && selected=="Croc" && browserSend)View.VISIBLE else View.GONE
         if(codeMode!=selected){
+            if(codeMode.isNotEmpty())flushPendingSendCodeSave()
             codeMode=selected;setSendCodeQuietly(AppSettings.code(this,selected))
         }
         for((page,button) in navigationTabs){
@@ -3026,9 +3028,10 @@ class MainActivity:ComponentActivity() {
         transferPanel.visibility=if(tab=="transfer" && hasTransferCard)View.VISIBLE else View.GONE
         transferEmpty.visibility=if(tab=="transfer" && !hasTransferCard)View.VISIBLE else View.GONE
     }
+    private val relayResultLineRegex=Regex("(?m)^.*(?:Reachable|Unreachable|Check failed|No public relay).*$")
     private fun relayResultColors(value:CharSequence):CharSequence {
         val colored=android.text.SpannableString(value)
-        Regex("(?m)^.*(?:Reachable|Unreachable|Check failed|No public relay).*$").findAll(value).forEach{match->
+        relayResultLineRegex.findAll(value).forEach{match->
             val good=match.value.contains("Reachable") && !match.value.contains("Unreachable")
             colored.setSpan(android.text.style.ForegroundColorSpan(if(good)Color.rgb(115,220,130) else Color.rgb(255,205,110)),match.range.first,match.range.last+1,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
@@ -3138,8 +3141,10 @@ class MainActivity:ComponentActivity() {
             extendedActive=extendedActive,
             extendedRemainingCount=remaining,
         )
-        headerVpnBadge.text=headerBadge.orEmpty()
-        headerVpnRow.visibility=if(headerBadge!=null)View.VISIBLE else View.GONE
+        val nextText=headerBadge.orEmpty()
+        if(headerVpnBadge.text.toString()!=nextText)headerVpnBadge.text=nextText
+        val nextVis=if(headerBadge!=null)View.VISIBLE else View.GONE
+        if(headerVpnRow.visibility!=nextVis)headerVpnRow.visibility=nextVis
     }
     override fun onStart(){
         super.onStart()
@@ -3165,7 +3170,7 @@ class MainActivity:ComponentActivity() {
             if(verifySasReceiveChoice.isChecked!=savedReceiveSas)setVerifySasChecked(false,savedReceiveSas,persist=false)
         }
         updateBackgroundStatus();updateVpnBadges();render();handler.removeCallbacks(ticker);handler.postDelayed(ticker,500);updateTroubleshootBadge();updateAppUpdateBadge()
-        TroubleshootNews.check(applicationContext,force=true){runOnUiThread{if(!isDestroyed)updateTroubleshootBadge()}}
+        TroubleshootNews.check(applicationContext){runOnUiThread{if(!isDestroyed)updateTroubleshootBadge()}}
         AppUpdateChecker.check(applicationContext,installedVersionName()){runOnUiThread{if(!isDestroyed)updateAppUpdateBadge()}}
         RelayRecovery.refreshRelaysAsync(applicationContext)
         // The first scan also clears inactive senders and expired transfer data.

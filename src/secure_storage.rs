@@ -45,11 +45,12 @@ pub(crate) fn clear_cached_keys_for_tests() {
 
 /// Per-directory record of filenames confirmed encrypted (one per line).
 /// read_encrypted_or_legacy_json refuses legacy plaintext only for a file
-/// recorded here (B7): an attacker who can write the storage dir cannot
-/// strip an envelope and have crafted plaintext trusted for a file that
-/// has already migrated, while not-yet-migrated legacy siblings in the
-/// same directory are still accepted (and migrated on load). A single
-/// directory-wide marker would lock those siblings out mid-migration.
+/// recorded here (B7): when this marker is intact, a stripped/corrupted
+/// plaintext replacement of an already-migrated file is rejected while
+/// not-yet-migrated legacy siblings in the same directory still migrate on
+/// load. This is accidental-downgrade / partial-migration protection, not
+/// defense against an attacker who already has write access to the storage
+/// directory (they could delete or truncate `.databeam-storage-v1`).
 fn storage_migration_marker(dir: &Path) -> PathBuf {
     dir.join(".databeam-storage-v1")
 }

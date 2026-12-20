@@ -510,7 +510,7 @@ object TransferCleanup {
     fun savedReceive(c:Context,id:String):JSONObject? {
         val current=TransferService.state(c)
         val saved=if(current.optString("id")==id)current else records(c)[id]
-        return saved?.takeIf{isSavedNativeReceive(c,it)}?.also{
+        return saved?.takeIf{isSavedNativeReceive(c,it)}?.let{JSONObject(it.toString())}?.also{
             if(it.optString("status")!="paused")it.put("status","interrupted")
             it.put("connectionRetained",false)
         }
@@ -756,18 +756,44 @@ object TransferCleanup {
         input.use{stream->val buffer=ByteArray(256*1024);while(true){check();val n=stream.read(buffer);if(n<0)break;digest.update(buffer,0,n);bytes+=n}}
         return bytes to digest.digest()
     }
-    fun matches(c:Context,file:File,uri:Uri,check:()->Unit={}):Boolean = runCatching {
-        if(uri.scheme=="file" && File(uri.path!!).canonicalFile.toPath().startsWith(File(c.applicationInfo.dataDir).canonicalFile.toPath()))return@runCatching false
-        if(Files.isSymbolicLink(file.toPath()) || !file.isFile)return@runCatching false
-        val original=hash(file.inputStream(),check);val saved=c.contentResolver.openInputStream(uri)?.let{hash(it,check)} ?: return@runCatching false
-        original.first==saved.first && original.second.contentEquals(saved.second)
+    private fun isSafeDestinationUri(c:Context,uri:Uri):Boolean =
+        !(uri.scheme=="file" && File(uri.path!!).canonicalFile.toPath().startsWith(File(c.applicationInfo.dataDir).canonicalFile.toPath()))
+    fun matchedDigest(c:Context,file:File,uri:Uri,check:()->Unit={}):Pair<Long,ByteArray>? = runCatching {
+        if(!isSafeDestinationUri(c,uri))return@runCatching null
+        if(Files.isSymbolicLink(file.toPath()) || !file.isFile)return@runCatching null
+        val original=hash(file.inputStream(),check);val saved=c.contentResolver.openInputStream(uri)?.let{hash(it,check)} ?: return@runCatching null
+        if(original.first==saved.first && original.second.contentEquals(saved.second)) original else null
+    }.getOrNull()
+    private fun matchesDigest(c:Context,file:File,uri:Uri,expected:Pair<Long,ByteArray>,check:()->Unit={}):Boolean = runCatching {
+        if(!isSafeDestinationUri(c,uri))return@runCatching false
+        if(Files.isSymbolicLink(file.toPath()) || !file.isFile || file.length()!=expected.first)return@runCatching false
+        val saved=c.contentResolver.openInputStream(uri)?.let{hash(it,check)} ?: return@runCatching false
+        expected.first==saved.first && expected.second.contentEquals(saved.second)
     }.getOrDefault(false)
-    private fun verify(c:Context,directory:File,published:JSONObject,dirs:JSONObject,check:()->Unit,wrapper:String=""):Boolean {
+    fun matches(c:Context,file:File,uri:Uri,check:()->Unit={}):Boolean = matchedDigest(c,file,uri,check)!=null
+    private fun verify(
+        c:Context,
+        directory:File,
+        published:JSONObject,
+        dirs:JSONObject,
+        check:()->Unit,
+        wrapper:String="",
+        sourceDigests:Map<String,Pair<Long,ByteArray>> = emptyMap(),
+        verifiedUris:Map<String,String> = emptyMap(),
+    ):Boolean {
         val root=if(wrapper.isEmpty())directory else File(directory,wrapper)
         if(!root.isDirectory || (wrapper.isNotEmpty() && root.canonicalFile.parentFile!=directory.canonicalFile))return false
         for(file in root.walkTopDown()){
             check();if(Files.isSymbolicLink(file.toPath()))return false
-            if(file.isFile){val relative=file.relativeTo(directory).invariantSeparatorsPath;val uri=published.optString(relative);if(uri.isEmpty() || !matches(c,file,Uri.parse(uri),check))return false}
+            if(file.isFile){
+                val relative=file.relativeTo(directory).invariantSeparatorsPath
+                val uri=published.optString(relative)
+                if(uri.isEmpty())return false
+                if(verifiedUris[relative]==uri)continue
+                val expected=sourceDigests[relative]
+                val ok=if(expected!=null)matchesDigest(c,file,Uri.parse(uri),expected,check) else matches(c,file,Uri.parse(uri),check)
+                if(!ok)return false
+            }
             else if(file!=root && file.list()?.isEmpty()==true){
                 val relative=file.relativeTo(directory).invariantSeparatorsPath;val uri=dirs.optString(relative)
                 if(uri.isEmpty())return false
@@ -777,9 +803,14 @@ object TransferCleanup {
         }
         return true
     }
-    fun saved(c:Context,state:JSONObject):Long {
+    fun saved(
+        c:Context,
+        state:JSONObject,
+        sourceDigests:Map<String,Pair<Long,ByteArray>> = emptyMap(),
+        verifiedUris:Map<String,String> = emptyMap(),
+    ):Long {
         val id=state.getString("id");val directory=target(c.filesDir,"received/$id")
-        require(verify(c,directory,state.optJSONObject("published") ?: JSONObject(),state.optJSONObject("publishedDirectories") ?: JSONObject(),{},state.optString("nativeWrapper"))){"Saved files could not be verified. Working copies were kept; resume to save them again."}
+        require(verify(c,directory,state.optJSONObject("published") ?: JSONObject(),state.optJSONObject("publishedDirectories") ?: JSONObject(),{},state.optString("nativeWrapper"),sourceDigests,verifiedUris)){"Saved files could not be verified. Working copies were kept; resume to save them again."}
         record(c,state,"complete") // Durable publication receipts precede deletion.
         var reclaimed=remove(c.filesDir,"received/$id")
         if(state.optString("mode")=="Croc")CrocBatchReview.clear(c,id)

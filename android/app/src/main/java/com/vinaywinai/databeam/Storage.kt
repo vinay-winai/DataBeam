@@ -77,6 +77,25 @@ object Storage {
         return parent
     }
 
+    private fun copyAndHash(
+        input: java.io.InputStream,
+        out: java.io.OutputStream,
+        stopped: () -> Boolean,
+    ): Pair<Long, ByteArray> {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(256 * 1024)
+        var bytes = 0L
+        while (true) {
+            check(!stopped()) { "Paused" }
+            val n = input.read(buffer)
+            if (n < 0) break
+            digest.update(buffer, 0, n)
+            out.write(buffer, 0, n)
+            bytes += n
+        }
+        return bytes to digest.digest()
+    }
+
     private fun publishTree(
         c: Context,
         file: File,
@@ -84,25 +103,19 @@ object Storage {
         tree: Uri,
         dirCache: MutableMap<String, Uri>,
         stopped: () -> Boolean,
-    ): Uri {
+    ): Pair<Uri, Pair<Long, ByteArray>> {
         val dirParts = relative.substringBeforeLast('/', "").split('/').filter { it.isNotEmpty() }
         val parent = ensureTreeDirectory(c, tree, dirParts, dirCache)
         check(!stopped()) { "Paused" }
         val name = relative.substringAfterLast('/')
         val uri = createFresh(c, parent, java.net.URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream", name)
         try {
-            file.inputStream().use { input ->
+            val digest = file.inputStream().use { input ->
                 (c.contentResolver.openOutputStream(uri, "w") ?: error("Could not open destination for writing")).use { out ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        check(!stopped()) { "Paused" }
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        out.write(buffer, 0, n)
-                    }
+                    copyAndHash(input, out, stopped)
                 }
             }
-            return uri
+            return uri to digest
         } catch (e: Throwable) {
             runCatching { D.deleteDocument(c.contentResolver, uri) }
             throw e
@@ -167,7 +180,7 @@ object Storage {
     }
 
     /** Publish completed files automatically; record each URI to make export retries idempotent. */
-    fun publishDownloads(c:Context,source:File,published:org.json.JSONObject,stopped:()->Boolean,folder:String="",directories:org.json.JSONObject=org.json.JSONObject(),recordDirectory:(String,String)->Unit={_,_->},wrapper:String="",topLevelNames:org.json.JSONObject?=null,stripWrapper:String="",record:(String,String)->Unit) {
+    fun publishDownloads(c:Context,source:File,published:org.json.JSONObject,stopped:()->Boolean,folder:String="",directories:org.json.JSONObject=org.json.JSONObject(),recordDirectory:(String,String)->Unit={_,_->},wrapper:String="",topLevelNames:org.json.JSONObject?=null,stripWrapper:String="",sourceDigests:MutableMap<String,Pair<Long,ByteArray>>?=null,verifiedUris:MutableMap<String,String>?=null,record:(String,String)->Unit) {
         require(source.isDirectory){"Received files are not ready"}
         val contentRoot=if(stripWrapper.isEmpty())source else File(source,safe(stripWrapper))
         if(stripWrapper.isNotEmpty()){
@@ -205,9 +218,18 @@ object Storage {
             check(!stopped()){ "Paused" }
             val relative=file.relativeTo(source).invariantSeparatorsPath
             val known=published.optString(relative)
-            if(known.isNotEmpty() && TransferCleanup.matches(c,file,Uri.parse(known)){check(!stopped()){"Paused"}})return@forEach
+            if(known.isNotEmpty()){
+                val matched=TransferCleanup.matchedDigest(c,file,Uri.parse(known)){check(!stopped()){"Paused"}}
+                if(matched!=null){
+                    sourceDigests?.put(relative,matched)
+                    verifiedUris?.put(relative,known)
+                    return@forEach
+                }
+            }
             if(safTree!=null) {
-                val uri=publishTree(c,file,destination(relative),safTree,safDirCache,stopped).toString()
+                val (createdUri,digest)=publishTree(c,file,destination(relative),safTree,safDirCache,stopped)
+                val uri=createdUri.toString()
+                sourceDigests?.put(relative,digest)
                 published.put(relative,uri);record(relative,uri)
             } else if(android.os.Build.VERSION.SDK_INT>=29) {
                 val parent=destination(relative).substringBeforeLast('/',"")
@@ -219,11 +241,11 @@ object Storage {
                 }
                 val uri=c.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,values) ?: error("Cannot save to Downloads")
                 try {
-                    file.inputStream().use{input->(c.contentResolver.openOutputStream(uri,"w") ?: error("Could not open destination for writing")).use{out->
-                        val buffer=ByteArray(256*1024)
-                        while(true){check(!stopped()){ "Paused" };val n=input.read(buffer);if(n<0)break;out.write(buffer,0,n)}
+                    val digest=file.inputStream().use{input->(c.contentResolver.openOutputStream(uri,"w") ?: error("Could not open destination for writing")).use{out->
+                        copyAndHash(input,out,stopped)
                     }}
                     c.contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.Downloads.IS_PENDING,0)},null,null)
+                    sourceDigests?.put(relative,digest)
                     published.put(relative,uri.toString());record(relative,uri.toString())
                 }catch(e:Throwable){c.contentResolver.delete(uri,null,null);throw e}
             } else {
@@ -231,9 +253,11 @@ object Storage {
                 val name=destination(relative).substringAfterLast('/')
                 var dest=File(destFolder,name);var suffix=1
                 while(dest.exists()){dest=File(destFolder,"${suffix++}_$name")}
-                file.inputStream().use{input->dest.outputStream().use{input.copyTo(it, 256 * 1024)}}
+                val digest=file.inputStream().use{input->dest.outputStream().use{out->copyAndHash(input,out,stopped)}}
                 android.media.MediaScannerConnection.scanFile(c,arrayOf(dest.absolutePath),null,null)
-                val uri=Uri.fromFile(dest).toString();published.put(relative,uri);record(relative,uri)
+                val uri=Uri.fromFile(dest).toString()
+                sourceDigests?.put(relative,digest)
+                published.put(relative,uri);record(relative,uri)
             }
         }
     }
