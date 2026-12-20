@@ -1,0 +1,230 @@
+"""Non-destructive Android UI checks for Croc routing options, custom relay badge, and VPN header badge."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+sys.stdout.reconfigure(encoding="utf-8")
+
+ADB = os.environ.get("ADB", "X:/asproj/platform-tools/adb.exe")
+APP = os.environ.get("DATABEAM_TEST_PACKAGE", "com.vinaywinai.databeam.preview")
+ACTIVITY = f"{APP}/com.vinaywinai.databeam.MainActivity"
+EXPECTED_ROUTE_LABELS = (
+    "Auto",
+    "Prefer Direct",
+    "Prefer Relay (keep LAN)",
+    "Always Relay",
+)
+BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def adb(*args: str, timeout: int = 25, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [ADB, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=check,
+    )
+
+
+def dump_nodes(remote: str = "/sdcard/databeam-ui.xml") -> list[dict]:
+    adb("shell", "uiautomator", "dump", remote, timeout=25)
+    raw = adb("exec-out", "cat", remote, timeout=20).stdout
+    adb("shell", "rm", "-f", remote, timeout=15, check=False)
+    root = ET.fromstring(raw)
+    nodes = []
+    for elem in root.iter("node"):
+        text = elem.attrib.get("text", "")
+        desc = elem.attrib.get("content-desc", "")
+        cls = elem.attrib.get("class", "")
+        bounds = elem.attrib.get("bounds", "")
+        m = BOUNDS_RE.match(bounds)
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        nodes.append(
+            {
+                "text": text,
+                "desc": desc,
+                "class": cls,
+                "center": ((x1 + x2) // 2, (y1 + y2) // 2),
+                "bounds": (x1, y1, x2, y2),
+                "clickable": elem.attrib.get("clickable") == "true",
+                "checked": elem.attrib.get("checked") == "true",
+            }
+        )
+    return nodes
+
+
+def find_node(nodes: list[dict], predicate) -> dict | None:
+    for n in nodes:
+        if predicate(n):
+            return n
+    return None
+
+
+def tap(node: dict) -> None:
+    x, y = node["center"]
+    adb("shell", "input", "tap", str(x), str(y), timeout=15)
+
+
+def screencap(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    remote = "/sdcard/databeam-gui-check.png"
+    adb("shell", "screencap", "-p", remote, timeout=20)
+    adb("pull", remote, str(path), timeout=20)
+    adb("shell", "rm", "-f", remote, timeout=15, check=False)
+
+
+def scroll_down() -> None:
+    adb("shell", "input", "swipe", "540", "1700", "540", "650", "300", timeout=15)
+
+
+def scroll_up() -> None:
+    adb("shell", "input", "swipe", "540", "650", "540", "1700", "300", timeout=15)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-vpn", choices=("none", "local", "peer", "both"), default="none")
+    parser.add_argument("--expect-custom-relay", default="129.225.84.238:9109")
+    parser.add_argument("--screenshot-dir", type=Path)
+    parser.add_argument("--check-settings", action="store_true")
+    args = parser.parse_args()
+
+    adb("shell", "am", "start", "-n", ACTIVITY, timeout=20)
+    nodes = dump_nodes()
+
+    # Header VPN badge check.
+    texts = [n["text"] for n in nodes if n["text"]]
+    vpn_hits = [t for t in texts if "VPN detected" in t or "Local & Peer VPN" in t or "Peer VPN" in t]
+    if args.expect_vpn == "none":
+        assert not vpn_hits, f"Expected no VPN badge, saw: {vpn_hits}"
+    elif args.expect_vpn == "local":
+        assert any("VPN detected" in t and "Peer" not in t for t in vpn_hits), f"Expected local VPN badge, saw: {vpn_hits}"
+    elif args.expect_vpn == "peer":
+        assert any("Peer VPN detected" in t for t in vpn_hits), f"Expected peer VPN badge, saw: {vpn_hits}"
+    elif args.expect_vpn == "both":
+        assert any("Local & Peer VPN" in t for t in vpn_hits), f"Expected Local & Peer VPN badge, saw: {vpn_hits}"
+    print(f"PASS header VPN badge ({args.expect_vpn}): {vpn_hits or ['<none>']}", flush=True)
+
+    # Check Croc Send tab custom relay badge (switch via Quick Actions if currently on another engine).
+    send_tab = find_node(nodes, lambda n: n["text"].strip().lower() == "send" and n["clickable"])
+    if send_tab:
+        tap(send_tab)
+        nodes = dump_nodes()
+    quick = find_node(nodes, lambda n: "Quick" in n["desc"] or "Quick actions" in n["text"])
+    if quick and args.expect_custom_relay:
+        tap(quick)
+        esm = find_node(dump_nodes(), lambda n: n["text"].strip() == "EasySendMe")
+        if esm:
+            tap(esm)
+            enodes = dump_nodes()
+            etexts = [n["text"] for n in enodes if n["text"]]
+            assert not any("Custom relay active" in t for t in etexts), f"EasySendMe leaked custom relay badge: {etexts}"
+            assert not any(t.strip() == "Turn off custom relay" for t in etexts), "EasySendMe leaked Turn off custom relay button"
+            print("PASS EasySendMe hides custom relay badge and button", flush=True)
+            if args.screenshot_dir:
+                screencap(args.screenshot_dir / f"android-esm-{args.expect_vpn}.png")
+        nodes = dump_nodes()
+        q2 = find_node(nodes, lambda n: "Quick" in n["desc"] or "Quick actions" in n["text"])
+        if q2:
+            tap(q2)
+            croc_text = find_node(dump_nodes(), lambda n: n["text"].strip() == "Send text")
+            if croc_text:
+                tap(croc_text)
+    nodes = dump_nodes()
+    if args.screenshot_dir:
+        screencap(args.screenshot_dir / f"android-send-{args.expect_vpn}.png")
+    send_texts = [n["text"] for n in nodes if n["text"]]
+    if args.expect_custom_relay:
+        custom_hit = any(f"Custom relay active: {args.expect_custom_relay}" in t for t in send_texts)
+        off_btn = any(t.strip() == "Turn off custom relay" for t in send_texts)
+        assert custom_hit and off_btn, f"Expected Croc custom relay badge & off button; got badge={custom_hit} off_btn={off_btn}"
+        print(f"PASS Croc Send shows custom relay badge and Turn off button ({args.expect_custom_relay})", flush=True)
+
+    if args.check_settings:
+        nodes = dump_nodes()
+        settings_btn = find_node(
+            nodes,
+            lambda n: n["text"].strip().lower() == "settings" or n["desc"].strip().lower() == "settings",
+        )
+        assert settings_btn is not None, "Could not locate Settings button"
+        tap(settings_btn)
+        # Expand Transfers if collapsed.
+        snodes = dump_nodes()
+        transfers_hdr = find_node(snodes, lambda n: n["desc"] == "Transfers, collapsed")
+        if transfers_hdr:
+            tap(transfers_hdr)
+            snodes = dump_nodes()
+        found_routing = False
+        for _ in range(4):
+            stexts = [n["text"] for n in snodes if n["text"]]
+            if any("Croc file routing" in t for t in stexts):
+                btn = find_node(snodes, lambda n: "Croc file routing" in n["text"] and n["clickable"])
+                if btn:
+                    tap(btn)
+                    pnodes = dump_nodes()
+                    ptexts = [n["text"].strip() for n in pnodes if n["text"].strip()]
+                    missing = [opt for opt in EXPECTED_ROUTE_LABELS if opt not in ptexts]
+                    assert not missing, f"Missing Croc file routing options {missing}; saw {ptexts}"
+                    print(f"PASS Settings -> Croc file routing lists all 4 options: {EXPECTED_ROUTE_LABELS}", flush=True)
+                    if args.screenshot_dir:
+                        screencap(args.screenshot_dir / "android-routing-options.png")
+                    adb("shell", "input", "keyevent", "4", timeout=10)
+                    found_routing = True
+                    break
+            scroll_down()
+            snodes = dump_nodes()
+        assert found_routing, "Did not find Settings -> Croc file routing"
+        # Collapse Transfers back if expanded, then expand Relays.
+        for _ in range(3):
+            scroll_up()
+        snodes = dump_nodes()
+        transfers_open = find_node(snodes, lambda n: n["desc"].startswith("Transfers, expanded"))
+        if transfers_open:
+            tap(transfers_open)
+            snodes = dump_nodes()
+        relays_hdr = find_node(snodes, lambda n: n["desc"] == "Relays, collapsed")
+        if relays_hdr:
+            tap(relays_hdr)
+        found_relays = False
+        for _ in range(4):
+            snodes = dump_nodes()
+            stexts = [n["text"] for n in snodes if n["text"]]
+            if any("None (Auto public relays)" in t for t in stexts):
+                found_relays = True
+                if args.expect_custom_relay:
+                    assert any(args.expect_custom_relay in t for t in stexts), (
+                        f"Expected custom relay {args.expect_custom_relay} in Settings -> Relays; saw {stexts}"
+                    )
+                if args.screenshot_dir:
+                    screencap(args.screenshot_dir / "android-relays.png")
+                print(f"PASS Settings -> Relays lists None (Auto public relays) and {args.expect_custom_relay}", flush=True)
+                break
+            scroll_down()
+        assert found_relays, "Did not find Settings -> Relays"
+        # Collapse Relays back to starting state.
+        for _ in range(3):
+            scroll_up()
+        snodes = dump_nodes()
+        relays_open = find_node(snodes, lambda n: n["desc"].startswith("Relays, expanded"))
+        if relays_open:
+            tap(relays_open)
+        send_tab = find_node(dump_nodes(), lambda n: n["text"].strip().lower() == "send" and n["clickable"])
+        if send_tab:
+            tap(send_tab)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

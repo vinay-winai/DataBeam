@@ -96,6 +96,7 @@ fn is_explicit_vpn_adapter(combined_lower: &str) -> bool {
         &[
             "proton",
             "wireguard",
+            "wiresock",
             "wintun",
             "openvpn",
             "tap-windows",
@@ -328,6 +329,17 @@ mod tests {
         let mut proton_split = proton_win;
         proton_split.is_default = false;
         assert!(detect_active_vpn(&[proton_split]));
+
+        let wiresock_split = VpnInterfaceCandidate {
+            name: "{GUID}".into(),
+            friendly_name: "stunnel-US-FREE-15".into(),
+            description: "WireSock Virtual Adapter".into(),
+            if_type: InterfaceType::ProprietaryVirtual,
+            is_default: false,
+            has_routable_ipv4: true,
+            ..base_candidate()
+        };
+        assert!(detect_active_vpn(&[wiresock_split]));
 
         let linux_wg = VpnInterfaceCandidate {
             name: "proton0".into(),

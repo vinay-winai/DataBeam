@@ -54,7 +54,7 @@ Unit tests alone are not enough when modifying **transfer protocols/engines, Cro
   # Build preview + instrumentation APKs (inside android/)
   ./gradlew -Ppreview=true assembleDebug assembleDebugAndroidTest
   ```
-  Run relevant `SmokeInstrumentation` flags (e.g. `cleanup_test`, `secure_storage_test`, `croc_history_qr_test`, `ui_controls_test`, `storage_test`) and relevant PC <-> Android scripts in `android/scripts/` (`device_smoke.py`, `croc_sas_e2e.py`, `easysendme_resume_e2e.py`, `mobile_polish_e2e.py`, `restart_e2e.py`, `settings_flow_e2e.py`, etc.) with `DATABEAM_TEST_PACKAGE=com.vinaywinai.databeam.preview`. Confirm test downloads are cleaned up and device preferences restored afterward.
+  Run relevant `SmokeInstrumentation` flags (e.g. `cleanup_test`, `secure_storage_test`, `croc_history_qr_test`, `ui_controls_test`, `storage_test`) and relevant PC <-> Android scripts in `android/scripts/` (`device_smoke.py`, `croc_sas_e2e.py`, `croc_matrix_e2e.py`, `croc_gui_verify.py`, `easysendme_resume_e2e.py`, `mobile_polish_e2e.py`, `restart_e2e.py`, `settings_flow_e2e.py`, etc.) with `DATABEAM_TEST_PACKAGE=com.vinaywinai.databeam.preview`. Confirm test downloads and scratch payloads are cleaned up (`/sdcard/Download/DataBeam`, app-private `files/received/<id>` & `files/smoke-fixture.bin`, and PC `android/.tools/smoke/`) and device preferences and VPN toggles restored afterward.
 
 ## Release Workflow (Maintainer Only)
 
