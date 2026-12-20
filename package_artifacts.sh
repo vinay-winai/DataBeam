@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+VERSION="$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version = "/{gsub(/\r/,""); sub(/^version = "/,""); sub(/".*$/,""); print; exit}' Cargo.toml)"
 if [[ -z "${VERSION}" ]]; then
   echo "Failed to read version from Cargo.toml"
   exit 1
@@ -32,9 +32,12 @@ copy_if_exists "${DIST_DIR}/databeam-windows-x64.pdb" "${DIST_DIR}/databeam_v${V
 if [[ -f "${DIST_DIR}/databeam_v${VERSION}_windows-x64.exe" ]]; then
   (
     cd "${DIST_DIR}"
-    zip -q -r "databeam_v${VERSION}_windows-x64.zip" \
-      "databeam_v${VERSION}_windows-x64.exe" \
-      "databeam_v${VERSION}_windows-x64.pdb"
+    rm -f "databeam_v${VERSION}_windows-x64.zip"
+    zip_entries=("databeam_v${VERSION}_windows-x64.exe")
+    if [[ -f "databeam_v${VERSION}_windows-x64.pdb" ]]; then
+      zip_entries+=("databeam_v${VERSION}_windows-x64.pdb")
+    fi
+    zip -q -r "databeam_v${VERSION}_windows-x64.zip" "${zip_entries[@]}"
   )
   echo "Created ${DIST_DIR}/databeam_v${VERSION}_windows-x64.zip"
 fi

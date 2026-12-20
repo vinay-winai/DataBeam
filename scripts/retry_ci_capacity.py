@@ -48,11 +48,11 @@ def retry_path(run):
         ):
             capacity_jobs.append(job)
 
+    if not capacity_jobs or len(capacity_jobs) != len(failed_jobs):
+        return None
     if len(capacity_jobs) == 1:
         return f"actions/jobs/{capacity_jobs[0]['id']}/rerun"
-    if capacity_jobs and len(capacity_jobs) == len(failed_jobs):
-        return f"{run_path}/rerun-failed-jobs"
-    return None
+    return f"{run_path}/rerun-failed-jobs"
 
 
 def still_current(run):

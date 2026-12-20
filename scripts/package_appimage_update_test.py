@@ -1,6 +1,7 @@
 """Build the fixed updater as v0.7.1, for upgrading to the existing stable release."""
 import argparse
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -9,6 +10,11 @@ root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--arch', choices=['x86_64', 'aarch64'], required=True)
 args = parser.parse_args()
+host_arch = {'amd64': 'x86_64', 'x86_64': 'x86_64', 'arm64': 'aarch64', 'aarch64': 'aarch64'}.get(
+    platform.machine().lower()
+)
+if host_arch != args.arch:
+    raise SystemExit(f'--arch {args.arch} requires a matching host machine (detected {platform.machine()!r})')
 files = [root / 'Cargo.toml', root / 'Cargo.lock']
 originals = {path: path.read_bytes() for path in files}
 try:

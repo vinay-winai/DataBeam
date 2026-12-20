@@ -1,5 +1,5 @@
 """Build the arm64 Android engines from pinned dependencies and patches."""
-import argparse, hashlib, json, os, shutil, subprocess, urllib.request, zipfile
+import argparse, hashlib, json, os, shutil, subprocess, tempfile, urllib.request, zipfile
 from pathlib import Path
 ANDROID=Path(__file__).resolve().parents[1]
 ROOT=ANDROID.parent
@@ -55,16 +55,44 @@ def main():
     recipe=json.loads((ANDROID/'croc-engine.json').read_text())
     work=ANDROID/'.tools/croc';work.mkdir(parents=True,exist_ok=True)
     archive=work/(recipe['upstream_tag']+'.zip')
-    if not archive.exists() and (ROOT/'target/croc-build'/ (recipe['upstream_tag']+'.zip')).exists():
-        shutil.copy2(ROOT/'target/croc-build'/(recipe['upstream_tag']+'.zip'),archive)
-    if not archive.exists():urllib.request.urlretrieve('https://codeload.github.com/schollz/croc/zip/refs/tags/'+recipe['upstream_tag'],archive)
-    if hashlib.sha256(archive.read_bytes()).hexdigest()!=recipe['source_sha256']:raise SystemExit('Croc source checksum mismatch')
-    source=work/('croc-'+recipe['upstream_tag'].removeprefix('v'))
+    expected_sha = recipe['source_sha256']
+    def sha256_file(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    def write_verified_archive(data):
+        if hashlib.sha256(data).hexdigest() != expected_sha:
+            raise SystemExit('Croc source checksum mismatch; refusing to cache')
+        fd, tmp_name = tempfile.mkstemp(prefix='.croc-src-', dir=work)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+            os.replace(tmp_path, archive)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    host_archive = ROOT/'target/croc-build'/(recipe['upstream_tag']+'.zip')
+    if not archive.exists() and host_archive.exists():
+        write_verified_archive(host_archive.read_bytes())
+    if not archive.exists():
+        url = 'https://codeload.github.com/schollz/croc/zip/refs/tags/' + recipe['upstream_tag']
+        with urllib.request.urlopen(url, timeout=120) as response:
+            write_verified_archive(response.read())
+    if sha256_file(archive) != expected_sha:
+        raise SystemExit('Croc source checksum mismatch')
+    source_name = 'croc-' + recipe['upstream_tag'].removeprefix('v')
+    source = work / source_name
     if not source.exists():
-        with zipfile.ZipFile(archive) as z:
-            for item in z.infolist():
-                if not (work/item.filename).resolve().is_relative_to(work.resolve()):raise SystemExit('Invalid archive path')
-            z.extractall(work)
+        with tempfile.TemporaryDirectory(prefix='.extract-', dir=work) as tmp_dir:
+            tmp_root = Path(tmp_dir).resolve()
+            with zipfile.ZipFile(archive) as z:
+                for item in z.infolist():
+                    if not (tmp_root/item.filename).resolve().is_relative_to(tmp_root):
+                        raise SystemExit('Invalid archive path')
+                z.extractall(tmp_root)
+            extracted = tmp_root / source_name
+            if not extracted.is_dir():
+                raise SystemExit(f'Expected extracted source directory: {extracted}')
+            os.replace(extracted, source)
     patch_specs = (
         ('patch', '.databeam-patch', 'Croc patch changed; remove android/.tools/croc and rebuild'),
         ('source_patch', '.databeam-source-patch', 'Android source adapter changed; rebuild from fresh pinned Croc source'),

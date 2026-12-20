@@ -26,6 +26,20 @@ def run(*args, cwd=ROOT, env=None):
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
+def write_bytes_atomic(path: Path, data: bytes, mode: int | None = None) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as tmp_file:
+            tmp_file.write(data)
+        if mode is not None:
+            tmp_path.chmod(mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target', action='append', required=True, choices=[*TARGETS, 'host'])
@@ -41,15 +55,19 @@ def main():
     work = ROOT / 'target/croc-build'
     work.mkdir(parents=True, exist_ok=True)
     archive = args.source_archive or work / (RECIPE['upstream_tag'] + '.zip')
+    if args.source_archive is not None and not archive.exists():
+        raise SystemExit(f'Specified source archive does not exist: {archive}')
     if not archive.exists():
         url = 'https://codeload.github.com/schollz/croc/zip/refs/tags/' + RECIPE['upstream_tag']
         with urllib.request.urlopen(url, timeout=120) as response:
             source_bytes = response.read()
-        archive.write_bytes(source_bytes)
+        if hashlib.sha256(source_bytes).hexdigest() != RECIPE['source_sha256']:
+            raise SystemExit('Croc source SHA-256 mismatch; refusing to cache or build')
+        write_bytes_atomic(archive, source_bytes)
     else:
         source_bytes = archive.read_bytes()
-    if hashlib.sha256(source_bytes).hexdigest() != RECIPE['source_sha256']:
-        raise SystemExit('Croc source SHA-256 mismatch; refusing to build')
+        if hashlib.sha256(source_bytes).hexdigest() != RECIPE['source_sha256']:
+            raise SystemExit('Croc source SHA-256 mismatch; refusing to build')
     with tempfile.TemporaryDirectory(prefix='source-', dir=work) as directory:
         destination = Path(directory).resolve()
         with zipfile.ZipFile(archive) as package:
@@ -116,10 +134,14 @@ def main():
                 binary_sha256=hashlib.sha256(data).hexdigest(),
                 gzip_sha256=hashlib.sha256(payload).hexdigest())
             # Publish metadata last; build.rs verifies both identity and bytes.
-            (output / 'croc.gz').write_bytes(payload)
+            write_bytes_atomic(output / 'croc.gz', payload)
             # Keep the runnable fixture in sync for local transfer regressions.
-            (output / ('croc.exe' if goos == 'windows' else 'croc')).write_bytes(data)
-            (output / 'manifest.json').write_text(json.dumps(metadata, indent=2) + '\n')
+            binary_path = output / ('croc.exe' if goos == 'windows' else 'croc')
+            write_bytes_atomic(binary_path, data, mode=0o755 if goos != 'windows' else None)
+            write_bytes_atomic(
+                output / 'manifest.json',
+                (json.dumps(metadata, indent=2) + '\n').encode('utf-8'),
+            )
             print('Prepared', target, RECIPE['engine_version'], flush=True)
 
 

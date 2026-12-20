@@ -42,7 +42,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.tag }}
@@ -57,6 +57,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -64,13 +66,13 @@ jobs:
           toolchain: stable
 
       - name: Install Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27.4'
           cache: false
 
       - name: Install Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.x'
 
@@ -79,7 +81,7 @@ jobs:
 
       - name: Cache prepared Croc payload
         id: croc-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             target/croc-bundle/x86_64-pc-windows-msvc
@@ -98,7 +100,7 @@ jobs:
 
       - name: Cache Go modules and build cache
         if: steps.croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ steps.go-env.outputs.gomodcache }}
@@ -125,7 +127,7 @@ jobs:
           Copy-Item "target/release/databeam.exe" "dist/databeam_windows-x64.exe"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-windows-x64
           path: dist/*
@@ -147,6 +149,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -155,13 +159,13 @@ jobs:
           targets: ${{ matrix.rust_target }}
 
       - name: Install Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27.4'
           cache: false
 
       - name: Install Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.x'
 
@@ -172,7 +176,7 @@ jobs:
 
       - name: Cache prepared Croc payload
         id: croc-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             target/croc-bundle/${{ matrix.rust_target }}
@@ -191,7 +195,7 @@ jobs:
 
       - name: Cache Go modules and build cache
         if: steps.croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ steps.go-env.outputs.gomodcache }}
@@ -218,7 +222,7 @@ jobs:
             macos_lipo_
 
       - name: Upload macOS binary
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: macos-binary-${{ matrix.arch }}
           path: target/${{ matrix.rust_target }}/release/databeam
@@ -235,6 +239,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -243,7 +249,7 @@ jobs:
           targets: aarch64-apple-darwin
 
       - name: Install Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.x'
 
@@ -251,20 +257,20 @@ jobs:
         run: python scripts/set_release_version.py
 
       - name: Download macOS aarch64 binary
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
           name: macos-binary-aarch64
           path: target/aarch64-apple-darwin/release
 
       - name: Download macOS x64 binary
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
           name: macos-binary-x64
           path: target/x86_64-apple-darwin/release
 
       - name: Cache cargo-bundle
         id: cargo-bundle-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cargo/bin/cargo-bundle
           key: cargo-bundle-${{ runner.os }}-${{ runner.arch }}-0.12.0
@@ -308,7 +314,7 @@ jobs:
           hdiutil create -volname "DataBeam" -srcfolder "${app_path}" -ov -format UDZO "${dmg_path_univ}"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-macos-universal
           path: dist/*
@@ -326,6 +332,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -333,13 +341,13 @@ jobs:
           toolchain: stable
 
       - name: Install Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27.4'
           cache: false
 
       - name: Install Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.x'
 
@@ -348,7 +356,7 @@ jobs:
 
       - name: Cache prepared Croc payload
         id: croc-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             target/croc-bundle/${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
@@ -367,7 +375,7 @@ jobs:
 
       - name: Cache Go modules and build cache
         if: steps.croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ steps.go-env.outputs.gomodcache }}
@@ -411,7 +419,7 @@ jobs:
 
       - name: Cache cargo-bundle
         id: cargo-bundle-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cargo/bin/cargo-bundle
           key: cargo-bundle-${{ runner.os }}-${{ runner.arch }}-0.12.0
@@ -449,7 +457,7 @@ jobs:
           test -s "dist/${appimage_name}.zsync"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/*
@@ -464,6 +472,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -472,13 +482,13 @@ jobs:
           targets: aarch64-linux-android
 
       - name: Install Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27.4'
           cache: false
 
       - name: Install Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.x'
 
@@ -488,7 +498,7 @@ jobs:
           workspaces: "android/native -> android/native/target"
 
       - name: Cache Android SDK packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             /usr/local/lib/android/sdk/platforms/android-36
@@ -542,7 +552,7 @@ jobs:
 
       - name: Cache Android Croc engine
         id: android-croc-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             android/app/src/main/jniLibs/arm64-v8a/libcroc.so
@@ -561,7 +571,7 @@ jobs:
 
       - name: Cache Go modules and build cache
         if: steps.android-croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ${{ steps.go-env.outputs.gomodcache }}
@@ -668,7 +678,7 @@ jobs:
         run: rm -rf android/.tools/signing
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-android-arm64
           path: dist/*
@@ -677,6 +687,8 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     needs:
       - build-windows-x64
       - build-macos
@@ -691,9 +703,11 @@ jobs:
     steps:
       - name: Checkout release notes
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
           pattern: release-*
           merge-multiple: true
@@ -716,29 +730,63 @@ jobs:
             exit 1
           fi
 
-          preview_flags=()
+          existing_release=false
+          existing_json=""
+          if existing_out="$(gh release view "${RELEASE_TAG}" --json isPrerelease,name,assets 2>&1)"; then
+            existing_release=true
+            existing_json="${existing_out}"
+          elif echo "${existing_out}" | grep -qi "release not found"; then
+            existing_release=false
+          else
+            echo "${existing_out}" >&2
+            exit 1
+          fi
+
+          is_prerelease=false
+          if [ "${RELEASE_PRERELEASE}" = "true" ]; then
+            is_prerelease=true
+          elif [ "${existing_release}" = "true" ] && [ "$(jq -r '.isPrerelease' <<< "${existing_json}")" = "true" ]; then
+            is_prerelease=true
+          elif [ "${existing_release}" = "false" ] && [[ "${RELEASE_TAG}" == *-* ]]; then
+            is_prerelease=true
+          fi
+
           release_title="DataBeam ${RELEASE_TAG}"
           if [ -n "${RELEASE_NAME}" ]; then
             release_title="${RELEASE_NAME}"
+          elif [ "${existing_release}" = "true" ]; then
+            existing_title="$(jq -r '.name // ""' <<< "${existing_json}")"
+            if [ -n "${existing_title}" ]; then
+              release_title="${existing_title}"
+            fi
           fi
-          if [ "${RELEASE_PRERELEASE}" = "true" ]; then
+          preview_flags=()
+          if [ "${is_prerelease}" = "true" ]; then
             preview_flags=(--prerelease --latest=false)
-            release_title="${release_title} Preview"
+            case "${release_title}" in
+              *" Preview") ;;
+              *) release_title="${release_title} Preview" ;;
+            esac
           fi
 
           # Keep new releases in draft until assets and notes have been uploaded.
-          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+          if [ "${existing_release}" = "false" ]; then
             echo "Creating release ${RELEASE_TAG}..."
             gh release create "${RELEASE_TAG}" --target "${GITHUB_SHA}" --title "${release_title}" --generate-notes --draft "${preview_flags[@]}"
           fi
 
-          # Merge or generate SHA256SUMS.txt
+          # Merge or generate SHA256SUMS.txt without masking transient download failures.
           mkdir -p /tmp/existing_release
-          if gh release download "${RELEASE_TAG}" --pattern "SHA256SUMS.txt" --dir /tmp/existing_release 2>/dev/null; then
+          has_existing_sums=false
+          if [ "${existing_release}" = "true" ] && jq -e '.assets[]? | select(.name == "SHA256SUMS.txt")' <<< "${existing_json}" >/dev/null; then
+            has_existing_sums=true
+          fi
+          if [ "${has_existing_sums}" = "true" ]; then
+            gh release download "${RELEASE_TAG}" --pattern "SHA256SUMS.txt" --dir /tmp/existing_release
             echo "Existing SHA256SUMS.txt found on release. Merging checksums..."
             cd dist
             ls -1 > /tmp/new_files.txt
-            awk 'NR==FNR { seen[$0]=1; next } { name=$0; sub(/^[^ ]+ +/, "", name); if (!(name in seen)) print }' /tmp/new_files.txt /tmp/existing_release/SHA256SUMS.txt > /tmp/merged_sha.txt
+            awk 'NR==FNR { seen[$0]=1; next } { name=$0; sub(/^[^ ]+ +\*?/, "", name); if (!(name in seen)) print }' /tmp/new_files.txt /tmp/existing_release/SHA256SUMS.txt > /tmp/merged_sha.txt
             sha256sum * >> /tmp/merged_sha.txt
             sort -k2 -u /tmp/merged_sha.txt > SHA256SUMS.txt
             cd ..
@@ -750,7 +798,7 @@ jobs:
           echo "Uploading release assets with --clobber..."
           gh release upload "${RELEASE_TAG}" dist/* --clobber
 
-          if [ "${REPLACE_EXISTING}" = "true" ]; then
+          if [ "${REPLACE_EXISTING}" = "true" ] && gh api "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
             # Use the workflow token so updating the existing tag does not
             # trigger a second release run. Retarget only after all uploads.
             gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" \
@@ -762,7 +810,7 @@ jobs:
             gh release edit "${RELEASE_TAG}" --notes-file "${notes_path}"
           fi
 
-          if [ "${RELEASE_PRERELEASE}" = "true" ]; then
+          if [ "${is_prerelease}" = "true" ]; then
             gh release edit "${RELEASE_TAG}" --title "${release_title}" --draft=false --prerelease --latest=false
           else
             gh release edit "${RELEASE_TAG}" --title "${release_title}" --draft=false --prerelease=false --latest

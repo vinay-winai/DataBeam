@@ -153,17 +153,17 @@ exec "$appdir/usr/bin/databeam" "$@"
                 raise RuntimeError(
                     f'Embedded update information mismatch: expected {update_info!r}, got {reported!r}'
                 )
-        os.replace(result, image)
-        # Exercise the final wrapper and ELF without a display or FUSE. The
-        # helper mode must start and report the intentionally missing plan.
+        # Exercise the final wrapper and ELF without a display or FUSE before
+        # replacing `image`. The helper mode must report the missing plan.
         environment = os.environ.copy()
         environment['APPIMAGE_EXTRACT_AND_RUN'] = '1'
         environment.pop('DISPLAY', None)
         environment.pop('WAYLAND_DISPLAY', None)
-        smoke = subprocess.run([str(image), '--databeam-apply-update', str(temporary / 'missing.json')],
+        smoke = subprocess.run([str(result), '--databeam-apply-update', str(temporary / 'missing.json')],
                                env=environment, capture_output=True, text=True, timeout=60)
         if smoke.returncode != 0 or 'DataBeam update:' not in smoke.stderr:
             raise RuntimeError(f'Packaged updater helper failed to start: {smoke.stderr}')
+        os.replace(result, image)
     print(f'Bundled and checked XWayland runtime libraries: {image.name}')
 
 
