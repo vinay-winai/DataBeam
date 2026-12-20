@@ -168,14 +168,17 @@ object ShareEntryRegression {
                 val sources=field(activity,"sources") as List<*>
                 check(sources.size==1 && sources[0]==first){"Internal app-file URI was not filtered: $sources"}
             }
-            runner.runOnMainSync{
-                runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM,internalUri))
-                runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,"   "))
-            }
-            runner.waitForIdleSync()
-            runner.runOnMainSync{
-                check(field(activity,"sendKind")=="files")
-                check((field(activity,"sources") as List<*>).size==1)
+            for (noopIntent in listOf(
+                Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM,internalUri),
+                Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,"   "),
+            )) {
+                runner.runOnMain{runner.callActivityOnNewIntent(activity,noopIntent)}
+                runner.waitForIdleSync()
+                runner.runOnMain{
+                    check(field(activity,"sendKind")=="files"){"No-op share changed sendKind for $noopIntent"}
+                    val sources=field(activity,"sources") as List<*>
+                    check(sources==listOf(first)){"No-op share changed sources for $noopIntent: $sources"}
+                }
             }
 
             // Browser link + preview thumbnail URI defaults to clean URL and toggles to image.
@@ -226,6 +229,7 @@ object ShareEntryRegression {
             }
             checkText(activity)
 
+            check(TransferService.state(context).optString("id")=="share-test-prior"){"Opening the share sheet started a transfer"}
             TransferService.setBusyForTests(true)
             try {
                 TransferService.saveState(context,JSONObject().put("id","share-test-locked").put("action","send").put("mode","Croc").put("status","running"),sync=true)
@@ -238,12 +242,11 @@ object ShareEntryRegression {
                     check((field(activity,"message") as EditText).text.toString()==text){"Share overwrote message while transfer was locked"}
                     check((field(activity,"sources") as List<*>).isEmpty()){"Share added file while transfer was locked"}
                 }
+                check(TransferService.state(context).optString("id")=="share-test-locked"){"Locked share modified transfer state"}
             } finally {
                 TransferService.setBusyForTests(false)
             }
             TransferService.saveState(context,JSONObject().put("id","share-test-prior").put("action","receive").put("mode","Sendme").put("status","complete"),sync=true)
-
-            check(TransferService.state(context).optString("id")=="share-test-prior"){"Opening the share sheet started a transfer"}
             check(ProgressEvents.croc("DATABEAM_PREPARE_V1 {\"done\":50,\"total\":100,\"speed_bps\":20}")?.preparation?.done==50L)
             check(ProgressEvents.croc("DATABEAM_PREPARE_V1 {\"done\":200,\"total\":100,\"speed_bps\":20}")==null)
             check(ProgressEvents.croc("DATABEAM_RATE_V1 {\"speed_bps\":-1}")==null)
