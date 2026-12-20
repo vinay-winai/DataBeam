@@ -7,27 +7,50 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.widget.*
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 object ShareEntryRegression {
     fun run(runner:Instrumentation){
         val context=runner.targetContext;val created=mutableListOf<Uri>();val opened=mutableListOf<Activity>()
-        val prefs=context.getSharedPreferences("transfer",0);val original=prefs.getString("state",null)
+        val persistedUris=mutableListOf<Uri>()
+        var internalFile:File?=null
         var resultCode=0;var result=Bundle()
         fun field(activity:Activity,name:String)=activity.mainField(name)
-        // startActivitySync cannot match an alias name to the instantiated target
-        // class. Alias discovery is checked above; exercise its MainActivity here.
-        fun open(intent:Intent):Activity {
+        fun setSasToken(activity:Activity,value:String){
+            MainActivity::class.java.getDeclaredField("activeSendSasToken").apply{isAccessible=true}.set(activity,value)
+        }
+        fun closeOpened(){
             if(opened.isNotEmpty()){
                 runner.runOnMainSync{opened.forEach{if(!it.isFinishing && !it.isDestroyed)it.finish()}}
                 opened.clear()
                 runner.waitForIdleSync()
             }
+        }
+        // startActivitySync cannot match an alias name to the instantiated target
+        // class. Alias discovery and launch are checked separately via ActivityMonitor.
+        fun open(intent:Intent):Activity {
+            closeOpened()
             runner.sendStatus(1,Bundle().apply{putString("step","Opening ${intent.action}")})
             return runner.startActivitySync(intent.setComponent(ComponentName(context,MainActivity::class.java)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)).also{opened.add(it);runner.waitForIdleSync()}
         }
+        fun openViaAlias(intent:Intent,caller:Context=context):Activity {
+            closeOpened()
+            val monitor=runner.addMonitor(MainActivity::class.java.name,null,false)
+            try {
+                caller.startActivity(intent.setComponent(ComponentName(context,MainActivity::class.java.name.substringBeforeLast('.')+".ShareActivity")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return (runner.waitForMonitorWithTimeout(monitor,10000) ?: error("ShareActivity alias did not launch MainActivity")).also{
+                    opened.add(it);runner.waitForIdleSync()
+                }
+            } finally {
+                runner.removeMonitor(monitor)
+            }
+        }
         try {
             check(TransferService.state(context).optString("status") !in listOf("running","stopping")){"A user transfer is active"}
+            val savedTransfer=context.getSharedPreferences("transfer",0).getString("state",null)
+            val savedSettings=PrefsBackup(context.getSharedPreferences("settings",0))
+            try {
             val mainInfo=context.packageManager.getActivityInfo(ComponentName(context,MainActivity::class.java),0)
             check(mainInfo.launchMode==android.content.pm.ActivityInfo.LAUNCH_SINGLE_TASK){"MainActivity must use singleTask launchMode to reuse one Overview card, got ${mainInfo.launchMode}"}
             for(action in listOf(Intent.ACTION_SEND,Intent.ACTION_SEND_MULTIPLE,Intent.ACTION_PROCESS_TEXT)){
@@ -36,10 +59,10 @@ object ShareEntryRegression {
             }
             TransferService.saveState(context,JSONObject().put("id","share-test-prior").put("action","receive").put("mode","Sendme").put("status","complete"),sync=true)
             val text="Shared text\nUnicode: αβγ"
-            var activity=open(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text))
-            fun checkText(a:Activity){runner.runOnMainSync{
+            var activity=openViaAlias(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text))
+            fun checkText(a:Activity,expected:String=text){runner.runOnMainSync{
                 check(field(a,"tab")=="send");check((field(a,"mode") as Spinner).selectedItem=="Croc")
-                check((field(a,"message") as EditText).text.toString()==text)
+                check((field(a,"message") as EditText).text.toString()==expected)
                 check(field(a,"sendKind")=="text")
                 check((field(a,"fileSelectionPanel") as android.view.View).visibility==android.view.View.GONE)
                 check((field(a,"primary") as Button).text=="Share text")
@@ -107,17 +130,133 @@ object ShareEntryRegression {
             runner.runOnMainSync{runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text))}
             runner.waitForIdleSync();checkText(activity)
             runner.runOnMainSync{check((field(activity,"sources") as List<*>).isEmpty())}
+            // Casual/hidden-Croc profile: sharing text still activates Croc temporarily.
+            AppSettings.setEngineEnabled(context,"EasySendMe",true)
+            AppSettings.setEngineEnabled(context,"Croc",false)
+            activity=openViaAlias(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text))
+            runner.runOnMainSync{
+                check(activity.callMain("selectedMode")=="Croc"){"Hidden Croc was not activated for text share"}
+                check(field(activity,"sendKind")=="text")
+                check((field(activity,"message") as EditText).text.toString()==text)
+                check((field(activity,"primary") as Button).text=="Share text")
+            }
+            AppSettings.setEngineEnabled(context,"Croc",true)
+
+            // ClipData-only text and URI shares (no EXTRA_TEXT / EXTRA_STREAM).
+            val clipText="ClipData-only shared text"
+            activity=open(Intent(Intent.ACTION_SEND).setType("text/plain").apply{
+                clipData=ClipData.newPlainText("text",clipText)
+            })
+            checkText(activity,clipText)
+            activity=open(Intent(Intent.ACTION_SEND).setType("text/plain").apply{
+                clipData=ClipData.newUri(context.contentResolver,"file",first)
+            })
+            runner.runOnMainSync{
+                check(field(activity,"sendKind")=="files")
+                check((field(activity,"sources") as List<*>).containsAll(listOf(first)) && (field(activity,"sources") as List<*>).size==1)
+                check((field(activity,"message") as EditText).text.isEmpty())
+            }
+
+            // Internal app-file URIs are stripped; internal-only and blank shares are no-ops.
+            internalFile=File(context.cacheDir,"share-internal-${UUID.randomUUID()}.txt").apply{writeText("private")}
+            val internalUri=Uri.fromFile(internalFile!!)
+            runner.runOnMainSync{
+                runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND_MULTIPLE).setType("*/*").putParcelableArrayListExtra(Intent.EXTRA_STREAM,arrayListOf(internalUri,first)))
+            }
+            runner.waitForIdleSync()
+            runner.runOnMainSync{
+                val sources=field(activity,"sources") as List<*>
+                check(sources.size==1 && sources[0]==first){"Internal app-file URI was not filtered: $sources"}
+            }
+            runner.runOnMainSync{
+                runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM,internalUri))
+                runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,"   "))
+            }
+            runner.waitForIdleSync()
+            runner.runOnMainSync{
+                check(field(activity,"sendKind")=="files")
+                check((field(activity,"sources") as List<*>).size==1)
+            }
+
+            // Browser link + preview thumbnail URI defaults to clean URL and toggles to image.
+            val previewUri=Uri.parse("content://com.vinaywinai.databeam.test.sourcefixture/share_preview/thumb.png")
+            activity=openViaAlias(
+                Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_STREAM,previewUri)
+                    .putExtra(Intent.EXTRA_TEXT,"Check this out https://example.com/post?id=42.")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+                caller=runner.context,
+            )
+            runner.runOnMainSync{
+                check(field(activity,"sendKind")=="text")
+                check((field(activity,"message") as EditText).text.toString()=="https://example.com/post?id=42")
+                val chip=field(activity,"shareSwitchChip") as Button
+                check(chip.visibility==android.view.View.VISIBLE && chip.text=="Switch to image"){"Expected Switch to image chip, got vis=${chip.visibility} text='${chip.text}'"}
+                chip.performClick()
+                check(field(activity,"sendKind")=="files")
+                check(chip.text=="Switch to link"){"Expected Switch to link chip, got text='${chip.text}'"}
+            }
+
+            // Persistable URI permission grant is taken via .ShareActivity when flagged.
+            val persistUri=Uri.parse("content://com.vinaywinai.databeam.test.sourcefixture/regular")
+            persistedUris.add(persistUri)
+            activity=openViaAlias(
+                Intent(Intent.ACTION_SEND).setType("application/octet-stream")
+                    .putExtra(Intent.EXTRA_STREAM,persistUri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),
+                caller=runner.context,
+            )
+            runner.runOnMainSync{
+                val sources=field(activity,"sources") as List<*>
+                check(sources.size==1 && sources[0]==persistUri){"Persistable share URI not accepted: $sources"}
+                check(context.contentResolver.persistedUriPermissions.any{it.uri==persistUri && it.isReadPermission}){
+                    "Persistable read URI permission was not taken for $persistUri"
+                }
+            }
+
+            // New share in the same mode clears activeSendSasToken; locked transfer blocks replacement.
+            runner.runOnMainSync{
+                runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,"first"))
+                setSasToken(activity,"sas-token-should-clear")
+                runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text))
+            }
+            runner.waitForIdleSync()
+            runner.runOnMainSync{
+                check(field(activity,"activeSendSasToken")==""){"New share did not clear activeSendSasToken"}
+            }
+            checkText(activity)
+
+            TransferService.setBusyForTests(true)
+            try {
+                TransferService.saveState(context,JSONObject().put("id","share-test-locked").put("action","send").put("mode","Croc").put("status","running"),sync=true)
+                runner.runOnMain{
+                    runner.callActivityOnNewIntent(activity,Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM,first))
+                }
+                runner.waitForIdleSync()
+                runner.runOnMain{
+                    check(field(activity,"sendKind")=="text"){"Share replaced draft while transfer was locked"}
+                    check((field(activity,"message") as EditText).text.toString()==text){"Share overwrote message while transfer was locked"}
+                    check((field(activity,"sources") as List<*>).isEmpty()){"Share added file while transfer was locked"}
+                }
+            } finally {
+                TransferService.setBusyForTests(false)
+            }
+            TransferService.saveState(context,JSONObject().put("id","share-test-prior").put("action","receive").put("mode","Sendme").put("status","complete"),sync=true)
+
             check(TransferService.state(context).optString("id")=="share-test-prior"){"Opening the share sheet started a transfer"}
             check(ProgressEvents.croc("DATABEAM_PREPARE_V1 {\"done\":50,\"total\":100,\"speed_bps\":20}")?.preparation?.done==50L)
             check(ProgressEvents.croc("DATABEAM_PREPARE_V1 {\"done\":200,\"total\":100,\"speed_bps\":20}")==null)
             check(ProgressEvents.croc("DATABEAM_RATE_V1 {\"speed_bps\":-1}")==null)
-            result.putString("result","PASS share target, text, duplicate filenames, stable aliases, referenced bytes, draft recreation and preparation progress")
-        }catch(error:Throwable){resultCode=1;result.putString("error",error.stackTraceToString())}
-        finally {
-            runner.runOnMainSync{opened.forEach{it.finish()}}
-            restoreTransferState(context,original,clearFirst=false)
-            created.forEach{runCatching{context.contentResolver.delete(it,null,null)}}
-        }
+            result.putString("result","PASS share alias, Casual hidden-Croc, ClipData, internal URI filter, blank no-op, link+preview toggle, persistable URI grant, SAS reset, lock guard, duplicate filenames, referenced bytes and preparation progress")
+            } finally {
+                closeOpened()
+                persistedUris.forEach{runCatching{context.contentResolver.releasePersistableUriPermission(it,Intent.FLAG_GRANT_READ_URI_PERMISSION)}}
+                internalFile?.delete()
+                restoreTransferState(context,savedTransfer,clearFirst=false)
+                savedSettings.restore()
+                created.forEach{runCatching{context.contentResolver.delete(it,null,null)}}
+            }
+        }catch(error:Throwable){resultCode=1;result.remove("result");result.putString("error",error.stackTraceToString())}
         runner.finish(resultCode,result)
     }
 }

@@ -59,7 +59,9 @@ public class SourceFixtureProvider extends ContentProvider {
         return cursor;
     }
     @Override public String getType(Uri uri) {
-        return directory(node(uri)) ? DocumentsContract.Document.MIME_TYPE_DIR : "application/octet-stream";
+        if (directory(node(uri))) return DocumentsContract.Document.MIME_TYPE_DIR;
+        String path = uri.getPath();
+        return path != null && path.contains("/share_preview/") ? "image/png" : "application/octet-stream";
     }
     private synchronized File original(String id) throws IOException {
         File file = new File(getContext().getFilesDir(), "source-fixture-" + id + ".dat");
