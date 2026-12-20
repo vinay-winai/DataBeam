@@ -110,3 +110,9 @@ jobs:
 
       - name: Test native Sendme transfers and upload rejection
         run: cargo test --manifest-path third_party/sendme/Cargo.toml --lib --no-default-features --locked --target-dir target
+
+      - name: Test packaging and site download scripts
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          python scripts/test_appimage_update_info.py
+          node scripts/test_site_downloads.cjs

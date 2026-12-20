@@ -389,12 +389,6 @@ impl PreparationProgress {
         *previous = offset;
         self.take_emit(false)
     }
-
-    #[cfg(test)]
-    fn advance(&mut self, offset: u64, previous: &mut u64, item_size: u64, app_handle: &AppHandle) {
-        let snapshot = self.advance_take_emit(offset, previous, item_size);
-        Self::emit_payload(app_handle, snapshot);
-    }
 }
 
 async fn import(
@@ -1178,6 +1172,7 @@ async fn show_provide_progress_with_logging(
         requests: usize,
         finished: usize,
         started: bool,
+        payload_completed: bool,
         generation: u64,
         last_request: Option<Instant>,
     }
@@ -1192,6 +1187,7 @@ async fn show_provide_progress_with_logging(
             state.requests = 0;
             state.finished = 0;
             state.started = false;
+            state.payload_completed = false;
             state.generation = state.generation.wrapping_add(1);
             state.last_request = None;
         }
@@ -1510,16 +1506,19 @@ async fn show_provide_progress_with_logging(
 
                                             request_completed = true;
 
-                                            let (completed, active, gen_before_wait) = {
+                                            let (completed, active, should_wait, gen_before_wait) = {
                                                 let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
                                                 if !cycle_accounted {
                                                     st.finished += 1;
                                                     cycle_accounted = true;
                                                 }
-                                                (st.finished, st.requests, st.generation)
+                                                if payload_started {
+                                                    st.payload_completed = true;
+                                                }
+                                                (st.finished, st.requests, st.payload_completed, st.generation)
                                             };
 
-                                            if payload_started && completed >= active && current_receiver() {
+                                            if should_wait && completed >= active && current_receiver() {
                                                 tokio::time::sleep(Duration::from_millis(500)).await;
 
                                                 // Always acquire progress_tracker before cycle.state to avoid lock cycles.
@@ -1532,7 +1531,8 @@ async fn show_provide_progress_with_logging(
                                                     let last_request_recent = st
                                                         .last_request
                                                         .is_some_and(|time| time.elapsed() < Duration::from_millis(500));
-                                                    if st.generation == gen_before_wait
+                                                    if st.payload_completed
+                                                        && st.generation == gen_before_wait
                                                         && st.finished >= st.requests
                                                         && !has_active_transfers
                                                         && !last_request_recent

@@ -6,8 +6,11 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -82,13 +85,23 @@ impl SystemDnsLookup for OsSystemDnsLookup {
 
 type SystemLookupResult = Result<Vec<IpAddr>, Arc<std::io::Error>>;
 
+#[derive(Clone, Debug)]
+struct InflightLookup {
+    id: u64,
+    net_rev: u64,
+    started_at: Instant,
+    rx: watch::Receiver<Option<SystemLookupResult>>,
+}
+
+type InflightLookupMap = Arc<Mutex<HashMap<String, InflightLookup>>>;
+
 /// Races `iroh::dns::FallbackMode::Eager` (system DNS + public UDP/DoH) against
 /// OS `getaddrinfo` (`tokio::net::lookup_host`, e.g. Android `netd`) for A/AAAA lookups.
 #[derive(Clone, Debug)]
 struct ResilientDnsResolver {
     primary: iroh::dns::DnsResolver,
     system: Arc<dyn SystemDnsLookup>,
-    inflight: Arc<Mutex<HashMap<String, watch::Receiver<Option<SystemLookupResult>>>>>,
+    inflight: InflightLookupMap,
 }
 
 /// Builds an `iroh::dns::DnsResolver` that stays responsive when a VPN's recursive
@@ -174,34 +187,49 @@ async fn race_ip_lookup<T: Copy + Send + 'static>(
 impl ResilientDnsResolver {
     async fn lookup_system_shared(
         system: Arc<dyn SystemDnsLookup>,
-        inflight: Arc<Mutex<HashMap<String, watch::Receiver<Option<SystemLookupResult>>>>>,
+        inflight: InflightLookupMap,
         host: String,
     ) -> SystemLookupResult {
+        static LOOKUP_SEQ: AtomicU64 = AtomicU64::new(1);
         struct InflightGuard {
-            inflight: Arc<Mutex<HashMap<String, watch::Receiver<Option<SystemLookupResult>>>>>,
+            inflight: InflightLookupMap,
             host: String,
+            id: u64,
         }
         impl Drop for InflightGuard {
             fn drop(&mut self) {
-                self.inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.host);
+                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(&self.host).is_some_and(|entry| entry.id == self.id) {
+                    map.remove(&self.host);
+                }
             }
         }
+        let net_rev = *changes().borrow();
         let mut rx = {
             let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(&host) {
-                existing.clone()
+            if let Some(existing) = map.get(&host).filter(|entry| {
+                entry.net_rev == net_rev && entry.started_at.elapsed() < SYSTEM_LOOKUP_TIMEOUT
+            }) {
+                existing.rx.clone()
             } else {
+                let id = LOOKUP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = watch::channel(None);
-                map.insert(host.clone(), rx.clone());
+                map.insert(
+                    host.clone(),
+                    InflightLookup {
+                        id,
+                        net_rev,
+                        started_at: Instant::now(),
+                        rx: rx.clone(),
+                    },
+                );
                 let inflight_done = inflight.clone();
                 let host_done = host.clone();
                 tokio::spawn(async move {
                     let _guard = InflightGuard {
                         inflight: inflight_done,
                         host: host_done.clone(),
+                        id,
                     };
                     let res = system.lookup_addrs(host_done).await.map_err(Arc::new);
                     let _ = tx.send(Some(res));

@@ -1,5 +1,4 @@
 const API_URL = "https://api.github.com/repos/vinay-winai/DataBeam/releases/latest";
-const ANDROID_RELEASES_URL = "https://github.com/vinay-winai/DataBeam/releases";
 const LATEST_DOWNLOAD_BASE = "https://github.com/vinay-winai/DataBeam/releases/latest/download";
 const FALLBACK_LATEST_RELEASE = {
     tag_name: null,
@@ -33,22 +32,18 @@ function androidApkUrl() {
 
 function showAndroidDownload() {
     const button = document.getElementById("download-btn");
-    const apk = androidApkUrl();
-    const url = apk || ANDROID_RELEASES_URL;
-    button.href = url;
-    button.querySelector(".btn-text").textContent = apk ? "Download Android APK" : "View Android downloads";
+    button.href = androidApkUrl();
+    button.querySelector(".btn-text").textContent = "Download Android APK";
     document.getElementById("download-status").textContent = "Android 8.0+ · ARM64";
     const badge = document.getElementById("version-badge");
     if (badge) badge.textContent = gReleaseData?.tag_name || "Latest Release";
     const secondary = document.getElementById("secondary-download");
     if (secondary) { secondary.style.display = "block"; secondary.textContent = "Native Android app. Download the APK to install."; }
-    gAutoDownloadUrl = url;
 }
 
 let gReleaseData = null;
 let gUserOS = "unknown";
 let gUserArch = null;
-let gAutoDownloadUrl = null;
 
 async function fetchLatestRelease() {
     try {
@@ -126,7 +121,7 @@ async function setupOSLinks() {
 }
 
 function updateDownloadLinks() {
-    document.getElementById("link-android").href = androidApkUrl() || ANDROID_RELEASES_URL;
+    document.getElementById("link-android").href = androidApkUrl();
     if (gUserOS === "android") showAndroidDownload();
     if (!gReleaseData || !gReleaseData.assets) return;
 
@@ -228,7 +223,6 @@ function updateDownloadLinks() {
     }
 
     mainBtn.href = autoUrl;
-    gAutoDownloadUrl = autoUrl;
 }
 
 // Initialize

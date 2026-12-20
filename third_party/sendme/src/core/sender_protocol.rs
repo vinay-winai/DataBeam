@@ -106,12 +106,18 @@ impl ProtocolHandler for AcknowledgedBlobs {
             async move {
                 let mut paths = connection.paths_stream();
                 let mut last = None;
+                let mut last_paths_json: Option<String> = None;
                 while let Some(list) = paths.next().await {
                     if let Some(emitter) = &route_emitter {
-                        let _ = emitter.emit_event_with_payload("send-paths", &serde_json::json!({
+                        let paths_json = serde_json::json!({
                             "connection": connection_id.to_string(),
                             "paths": super::network::describe_paths(&list),
-                        }).to_string());
+                        })
+                        .to_string();
+                        if last_paths_json.as_deref() != Some(paths_json.as_str()) {
+                            let _ = emitter.emit_event_with_payload("send-paths", &paths_json);
+                            last_paths_json = Some(paths_json);
+                        }
                     }
                     let selected = (&list)
                         .into_iter()

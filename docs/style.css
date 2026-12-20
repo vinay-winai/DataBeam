@@ -237,19 +237,6 @@ strong {
     left: 100%;
 }
 
-.auto-download-text {
-    margin-top: 16px;
-    color: var(--primary);
-    font-size: 0.9rem;
-    font-weight: 500;
-    opacity: 0;
-    transition: opacity 0.5s;
-}
-
-.auto-download-text.visible {
-    opacity: 1;
-}
-
 .alt-downloads {
     margin-top: 32px;
     font-size: 0.9rem;

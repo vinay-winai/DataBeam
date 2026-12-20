@@ -15,7 +15,7 @@ echo "[1/5] Installing iptables-persistent and base packages..."
 sudo apt-get update
 echo iptables-persistent iptables-persistent/autosave_v4 boolean true | sudo debconf-set-selections
 echo iptables-persistent iptables-persistent/autosave_v6 boolean true | sudo debconf-set-selections
-sudo apt-get install -y curl ca-certificates iptables-persistent
+sudo apt-get install -y ca-certificates iptables-persistent
 
 echo "[2/5] Installing pinned Croc binary to /usr/local/bin/croc..."
 if [ -f "$HOME/croc" ]; then
@@ -30,7 +30,7 @@ fi
 
 echo "[3/5] Installing systemd units and personal relay secret..."
 sudo install -d -m 700 /etc/croc
-if [ ! -f /etc/croc/personal-relay.env ]; then
+if ! sudo test -f /etc/croc/personal-relay.env; then
   if [ -n "${CROC_PERSONAL_PASS:-}" ]; then
     case "${CROC_PERSONAL_PASS}" in
       *$'\n'*|*$'\r'*)

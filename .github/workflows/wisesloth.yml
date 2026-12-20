@@ -7,8 +7,7 @@ on:
       - 'docs/**'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: wisesloth-rebuild
@@ -17,10 +16,12 @@ concurrency:
 jobs:
   rebuild:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Trigger the shared static site build
         env:
           DEPLOY_HOOK: ${{ secrets.WISESLOTH_DEPLOY_HOOK }}
         run: |
+          set -euo pipefail
           test -n "$DEPLOY_HOOK"
-          curl --fail --silent --show-error --retry 2 --request POST "$DEPLOY_HOOK" > /dev/null
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 30 --retry 2 --request POST "$DEPLOY_HOOK" > /dev/null

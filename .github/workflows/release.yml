@@ -798,11 +798,18 @@ jobs:
           echo "Uploading release assets with --clobber..."
           gh release upload "${RELEASE_TAG}" dist/* --clobber
 
-          if [ "${REPLACE_EXISTING}" = "true" ] && gh api "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-            # Use the workflow token so updating the existing tag does not
-            # trigger a second release run. Retarget only after all uploads.
-            gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" \
-              -f sha="${GITHUB_SHA}" -F force=true > /dev/null
+          if [ "${REPLACE_EXISTING}" = "true" ]; then
+            if tag_check_out="$(gh api "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" 2>&1)"; then
+              # Use the workflow token so updating the existing tag does not
+              # trigger a second release run. Retarget only after all uploads.
+              gh api --method PATCH "repos/${GH_REPO}/git/refs/tags/${RELEASE_TAG}" \
+                -f sha="${GITHUB_SHA}" -F force=true > /dev/null
+            elif echo "${tag_check_out}" | grep -qi "404\|Not Found"; then
+              echo "Tag ${RELEASE_TAG} does not exist yet; skipping tag retarget."
+            else
+              echo "Failed to inspect tag ${RELEASE_TAG}: ${tag_check_out}" >&2
+              exit 1
+            fi
           fi
 
           notes_path="release-notes/${RELEASE_TAG}.md"

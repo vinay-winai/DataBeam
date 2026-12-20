@@ -1,7 +1,6 @@
 //! Optional DataBeam metadata, carried as a normal collection blob. Other Sendme
 //! clients can still receive every file; DataBeam additionally restores empty dirs.
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 pub const NAME: &str = ".databeam-directories-v1.json";
 const KIND: &str = "databeam-empty-directories";
@@ -13,43 +12,6 @@ struct Manifest {
     kind: String,
     version: u8,
     directories: Vec<String>,
-}
-
-#[allow(dead_code)]
-pub fn collect<'a>(
-    paths: impl IntoIterator<Item = &'a PathBuf>,
-    cancel: Option<&AtomicBool>,
-) -> anyhow::Result<Vec<String>> {
-    let mut result = Vec::new();
-    for source in paths {
-        super::send::check_cancelled(cancel)?;
-        #[cfg(target_os = "android")]
-        if super::send::android_fd_alias(source) { continue; }
-        let canonical = source.canonicalize()?;
-        if !canonical.is_dir() {
-            continue;
-        }
-        let parent = canonical
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("folder has no parent"))?;
-        for entry in walkdir::WalkDir::new(&canonical).into_iter().filter_entry(|entry| {
-            entry.depth() == 0
-                || !entry.file_type().is_dir()
-                || !super::storage::is_staging_store_dir(entry.path())
-        }) {
-            super::send::check_cancelled(cancel)?;
-            let entry = entry?;
-            if entry.file_type().is_dir() && std::fs::read_dir(entry.path())?.next().is_none() {
-                result.push(super::send::canonicalized_path_to_string(
-                    entry.path().strip_prefix(parent)?,
-                    true,
-                )?);
-            }
-        }
-    }
-    result.sort();
-    result.dedup();
-    Ok(result)
 }
 
 pub fn encode(directories: Vec<String>) -> anyhow::Result<Vec<u8>> {

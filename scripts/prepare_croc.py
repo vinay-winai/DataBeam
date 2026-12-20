@@ -78,24 +78,18 @@ def main():
         source = destination / ('croc-' + RECIPE['upstream_tag'].removeprefix('v'))
         # Applying relative to the workspace root also works when Git discovers
         # the parent DataBeam repository around this downloaded source tree.
-        run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
-            '--directory=' + source.relative_to(ROOT).as_posix(),
-            str(ROOT / 'patches' / RECIPE['patch']))
-        run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
-            '--directory=' + source.relative_to(ROOT).as_posix(),
-            str(ROOT / 'patches' / RECIPE['route_patch']))
-        run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
-            '--directory=' + source.relative_to(ROOT).as_posix(),
-            str(ROOT / 'patches' / RECIPE['receive_patch']))
-        run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
-            '--directory=' + source.relative_to(ROOT).as_posix(),
-            str(ROOT / 'patches' / RECIPE['downloads_patch']))
-        run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
-            '--directory=' + source.relative_to(ROOT).as_posix(),
-            str(ROOT / 'patches' / RECIPE['revision_patch']))
-        run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
-            '--directory=' + source.relative_to(ROOT).as_posix(),
-            str(ROOT / 'patches' / RECIPE['tailcat_patch']))
+        patch_keys = (
+            'patch',
+            'route_patch',
+            'receive_patch',
+            'downloads_patch',
+            'revision_patch',
+            'tailcat_patch',
+        )
+        for key in patch_keys:
+            run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',
+                '--directory=' + source.relative_to(ROOT).as_posix(),
+                str(ROOT / 'patches' / RECIPE[key]))
         test_env = dict(os.environ)
         test_env['GOTOOLCHAIN'] = 'go' + RECIPE['go_version']
         for key in ('GOOS', 'GOARCH', 'CROC_SECRET', 'CROC_RELAY', 'CROC_RELAY6'):
@@ -110,14 +104,10 @@ def main():
         run('go', 'test', './internal/tailcat', './src/tailcattransport', './src/croc', './src/receivefs', './src/tcp', './src/utils', *test_flags, '-run',
             'Test(DataBeam|RelayControl|ReceiveControlFrame|FormatTransferDirection|LocalRelay|RunWithListener|SendingTextOffer|ReceiveStdinNamedFileCollision|StagedTransport|Tailcat|ServerStartWaitsForDERP|ClientPingRetries|PathTracker|AcceptTimeout|ConfigValidation|DerivedRole|ValidateOffer|BundleCounts|ListenerRejects|ExpectedClose|PublishNew|AndroidInterfacesFallback|PickBestRegion)', '-count=1',
             '-timeout', '60s', cwd=source, env=test_env)
-        patch_hashes = dict(
-            patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['patch']).read_bytes()).hexdigest(),
-            route_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['route_patch']).read_bytes()).hexdigest(),
-            receive_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['receive_patch']).read_bytes()).hexdigest(),
-            downloads_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['downloads_patch']).read_bytes()).hexdigest(),
-            revision_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['revision_patch']).read_bytes()).hexdigest(),
-            tailcat_patch_sha256=hashlib.sha256((ROOT / 'patches' / RECIPE['tailcat_patch']).read_bytes()).hexdigest(),
-        )
+        patch_hashes = {
+            f'{key}_sha256': hashlib.sha256((ROOT / 'patches' / RECIPE[key]).read_bytes()).hexdigest()
+            for key in patch_keys
+        }
         for target in args.target:
             goos, goarch = TARGETS[target]
             output = args.output.resolve() / target

@@ -484,7 +484,7 @@ fn run(c: Config) -> anyhow::Result<Value> {
             *CANCEL.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
-    let _guard = Clear;
+    let mut guard = Some(Clear);
     let rt = shared_runtime()?;
     rt.block_on(async {
         let local_vpn_state = local_vpn_flag();
@@ -514,8 +514,20 @@ fn run(c: Config) -> anyhow::Result<Value> {
             while !cancel.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            match tokio::time::timeout(Duration::from_secs(10), share.router.shutdown()).await {
-                Ok(res) => res?,
+            let shutdown_guard = guard.take();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                // Keep CANCEL held and do not abort Router's AbortOnDropHandle
+                // until router + store shutdown actually completes.
+                let _guard = shutdown_guard;
+                let res = share.router.shutdown().await;
+                drop(share);
+                drop(_guard);
+                let _ = tx.send(res);
+            });
+            match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(res)) => res?,
+                Ok(Err(_)) => return Err(anyhow::anyhow!("Sender shutdown task stopped unexpectedly")),
                 Err(_) => return Err(anyhow::anyhow!("Timed out shutting down sender")),
             }
             Ok(json!({"status":"stopped"}))

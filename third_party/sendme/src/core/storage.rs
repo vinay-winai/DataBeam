@@ -19,6 +19,19 @@ fn is_exact_hex_suffix(name: &str, prefix: &str, len: usize) -> bool {
         .is_some_and(|hex| hex.len() == len && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn is_generated_probe_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".probe-") else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_sender_staging_wrapper(path: &Path) -> bool {
     let Ok(mut entries) = fs::read_dir(path) else {
         return false;
@@ -32,7 +45,7 @@ fn is_sender_staging_wrapper(path: &Path) -> bool {
             return false;
         };
         name == ".probe"
-            || name.starts_with(".probe-")
+            || is_generated_probe_name(name)
             || is_exact_hex_suffix(name, ".sendme-send-", 32)
     })
 }
