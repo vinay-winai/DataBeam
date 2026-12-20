@@ -25,7 +25,7 @@ Minor low-impact observations from the 2026-12-20 `patches/` audit that were int
 Low-severity items intentionally deferred after fixing all High, Medium, and dead/slop findings (`359cdfd`, `66a8a8f`, `b1a9d57`, `197e76a`, `a7c4675`, `7981864`).
 
 - **Upstream `third_party/iroh-blobs/`:** deferred unless an issue arises (only DataBeam's 2 patches and export/shutdown interactions were inspected).
-- **`ci-capacity-retry.yml`:** kept disabled; `scripts/retry_ci_capacity.py` mixed-failure guard is fixed.
+- **`ci-capacity-retry.yml`:** re-enabled (`active`); `scripts/retry_ci_capacity.py` mixed-failure guard is fixed locally in `b1a9d57` (takes effect once pushed).
 - **`android/native/`:** `Instant::now() + Duration` `checked_add` (`src/lib.rs:529`), JNI `exception_check` before `new_string`, error-text substring coupling (`src/lib.rs:226`), unchecked indexing in `examples/peer.rs`.
 - **`third_party/sendme/`:** `tokio::signal::ctrl_c()` inside library (`send.rs`, `receive.rs`), unbounded `endpoint.close().await` (`send.rs`, `diagnostics.rs`), pre-`select!` cancel latency (`receive.rs`), `local.local_bytes()` including root metadata (`receive.rs`), `connect_with_relay_fallback` error asymmetry (`receive.rs`), stale `types.rs` `verification_deadline` doc comment, bare `.lock().unwrap()`.
 - **Build & packaging:** `build.rs` host-OS `#[cfg(target_os = "windows")]` (cross-compile only), `android/scripts/build.py` macOS NDK tag (`darwin-x86_64`) & UTF-8 args, `scripts/set_release_version.py` `count=1` & partial-write ordering, `scripts/bundle_appimage_runtime.py` symlink-safe copy / ELF header hardening / `update_info is not None` / Debian-only license paths / exact `unsquashfs` match, `scripts/prepare_croc.py` UTF-8 args & `--target` dedup.
