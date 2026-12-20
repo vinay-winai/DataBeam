@@ -6,24 +6,24 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../docs/scr
 function page(os, release) {
     const elements = new Map();
     const element = id => {
-        if (!elements.has(id)) elements.set(id, {style: {}, href: '', textContent: '', innerHTML: '', querySelector: () => element('button-label')});
+        if (!elements.has(id)) elements.set(id, {style: {}, href: '', textContent: '', innerHTML: '', children: [], appendChild(child) { this.children.push(child); }, querySelector: () => element('button-label')});
         return elements.get(id);
     };
-    const context = vm.createContext({console, document: {getElementById: element, addEventListener() {}}, window: {navigator: {userAgent: os}}, fetch: async () => {throw Error('offline');}});
+    const context = vm.createContext({URL, console, document: {getElementById: element, createElement: () => ({style: {}, href: '', textContent: ''}), addEventListener() {}}, window: {navigator: {userAgent: os}}, fetch: async () => {throw Error('offline');}});
     vm.runInContext(source, context);
     vm.runInContext(`gUserOS=${JSON.stringify(os)};gReleaseData=${JSON.stringify(release)};updateDownloadLinks();`, context);
     return {element, context};
 }
-const release = {tag_name: 'v0.9.5', html_url: 'https://example.test/releases', assets: [
-    {name: 'DataBeam_android-arm64.apk', browser_download_url: 'https://example.test/android.apk'},
-    {name: 'DataBeam_windows-x64.exe', browser_download_url: 'https://example.test/windows'},
-    {name: 'DataBeam_linux-arm64.AppImage', browser_download_url: 'https://example.test/linux-arm64'},
+const release = {tag_name: 'v0.9.5', html_url: 'https://github.com/vinay-winai/DataBeam/releases/tag/v0.9.5', assets: [
+    {name: 'DataBeam_android-arm64.apk', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.5/DataBeam_android-arm64.apk'},
+    {name: 'DataBeam_windows-x64.exe', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.5/DataBeam_windows-x64.exe'},
+    {name: 'DataBeam_linux-arm64.AppImage', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.5/DataBeam_linux-arm64.AppImage'},
 ]};
 test('Android downloads its native APK instead of a Linux AppImage', () => {
     const p = page('android', release);
-    assert.equal(p.element('download-btn').href, 'https://example.test/android.apk');
+    assert.equal(p.element('download-btn').href, 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.5/DataBeam_android-arm64.apk');
     assert.equal(p.element('button-label').textContent, 'Download Android APK');
-    assert.equal(p.element('link-linux-arm64').href, 'https://example.test/linux-arm64');
+    assert.equal(p.element('link-linux-arm64').href, 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.5/DataBeam_linux-arm64.AppImage');
 });
 test('Android and desktop downloads fall back to latest direct URLs when API fails', async () => {
     const androidPage = page('android', null);
@@ -41,15 +41,27 @@ test('Android and desktop downloads fall back to latest direct URLs when API fai
 });
 test('Windows continues to use the stable desktop asset', () => {
     const p = page('windows', release);
-    assert.equal(p.element('download-btn').href, 'https://example.test/windows');
+    assert.equal(p.element('download-btn').href, 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.5/DataBeam_windows-x64.exe');
     assert.equal(p.element('button-label').textContent, 'Download for Windows');
 });
 test('Linux links match AppImage filenames without linux prefix', () => {
-    const clean = {tag_name: 'v0.9.8', html_url: 'https://example.test/releases', assets: [
-        {name: 'DataBeam-x86_64.AppImage', browser_download_url: 'https://example.test/x86_64'},
-        {name: 'DataBeam-aarch64.AppImage', browser_download_url: 'https://example.test/aarch64'},
+    const clean = {tag_name: 'v0.9.8', html_url: 'https://github.com/vinay-winai/DataBeam/releases/tag/v0.9.8', assets: [
+        {name: 'DataBeam-x86_64.AppImage', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.8/DataBeam-x86_64.AppImage'},
+        {name: 'DataBeam-aarch64.AppImage', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.8/DataBeam-aarch64.AppImage'},
     ]};
     const p = page('linux', clean);
-    assert.equal(p.element('link-linux').href, 'https://example.test/x86_64');
-    assert.equal(p.element('link-linux-arm64').href, 'https://example.test/aarch64');
+    assert.equal(p.element('link-linux').href, 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.8/DataBeam-x86_64.AppImage');
+    assert.equal(p.element('link-linux-arm64').href, 'https://github.com/vinay-winai/DataBeam/releases/download/v0.9.8/DataBeam-aarch64.AppImage');
+});
+test('Untrusted API URLs are rejected and macOS secondary link avoids innerHTML', () => {
+    const hostile = {tag_name: 'v1.2.0', html_url: 'javascript:alert(1)', assets: [
+        {name: 'DataBeam_windows-x64.exe', browser_download_url: 'https://evil.example/payload.exe'},
+        {name: 'databeam_macos-aarch64.dmg', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v1.2.0/databeam_macos-aarch64.dmg'},
+    ]};
+    const win = page('windows', hostile);
+    assert.equal(win.element('link-windows').href, 'https://github.com/vinay-winai/DataBeam/releases/latest');
+    const mac = page('mac', hostile);
+    assert.equal(mac.element('secondary-download').innerHTML, '');
+    assert.equal(mac.element('secondary-download').children.length, 1);
+    assert.equal(mac.element('secondary-download').children[0].href, 'https://github.com/vinay-winai/DataBeam/releases/download/v1.2.0/databeam_macos-aarch64.dmg');
 });

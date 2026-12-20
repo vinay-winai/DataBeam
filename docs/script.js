@@ -14,8 +14,20 @@ const FALLBACK_LATEST_RELEASE = {
     ],
 };
 
+function safeGithubUrl(value) {
+    if (typeof value !== "string" || !value) return null;
+    try {
+        const parsed = new URL(value);
+        if (parsed.protocol === "https:" && parsed.hostname === "github.com") {
+            return parsed.href;
+        }
+    } catch (_) { /* Reject malformed URLs from API responses. */ }
+    return null;
+}
+
 function androidApkUrl() {
-    return gReleaseData?.assets?.find(asset => asset.name.toLowerCase() === "databeam_android-arm64.apk")?.browser_download_url
+    const asset = gReleaseData?.assets?.find(item => item.name.toLowerCase() === "databeam_android-arm64.apk");
+    return safeGithubUrl(asset?.browser_download_url)
         || `${LATEST_DOWNLOAD_BASE}/DataBeam_android-arm64.apk`;
 }
 
@@ -125,15 +137,17 @@ function updateDownloadLinks() {
 
     gReleaseData.assets.forEach(asset => {
         const name = asset.name.toLowerCase();
+        const safeUrl = safeGithubUrl(asset.browser_download_url);
+        if (!safeUrl) return;
         // Matching rules for DataBeam binaries
         if (name.endsWith(".exe")) {
-            if (!windowsAsset || name === "databeam_windows-x64.exe") windowsAsset = asset.browser_download_url;
+            if (!windowsAsset || name === "databeam_windows-x64.exe") windowsAsset = safeUrl;
         } else if (name.includes("macos-universal")) {
-            if (!macUnivAsset || name === "databeam_macos-universal.dmg") macUnivAsset = asset.browser_download_url;
+            if (!macUnivAsset || name === "databeam_macos-universal.dmg") macUnivAsset = safeUrl;
         } else if (name.includes("macos-aarch64")) {
-            if (!macAarchAsset || name === "databeam_macos-aarch64.dmg") macAarchAsset = asset.browser_download_url;
+            if (!macAarchAsset || name === "databeam_macos-aarch64.dmg") macAarchAsset = safeUrl;
         } else if (name.includes("mac") || name.includes("darwin")) {
-            if (!macUnivAsset) macUnivAsset = asset.browser_download_url;
+            if (!macUnivAsset) macUnivAsset = safeUrl;
         } else {
             const arch = name.includes("aarch64") || name.includes("arm64")
                 ? "arm64"
@@ -144,14 +158,14 @@ function updateDownloadLinks() {
                 const preferred = arch === "arm64" ? "databeam-aarch64.appimage" : "databeam-x86_64.appimage";
                 const legacy = `databeam_linux-${arch}.appimage`;
                 if (!linuxAssets[arch] || name === preferred || (name === legacy && !linuxAssets[arch].toLowerCase().endsWith(`/${preferred}`))) {
-                    linuxAssets[arch] = asset.browser_download_url;
+                    linuxAssets[arch] = safeUrl;
                 }
             }
         }
     });
 
     // If an asset wasn't found, fallback to the main release page
-    const releaseUrl = gReleaseData.html_url;
+    const releaseUrl = safeGithubUrl(gReleaseData.html_url) || FALLBACK_LATEST_RELEASE.html_url;
 
     document.getElementById("link-windows").href = windowsAsset || releaseUrl;
     document.getElementById("link-mac").href = macUnivAsset || macAarchAsset || releaseUrl;
@@ -184,7 +198,13 @@ function updateDownloadLinks() {
         btnText.textContent = "Download for macOS";
         if (secStatus && macAarchAsset) {
             secStatus.style.display = "block";
-            secStatus.innerHTML = `On Apple Silicon? <a href="${macAarchAsset}" style="color: #ff8c00; text-decoration: underline;">Get aarch64 build for smaller app size</a>`;
+            secStatus.textContent = "On Apple Silicon? ";
+            const aarchLink = document.createElement("a");
+            aarchLink.href = macAarchAsset;
+            aarchLink.style.color = "#ff8c00";
+            aarchLink.style.textDecoration = "underline";
+            aarchLink.textContent = "Get aarch64 build for smaller app size";
+            secStatus.appendChild(aarchLink);
         }
     } else if (gUserOS === "linux") {
         if (linuxAppAsset) {
