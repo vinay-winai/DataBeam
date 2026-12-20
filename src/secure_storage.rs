@@ -194,9 +194,12 @@ where
 }
 
 fn contains_envelope_key(bytes: &[u8]) -> bool {
-    // Fast path: our writer always emits a literal "databeam_enc" key.
+    // Fast path: our writer always emits a literal "databeam_enc" key. If the
+    // bytes parse as valid JSON where "databeam_enc" is only a string value
+    // (not a top-level key), keep it as legacy plaintext; invalid JSON fails closed.
     if bytes.windows(14).any(|w| w == b"\"databeam_enc\"") {
-        return true;
+        return serde_json::from_slice::<EnvelopeKeyProbe>(bytes)
+            .map_or(true, |probe| probe.databeam_enc);
     }
     // JSON string escapes require '\' (e.g. "\u0064atabeam_enc"). Without one,
     // the literal byte probe above is exact; with one, probe with serde so
@@ -1154,5 +1157,18 @@ mod tests {
         .unwrap();
         assert!(was_legacy);
         assert_eq!(record.secret, "C:\\Users\\demo");
+
+        let value_only_path = dir_plain.path().join("value-only.json");
+        fs::write(&value_only_path, br#"{"secret":"databeam_enc"}"#).unwrap();
+        let (record, was_legacy) = read_encrypted_or_legacy_json::<DefaultingRecord>(
+            dir_plain.path(),
+            &value_only_path,
+            b"databeam:settings:v1",
+        )
+        .unwrap();
+        assert!(was_legacy);
+        assert_eq!(record.secret, "databeam_enc");
+
+        assert!(contains_envelope_key(br#"{"databeam_enc":1,"alg":"aes-256-gcm""#));
     }
 }

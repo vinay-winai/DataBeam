@@ -437,7 +437,9 @@ pub async fn download(
 
     // Open or fall back to OS temp on Desktop if the chosen folder cannot host the store.
     let output_dir_base = options.output_dir.clone().unwrap_or_else(|| {
-        dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap())
+        dirs::download_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(std::env::temp_dir)
     });
     let dir_name = format!(".sendme-recv-{}", ticket.hash().to_hex());
     let opened = super::storage::open_recv_store(&dir_name, options.blob_dir.as_deref()).await?;
@@ -655,7 +657,7 @@ pub async fn download(
             let _ = tokio::time::timeout(Duration::from_millis(150), peer_status_task).await;
             (stats, total_files, payload_size, true)
         } else {
-            let total_files = local.children().unwrap() - 1;
+            let total_files = local.children().unwrap_or(0).saturating_sub(1);
             let payload_bytes = 0; // todo local.sizes().skip(2).map(Option::unwrap).sum::<u64>();
 
             // Emit events for already complete data
@@ -1026,7 +1028,7 @@ async fn export_blob_once(
                 current_size = size;
             }
             ExportProgressItem::CopyProgress(offset) => {
-                if offset - last_log_offset > 1_000_000 {
+                if offset.saturating_sub(last_log_offset) > 1_000_000 {
                     last_log_offset = offset;
                     let payload = format!("{}:{}", offset, current_size);
                     emit_event_with_payload(app_handle, "receive-export-progress", &payload);
@@ -1280,7 +1282,9 @@ pub async fn check_and_export_local_in_with_check(
 
     // All blobs are local — run export directly, no network needed
     let output_dir = output_dir.unwrap_or_else(|| {
-        dirs::download_dir().unwrap_or_else(|| std::env::current_dir().unwrap())
+        dirs::download_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(std::env::temp_dir)
     });
     let actual_blob_base = iroh_data_dir
         .parent()

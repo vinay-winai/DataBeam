@@ -13,7 +13,8 @@ pub struct SingleInstance {
 
 impl SingleInstance {
     pub fn new(name: &str) -> io::Result<Self> {
-        let address = SocketAddr::from_abstract_name(name.as_bytes())?;
+        let scoped = format!("{name}.{}", unsafe { libc::geteuid() });
+        let address = SocketAddr::from_abstract_name(scoped.as_bytes())?;
         // std creates this socket with SOCK_CLOEXEC, atomically, so concurrent
         // child launches cannot inherit it between socket creation and fcntl.
         match UnixListener::bind_addr(&address) {

@@ -6,8 +6,8 @@ use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-fn activation_name() -> &'static str {
-    "com.vinaywinai.databeam.release.activate"
+fn activation_name() -> String {
+    format!("com.vinaywinai.databeam.release.activate.{}", unsafe { libc::geteuid() })
 }
 
 fn notify_named(name: &str) -> bool {
@@ -23,7 +23,7 @@ fn notify_named(name: &str) -> bool {
 }
 
 pub fn notify_existing() -> bool {
-    notify_named(activation_name())
+    notify_named(&activation_name())
 }
 
 pub struct Listener {
@@ -34,7 +34,7 @@ pub struct Listener {
 
 impl Listener {
     pub fn start(ctx: eframe::egui::Context, _hwnd: Option<isize>) -> io::Result<Self> {
-        Self::start_named(ctx, activation_name())
+        Self::start_named(ctx, &activation_name())
     }
 
     fn start_named(ctx: eframe::egui::Context, name: &str) -> io::Result<Self> {

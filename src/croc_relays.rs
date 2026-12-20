@@ -244,6 +244,7 @@ pub fn is_known_public_relay_in_pool(raw: &str, pool: &CrocRelayPool) -> bool {
         .chain(pool.esm_relays.iter())
         .map(String::as_str)
         .chain(DEFAULT_CROC_PUBLIC_RELAYS.iter().copied())
+        .chain(DEFAULT_CROC_ESM_RELAYS.iter().copied())
         .chain(std::iter::once("croc.schollz.com:9009"))
         .filter_map(normalize_relay_for_match)
         .any(|known| known == candidate)

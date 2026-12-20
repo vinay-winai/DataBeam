@@ -843,9 +843,16 @@ impl VpnMonitor {
             self.started = true;
             let shared = std::sync::Arc::clone(&self.shared);
             drop(guard);
-            let _ = thread::Builder::new()
+            if thread::Builder::new()
                 .name("databeam-vpn-monitor".to_string())
-                .spawn(move || Self::worker_loop(shared));
+                .spawn(move || Self::worker_loop(shared))
+                .is_err()
+            {
+                self.started = false;
+                self.rx = None;
+                self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).tx = None;
+                return;
+            }
             self.shared.cv.notify_one();
             return;
         }
@@ -2552,20 +2559,24 @@ impl DataBeamApp {
     }
 
     /// Windowed rate + overall ETA shared by the croc and sendme panels.
+    fn effective_send_one_shot(&self) -> bool {
+        self.selected_tool == SelectedTool::EazySendme || self.sendme_one_shot
+    }
+
     fn panel_rate_eta(&self, done: u64, total: u64, progress_stale: bool) -> (String, String) {
         if progress_stale {
             return ("--".to_string(), "--".to_string());
         }
         let current_speed = if self.transfer_rate_updated_at.is_some_and(|at| at.elapsed().as_secs_f64() > 6.0) { Some(0.0) } else { self.transfer_speed_bps };
         let rate_value = match current_speed {
-            Some(speed) if speed >= 0.0 => {
+            Some(speed) if speed.is_finite() && speed >= 0.0 => {
                 format!("{}/s", format_file_size(speed.round() as u64))
             }
             _ => "--".to_string(),
         };
         let eta_value = if total > done {
             match current_speed {
-                Some(speed) if speed > 0.0 => {
+                Some(speed) if speed.is_finite() && speed > 0.0 => {
                     format_eta_compact((total - done) as f64 / speed)
                 }
                 _ => "--".to_string(),
@@ -4867,7 +4878,7 @@ impl DataBeamApp {
                             TransferMsg::CrocRate(speed) => {
                                 if self.selected_tool == SelectedTool::Croc && self.transfer_state == TransferState::Running {
                                     self.croc_has_live_rate = true;
-                                    if self.transfer_phase == TransferPhase::Transferring {
+                                    if self.transfer_phase == TransferPhase::Transferring && speed.is_finite() && speed >= 0.0 {
                                         self.transfer_speed_bps = Some(speed);
                                         self.transfer_rate_updated_at = Some(Instant::now());
                                     }
@@ -4882,7 +4893,7 @@ impl DataBeamApp {
                                     self.preparing_progress = 1.0;
                                     self.transfer_done_bytes = Some(progress.done);
                                     self.transfer_total_bytes = Some(progress.total);
-                                    self.transfer_speed_bps = (progress.speed_bps > 0.0).then_some(progress.speed_bps);
+                                    self.transfer_speed_bps = (progress.speed_bps.is_finite() && progress.speed_bps > 0.0).then_some(progress.speed_bps);
                                     self.transfer_rate_updated_at = Some(Instant::now());
                                     self.croc_last_frame_at = Some(self.animation_time);
                                     self.croc_file_progress = Some((progress.files_done, progress.files_total));
@@ -4979,7 +4990,7 @@ impl DataBeamApp {
                                     || self.selected_tool == SelectedTool::EazySendme)
                                     && self.active_transfer_is_send()
                                     && self.transfer_state == TransferState::Running
-                                    && !self.sendme_one_shot;
+                                    && !self.effective_send_one_shot();
                                 if sendme_broadcast_sender
                                     && self.sendme_waiting_after_cycle
                                     && !self.sendme_peer_connected
@@ -5096,7 +5107,7 @@ impl DataBeamApp {
                                     && self.active_transfer_is_send()
                                     && self.transfer_state == TransferState::Running;
                                 if sendme_sender {
-                                    if !self.sendme_one_shot
+                                    if !self.effective_send_one_shot()
                                         && (self.sendme_had_transfer
                                             || self.sendme_waiting_after_cycle)
                                     {
@@ -5137,7 +5148,7 @@ impl DataBeamApp {
                                     || self.selected_tool == SelectedTool::EazySendme)
                                     && self.active_transfer_is_send()
                                     && self.transfer_state == TransferState::Running
-                                    && !self.sendme_one_shot;
+                                    && !self.effective_send_one_shot();
                                 if sendme_broadcast_sender {
                                     self.sendme_active_transfers = count;
                                     if count > 0 {
@@ -5241,7 +5252,7 @@ impl DataBeamApp {
                             }
                             TransferMsg::ReceiverDisconnected => {
                                 if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme)
-                                    && self.sendme_one_shot
+                                    && self.effective_send_one_shot()
                                     && self.active_transfer_is_send()
                                     && self.transfer_state == TransferState::Running
                                 {
@@ -5262,7 +5273,7 @@ impl DataBeamApp {
                                 self.transfer_log.push("Peer disconnected".to_string());
                                 if (self.selected_tool == SelectedTool::Sendme
                                     || self.selected_tool == SelectedTool::EazySendme)
-                                    && self.sendme_one_shot
+                                    && self.effective_send_one_shot()
                                 {
                                     self.finish_sendme_one_shot(
                                         "Peer disconnected before transfer started",
@@ -5346,7 +5357,7 @@ impl DataBeamApp {
                                 } else if e == "Send session ended before transfer completed"
                                     && (self.selected_tool == SelectedTool::Sendme
                                         || self.selected_tool == SelectedTool::EazySendme)
-                                    && self.sendme_one_shot
+                                    && self.effective_send_one_shot()
                                     && (self.sendme_had_transfer
                                         || self.transfer_done_bytes.unwrap_or(0) > 0)
                                 {
@@ -5357,7 +5368,7 @@ impl DataBeamApp {
                                 } else if e == "Send session ended before transfer completed"
                                     && (self.selected_tool == SelectedTool::Sendme
                                         || self.selected_tool == SelectedTool::EazySendme)
-                                    && !self.sendme_one_shot
+                                    && !self.effective_send_one_shot()
                                 {
                                     // Serve mode: this session can expire while idle; immediately
                                     // start a fresh sendme process instead of failing the UI.
@@ -5366,7 +5377,7 @@ impl DataBeamApp {
                                 } else if e == "Sendme transfer failed on sender side"
                                     && (self.selected_tool == SelectedTool::Sendme
                                         || self.selected_tool == SelectedTool::EazySendme)
-                                    && !self.sendme_one_shot
+                                    && !self.effective_send_one_shot()
                                 {
                                     // Serve mode: non-fatal per-cycle sender failure, restart cleanly.
                                     restart_sendme_serve = true;
@@ -5431,6 +5442,12 @@ impl DataBeamApp {
             }
             if restart_sendme_serve {
                 self.start_send(true);
+                if self.transfer_rx.is_none() && self.transfer_state == TransferState::Running {
+                    self.fail_transfer(
+                        "Send session ended and could not restart automatically. Please retry."
+                            .to_string(),
+                    );
+                }
             } else if transfer_rx_disconnected {
                 if self.transfer_state == TransferState::Running {
                     self.fail_transfer(
@@ -5899,8 +5916,7 @@ impl DataBeamApp {
                 self.attach_transfer_stream(rx, handle);
             }
             SelectedTool::EazySendme => {
-                // Stop after confirmed delivery, keeping the ticket usable through interruptions.
-                self.sendme_one_shot = true;
+                // Always one-shot without overwriting the user's Sendme Broadcast preference.
                 self.eazysendme_confirm_sas = verify_sas;
                 self.transfer_phase = TransferPhase::Preparing;
 
@@ -6327,7 +6343,6 @@ impl DataBeamApp {
 
     fn show_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = Palette::for_ui(ui);
-        self.poll_relay_checks();
         if self.croc_relay_check_rx.is_some()
             || self.croc_custom_relay_check_rx.is_some()
             || self.croc_relay_verify_job.is_some()
@@ -7602,12 +7617,15 @@ impl DataBeamApp {
             }
         }
         if !self.initialized_once {
-            self.view = AppView::Home;
+            if self.reopened_send.is_none() {
+                self.view = AppView::Home;
+            }
             self.initialized_once = true;
 
             self.clear_aged_transfers();
             self.start_blob_cleanup_scan(ctx, true);
         }
+        self.poll_relay_checks();
 
         if let Some(rx) = &self.cleanup_scan_rx {
             match rx.try_recv() {
@@ -8737,7 +8755,8 @@ impl DataBeamApp {
                         {
                             return;
                         }
-                        let code = self.history_code.trim().to_string();
+                        let parsed = parse_croc_receive_input(&self.history_code);
+                        let code = parsed.code;
                         if !entry.ready_to_save && has_easy_sendme_wire_suffix(&code) {
                             self.show_toast(
                                 "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe.".to_string(),
@@ -8745,9 +8764,23 @@ impl DataBeamApp {
                             );
                             return;
                         }
-                        let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
-                            self.show_toast("Croc not found".to_string(), ERROR);
-                            return;
+                        let (binary, resume_relay, resume_relay_password) = if entry.ready_to_save {
+                            (String::new(), None, None)
+                        } else {
+                            let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
+                                self.show_toast("Croc not found".to_string(), ERROR);
+                                return;
+                            };
+                            let (resume_relay, resume_relay_password) =
+                                match self.active_custom_croc_relay_and_password() {
+                                    Ok(Some((ep, pass))) => (Some(ep), pass),
+                                    Ok(None) => (None, None),
+                                    Err(error) => {
+                                        self.show_toast(error, ERROR);
+                                        return;
+                                    }
+                                };
+                            (binary, resume_relay, resume_relay_password)
                         };
                         let review_entry = entry.id.clone();
                         self.refresh_vpn_status();
@@ -8756,15 +8789,6 @@ impl DataBeamApp {
                         let wait_duration = std::time::Duration::from_secs(wait_secs);
                         let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                         let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
-                        let (resume_relay, resume_relay_password) =
-                            match self.active_custom_croc_relay_and_password() {
-                                Ok(Some((ep, pass))) => (Some(ep), pass),
-                                Ok(None) => (None, None),
-                                Err(error) => {
-                                    self.show_toast(error, ERROR);
-                                    return;
-                                }
-                            };
                         match croc_history::start(
                             directory.clone(),
                             entry.destination.clone(),
@@ -9915,13 +9939,19 @@ impl DataBeamApp {
                 SelectedTool::Sendme => None,
             };
             if let Some((recent_id, recent_list)) = receive_recent {
-                match show_recent_codes_ui(
-                    ui,
-                    egui::Id::new(recent_id),
-                    "Recent codes",
-                    recent_list,
-                    true,
-                ) {
+                let receive_running = self.transfer_state == TransferState::Running;
+                match ui
+                    .add_enabled_ui(!receive_running, |ui| {
+                        show_recent_codes_ui(
+                            ui,
+                            egui::Id::new(recent_id),
+                            "Recent codes",
+                            recent_list,
+                            true,
+                        )
+                    })
+                    .inner
+                {
                     Some(RecentCodeAction::Pick(code)) => self.receive_code = code,
                     Some(RecentCodeAction::Clear) => {
                         recent_list.clear();
@@ -10054,19 +10084,28 @@ impl DataBeamApp {
                             let _ = open::that(&dir);
                         }
                     }
-                    if accent_button_sized(ui, "📂", self.engine_color(), Vec2::new(32.0, 22.0))
+                    let receive_running = self.transfer_state == TransferState::Running;
+                    if ui
+                        .add_enabled_ui(!receive_running, |ui| {
+                            accent_button_sized(ui, "📂", self.engine_color(), Vec2::new(32.0, 22.0))
+                        })
+                        .inner
                         .clicked()
                     {
                         self.launch_picker(ui.ctx(), PickerRequest::ReceiveFolder);
                     }
                     if (has_draft || self.receive_output_dir.is_some())
-                        && accent_button_sized(
-                            ui,
-                            "×",
-                            p.bg_clear_btn,
-                            Vec2::new(24.0, 22.0),
-                        )
-                        .clicked()
+                        && ui
+                            .add_enabled_ui(!receive_running, |ui| {
+                                accent_button_sized(
+                                    ui,
+                                    "×",
+                                    p.bg_clear_btn,
+                                    Vec2::new(24.0, 22.0),
+                                )
+                            })
+                            .inner
+                            .clicked()
                     {
                         self.native_receive_draft = None;
                         self.receive_output_dir = None;
@@ -10539,12 +10578,12 @@ impl DataBeamApp {
 
         // Handle button actions (deferred because we can't borrow &mut self inside card_frame closure)
         if wants_sendme {
-            self.reset_transfer(); self.selected_tool = SelectedTool::Sendme;
+            self.reset_transfer(); self.switch_tool(SelectedTool::Sendme);
             if self.view == AppView::Receive { self.receive_code.clear(); }
             self.show_toast("Sendme selected. Sender: share a new ticket. Receiver: paste the sender's ticket.".into(), WARNING);
         }
         if wants_croc {
-            self.reset_transfer(); self.selected_tool = SelectedTool::Croc;
+            self.reset_transfer(); self.switch_tool(SelectedTool::Croc);
             if self.view == AppView::Receive { self.receive_code.clear(); }
             self.show_toast("Croc selected. Ask the sender to share a Croc code instead.".into(), WARNING);
         }
@@ -10679,7 +10718,8 @@ fn encode_uri_query_component(value: &str) -> String {
 
 fn unsupported_croc_link_feature(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if !trimmed.contains("://") && !trimmed.to_ascii_lowercase().starts_with("getcroc.com/") {
+    let lower = trimmed.to_ascii_lowercase();
+    if !trimmed.contains("://") && !lower.starts_with("getcroc.com/") && !lower.starts_with("getcroc.com?") {
         return None;
     }
     let query = trimmed.split('#').next()?.split_once('?')?.1;
@@ -10725,21 +10765,16 @@ struct ParsedCrocReceiveInput {
 
 fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
     let trimmed = raw.trim();
-    let after_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| {
-            trimmed
-                .to_ascii_lowercase()
-                .starts_with("getcroc.com/")
-                .then_some(trimmed)
-        })
-        .or_else(|| {
-            trimmed
-                .to_ascii_lowercase()
-                .starts_with("getcroc.com?")
-                .then_some(trimmed)
-        });
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = if lower.starts_with("https://") {
+        Some(&trimmed[8..])
+    } else if lower.starts_with("http://") {
+        Some(&trimmed[7..])
+    } else if lower.starts_with("getcroc.com/") || lower.starts_with("getcroc.com?") {
+        Some(trimmed)
+    } else {
+        None
+    };
     let plain = || ParsedCrocReceiveInput {
         code: trimmed.to_string(),
         relay: None,
@@ -10774,7 +10809,7 @@ fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
         if key.eq_ignore_ascii_case("code") && !val.trim().is_empty() {
             code = Some(val.trim().to_string());
         } else if key.eq_ignore_ascii_case("relay") && !val.trim().is_empty() {
-            relay = Some(val.trim().to_string());
+            relay = croc_relays::validate_custom_relay_endpoint(val.trim()).ok();
         } else if key.eq_ignore_ascii_case("vpn") {
             let vlower = val.trim().to_ascii_lowercase();
             peer_vpn = vlower == "1" || vlower == "true";
@@ -11756,6 +11791,11 @@ fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
         let trimmed = cleaned.trim_start_matches('/');
         if trimmed.is_empty() {
             return None;
+        }
+        let bytes = trimmed.as_bytes();
+        let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if !is_drive && !decoded.starts_with('/') && !decoded.starts_with("localhost/") {
+            return Some(PathBuf::from(format!("\\\\{}", trimmed.replace('/', "\\"))));
         }
         return Some(PathBuf::from(trimmed));
     }
@@ -13533,6 +13573,7 @@ mod parse_tests {
             assert!(app.transfer_log.iter().any(|line| line == "Transfer mode: Direct"));
 
             // In Broadcast (!one_shot), returning to WaitingForReceiver clears the previous cycle's route.
+            app.selected_tool = SelectedTool::Sendme;
             app.transfer_state = TransferState::Running;
             app.sendme_one_shot = false;
             app.sendme_had_transfer = true;

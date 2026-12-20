@@ -738,7 +738,7 @@ jobs:
             echo "Existing SHA256SUMS.txt found on release. Merging checksums..."
             cd dist
             ls -1 > /tmp/new_files.txt
-            grep -v -F -f /tmp/new_files.txt /tmp/existing_release/SHA256SUMS.txt > /tmp/merged_sha.txt || true
+            awk 'NR==FNR { seen[$0]=1; next } { name=$0; sub(/^[^ ]+ +/, "", name); if (!(name in seen)) print }' /tmp/new_files.txt /tmp/existing_release/SHA256SUMS.txt > /tmp/merged_sha.txt
             sha256sum * >> /tmp/merged_sha.txt
             sort -k2 -u /tmp/merged_sha.txt > SHA256SUMS.txt
             cd ..

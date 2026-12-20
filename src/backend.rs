@@ -4015,11 +4015,15 @@ where
                         // Croc writes the exact text payload to stdout, while
                         // transfer status/prompts use stderr. Do not split,
                         // trim, strip ANSI, or interpret message text as logs.
-                        let mut reader = reader;
+                        const MAX_CROC_TEXT_BYTES: u64 = 8 * 1024 * 1024;
                         let mut bytes = Vec::new();
-                        if let Err(error) = reader.read_to_end(&mut bytes) {
+                        if let Err(error) = reader.take(MAX_CROC_TEXT_BYTES + 1).read_to_end(&mut bytes) {
                             output.lock().unwrap_or_else(|e| e.into_inner()).stdout_read_error =
                                 Some(format!("Read Croc text: {error}"));
+                        } else if bytes.len() as u64 > MAX_CROC_TEXT_BYTES {
+                            bytes.truncate(MAX_CROC_TEXT_BYTES as usize);
+                            output.lock().unwrap_or_else(|e| e.into_inner()).stdout_read_error =
+                                Some("Text exceeds the 8 MiB display limit. Send it as a text file instead.".to_string());
                         }
                         *received_stdout.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
                         return;
@@ -4088,7 +4092,11 @@ where
                                     let _ = tx.send(TransferMsg::CrocSasResumeToken(token));
                                     return;
                                 }
-                                if let Some(offer_arg) = line.trim().strip_prefix("DATABEAM_OFFER_V1 ") {
+                                if let Some(offer_arg) = line
+                                    .contains("DATABEAM_OFFER_V1 ")
+                                    .then(|| strip_ansi(line))
+                                    .and_then(|clean| clean.trim().strip_prefix("DATABEAM_OFFER_V1 ").map(str::to_owned))
+                                {
                                     if let Some(gate) = offer_gate.as_ref() {
                                         transfer_watch.lock().unwrap_or_else(|e| e.into_inner()).enter_gate();
                                         let reply = match gate(Path::new(offer_arg.trim()), cancel, &child_exited) {
@@ -4445,7 +4453,7 @@ where
                 let next = &esm_send_candidates[esm_send_index];
                 rotation_relay = Some(resolve_or_raw(next));
                 let _ = tx.send(TransferMsg::Output(format!(
-                    "Dedicated EasySendMe relay {prev} unavailable; falling back to public Croc relay {next}…"
+                    "EasySendMe relay {prev} unavailable; trying alternate relay {next}…"
                 )));
                 let _ = tx.send(TransferMsg::CrocRoute(None));
                 continue;
@@ -5301,26 +5309,12 @@ pub(crate) fn spawn_sendme_sender(
                         let _ = tx.send(TransferMsg::Error(
                             "Sender event stream ended before delivery was confirmed".to_string(),
                         ));
-                        break;
                     } else {
-                        if waiting_for_new_connection {
-                            // Dead channel: recv_timeout returns Disconnected
-                            // immediately forever, and no event can clear this
-                            // flag. Park briefly each pass so the loop head's
-                            // cancel check stays responsive without spinning.
-                            thread::sleep(Duration::from_millis(200));
-                            continue;
-                        }
-                        let _ = tx.send(TransferMsg::Output(
-                            "sender event stream ended; waiting for receiver".to_string(),
+                        let _ = tx.send(TransferMsg::Error(
+                            "Send session ended before transfer completed".to_string(),
                         ));
-                        let _ = tx.send(TransferMsg::WaitingForReceiver);
-                        waiting_for_new_connection = true;
-                        waiting_seen_zero_connections = false;
-                        cycle.reset();
-                        thread::sleep(Duration::from_millis(200));
-                        continue;
                     }
+                    break;
                 }
             }
         }
@@ -5335,9 +5329,12 @@ pub(crate) fn spawn_sendme_sender(
         // A cancelled transfer must never clean a different sender's new cache.
         if !cancel2.load(Ordering::Relaxed) {
             if let Some(blob_base) = sender_blob_dir.as_ref() {
-                cleanup_sendme_temp_artifacts(blob_base);
+                if let Some(parent) = share_dir.parent() {
+                    if parent == blob_base.as_path() {
+                        let _ = fs::remove_dir(blob_base);
+                    }
+                }
             }
-            cleanup_sendme_temp_artifacts(&std::env::temp_dir());
         }
     });
 
@@ -5390,29 +5387,6 @@ fn cleanup_sendme_send_dirs(base_dir: &Path) {
             let _ = fs::remove_dir_all(path);
         }
     }
-}
-
-fn cleanup_sendme_temp_artifacts(temp_base: &Path) {
-    let Ok(entries) = fs::read_dir(&temp_base) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let managed = name.starts_with(".sendme-send-")
-            || name.starts_with("databeam_sendme_");
-        if !managed {
-            continue;
-        }
-        if path.is_dir() {
-            let _ = fs::remove_dir_all(path);
-        } else {
-            let _ = fs::remove_file(path);
-        }
-    }
-    let _ = fs::remove_dir(temp_base);
 }
 
 // ── Sendme Receive ─────────────────────────────────────────────────
@@ -5736,6 +5710,7 @@ pub fn sendme_check_local(
             if cancel2.load(Ordering::Relaxed) {
                 let _ = abort_tx.send(());
                 task.abort();
+                let _ = runtime.block_on(task);
                 let _ = tx.send(TransferMsg::Error("Transfer cancelled".to_string()));
                 return;
             }
