@@ -779,7 +779,6 @@ object TransferCleanup {
         check:()->Unit,
         wrapper:String="",
         sourceDigests:Map<String,Pair<Long,ByteArray>> = emptyMap(),
-        verifiedUris:Map<String,String> = emptyMap(),
     ):Boolean {
         val root=if(wrapper.isEmpty())directory else File(directory,wrapper)
         if(!root.isDirectory || (wrapper.isNotEmpty() && root.canonicalFile.parentFile!=directory.canonicalFile))return false
@@ -789,7 +788,6 @@ object TransferCleanup {
                 val relative=file.relativeTo(directory).invariantSeparatorsPath
                 val uri=published.optString(relative)
                 if(uri.isEmpty())return false
-                if(verifiedUris[relative]==uri)continue
                 val expected=sourceDigests[relative]
                 val ok=if(expected!=null)matchesDigest(c,file,Uri.parse(uri),expected,check) else matches(c,file,Uri.parse(uri),check)
                 if(!ok)return false
@@ -807,10 +805,9 @@ object TransferCleanup {
         c:Context,
         state:JSONObject,
         sourceDigests:Map<String,Pair<Long,ByteArray>> = emptyMap(),
-        verifiedUris:Map<String,String> = emptyMap(),
     ):Long {
         val id=state.getString("id");val directory=target(c.filesDir,"received/$id")
-        require(verify(c,directory,state.optJSONObject("published") ?: JSONObject(),state.optJSONObject("publishedDirectories") ?: JSONObject(),{},state.optString("nativeWrapper"),sourceDigests,verifiedUris)){"Saved files could not be verified. Working copies were kept; resume to save them again."}
+        require(verify(c,directory,state.optJSONObject("published") ?: JSONObject(),state.optJSONObject("publishedDirectories") ?: JSONObject(),{},state.optString("nativeWrapper"),sourceDigests)){"Saved files could not be verified. Working copies were kept; resume to save them again."}
         record(c,state,"complete") // Durable publication receipts precede deletion.
         var reclaimed=remove(c.filesDir,"received/$id")
         if(state.optString("mode")=="Croc")CrocBatchReview.clear(c,id)

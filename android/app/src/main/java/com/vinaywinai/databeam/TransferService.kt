@@ -717,17 +717,16 @@ class TransferService : Service() {
                             }
                         }else null
                         val sourceDigests=mutableMapOf<String,Pair<Long,ByteArray>>()
-                        val verifiedUris=mutableMapOf<String,String>()
                         Storage.publishDownloads(this,File(output),published,{stopping.get()},config.optString("saveFolder"),directories,{_,_->
                             synchronized(this){state.put("publishedDirectories",JSONObject(directories.toString()))}
                             if(crocFiles)checkpointCroc() else persist()
-                        },wrapper,topLevelNames,nativeWrapper,sourceDigests,verifiedUris){_,_->
+                        },wrapper,topLevelNames,nativeWrapper,sourceDigests){_,_->
                             synchronized(this){state.put("published",JSONObject(published.toString()))}
                             if(crocFiles)checkpointCroc() else persist()
                         }
                         if(unwrap)synchronized(this){state.put(if(crocFiles)"crocMoved" else "nativeMoved",true)}
                         val receipt=synchronized(this){JSONObject(state.toString())}
-                        TransferCleanup.saved(this,receipt,sourceDigests,verifiedUris)
+                        TransferCleanup.saved(this,receipt,sourceDigests)
                         synchronized(this){
                             state.put("workingCleaned",true)
                             state.remove("nativeReadyToSave")

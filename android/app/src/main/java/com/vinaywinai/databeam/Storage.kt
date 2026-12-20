@@ -180,7 +180,7 @@ object Storage {
     }
 
     /** Publish completed files automatically; record each URI to make export retries idempotent. */
-    fun publishDownloads(c:Context,source:File,published:org.json.JSONObject,stopped:()->Boolean,folder:String="",directories:org.json.JSONObject=org.json.JSONObject(),recordDirectory:(String,String)->Unit={_,_->},wrapper:String="",topLevelNames:org.json.JSONObject?=null,stripWrapper:String="",sourceDigests:MutableMap<String,Pair<Long,ByteArray>>?=null,verifiedUris:MutableMap<String,String>?=null,record:(String,String)->Unit) {
+    fun publishDownloads(c:Context,source:File,published:org.json.JSONObject,stopped:()->Boolean,folder:String="",directories:org.json.JSONObject=org.json.JSONObject(),recordDirectory:(String,String)->Unit={_,_->},wrapper:String="",topLevelNames:org.json.JSONObject?=null,stripWrapper:String="",sourceDigests:MutableMap<String,Pair<Long,ByteArray>>?=null,record:(String,String)->Unit) {
         require(source.isDirectory){"Received files are not ready"}
         val contentRoot=if(stripWrapper.isEmpty())source else File(source,safe(stripWrapper))
         if(stripWrapper.isNotEmpty()){
@@ -222,7 +222,6 @@ object Storage {
                 val matched=TransferCleanup.matchedDigest(c,file,Uri.parse(known)){check(!stopped()){"Paused"}}
                 if(matched!=null){
                     sourceDigests?.put(relative,matched)
-                    verifiedUris?.put(relative,known)
                     return@forEach
                 }
             }

@@ -18,14 +18,14 @@ object SenderClosureRegression {
             for(status in listOf("running","stopping","stopped","interrupted")){
                 val s=JSONObject().put("id","closure-fixture").put("action","send").put("mode","Sendme").put("status",status)
                     .put("phase","Waiting for receiver").put("timing",JSONObject().put("complete",true))
-                fake.getSharedPreferences("transfer",0).edit().putString("state",s.toString()).commit()
+                TransferService.saveState(fake,s,sync=true)
                 val restored=TransferService.state(fake)
                 check(restored.optString("status")=="complete"){"Acknowledged $status sender became interrupted"}
                 check(TransferLabels.title(restored)=="Sent" && TransferLabels.message(restored)=="Sent successfully.")
             }
             val pending=JSONObject().put("action","send").put("mode","Sendme").put("status","running").put("phase","Transferring")
                 .put("done",100).put("total",100).put("timing",JSONObject().put("complete",false))
-            fake.getSharedPreferences("transfer",0).edit().putString("state",pending.toString()).commit()
+            TransferService.saveState(fake,pending,sync=true)
             check(TransferService.state(fake).optString("status")=="interrupted"){"100% without acknowledgement was mistaken for success"}
             out.putString("result","PASS completed sender closure/stop recovery and unacknowledged 100% rejection");code=0
         }catch(error:Throwable){out.putString("error",error.stackTraceToString())}

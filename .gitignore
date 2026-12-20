@@ -20,3 +20,5 @@ __pycache__/
 web/
 docs/app.js
 /transfer-demo/
+investigations/official-sendme-tracked-blobs.patch
+investigations/profiling/

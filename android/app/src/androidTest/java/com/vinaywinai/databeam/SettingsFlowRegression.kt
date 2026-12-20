@@ -37,7 +37,7 @@ object SettingsFlowRegression {
             }
             return labels
         }
-        fun render(s:JSONObject){transfer.edit().putString("state",s.toString()).commit();main{invoke("render")}}
+        fun render(s:JSONObject){TransferService.saveState(c,s,sync=true);main{invoke("render")}}
         fun screenshot(name:String){r.waitForIdleSync();r.uiAutomation.takeScreenshot()?.let{image->File(c.cacheDir,name).outputStream().use{image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};image.recycle()}}
         fun shell(command:String)=android.os.ParcelFileDescriptor.AutoCloseInputStream(r.uiAutomation.executeShellCommand(command)).bufferedReader().use{it.readText()}
         fun resumed():Triple<String,String,String>{

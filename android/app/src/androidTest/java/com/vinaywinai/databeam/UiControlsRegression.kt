@@ -419,7 +419,7 @@ object UiControlsRegression {
             val stopped=waitFor{it.optString("status")=="stopped" && it.optString("id")==fileRestart.optString("id")}
             stopped.getJSONArray("uris").put(Uri.fromFile(File(c.cacheDir,"missing-$nonce.bin")).toString())
             stopped.put("sourceNames",org.json.JSONArray().put(firstName).put("missing-$nonce.bin"))
-            transfer.edit().putString("state",stopped.toString()).commit()
+            TransferService.saveState(c,stopped,sync=true)
             main {
                 invoke("render")
                 (field("resend") as Button).performClick()
@@ -435,7 +435,7 @@ object UiControlsRegression {
                 clear.performClick()
                 check((field("sources") as List<*>).isEmpty()){"Clear all retained the selected file"}
                 check((field("verifySasReceiveChoice") as CheckBox).isChecked){"Receive 2FA should stay checked until completion"}
-                transfer.edit().putString("state",JSONObject().put("id","sas-recv-complete-$nonce").put("action","receive").put("mode","Croc").put("status","complete").toString()).commit()
+                TransferService.saveState(c,JSONObject().put("id","sas-recv-complete-$nonce").put("action","receive").put("mode","Croc").put("status","complete"),sync=true)
                 invoke("render")
                 check(!(field("verifySasReceiveChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"receive")){"Completed receive did not uncheck Receive 2FA"}
                 (field("verifySasSendChoice") as CheckBox).isChecked=true
@@ -447,23 +447,23 @@ object UiControlsRegression {
                 try {
                     val messageBox=field("message") as EditText
                     check(messageBox.backgroundTintList==null){"Multiline message input must not be tinted with accent color"}
-                    transfer.edit().putString("state",JSONObject().put("id","empty-code-prep-$nonce").put("action","send").put("mode","Croc").put("status","running").put("code","").toString()).commit()
+                    TransferService.saveState(c,JSONObject().put("id","empty-code-prep-$nonce").put("action","send").put("mode","Croc").put("status","running").put("code",""),sync=true)
                     invoke("render")
                     check((field("ticket") as View).visibility==View.GONE && sharingRow.visibility==View.GONE){"Empty sharing code slot or share buttons remained visible before code generation"}
-                    transfer.edit().putString("state",JSONObject().put("id","browser-link-on-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",true).put("code","amber-river-cloud").toString()).commit()
+                    TransferService.saveState(c,JSONObject().put("id","browser-link-on-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",true).put("code","amber-river-cloud"),sync=true)
                     invoke("render")
                     check(sharingRow.visibility==View.VISIBLE && copyCodeButton.visibility==View.GONE && copyLinkButton.visibility==View.VISIBLE){"Copy code/Copy link visibility wrong for Croc Send to browser"}
                     val displayed=(field("ticket") as TextView).text.toString()
                     check(displayed.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Expected browser link in place of raw code, got: $displayed"}
                     val browserUrl=MainActivity::class.java.getDeclaredMethod("browserShareUrl",JSONObject::class.java).apply{isAccessible=true}.invoke(activity,TransferService.state(c)) as String
                     check(browserUrl.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Unexpected Copy link URL: $browserUrl"}
-                    transfer.edit().putString("state",JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud").toString()).commit()
+                    TransferService.saveState(c,JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud"),sync=true)
                     invoke("render")
                     check(sharingRow.visibility==View.VISIBLE && (field("ticket") as View).visibility==View.VISIBLE && copyCodeButton.visibility==View.VISIBLE && copyLinkButton.visibility==View.GONE){"Copy code/Copy link visibility wrong for regular Croc send"}
                 } finally {
                     TransferService.setBusyForTests(false)
                 }
-                transfer.edit().putString("state",JSONObject().put("id","sas-send-complete-$nonce").put("action","send").put("mode","Croc").put("status","complete").toString()).commit()
+                TransferService.saveState(c,JSONObject().put("id","sas-send-complete-$nonce").put("action","send").put("mode","Croc").put("status","complete"),sync=true)
                 invoke("render")
                 check(!(field("verifySasSendChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"send")){"Completed send did not uncheck Send 2FA"}
                 val selectMode=MainActivity::class.java.getDeclaredMethod("selectMode",String::class.java).apply{isAccessible=true}
