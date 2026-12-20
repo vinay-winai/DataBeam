@@ -3,9 +3,9 @@
 **Please join this group to participate in Google Play closed testing.**
 https://groups.google.com/g/databeam-closed-test
 
-## DataBeam 1.1.1 released
+## DataBeam 1.2.0 released
 
-`v1.1.1` (Desktop & Android `versionCode` 823) gives Settings relay checks their own 5s staggered probe policy so healthy relays are not marked **Unreachable** or allowed to steer transfers, and removes the redundant share-code box / **Show QR** button from Croc and EasySendMe receive cards.
+`v1.2.0` (Desktop & Android `versionCode` 824, superseding `1.1.1`) splits local and peer VPN badges (header vs transfer card), adds WireSock VPN detection, fixes poisoned Sendme receive caches and pending peer-VPN wait hints, isolates Settings relay checks with a 5s staggered probe policy, updates custom relay UI & `croc-relays.json` to 8 relays, reduces release binary size (`opt-level = "s"`), and cleans up guides/UI wording.
 
 ## DataBeam 1.1.0 released
 
