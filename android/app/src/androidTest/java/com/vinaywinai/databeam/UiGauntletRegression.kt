@@ -124,7 +124,7 @@ object UiGauntletRegression {
                 val dlg = field("customRelayDialog") as AlertDialog
                 val text = dialogText(dlg)
                 check(text.contains("Add custom Croc relay")) { "Unexpected custom relay dialog title: $text" }
-                check(text.contains("Saving verifies the password with the relay first.")) { "Missing save-time verification note" }
+                check(text.contains("Saving verifies the password first.")) { "Missing save-time verification note: $text" }
                 val edits = mutableListOf<EditText>()
                 fun collectEdits(v: View) {
                     if (v is EditText) edits.add(v)

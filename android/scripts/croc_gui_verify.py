@@ -212,10 +212,16 @@ def main() -> int:
             )
             assert settings_btn is not None, "Could not locate Settings button"
             tap(settings_btn)
-            # Expand Transfers if collapsed.
+            # Scroll to top if a lower section caused Settings to open at the bottom.
             snodes = dump_nodes()
-            transfers_hdr = find_node(snodes, lambda n: n["desc"] == "Transfers, collapsed")
-            if transfers_hdr:
+            transfers_hdr = find_node(snodes, lambda n: n["desc"].startswith("Transfers,"))
+            for _ in range(3):
+                if transfers_hdr:
+                    break
+                scroll_up()
+                snodes = dump_nodes()
+                transfers_hdr = find_node(snodes, lambda n: n["desc"].startswith("Transfers,"))
+            if transfers_hdr and transfers_hdr["desc"] == "Transfers, collapsed":
                 tap(transfers_hdr)
                 snodes = dump_nodes()
             found_routing = False
