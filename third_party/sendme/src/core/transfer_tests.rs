@@ -1120,3 +1120,85 @@ async fn peer_vpn_status_exchanged_bidirectionally_and_ignored_by_vanilla_sendme
     })
     .await?
 }
+
+#[tokio::test]
+async fn poisoned_moved_out_cache_is_cleared_and_redownloaded() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("payload.bin");
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&source, &payload)?;
+
+        let share = start_share(
+            vec![source],
+            "wrap".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Disabled,
+                magic_ipv4_addr: Some("127.0.0.1:0".parse()?),
+                blob_dir: Some(dir.path().join("sender-cache")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        let ep = share.router.endpoint();
+        let addr = EndpointAddr::new(ep.id()).with_ip_addr(
+            ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap(),
+        );
+        let ticket = BlobTicket::new(addr, share.temp_tag.hash(), BlobFormat::HashSeq).to_string();
+
+        let output_dir = dir.path().join("recv-out");
+        std::fs::create_dir_all(&output_dir)?;
+        let first = download(
+            ticket.clone(),
+            ReceiveOptions {
+                output_dir: Some(output_dir.clone()),
+                blob_dir: Some(output_dir.clone()),
+                relay_mode: RelayModeOption::Disabled,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(std::fs::read(first.file_path.join("payload.bin"))?, payload);
+
+        // Simulate publishing & removing the exported file while leaving the moved-out
+        // `.sendme-recv-<hash>` store behind (DataLocation::External now dangles).
+        std::fs::remove_dir_all(&first.file_path)?;
+        let store_dir = output_dir.join(format!(".sendme-recv-{}", share.temp_tag.hash().to_hex()));
+        assert!(store_dir.is_dir());
+        assert!(super::cache::inspect(&ticket, &output_dir).await?.is_none());
+
+        // Calling download() again must clear the poisoned store and re-download cleanly.
+        let second = download(
+            ticket.clone(),
+            ReceiveOptions {
+                output_dir: Some(output_dir.clone()),
+                blob_dir: Some(output_dir.clone()),
+                relay_mode: RelayModeOption::Disabled,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(std::fs::read(second.file_path.join("payload.bin"))?, payload);
+
+        // check_and_export_local_in must also clear a dangling moved-out store and return Ok(false).
+        std::fs::remove_dir_all(&second.file_path)?;
+        assert!(store_dir.is_dir());
+        assert!(!super::receive::check_and_export_local_in(
+            &ticket,
+            Some(output_dir.clone()),
+            None,
+            Some(output_dir),
+            false,
+            None,
+        )
+        .await?);
+        assert!(!store_dir.exists());
+
+        share.router.shutdown().await?;
+        anyhow::Ok(())
+    })
+    .await?
+}

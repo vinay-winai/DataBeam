@@ -839,7 +839,7 @@ object TransferCleanup {
         check(record(c,state,"complete",expectedSequence=commitSequence)){"Could not record completed transfer receipt. Working copies were kept."} // Durable publication receipts precede deletion.
         var reclaimed=remove(c.filesDir,"received/$id")
         if(state.optString("mode")=="Croc")CrocBatchReview.clear(c,id)
-        if(state.optString("mode") in listOf("Sendme","EasySendMe") && NativeBridge.hash(state.optString("ticket")).isNotEmpty())deleteUnsharedReceiveCache(c,id,state.getString("ticket"))
+        if(state.optString("mode") in listOf("Sendme","EasySendMe") && NativeBridge.hash(state.optString("ticket")).isNotEmpty())ReceiveCache.delete(File(c.filesDir,"blobs"),state.getString("ticket"))
         reclaimed+=remove(c.filesDir,"blobs/$id")
         state.put("workingCleaned",true);record(c,state,"complete",expectedSequence=commitSequence);return reclaimed
     }

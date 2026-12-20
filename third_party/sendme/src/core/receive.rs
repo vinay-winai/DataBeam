@@ -442,7 +442,22 @@ pub async fn download(
             .unwrap_or_else(std::env::temp_dir)
     });
     let dir_name = format!(".sendme-recv-{}", ticket.hash().to_hex());
-    let opened = super::storage::open_recv_store(&dir_name, options.blob_dir.as_deref()).await?;
+    let mut opened = super::storage::open_recv_store(&dir_name, options.blob_dir.as_deref()).await?;
+    let local = match opened.store.remote().local(ticket.hash_and_format()).await {
+        Ok(local) => local,
+        Err(err) => {
+            tracing::warn!(
+                "Removing poisoned receive cache at {}: {err:#}",
+                opened.store_dir.display()
+            );
+            let super::storage::OpenedRecvStore { store: poisoned_store, store_dir: poisoned_dir, .. } = opened;
+            let _ = poisoned_store.shutdown().await;
+            drop(poisoned_store);
+            super::storage::remove_dir_with_retries(&poisoned_dir).await;
+            opened = super::storage::open_recv_store(&dir_name, options.blob_dir.as_deref()).await?;
+            opened.store.remote().local(ticket.hash_and_format()).await?
+        }
+    };
     let iroh_data_dir = opened.store_dir;
     let blob_base = opened.blob_base;
     let zero_copy_move = super::storage::same_storage_volume(&blob_base, &output_dir_base);
@@ -471,7 +486,6 @@ pub async fn download(
         let outcome: anyhow::Result<(u64, u64, Stats, PathBuf, bool)> = {
             let fut = async move {
             let hash_and_format = ticket.hash_and_format();
-            let local = db.remote().local(hash_and_format).await?;
 
         let (stats, total_files, payload_size, checked_storage) = if !local.is_complete() {
             // Emit receive-started event
@@ -1273,7 +1287,19 @@ pub async fn check_and_export_local_in_with_check(
     };
 
     let hash_and_format = ticket.hash_and_format();
-    let local = db.remote().local(hash_and_format).await?;
+    let local = match db.remote().local(hash_and_format).await {
+        Ok(local) => local,
+        Err(_) => {
+            tracing::warn!(
+                "Removing poisoned local receive cache at {}",
+                iroh_data_dir.display()
+            );
+            let _ = db.shutdown().await;
+            drop(db);
+            super::storage::remove_dir_with_retries(&iroh_data_dir).await;
+            return Ok(false);
+        }
+    };
 
     if !local.is_complete() {
         let _ = db.shutdown().await;

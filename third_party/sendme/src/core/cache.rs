@@ -21,7 +21,9 @@ pub async fn inspect(ticket: &str, base: &Path) -> anyhow::Result<Option<CachedR
     }
     let db = super::storage::load_store_with(&directory, |opts| opts).await?;
     let result = async {
-        let local = db.remote().local(ticket.hash_and_format()).await?;
+        let Ok(local) = db.remote().local(ticket.hash_and_format()).await else {
+            return Ok::<_, anyhow::Error>(None);
+        };
         let mut result = CachedReceive {
             complete: local.is_complete(),
             ..Default::default()
@@ -29,7 +31,9 @@ pub async fn inspect(ticket: &str, base: &Path) -> anyhow::Result<Option<CachedR
         if let Ok(collection) = Collection::load(ticket.hash(), db.as_ref()).await {
             let mut total = Some(0u64);
             for (name, hash) in collection.iter() {
-                let entry = db.remote().local(HashAndFormat::raw(*hash)).await?;
+                let Ok(entry) = db.remote().local(HashAndFormat::raw(*hash)).await else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
                 result.bytes += entry.local_bytes();
                 let size = match db.status(*hash).await? {
                     BlobStatus::Complete { size } => Some(size),
@@ -42,6 +46,9 @@ pub async fn inspect(ticket: &str, base: &Path) -> anyhow::Result<Option<CachedR
                 }
             }
             result.total = total;
+        } else if local.is_complete() {
+            // Complete metadata that fails to load indicates a corrupted/poisoned store.
+            return Ok::<_, anyhow::Error>(None);
         } else {
             // Collection metadata can itself be partial. Report only verified local ranges.
             result.bytes = local.local_bytes();
@@ -107,6 +114,38 @@ mod tests {
         );
         std::fs::write(target.join(crate::core::storage::EXPORT_MOVED_MARKER), b"moving")?;
         assert!(inspect(&ticket, &base).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn inspect_ignores_poisoned_store_with_missing_data_file() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = FsStore::load(directory.path().join("seed")).await?;
+        // Exceed inline threshold so iroh-blobs stores an owned `.data` file on disk.
+        let payload = vec![0x5Au8; 64 * 1024];
+        let present = store.add_bytes(payload).await?;
+        let collection = vec![("large.bin".to_string(), present.hash)]
+            .into_iter()
+            .collect::<Collection>();
+        let root = collection.store(&store).await?;
+        let ticket = BlobTicket::new(
+            iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[7; 32]).public()),
+            root.hash(),
+            BlobFormat::HashSeq,
+        )
+        .to_string();
+        let base = directory.path().join("cache");
+        let target = base.join(format!(".sendme-recv-{}", root.hash().to_hex()));
+        store.shutdown().await?;
+        std::fs::create_dir_all(&base)?;
+        std::fs::rename(directory.path().join("seed"), &target)?;
+
+        assert!(inspect(&ticket, &base).await?.is_some_and(|info| info.complete));
+        std::fs::remove_file(target.join("data").join(format!("{}.data", present.hash.to_hex())))?;
+        assert!(
+            inspect(&ticket, &base).await?.is_none(),
+            "poisoned store with missing .data must not be advertised as reusable"
+        );
         Ok(())
     }
 }

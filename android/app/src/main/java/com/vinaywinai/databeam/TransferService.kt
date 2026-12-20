@@ -932,9 +932,11 @@ class TransferService : Service() {
             // Sendme blobs so a crash cannot leave neither blobs nor marker.
             if(checkpointCroc(force=true,wait=true)){
                 // Remove Sendme blobs once verified export is staged so publishing stays within ~2x peak space.
+                // Must delete unconditionally even if another incomplete record shares the hash, because
+                // TryReference moved the `.data` file out into `received/<id>`.
                 runCatching {
                     val ticketValue=c.optString("ticket")
-                    if(NativeBridge.hash(ticketValue).isNotEmpty())TransferCleanup.deleteUnsharedReceiveCache(this,c.getString("id"),ticketValue)
+                    if(NativeBridge.hash(ticketValue).isNotEmpty())ReceiveCache.delete(File(filesDir,"blobs"),ticketValue)
                     TransferCleanup.remove(filesDir,"blobs/${c.getString("id")}")
                 }
             }
