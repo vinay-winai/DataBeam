@@ -4,51 +4,16 @@ import android.app.AlertDialog
 import android.app.Instrumentation
 import android.content.DialogInterface
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.util.Base64
-import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import org.json.JSONObject
-import java.io.File
-import java.security.MessageDigest
 
 /** Exercises real MainActivity History-resume + 2FA SAS dialogs end-to-end. */
 object CrocSasE2eRegression {
-    private fun findCheckBox(root: View, needle: String): CheckBox? {
-        if (root is CheckBox && root.text.toString().contains(needle)) return root
-        if (root is ViewGroup) {
-            for (i in 0 until root.childCount) {
-                findCheckBox(root.getChildAt(i), needle)?.let { return it }
-            }
-        }
-        return null
-    }
-
-    private fun navButton(activity: MainActivity, tab: String): Button {
-        val label = when (tab) {
-            "send" -> "Send"
-            "receive" -> "Receive"
-            "transfer" -> "Transfer"
-            "history" -> "History"
-            "settings" -> "Settings"
-            else -> error("Unknown tab $tab")
-        }
-        val map = MainActivity::class.java.getDeclaredField("navigationTabs")
-            .apply { isAccessible = true }.get(activity) as Map<*, *>
-        val btn = map[tab] as? Button
-        if (btn != null) return btn
-        val footer = MainActivity::class.java.getDeclaredField("footer")
-            .apply { isAccessible = true }.get(activity) as ViewGroup
-        for (i in 0 until footer.childCount) {
-            val child = footer.getChildAt(i)
-            if (child is Button && child.text.toString() == label) return child
-        }
-        error("Missing navigation button $label")
-    }
-
     fun run(runner: Instrumentation, config: JSONObject) {
         val c = runner.targetContext
         var activity: MainActivity? = null
@@ -59,24 +24,9 @@ object CrocSasE2eRegression {
         var reviewed = false
         var lastStreamedState = ""
 
-        fun main(block: () -> Unit) {
-            var err: Throwable? = null
-            runner.runOnMainSync {
-                try {
-                    block()
-                } catch (t: Throwable) {
-                    err = t
-                }
-            }
-            err?.let { throw it }
-        }
-
-        fun field(name: String): Any? =
-            MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity)
-
-        fun render() {
-            MainActivity::class.java.getDeclaredMethod("render").apply { isAccessible = true }.invoke(activity)
-        }
+        fun main(block: () -> Unit) = runner.runOnMain(block)
+        fun field(name: String): Any? = activity.mainField(name)
+        fun render() = activity.renderMain()
 
         try {
             val targetId = config.getString("id")
@@ -87,9 +37,7 @@ object CrocSasE2eRegression {
                 AppSettings.setVerifySas(c, "send", config.getBoolean("setVerifySend"))
             }
 
-            activity = runner.startActivitySync(
-                Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            ) as MainActivity
+            activity = runner.launchMainActivity()
             runner.waitForIdleSync()
             Thread.sleep(600)
             main { (field("cleanupDialog") as? AlertDialog)?.dismiss() }
@@ -102,17 +50,15 @@ object CrocSasE2eRegression {
                     "Expected crocSasResumeToken on saved history entry before unchecking 2FA"
                 }
                 main {
-                    navButton(activity!!, "history").performClick()
-                    MainActivity::class.java.getDeclaredMethod(
-                        "showCrocResume", JSONObject::class.java, String::class.java
-                    ).apply { isAccessible = true }.invoke(activity, entry, null)
+                    navigationButton(activity!!, "history").performClick()
+                    activity.callMain("showCrocResume", JSONObject::class.java to entry, String::class.java to null)
                 }
                 runner.waitForIdleSync()
                 main {
                     val dialog = field("crocHistoryDialog") as AlertDialog
-                    val decor = dialog.window!!.decorView
-                    val cb = findCheckBox(decor, "Verify 2 code words before transfer")
-                        ?: error("Missing 2FA checkbox in Croc history resume dialog")
+                    val cb = dialog.window!!.decorView.findView {
+                        it is CheckBox && it.text.toString().contains("Verify 2 code words before transfer")
+                    } as? CheckBox ?: error("Missing 2FA checkbox in Croc history resume dialog")
                     check(cb.isChecked) { "Expected 2FA checkbox checked in Croc history resume dialog" }
                     cb.isChecked = false
                     dialog.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
@@ -136,19 +82,17 @@ object CrocSasE2eRegression {
                 }
 
                 main {
-                    navButton(activity!!, "history").performClick()
+                    navigationButton(activity!!, "history").performClick()
                     val historyList = field("historyList") as ViewGroup
                     check(historyList.childCount > 0) { "History UI list did not render saved Croc entry" }
-                    MainActivity::class.java.getDeclaredMethod(
-                        "showCrocResume", JSONObject::class.java, String::class.java
-                    ).apply { isAccessible = true }.invoke(activity, entry, null)
+                    activity.callMain("showCrocResume", JSONObject::class.java to entry, String::class.java to null)
                 }
                 runner.waitForIdleSync()
                 main {
                     val dialog = field("crocHistoryDialog") as AlertDialog
-                    val decor = dialog.window!!.decorView
-                    val cb = findCheckBox(decor, "Verify 2 code words before transfer")
-                        ?: error("Missing 2FA checkbox in showCrocResume")
+                    val cb = dialog.window!!.decorView.findView {
+                        it is CheckBox && it.text.toString().contains("Verify 2 code words before transfer")
+                    } as? CheckBox ?: error("Missing 2FA checkbox in showCrocResume")
                     val wantSas = config.optBoolean("confirmSas", true)
                     if (cb.isChecked != wantSas) cb.isChecked = wantSas
                     val input = field("crocHistoryInput") as EditText
@@ -242,18 +186,9 @@ object CrocSasE2eRegression {
                             val keys = saved.keys()
                             while (keys.hasNext()) {
                                 val name = keys.next()
-                                val digest = MessageDigest.getInstance("SHA-256")
-                                c.contentResolver.openInputStream(android.net.Uri.parse(saved.getString(name)))!!.use { input ->
-                                    val buf = ByteArray(65536)
-                                    while (true) {
-                                        val n = input.read(buf)
-                                        if (n < 0) break
-                                        digest.update(buf, 0, n)
-                                    }
-                                }
                                 out.putString(
                                     "download_hash_${name.substringAfterLast('/')}",
-                                    digest.digest().joinToString("") { "%02x".format(it) }
+                                    c.sha256Uri(Uri.parse(saved.getString(name)))
                                 )
                             }
                             check(!s.has("crocSasResumeToken")) { "Completed history resume kept crocSasResumeToken" }

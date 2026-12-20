@@ -4,7 +4,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.MediaStore.Downloads as Downloads
 import android.system.Os
 import android.system.OsConstants
@@ -14,7 +13,7 @@ import java.io.File
 /** Croc can seek and write inside app-owned pending Downloads rows. */
 object CrocDownloads {
     private const val relativeRoot = "Download/DataBeam/"
-    private fun root() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DataBeam").canonicalFile
+    private fun root() = Storage.downloadsRoot().canonicalFile
 
     private data class Download(val disk: File, val parent: String, val name: String, val pending: Boolean)
 
@@ -32,8 +31,10 @@ object CrocDownloads {
         return file
     }
 
-    private fun location(wrapper: String, path: String) = relativeRoot + wrapper + "/" +
-        path.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+    private fun location(wrapper: String, path: String): String {
+        val dir = path.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+        return if (wrapper.isEmpty()) "$relativeRoot$dir" else "$relativeRoot$wrapper/$dir"
+    }
 
     fun reserve(c: Context, preferred: String): String {
         val base = root()
@@ -193,7 +194,7 @@ object CrocDownloads {
             val item = lookup(c, uri) ?: error("Missing saved file $path")
             val relative = movedPath(path)
             val moved = child(root(), relative)
-            val parent = relativeRoot + relative.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
+            val parent = location("", relative)
             check(!item.pending) { "Finish saving before moving files" }
             if (item.parent == parent && item.name == moved.name) continue
             check(item.parent == location(wrapper, path) && !moved.exists()) { "The destination changed for $path" }

@@ -11,48 +11,31 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
-internal fun navigationButton(activity:Activity?,page:String):Button {
-    val tabs=MainActivity::class.java.getDeclaredField("navigationTabs").apply{isAccessible=true}.get(activity) as Map<*,*>
-    return tabs[page] as Button
-}
-
 object UiControlsRegression {
     fun run(runner:Instrumentation){
         val c=runner.targetContext
         val transfer=c.getSharedPreferences("transfer",0);val original=transfer.getString("state",null)
-        val settings=c.getSharedPreferences("settings",0);val savedSettings=settings.all.toMap()
+        val savedSettings=PrefsBackup(c.getSharedPreferences("settings",0))
         val created=mutableListOf<Uri>();var activity:Activity?=null
         val sessions=mutableListOf<String>()
         val nonce=UUID.randomUUID().toString();val text="Generated DataBeam UI test $nonce"
         val folder=File(c.cacheDir,"ui-folder-$nonce")
         var code=0;val result=Bundle()
-        fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
-        fun invoke(name:String){MainActivity::class.java.getDeclaredMethod(name).apply{isAccessible=true}.invoke(activity)}
-        fun main(block:()->Unit){
-            var failure:Throwable?=null
-            runner.runOnMainSync{try{block()}catch(error:Throwable){failure=error}}
-            failure?.let{throw it}
-        }
+        fun field(name:String)=activity.mainField(name)
+        fun invoke(name:String){activity.callMain(name)}
+        fun main(block:()->Unit)=runner.runOnMain(block)
         fun waitFor(predicate:(JSONObject)->Boolean):JSONObject {
             val deadline=System.currentTimeMillis()+25000
             while(System.currentTimeMillis()<deadline){val s=TransferService.state(c);if(predicate(s)){Thread.sleep(600);return s};Thread.sleep(100)}
             error("Timed out waiting for UI test state: ${TransferService.state(c).optString("status")}")
         }
-        fun find(view:View,test:(View)->Boolean):View? {
-            if(test(view))return view
-            if(view is ViewGroup)for(i in 0 until view.childCount)find(view.getChildAt(i),test)?.let{return it}
-            return null
-        }
-        fun screenshot(name:String){runner.waitForIdleSync();runner.uiAutomation.takeScreenshot()?.let{bitmap->File(c.cacheDir,name).outputStream().use{bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}}
+        fun find(view:View,test:(View)->Boolean)=view.findView(test)
+        fun screenshot(name:String)=runner.saveScreenshot(c.cacheDir,name)
         try {
             check(TransferService.state(c).optString("status") !in listOf("running","stopping")){"A user transfer is active"}
             AppSettings.setEngineEnabled(c,"Croc",true);AppSettings.setEngineEnabled(c,"Sendme",true)
             for(m in EngineOptions.all)AppSettings.setCode(c,m,"")
-            fun document(name:String):Uri {
-                val uri=c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
-                    put(MediaStore.Downloads.DISPLAY_NAME,name);put(MediaStore.Downloads.MIME_TYPE,"text/plain");put(MediaStore.Downloads.RELATIVE_PATH,"Download/DataBeam/")
-                })!!;created.add(uri);c.contentResolver.openOutputStream(uri)!!.use{it.write("generated fixture".toByteArray())};return uri
-            }
+            fun document(name:String)=c.insertDownloadsTextFixture(name,"generated fixture",created=created)
             val firstName="ui-first-$nonce.txt";val secondName="ui-second-$nonce.txt"
             val first=document(firstName);val second=document(secondName)
             activity=runner.startActivitySync(Intent(c,MainActivity::class.java).setAction(Intent.ACTION_SEND_MULTIPLE).setType("text/plain").putParcelableArrayListExtra(Intent.EXTRA_STREAM,arrayListOf(first,second)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -516,8 +499,7 @@ object UiControlsRegression {
                 check((field("receivedText") as View).visibility==View.GONE && (field("copyReceivedText") as View).visibility==View.GONE){"Received text UI leaked Send-tab draft"}
             }
             if(TransferService.state(c).optString("status") in listOf("running","stopping")){
-                c.startService(Intent(c,TransferService::class.java).setAction("stop"))
-                waitFor{it.optString("status") !in listOf("running","stopping")}
+                stopTransferIfBusy(c,25000)
             }
             main {
                 (field("message") as EditText).setText("")
@@ -527,25 +509,13 @@ object UiControlsRegression {
             result.putString("result","PASS selection controls, engine accents, Settings section memory and bottom scroll, immediate file and text resend, missing-file guard, transfer lock and ongoing notification progress")
         }catch(error:Throwable){code=1;result.putString("error",error.stackTraceToString())}
         finally {
-            if(TransferService.state(c).optString("id") in sessions && TransferService.state(c).optString("status") in listOf("running","stopping")){
-                c.startService(Intent(c,TransferService::class.java).setAction("stop"));runCatching{waitFor{it.optString("status") !in listOf("running","stopping")}}
+            if(TransferService.state(c).optString("id") in sessions){
+                stopTransferIfBusy(c,25000)
             }
             main{activity?.finish()};runner.waitForIdleSync()
-            if(original==null)transfer.edit().remove("state").commit() else transfer.edit().putString("state",original).commit()
-            val editor=settings.edit().clear()
-            savedSettings.forEach{(key,value)->when(value){is String->editor.putString(key,value);is Boolean->editor.putBoolean(key,value);is Int->editor.putInt(key,value);is Long->editor.putLong(key,value);is Float->editor.putFloat(key,value);is Set<*>->editor.putStringSet(key,value.filterIsInstance<String>().toSet())}}
-            editor.commit();created.forEach{runCatching{c.contentResolver.delete(it,null,null)}};folder.delete()
-            sessions.forEach{id->
-                UUID.fromString(id)
-                File(c.filesDir,"transfer-records/$id.json").delete()
-                File(c.filesDir,"transfer-records/$id.tmp").delete()
-                for(root in listOf("outgoing","received","blobs")){
-                    val parent=File(c.filesDir,root).canonicalFile
-                    val child=File(parent,id).canonicalFile
-                    check(child.parentFile==parent)
-                    child.deleteRecursively()
-                }
-            }
+            restoreTransferState(c,original,clearFirst=false)
+            savedSettings.restore();created.forEach{runCatching{c.contentResolver.delete(it,null,null)}};folder.delete()
+            c.cleanupTestSessions(sessions)
         }
         runner.finish(code,result)
     }

@@ -3,10 +3,7 @@ package com.vinaywinai.databeam
 import android.content.Context
 import android.os.SystemClock
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.net.ssl.HttpsURLConnection
 
 data class AppUpdateInfo(val version: String, val url: String)
 
@@ -142,34 +139,13 @@ object AppUpdateChecker {
         }
     }
 
-    private fun fetchLatestReleaseJson(): String {
-        val start = SystemClock.elapsedRealtime()
-        val connection = URL(API_URL).openConnection() as HttpsURLConnection
-        try {
-            connection.useCaches = false
-            connection.setRequestProperty("Cache-Control", "no-cache")
-            connection.setRequestProperty("Accept", "application/vnd.github+json")
-            connection.setRequestProperty("User-Agent", "DataBeam-Android")
-            connection.connectTimeout = 5000
-            connection.readTimeout = 10000
-            connection.instanceFollowRedirects = false
-            check(connection.responseCode == 200) { "Release check failed: HTTP ${connection.responseCode}" }
-            val bytes = ByteArrayOutputStream()
-            connection.inputStream.use { input ->
-                val buffer = ByteArray(16384)
-                while (true) {
-                    val remaining = 15000 - (SystemClock.elapsedRealtime() - start)
-                    check(remaining > 0) { "Release check timed out" }
-                    connection.readTimeout = minOf(10000, remaining.toInt())
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    check(bytes.size() + n <= MAX_JSON_BYTES) { "Release metadata exceeds size limit" }
-                    bytes.write(buffer, 0, n)
-                }
-            }
-            return Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString()
-        } finally {
-            connection.disconnect()
-        }
-    }
+    private fun fetchLatestReleaseJson(): String =
+        NetworkStatus.fetchHttpsText(
+            url = API_URL,
+            maxBytes = MAX_JSON_BYTES,
+            accept = "application/vnd.github+json",
+            httpError = { "Release check failed: HTTP $it" },
+            timeoutError = "Release check timed out",
+            sizeError = "Release metadata exceeds size limit",
+        )
 }

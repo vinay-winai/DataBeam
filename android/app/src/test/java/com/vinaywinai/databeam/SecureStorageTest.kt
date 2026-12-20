@@ -145,35 +145,15 @@ class SecureStorageTest {
 
     @Test fun decryptIfEnvelopeRejectsUnsupportedVersionWrongAlgAndBadIv() {
         val ctx = fakeContext()
-        val futureEnv = JSONObject()
-            .put("databeam_enc", 2)
-            .put("alg", "aes-256-gcm")
-            .put("iv", java.util.Base64.getEncoder().encodeToString(ByteArray(12)))
+        fun envelope(version: Int = 1, alg: String = "aes-256-gcm", ivBytes: Int = 12) = JSONObject()
+            .put("databeam_enc", version)
+            .put("alg", alg)
+            .put("iv", java.util.Base64.getEncoder().encodeToString(ByteArray(ivBytes)))
             .put("ct", java.util.Base64.getEncoder().encodeToString(ByteArray(16)))
             .toString()
-        assertTrue(
-            runCatching { SecureStorage.decryptIfEnvelope(ctx, "databeam:settings:v1", futureEnv) }.isFailure
-        )
-
-        val wrongAlg = JSONObject()
-            .put("databeam_enc", 1)
-            .put("alg", "chacha20-poly1305")
-            .put("iv", java.util.Base64.getEncoder().encodeToString(ByteArray(12)))
-            .put("ct", java.util.Base64.getEncoder().encodeToString(ByteArray(16)))
-            .toString()
-        assertTrue(
-            runCatching { SecureStorage.decryptIfEnvelope(ctx, "databeam:settings:v1", wrongAlg) }.isFailure
-        )
-
-        val badIv = JSONObject()
-            .put("databeam_enc", 1)
-            .put("alg", "aes-256-gcm")
-            .put("iv", java.util.Base64.getEncoder().encodeToString(ByteArray(4)))
-            .put("ct", java.util.Base64.getEncoder().encodeToString(ByteArray(16)))
-            .toString()
-        assertTrue(
-            runCatching { SecureStorage.decryptIfEnvelope(ctx, "databeam:settings:v1", badIv) }.isFailure
-        )
+        for (bad in listOf(envelope(version = 2), envelope(alg = "chacha20-poly1305"), envelope(ivBytes = 4))) {
+            assertTrue(runCatching { SecureStorage.decryptIfEnvelope(ctx, "databeam:settings:v1", bad) }.isFailure)
+        }
     }
 
     @Test fun appSettingsPreservesUnreadableEncryptedBlobWithoutOverwriting() {

@@ -15,11 +15,7 @@ object SecureStorageRegression {
         val c = runner.targetContext
         val nonce = UUID.randomUUID().toString()
         val root = File(c.filesDir, "sec-fixture-$nonce").apply { mkdirs() }
-        val fake = object : ContextWrapper(c) {
-            override fun getFilesDir() = root
-            override fun getSharedPreferences(name: String, mode: Int) =
-                c.getSharedPreferences("sec-$nonce-$name", mode)
-        }
+        val fake = c.isolatedTestContext("sec-$nonce", root)
         var code = 1
         val result = Bundle()
         try {

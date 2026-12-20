@@ -17,10 +17,7 @@ import java.util.concurrent.TimeUnit
 object CleanupRegression {
     fun run(runner:Instrumentation){
         val c=runner.targetContext;val nonce=UUID.randomUUID().toString();val root=File(c.filesDir,"cleanup-fixture-$nonce").apply{mkdirs()}
-        val fake=object:ContextWrapper(c){
-            override fun getFilesDir()=root
-            override fun getSharedPreferences(name:String,mode:Int)=c.getSharedPreferences("cleanup-$nonce-$name",mode)
-        }
+        val fake=c.isolatedTestContext("cleanup-$nonce",root)
         val uris=mutableSetOf<String>();var code=1;val result=Bundle()
         fun directory(kind:String,id:String)=File(root,"$kind/$id").apply{mkdirs()}
         fun record(id:String,kind:String="receive",status:String="interrupted",paths:JSONArray=JSONArray(),daysOld:Int=8):JSONObject {

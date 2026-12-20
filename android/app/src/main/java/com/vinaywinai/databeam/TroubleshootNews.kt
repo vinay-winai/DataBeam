@@ -2,8 +2,6 @@ package com.vinaywinai.databeam
 
 import android.content.Context
 import android.os.SystemClock
-import java.net.URL
-import javax.net.ssl.HttpsURLConnection
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** A bounded background guide check. Offline failures retain the last unread badge. */
@@ -36,23 +34,14 @@ object TroubleshootNews {
         }.apply{name="DataBeam guide news";start()}
     }
     private fun fetch():String {
-        val start=SystemClock.elapsedRealtime()
-        val connection=URL("$RAW_URL?check=${System.currentTimeMillis()}").openConnection() as HttpsURLConnection
-        try {
-            connection.useCaches=false
-            connection.setRequestProperty("Cache-Control","no-cache")
-            connection.connectTimeout=5000;connection.readTimeout=10000;connection.instanceFollowRedirects=false
-            connection.setRequestProperty("User-Agent","DataBeam-Android")
-            check(connection.responseCode==200){"Guide unavailable"}
-            val bytes=java.io.ByteArrayOutputStream()
-            connection.inputStream.use{input->val buffer=ByteArray(16384);while(true){
-                val remaining=15000-(SystemClock.elapsedRealtime()-start);check(remaining>0){"Guide check timed out"}
-                connection.readTimeout=minOf(10000,remaining.toInt())
-                val n=input.read(buffer);if(n<0)break
-                check(bytes.size()+n<=1024*1024){"Guide exceeds size limit"};bytes.write(buffer,0,n)
-            }}
-            val text=Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString()
-            check(text.isNotBlank()){"Empty guide"};return GuideNews.revision(text)
-        }finally{connection.disconnect()}
+        val text = NetworkStatus.fetchHttpsText(
+            url = "$RAW_URL?check=${System.currentTimeMillis()}",
+            maxBytes = 1024 * 1024,
+            httpError = { "Guide unavailable" },
+            timeoutError = "Guide check timed out",
+            sizeError = "Guide exceeds size limit",
+        )
+        check(text.isNotBlank()) { "Empty guide" }
+        return GuideNews.revision(text)
     }
 }

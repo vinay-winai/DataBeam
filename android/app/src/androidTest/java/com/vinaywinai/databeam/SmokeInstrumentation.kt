@@ -47,7 +47,7 @@ class SmokeInstrumentation:Instrumentation(){
    }
    val c=targetContext
    val config=JSONObject(String(Base64.decode(args.getString("config"),Base64.DEFAULT)))
-   val activity=startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+   val activity=launchMainActivity()
    if(config.has("revisionFixtureCollision")){
     val tree=android.net.Uri.parse(config.getString("saveFolder"))
     check(tree.authority=="com.vinaywinai.databeam.test.revisionfixture")
@@ -229,8 +229,8 @@ class SmokeInstrumentation:Instrumentation(){
         if(timing.optLong("bytes")>0 && timing.optLong("payloadMs")>0)check(TransferTiming.average(s)?.let{it.isFinite() && it>0}==true){"Completion average missing"}
         else check(TransferTiming.average(s)==null){"Cached data inflated the average"}
         runOnMainSync {
-            MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)
-            val detail=MainActivity::class.java.getDeclaredField("detail").apply{isAccessible=true}.get(activity) as android.widget.TextView
+            activity.renderMain()
+            val detail=activity.mainField("detail") as android.widget.TextView
             check(detail.text.contains("Elapsed")){"Elapsed time not displayed"}
             check(!detail.text.contains("Share again")){"Completed card offered an expired payload"}
         }
@@ -262,9 +262,8 @@ class SmokeInstrumentation:Instrumentation(){
         check(saved.length()>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0){"No files or directories saved automatically"}
         val keys=saved.keys()
         while(keys.hasNext()){
-            val name=keys.next();val hash=MessageDigest.getInstance("SHA-256")
-            c.contentResolver.openInputStream(android.net.Uri.parse(saved.getString(name)))!!.use{input->val buffer=ByteArray(65536);while(true){val n=input.read(buffer);if(n<0)break;hash.update(buffer,0,n)}}
-            val digest=hash.digest().joinToString(""){"%02x".format(it)}
+            val name=keys.next()
+            val digest=c.sha256Uri(android.net.Uri.parse(saved.getString(name)))
             out.putString("download_hash_${name.substringAfterLast('/')}",digest)
             if(s.optBoolean("workingCleaned"))out.putString("hash_${name.substringAfterLast('/')}",digest)
         }
@@ -275,8 +274,7 @@ class SmokeInstrumentation:Instrumentation(){
      }
      val path=s.optString("output")
      if(path.isNotEmpty()) File(path).walkTopDown().filter{it.isFile}.forEach {f->
-      val digest=MessageDigest.getInstance("SHA-256");f.inputStream().use{input->val bytes=ByteArray(65536);while(true){val n=input.read(bytes);if(n<0)break;digest.update(bytes,0,n)}}
-      out.putString("hash_${f.name}",digest.digest().joinToString(""){"%02x".format(it)})
+      out.putString("hash_${f.name}", f.inputStream().use(::sha256Hex))
      }
      finish(if(s.optString("status")=="complete")0 else 1,out);return
     }

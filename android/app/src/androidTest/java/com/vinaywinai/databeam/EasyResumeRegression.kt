@@ -20,9 +20,9 @@ object EasyResumeRegression {
         val oneShot=args.getString("one_shot")=="true"
         val nativeMode=args.getString("mode") ?: "EasySendMe"
         fun mark(stage:String){marker.writeText(JSONObject().put("session",session).put("sessions",org.json.JSONArray(sessions)).put("stage",stage).toString())}
-        fun main(block:()->Unit){var failure:Throwable?=null;r.runOnMainSync{try{block()}catch(e:Throwable){failure=e}};failure?.let{throw it}}
-        fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
-        fun render(){main{MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)}}
+        fun main(block:()->Unit)=r.runOnMain(block)
+        fun field(name:String)=activity.mainField(name)
+        fun render(){main{activity.renderMain()}}
         fun waitFor(seconds:Int=35,allowInterrupted:Boolean=false,predicate:(JSONObject)->Boolean):JSONObject{
             val end=System.currentTimeMillis()+seconds*1000L
             while(System.currentTimeMillis()<end){
@@ -79,7 +79,7 @@ object EasyResumeRegression {
                 AppSettings.setEngineEnabled(c,"Sendme",false);AppSettings.setEngineEnabled(c,"Croc",false)
             }
             AppSettings.setRelay(c,"127.0.0.1:19009");AppSettings.setFolder(c,null)
-            activity=r.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+            activity=r.launchMainActivity()
             main{activity!!.selectEngineForTest(nativeMode);navigationButton(activity,"receive").performClick();(field("code") as EditText).setText(args.getString(if(nativeMode=="Sendme")"ticket" else "code"));(field("primary") as Button).performClick()}
             val start=System.currentTimeMillis()+10000
             while(System.currentTimeMillis()<start){val s=TransferService.state(c);if(s.optString(if(nativeMode=="Sendme")"ticket" else "code")==args.getString(if(nativeMode=="Sendme")"ticket" else "code")){session=s.getString("id");break};Thread.sleep(50)}
@@ -98,8 +98,7 @@ object EasyResumeRegression {
             r.waitForIdleSync()
             main{
                 val dialog=field("reconnectDialog") as AlertDialog
-                fun entry(v:View):EditText?{if(v is EditText)return v;if(v is ViewGroup)for(i in 0 until v.childCount)entry(v.getChildAt(i))?.let{return it};return null}
-                entry(dialog.window!!.decorView)!!.setText(replacement.getString(if(nativeMode=="Sendme")"ticket" else "code"))
+                (dialog.window!!.decorView.findView{it is EditText} as EditText).setText(replacement.getString(if(nativeMode=="Sendme")"ticket" else "code"))
                 dialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
             }
             val fresh=waitFor{it.optString("ticket")==replacement.getString("ticket") && it.has("firstPayloadDone") && it.optLong("done")>second.optLong("done")+4*1024*1024}
@@ -131,22 +130,17 @@ object EasyResumeRegression {
             }
             val complete=waitFor(75){it.optString("status")=="complete" && !TransferService.isBusy()}
             val published=complete.getJSONObject("published");check(published.length()==1)
-            val digest=java.security.MessageDigest.getInstance("SHA-256")
-            c.contentResolver.openInputStream(android.net.Uri.parse(published.getString(published.keys().next())))!!.use{input->val b=ByteArray(65536);while(true){val n=input.read(b);if(n<0)break;digest.update(b,0,n)}}
-            check(digest.digest().joinToString(""){"%02x".format(it)}==args.getString("sha256")){"Saved file hash mismatch"}
+            check(c.sha256Uri(android.net.Uri.parse(published.getString(published.keys().next())))==args.getString("sha256")){"Saved file hash mismatch"}
             check(complete.optBoolean("workingCleaned"));out.putString("result",if(oneShot)"PASS $nativeMode normal desktop sender pause, replacement session, automatic cached continuation and SHA-256" else "PASS EasySendMe card/main resume, one-shot refresh, sender restart, interruption, automatic cache continuation and SHA-256");exit=0
         }catch(e:Throwable){out.putString("error",e.stackTraceToString())}
         finally{
-            if(session.isNotEmpty() && TransferService.isBusy()){
-                c.startService(Intent(c,TransferService::class.java).setAction("stop"))
-                val end=System.currentTimeMillis()+10000;while(TransferService.isBusy() && System.currentTimeMillis()<end)Thread.sleep(50)
-            }
+            if(session.isNotEmpty())stopTransferIfBusy(c,10000L)
             if(session.isNotEmpty()){
                 val saved=TransferService.state(c);marker.writeText(saved.put("stage","finished").put("sessions",org.json.JSONArray(sessions)).toString())
                 saved.optJSONObject("published")?.let{p->p.keys().forEach{key->c.contentResolver.delete(android.net.Uri.parse(p.getString(key)),null,null)}}
             }
             main{activity?.finish()};r.waitForIdleSync()
-            if(original==null)TransferService.clearState(c,sync=true) else {TransferService.clearState(c,sync=true);prefs.edit().putString("state",original).commit()}
+            restoreTransferState(c,original)
         }
         r.finish(exit,out)
     }

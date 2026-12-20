@@ -8,7 +8,6 @@ import java.io.File
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.Callable
@@ -17,7 +16,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.HttpsURLConnection
 
 /** A TCP probe reports local reachability, not a global relay outage. */
 object RelayRecovery {
@@ -1080,36 +1078,16 @@ object RelayRecovery {
 
     private fun fetchManifestRaw(): String = fetchUrlText(RELAYS_MANIFEST_URL)
 
-    private fun fetchUrlText(url: String, accept: String? = null): String {
-        val start = SystemClock.elapsedRealtime()
-        val connection = URL(url).openConnection() as HttpsURLConnection
-        try {
-            connection.useCaches = false
-            connection.setRequestProperty("Cache-Control", "no-cache")
-            if (accept != null) connection.setRequestProperty("Accept", accept)
-            connection.connectTimeout = 5000
-            connection.readTimeout = 10000
-            connection.instanceFollowRedirects = false
-            connection.setRequestProperty("User-Agent", "DataBeam-Android")
-            check(connection.responseCode == 200) { "Relay directory unavailable" }
-            val bytes = java.io.ByteArrayOutputStream()
-            connection.inputStream.use { input ->
-                val buffer = ByteArray(4096)
-                while (true) {
-                    val remaining = 15000 - (SystemClock.elapsedRealtime() - start)
-                    check(remaining > 0) { "Relay directory check timed out" }
-                    connection.readTimeout = minOf(10000, remaining.toInt())
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    check(bytes.size() + n <= MAX_MANIFEST_BYTES) { "Relay directory exceeds size limit" }
-                    bytes.write(buffer, 0, n)
-                }
-            }
-            return Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString()
-        } finally {
-            connection.disconnect()
-        }
-    }
+    private fun fetchUrlText(url: String, accept: String? = null): String =
+        NetworkStatus.fetchHttpsText(
+            url = url,
+            maxBytes = MAX_MANIFEST_BYTES,
+            accept = accept,
+            bufferSize = 4096,
+            httpError = { "Relay directory unavailable" },
+            timeoutError = "Relay directory check timed out",
+            sizeError = "Relay directory exceeds size limit",
+        )
     fun isSasFailure(error:String):Boolean {
         val text=error.lowercase()
         return listOf(

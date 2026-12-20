@@ -19,18 +19,14 @@ object MobilePolishRegression {
         val marker=File(c.filesDir,"polish-$id.json")
         var activity:MainActivity?=null;var session="";var result=1;val out=Bundle()
         val published=mutableListOf<String>()
-        fun main(block:()->Unit){var error:Throwable?=null;r.runOnMainSync{try{block()}catch(e:Throwable){error=e}};error?.let{throw it}}
-        fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
-        fun render(s:JSONObject){TransferService.saveState(c,s,sync=true);main{MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)}}
-        fun find(root:View,text:String):Button?{
-            if(root is Button && root.text.toString()==text)return root
-            if(root is ViewGroup)for(i in 0 until root.childCount)find(root.getChildAt(i),text)?.let{return it}
-            return null
-        }
+        fun main(block:()->Unit)=r.runOnMain(block)
+        fun field(name:String)=activity.mainField(name)
+        fun render(s:JSONObject){TransferService.saveState(c,s,sync=true);main{activity.renderMain()}}
+        fun find(root:View,text:String)=root.findButton(text)
         try{
             check(!TransferService.isBusy()){"A user transfer is active"}
             if(args.getString("relay")!=null)AppSettings.setRelay(c,args.getString("relay")!!)
-            activity=r.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+            activity=r.launchMainActivity()
             r.waitForIdleSync()
             if(args.getString("polish_file")=="true"){
                 AppSettings.setFolder(c,null)
@@ -49,9 +45,7 @@ object MobilePolishRegression {
                     if(s.optString("status")=="complete" && !TransferService.isBusy()){
                         val saved=s.getJSONObject("published");check(saved.length()==1)
                         val uri=saved.getString(saved.keys().next());published.add(uri)
-                        val hash=java.security.MessageDigest.getInstance("SHA-256")
-                        c.contentResolver.openInputStream(android.net.Uri.parse(uri))!!.use{input->val b=ByteArray(65536);while(true){val n=input.read(b);if(n<0)break;hash.update(b,0,n)}}
-                        check(hash.digest().joinToString(""){"%02x".format(it)}==args.getString("expectedHash"))
+                        check(c.sha256Uri(android.net.Uri.parse(uri))==args.getString("expectedHash"))
                         check(s.optBoolean("workingCleaned") && !File(s.getString("output")).exists())
                         render(s);main{check((field("openReceived") as View).visibility==View.VISIBLE);(field("openReceived") as Button).performClick()}
                         out.putString("route",s.optString("route"));out.putString("saved","verified-and-cleaned");result=0;break
@@ -170,7 +164,7 @@ object MobilePolishRegression {
                     check((field("clearReceiveCode") as View).visibility==View.GONE)
                     find(field("fileSelectionPanel") as View,"Clear all")!!.performClick()
                     val value="1.getcroc.com:9009 · Reachable\n3.getcroc.com:9009 · Unreachable"
-                    val colored=MainActivity::class.java.getDeclaredMethod("relayResultColors",CharSequence::class.java).apply{isAccessible=true}.invoke(activity,value) as Spanned
+                    val colored=activity.callMain("relayResultColors", CharSequence::class.java to value) as Spanned
                     val spans=colored.getSpans(0,colored.length,ForegroundColorSpan::class.java)
                     check(spans.size==2 && spans[0].foregroundColor!=spans[1].foregroundColor)
                 }
@@ -207,25 +201,11 @@ object MobilePolishRegression {
             out.putString("result","PASS mobile cards, controls or exact Croc text")
         }catch(e:Throwable){out.putString("error",e.stackTraceToString())}
         finally{
-            if(session.isNotEmpty() && TransferService.isBusy()){
-                c.startService(Intent(c,TransferService::class.java).setAction("stop"))
-                val deadline=System.currentTimeMillis()+10000;while(TransferService.isBusy() && System.currentTimeMillis()<deadline)Thread.sleep(100)
-            }
+            if(session.isNotEmpty())stopTransferIfBusy(c,10000L)
             main{activity?.finish()};r.waitForIdleSync()
             published.forEach{c.contentResolver.delete(android.net.Uri.parse(it),null,null)}
-            if(original==null)TransferService.clearState(c,sync=true) else {TransferService.clearState(c,sync=true);prefs.edit().putString("state",original).commit()}
-            if(session.isNotEmpty()){
-                UUID.fromString(session)
-                File(c.filesDir,"transfer-records/$session.json").delete()
-                File(c.filesDir,"transfer-records/$session.tmp").delete()
-                File(c.filesDir,"transfer-records/$session.json.tmp").delete()
-                File(c.filesDir,"transfer-records/$session.text").delete()
-                File(c.filesDir,"transfer-records/$session.text.tmp").delete()
-                for(root in listOf("outgoing","received","blobs")){
-                    val parent=File(c.filesDir,root).canonicalFile;val child=File(parent,session).canonicalFile
-                    check(child.parentFile==parent);child.deleteRecursively()
-                }
-            }
+            restoreTransferState(c,original)
+            if(session.isNotEmpty())c.cleanupTestSessions(listOf(session))
         }
         r.finish(result,out)
     }

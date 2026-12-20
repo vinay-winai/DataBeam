@@ -9,36 +9,34 @@ import android.widget.Button
 object GuideBadgeRegression {
     fun run(runner:Instrumentation){
         val c=runner.targetContext;var activity:Activity?=null;var monitor:Instrumentation.ActivityMonitor?=null
-        val prefs=c.getSharedPreferences("troubleshoot-news",0);var snapshot:Map<String,*>?=null
+        val prefs=c.getSharedPreferences("troubleshoot-news",0);var snapshot:PrefsBackup?=null
         var code=1;val result=Bundle()
         var guard:java.util.concurrent.atomic.AtomicBoolean?=null
         var held=false
         try {
             check(!TransferService.isBusy())
-            activity=runner.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            activity=runner.launchMainActivity()
             runner.waitForIdleSync()
             Thread.sleep(1000) // Allow the Activity resume and splash exit to finish.
             val checking=TroubleshootNews::class.java.getDeclaredField("checking").apply{isAccessible=true}.get(TroubleshootNews) as java.util.concurrent.atomic.AtomicBoolean
             val end=System.currentTimeMillis()+20000
             while(checking.get() && System.currentTimeMillis()<end)Thread.sleep(100)
-            check(!checking.get());snapshot=prefs.all.toMap()
+            check(!checking.get());snapshot=PrefsBackup(prefs)
             check(checking.compareAndSet(false,true));guard=checking;held=true
             TroubleshootNews.observe(c,GuideNews.revision("Generated unread test guidance"))
-            fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
+            fun field(name:String)=activity.mainField(name)
             val filter=IntentFilter(Intent.ACTION_VIEW).apply{addDataScheme("https")}
             monitor=runner.addMonitor(filter,Instrumentation.ActivityResult(Activity.RESULT_CANCELED,null),true)
-            var failure:Throwable?=null
-            runner.runOnMainSync{try {
+            runner.runOnMain {
                 activity!!.currentFocus?.let{focused->
                     (c.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(focused.windowToken,0)
                     focused.clearFocus()
                 }
-                MainActivity::class.java.getDeclaredMethod("updateTroubleshootBadge").apply{isAccessible=true}.invoke(activity)
+                activity.callMain("updateTroubleshootBadge")
                 check((field("troubleshootBadge") as View).visibility==View.VISIBLE)
                 check((field("troubleshootBadge") as View).z>(field("troubleshootButton") as View).z){"Badge is behind the native button"}
                 check((field("troubleshootButton") as Button).stateListAnimator==null){"Button animation can cover the badge"}
-            }catch(e:Throwable){failure=e}}
-            failure?.let{throw it}
+            }
             runner.waitForIdleSync();Thread.sleep(1000)
             var dismissedCleanup=false
             runner.runOnMainSync{(field("cleanupDialog") as? android.app.AlertDialog)?.let{it.dismiss();dismissedCleanup=true}}
@@ -47,12 +45,11 @@ object GuideBadgeRegression {
             runner.waitForIdleSync();Thread.sleep(500)
             val location=IntArray(2);var radius=0
             runner.runOnMainSync{val badge=field("troubleshootBadge") as View;badge.getLocationOnScreen(location);radius=badge.width/2}
-            val screenshot=runner.uiAutomation.takeScreenshot() ?: error("Badge screenshot unavailable")
-            try{
+            runner.withScreenshot("Badge screenshot unavailable"){screenshot->
                 java.io.File(c.cacheDir,"guide-unread-badge-test.png").outputStream().use{screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)}
                 val pixel=screenshot.getPixel(location[0]+radius,location[1]+radius)
                 check(android.graphics.Color.red(pixel)>200 && android.graphics.Color.green(pixel) in 40..130 && android.graphics.Color.blue(pixel)<70){"Badge pixels are obscured despite VISIBLE state"}
-            }finally{screenshot.recycle()}
+            }
             runner.runOnMainSync{
                 (field("troubleshootButton") as Button).performClick()
                 check((field("troubleshootBadge") as View).visibility==View.GONE)
@@ -60,8 +57,7 @@ object GuideBadgeRegression {
             check(monitor.hits==1 && !TroubleshootNews.hasUnread(c))
 
             // Verify Android update badge UI alongside VPN badge, legibility, click dialog, and clear.
-            val updatePrefs=c.getSharedPreferences("app-update",0)
-            val savedUpdate=updatePrefs.all.toMap()
+            val updateBackup=PrefsBackup(c.getSharedPreferences("app-update",0))
             val updateGuard=AppUpdateChecker::class.java.getDeclaredField("checking").apply{isAccessible=true}.get(AppUpdateChecker) as java.util.concurrent.atomic.AtomicBoolean
             val updateEnd=System.currentTimeMillis()+20000
             while(updateGuard.get() && System.currentTimeMillis()<updateEnd)Thread.sleep(100)
@@ -73,7 +69,7 @@ object GuideBadgeRegression {
                     val vpnBadge=field("headerVpnBadge") as android.widget.TextView
                     vpnBadge.text="VPN detected · 30s wait"
                     vpnRow.visibility=View.VISIBLE
-                    MainActivity::class.java.getDeclaredMethod("updateAppUpdateBadge").apply{isAccessible=true}.invoke(activity)
+                    activity.callMain("updateAppUpdateBadge")
                     val updateRow=field("headerUpdateRow") as View
                     val updateBadge=field("headerUpdateBadge") as android.widget.TextView
                     check(updateRow.visibility==View.VISIBLE && updateBadge.visibility==View.VISIBLE){"Update badge hidden"}
@@ -102,8 +98,7 @@ object GuideBadgeRegression {
                     check(!android.graphics.Rect.intersects(rUpdate,rQuick)){"Update badge overlaps quick actions: $rUpdate vs $rQuick"}
                     updateBadge.getLocationOnScreen(badgeLoc);badgeW=updateBadge.width;badgeH=updateBadge.height
                 }
-                val updateShot=runner.uiAutomation.takeScreenshot() ?: error("Update badge screenshot unavailable")
-                try{
+                runner.withScreenshot("Update badge screenshot unavailable"){updateShot->
                     java.io.File(c.cacheDir,"update-badge-test.png").outputStream().use{updateShot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)}
                     var skyBluePixels=0;var darkTextPixels=0
                     val sampleY=badgeLoc[1]+badgeH/2
@@ -113,7 +108,7 @@ object GuideBadgeRegression {
                         if(android.graphics.Color.red(p)<50 && android.graphics.Color.green(p)<50 && android.graphics.Color.blue(p)<50)darkTextPixels++
                     }
                     check(skyBluePixels>20 && darkTextPixels>5){"Update badge pixels unexpected: skyBlue=$skyBluePixels darkText=$darkTextPixels"}
-                }finally{updateShot.recycle()}
+                }
                 runner.runOnMainSync{
                     (field("headerUpdateBadge") as View).performClick()
                 }
@@ -127,24 +122,17 @@ object GuideBadgeRegression {
                 check(monitor.hits==2){"Opening GitHub Releases from update dialog did not trigger intent monitor (hits=${monitor.hits})"}
                 runner.runOnMainSync{
                     AppUpdateChecker.clearForTest(c)
-                    MainActivity::class.java.getDeclaredMethod("updateAppUpdateBadge").apply{isAccessible=true}.invoke(activity)
+                    activity.callMain("updateAppUpdateBadge")
                     check((field("headerUpdateRow") as View).visibility==View.GONE)
                 }
             }finally{
-                val editor=updatePrefs.edit().clear()
-                savedUpdate.forEach{(key,value)->when(value){
-                    is String->editor.putString(key,value)
-                    is Long->editor.putLong(key,value)
-                    is Boolean->editor.putBoolean(key,value)
-                    is Int->editor.putInt(key,value)
-                }}
-                editor.commit()
+                updateBackup.restore()
             }
             result.putString("result","PASS unread troubleshooting badge, update badge layout/dialog, guide opening and read acknowledgement");code=0
         }catch(e:Throwable){result.putString("error",e.stackTraceToString())}
         finally {
             monitor?.let{runner.removeMonitor(it)}
-            snapshot?.let{saved->val editor=prefs.edit().clear();saved.forEach{(key,value)->if(value is String)editor.putString(key,value)};editor.commit()}
+            snapshot?.restore()
             if(held)guard?.set(false)
             runner.runOnMainSync{activity?.finish()}
         }

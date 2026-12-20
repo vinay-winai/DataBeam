@@ -50,15 +50,16 @@ object Storage {
         }
         return uri
     }
+    fun treeRoot(tree: Uri): Uri = D.buildDocumentUriUsingTree(tree, D.getTreeDocumentId(tree))
+    fun downloadsRoot(): File = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "DataBeam")
+
     private fun ensureTreeDirectory(
         c: Context,
         tree: Uri,
         dirParts: List<String>,
         dirCache: MutableMap<String, Uri>,
     ): Uri {
-        val rootUri = dirCache.getOrPut("") {
-            D.buildDocumentUriUsingTree(tree, D.getTreeDocumentId(tree))
-        }
+        val rootUri = dirCache.getOrPut("") { treeRoot(tree) }
         var parent = rootUri
         if (dirParts.isEmpty()) return parent
         val pathKey = StringBuilder()
@@ -127,17 +128,14 @@ object Storage {
     }
     private fun destinationNames(c:Context,folder:String):Set<String> =
         if(folder.isNotEmpty()){
-            val tree=Uri.parse(folder)
-            val parent=D.buildDocumentUriUsingTree(tree,D.getTreeDocumentId(tree))
-            children(c,parent).map{it.name}.toSet()
+            children(c,treeRoot(Uri.parse(folder))).map{it.name}.toSet()
         }else{
-            val downloads=android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-            File(downloads,"DataBeam").list().orEmpty().toSet()
+            downloadsRoot().list().orEmpty().toSet()
         }
 
     private fun destinationTaken(c:Context,folder:String,extra:Set<String>):(String)->Boolean {
         val listed=destinationNames(c,folder)
-        val downloadsDir=if(folder.isEmpty())File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"DataBeam") else null
+        val downloadsDir=if(folder.isEmpty())downloadsRoot() else null
         return { candidate ->
             candidate in listed || candidate in extra || (downloadsDir!=null && File(downloadsDir,candidate).exists())
         }
@@ -159,8 +157,7 @@ object Storage {
         return result
     }
     fun folderDocument(c:Context,folder:String,wrapper:String):Uri {
-        val tree=Uri.parse(folder)
-        val parent=D.buildDocumentUriUsingTree(tree,D.getTreeDocumentId(tree))
+        val parent=treeRoot(Uri.parse(folder))
         if(wrapper.isEmpty())return parent
         return children(c,parent).firstOrNull{it.name==wrapper && it.type==D.Document.MIME_TYPE_DIR}?.uri ?: parent
     }
@@ -169,7 +166,7 @@ object Storage {
     } ?: "shared-file"
     fun export(c:Context,source:File,tree:Uri) {
         require(source.isDirectory){"No received files available"}
-        val parent=D.buildDocumentUriUsingTree(tree,D.getTreeDocumentId(tree))
+        val parent=treeRoot(tree)
         // A fresh wrapper prevents touching existing files in the selected destination.
         val wrapper=D.createDocument(c.contentResolver,parent,D.Document.MIME_TYPE_DIR,"DataBeam-${System.currentTimeMillis()}") ?: error("Cannot create destination")
         source.listFiles()?.forEach{copyOut(c,it,wrapper)}
@@ -205,12 +202,16 @@ object Storage {
             val uri=if(safTree!=null) {
                 ensureTreeDirectory(c,safTree,parts,safDirCache).toString()
             } else {
-                val root=File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"DataBeam")
-                val destination=File(root,parts.joinToString("/"))
+                val destination=File(downloadsRoot(),parts.joinToString("/"))
                 check(destination.isDirectory || destination.mkdirs()){"Cannot preserve empty folders in Downloads. Choose a save folder in Settings and export this transfer there."}
                 Uri.fromFile(destination).toString()
             }
             if(directories.optString(relative)!=uri){directories.put(relative,uri);recordDirectory(relative,uri)}
+        }
+        fun recordPublished(relative:String,uri:String,digest:Pair<Long,ByteArray>){
+            sourceDigests?.put(relative,digest)
+            published.put(relative,uri)
+            record(relative,uri)
         }
         // The native receiver removes its temporary signature after export.
         // A user file with that name must still be published.
@@ -227,9 +228,7 @@ object Storage {
             }
             if(safTree!=null) {
                 val (createdUri,digest)=publishTree(c,file,destination(relative),safTree,safDirCache,stopped)
-                val uri=createdUri.toString()
-                sourceDigests?.put(relative,digest)
-                published.put(relative,uri);record(relative,uri)
+                recordPublished(relative,createdUri.toString(),digest)
             } else if(android.os.Build.VERSION.SDK_INT>=29) {
                 val parent=destination(relative).substringBeforeLast('/',"")
                 val values=android.content.ContentValues().apply{
@@ -244,19 +243,16 @@ object Storage {
                         copyAndHash(input,out,stopped)
                     }}
                     c.contentResolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.Downloads.IS_PENDING,0)},null,null)
-                    sourceDigests?.put(relative,digest)
-                    published.put(relative,uri.toString());record(relative,uri.toString())
+                    recordPublished(relative,uri.toString(),digest)
                 }catch(e:Throwable){c.contentResolver.delete(uri,null,null);throw e}
             } else {
-                val destFolder=File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"DataBeam/"+destination(relative).substringBeforeLast('/',""));check(destFolder.exists() || destFolder.mkdirs())
+                val destFolder=File(downloadsRoot(),destination(relative).substringBeforeLast('/',""));check(destFolder.exists() || destFolder.mkdirs())
                 val name=destination(relative).substringAfterLast('/')
                 var dest=File(destFolder,name);var suffix=1
                 while(dest.exists()){dest=File(destFolder,"${suffix++}_$name")}
                 val digest=file.inputStream().use{input->dest.outputStream().use{out->copyAndHash(input,out,stopped)}}
                 android.media.MediaScannerConnection.scanFile(c,arrayOf(dest.absolutePath),null,null)
-                val uri=Uri.fromFile(dest).toString()
-                sourceDigests?.put(relative,digest)
-                published.put(relative,uri);record(relative,uri)
+                recordPublished(relative,Uri.fromFile(dest).toString(),digest)
             }
         }
     }

@@ -12,12 +12,12 @@ import java.util.UUID
 /** Actual settings widgets, native resume choices, QR gates and external folder reuse. */
 object SettingsFlowRegression {
     fun run(r:Instrumentation,args:Bundle){
-        val c=r.targetContext;val settings=c.getSharedPreferences("settings",0);val saved=settings.all.toMap()
+        val c=r.targetContext;val savedSettings=PrefsBackup(c.getSharedPreferences("settings",0))
         val transfer=c.getSharedPreferences("transfer",0);val original=transfer.getString("state",null)
         var activity:MainActivity?=null;var exit=1;val out=Bundle()
-        fun main(block:()->Unit){var error:Throwable?=null;r.runOnMainSync{try{block()}catch(e:Throwable){error=e}};error?.let{throw it}}
-        fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
-        fun invoke(name:String){MainActivity::class.java.getDeclaredMethod(name).apply{isAccessible=true}.invoke(activity)}
+        fun main(block:()->Unit)=r.runOnMain(block)
+        fun field(name:String)=activity.mainField(name)
+        fun invoke(name:String){activity.callMain(name)}
         fun modeNames():List<String>{val spinner=field("mode") as Spinner;return (0 until spinner.adapter.count).map{spinner.adapter.getItem(it).toString()}}
         fun settingsOpen(){main{navigationButton(activity,"settings").performClick()}}
         fun closeSettings(){main{navigationButton(activity,"send").performClick()}}
@@ -38,7 +38,7 @@ object SettingsFlowRegression {
             return labels
         }
         fun render(s:JSONObject){TransferService.saveState(c,s,sync=true);main{invoke("render")}}
-        fun screenshot(name:String){r.waitForIdleSync();r.uiAutomation.takeScreenshot()?.let{image->File(c.cacheDir,name).outputStream().use{image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};image.recycle()}}
+        fun screenshot(name:String){r.saveScreenshot(c.cacheDir,name)}
         fun shell(command:String)=android.os.ParcelFileDescriptor.AutoCloseInputStream(r.uiAutomation.executeShellCommand(command)).bufferedReader().use{it.readText()}
         fun resumed():Triple<String,String,String>{
             val dump=shell("dumpsys activity activities")
@@ -50,7 +50,7 @@ object SettingsFlowRegression {
         try{
             check(!TransferService.isBusy())
             AppSettings.resetDefaults(c)
-            activity=r.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+            activity=r.launchMainActivity()
             r.waitForIdleSync()
             check(modeNames()==listOf("EasySendMe"))
             val ticket=args.getString("ticket")!!;check(NativeBridge.hash(ticket).isNotEmpty())
@@ -82,12 +82,7 @@ object SettingsFlowRegression {
                 check((field("quickBack") as View).visibility==View.GONE)
                 invoke("showQuickActions")
                 val drawer=field("quickPanel") as Dialog
-                fun findButton(view:View,label:String):Button? = when(view){
-                    is Button->view.takeIf{it.text.toString()==label}
-                    is android.view.ViewGroup->(0 until view.childCount).firstNotNullOfOrNull{findButton(view.getChildAt(it),label)}
-                    else->null
-                }
-                check(findButton(drawer.window!!.decorView,"Croc relay")!!.performClick())
+                check(drawer.window!!.decorView.findButton("Croc relay")!!.performClick())
                 check((field("mode") as Spinner).selectedItem=="Croc")
                 check(field("quickCrocRelayKeepLan")==true)
                 check((field("quickBack") as View).visibility==View.VISIBLE)
@@ -149,8 +144,8 @@ object SettingsFlowRegression {
         }catch(e:Throwable){out.putString("error",e.stackTraceToString())}
         finally{
             main{(field("resumeDialog") as? AlertDialog)?.dismiss();(field("reconnectDialog") as? AlertDialog)?.dismiss();activity?.finish()}
-            val edit=settings.edit().clear();saved.forEach{(key,value)->when(value){is String->edit.putString(key,value);is Boolean->edit.putBoolean(key,value);is Int->edit.putInt(key,value);is Long->edit.putLong(key,value);is Float->edit.putFloat(key,value);is Set<*>->edit.putStringSet(key,value.filterIsInstance<String>().toSet())}};edit.commit()
-            if(original==null)transfer.edit().remove("state").commit() else transfer.edit().putString("state",original).commit()
+            savedSettings.restore()
+            restoreTransferState(c,original,clearFirst=false)
         }
         r.finish(exit,out)
     }

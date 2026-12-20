@@ -10,164 +10,61 @@ class CrocResumeTimeoutTest {
         assertEquals(7_000L,CrocResumeTimeout.TIMEOUT_MS)
         assertEquals(7_000L,CrocResumeTimeout.RECONNECT_TIMEOUT_MS)
     }
+    private fun evalRetained(
+        waitingDurationMs:Long,
+        initialDone:Long=1024L,
+        currentDone:Long=initialDone,
+        phase:String="Transferring",
+        hasCrocReview:Boolean=false,
+        timeoutMs:Long=CrocResumeTimeout.TIMEOUT_MS,
+    )=CrocResumeTimeout.evaluateRetainedResume(
+        initialDone=initialDone,initialFilesDone=if(initialDone==0L)0 else 1,
+        currentDone=currentDone,currentFilesDone=if(initialDone==0L)0 else 1,
+        phase=phase,hasCrocReview=hasCrocReview,hasPartialPrompt=false,
+        waitingDurationMs=waitingDurationMs,timeoutMs=timeoutMs,
+    )
+    private fun watchdog(
+        line:String,
+        parsedPhase:String?,
+        previousObservedPhase:String?,
+        managedReceive:Boolean=true,
+        isEasyCrocLookup:Boolean=false,
+    )=CrocResumeTimeout.evaluateHandshakeWatchdog(managedReceive,isEasyCrocLookup,line,parsedPhase,previousObservedPhase)
+    private fun fastFail(
+        networkChangedAtMs:Long?=10_000L,
+        lastProgressAtMs:Long=10_000L,
+        nowMs:Long=30_000L,
+        route:String="relay",
+        mode:String="Croc",
+        terminalPhase:Boolean=false,
+    )=CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
+        mode=mode,payloadStarted=true,route=route,terminalPhase=terminalPhase,
+        hasActivePrompt=false,connectionRetained=false,
+        networkChangedAtMs=networkChangedAtMs,lastProgressAtMs=lastProgressAtMs,nowMs=nowMs,
+    )
     @Test fun timesOutAtSevenSecondsWithoutProgress() {
-        assertEquals(
-            CrocResumeTimeout.Action.CONTINUE_WAITING,
-            CrocResumeTimeout.evaluateRetainedResume(
-                initialDone = 1024L,
-                initialFilesDone = 1,
-                currentDone = 1024L,
-                currentFilesDone = 1,
-                phase = "Transferring",
-                hasCrocReview = false,
-                hasPartialPrompt = false,
-                waitingDurationMs = 6_999L,
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.Action.TIMED_OUT,
-            CrocResumeTimeout.evaluateRetainedResume(
-                initialDone = 1024L,
-                initialFilesDone = 1,
-                currentDone = 1024L,
-                currentFilesDone = 1,
-                phase = "Transferring",
-                hasCrocReview = false,
-                hasPartialPrompt = false,
-                waitingDurationMs = 7_000L,
-            ),
-        )
+        assertEquals(CrocResumeTimeout.Action.CONTINUE_WAITING,evalRetained(6_999L))
+        assertEquals(CrocResumeTimeout.Action.TIMED_OUT,evalRetained(7_000L))
     }
 
     @Test fun stopsWatchingOnceTransferAdvancesOrFinalizes() {
-        assertEquals(
-            CrocResumeTimeout.Action.STOP_WATCHING,
-            CrocResumeTimeout.evaluateRetainedResume(
-                initialDone = 1024L,
-                initialFilesDone = 1,
-                currentDone = 2048L,
-                currentFilesDone = 1,
-                phase = "Transferring",
-                hasCrocReview = false,
-                hasPartialPrompt = false,
-                waitingDurationMs = 2_000L,
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.Action.STOP_WATCHING,
-            CrocResumeTimeout.evaluateRetainedResume(
-                initialDone = 1024L,
-                initialFilesDone = 1,
-                currentDone = 1024L,
-                currentFilesDone = 1,
-                phase = "Verifying files",
-                hasCrocReview = false,
-                hasPartialPrompt = false,
-                waitingDurationMs = 8_000L,
-            ),
-        )
+        assertEquals(CrocResumeTimeout.Action.STOP_WATCHING,evalRetained(2_000L,currentDone=2048L))
+        assertEquals(CrocResumeTimeout.Action.STOP_WATCHING,evalRetained(8_000L,phase="Verifying files"))
     }
 
     @Test fun resetsWaitWhileSenderPreparesOrUserReviews() {
-        assertEquals(
-            CrocResumeTimeout.Action.RESET_AND_WAIT,
-            CrocResumeTimeout.evaluateRetainedResume(
-                initialDone = 0L,
-                initialFilesDone = 0,
-                currentDone = 0L,
-                currentFilesDone = 0,
-                phase = "Sender is preparing files",
-                hasCrocReview = false,
-                hasPartialPrompt = false,
-                waitingDurationMs = 9_000L,
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.Action.RESET_AND_WAIT,
-            CrocResumeTimeout.evaluateRetainedResume(
-                initialDone = 0L,
-                initialFilesDone = 0,
-                currentDone = 0L,
-                currentFilesDone = 0,
-                phase = "Review updated files",
-                hasCrocReview = true,
-                hasPartialPrompt = false,
-                waitingDurationMs = 9_000L,
-            ),
-        )
+        assertEquals(CrocResumeTimeout.Action.RESET_AND_WAIT,evalRetained(9_000L,initialDone=0L,phase="Sender is preparing files"))
+        assertEquals(CrocResumeTimeout.Action.RESET_AND_WAIT,evalRetained(9_000L,initialDone=0L,phase="Review updated files",hasCrocReview=true))
     }
 
     @Test fun handshakeWatchdogResetsIdleTimerOnPhaseAdvanceAndStopsOnceTransferBegins() {
-        assertEquals(
-            CrocResumeTimeout.WatchdogAction.RESET_IDLE,
-            CrocResumeTimeout.evaluateHandshakeWatchdog(
-                managedReceive = true,
-                isEasyCrocLookup = false,
-                line = "looking for sender...",
-                parsedPhase = "Finding sender",
-                previousObservedPhase = "Connecting to relay",
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.WatchdogAction.NONE,
-            CrocResumeTimeout.evaluateHandshakeWatchdog(
-                managedReceive = true,
-                isEasyCrocLookup = false,
-                line = "looking for sender...",
-                parsedPhase = "Finding sender",
-                previousObservedPhase = "Finding sender",
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.WatchdogAction.RESET_IDLE,
-            CrocResumeTimeout.evaluateHandshakeWatchdog(
-                managedReceive = true,
-                isEasyCrocLookup = false,
-                line = "waiting for sender...",
-                parsedPhase = "Waiting for sender",
-                previousObservedPhase = "Finding sender",
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.WatchdogAction.RESET_IDLE,
-            CrocResumeTimeout.evaluateHandshakeWatchdog(
-                managedReceive = true,
-                isEasyCrocLookup = false,
-                line = "Receiver detected a transfer interruption. Retrying securely...",
-                parsedPhase = null,
-                previousObservedPhase = "Transferring",
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.WatchdogAction.STOP,
-            CrocResumeTimeout.evaluateHandshakeWatchdog(
-                managedReceive = true,
-                isEasyCrocLookup = false,
-                line = "opening transfer channels...",
-                parsedPhase = "Opening transfer channels",
-                previousObservedPhase = "Authenticating code",
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.WatchdogAction.STOP,
-            CrocResumeTimeout.evaluateHandshakeWatchdog(
-                managedReceive = false,
-                isEasyCrocLookup = true,
-                line = "Receiving (1.getcroc.com)",
-                parsedPhase = "Transferring",
-                previousObservedPhase = "Waiting for sender",
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.WatchdogAction.STOP,
-            CrocResumeTimeout.evaluateHandshakeWatchdog(
-                managedReceive = true,
-                isEasyCrocLookup = false,
-                line = "DATABEAM_SAS_V1 {\"words\":[\"alpha\",\"bravo\"]}",
-                parsedPhase = null,
-                previousObservedPhase = "Authenticating code",
-            ),
-        )
+        assertEquals(CrocResumeTimeout.WatchdogAction.RESET_IDLE,watchdog("looking for sender...","Finding sender","Connecting to relay"))
+        assertEquals(CrocResumeTimeout.WatchdogAction.NONE,watchdog("looking for sender...","Finding sender","Finding sender"))
+        assertEquals(CrocResumeTimeout.WatchdogAction.RESET_IDLE,watchdog("waiting for sender...","Waiting for sender","Finding sender"))
+        assertEquals(CrocResumeTimeout.WatchdogAction.RESET_IDLE,watchdog("Receiver detected a transfer interruption. Retrying securely...",null,"Transferring"))
+        assertEquals(CrocResumeTimeout.WatchdogAction.STOP,watchdog("opening transfer channels...","Opening transfer channels","Authenticating code"))
+        assertEquals(CrocResumeTimeout.WatchdogAction.STOP,watchdog("Receiving (1.getcroc.com)","Transferring","Waiting for sender",managedReceive=false,isEasyCrocLookup=true))
+        assertEquals(CrocResumeTimeout.WatchdogAction.STOP,watchdog("DATABEAM_SAS_V1 {\"words\":[\"alpha\",\"bravo\"]}",null,"Authenticating code"))
     }
 
     @Test fun waitingForSenderPhaseAndPeerJoinedMatchCrocOutput() {
@@ -181,34 +78,8 @@ class CrocResumeTimeoutTest {
 
     @Test fun thirtySecondVpnAllowanceExtendsRetainedResumeTimeout() {
         assertEquals(30_000L, CrocResumeTimeout.VPN_TIMEOUT_MS)
-        assertEquals(
-            CrocResumeTimeout.Action.CONTINUE_WAITING,
-            CrocResumeTimeout.evaluateRetainedResume(
-                initialDone = 1024L,
-                initialFilesDone = 1,
-                currentDone = 1024L,
-                currentFilesDone = 1,
-                phase = "Transferring",
-                hasCrocReview = false,
-                hasPartialPrompt = false,
-                waitingDurationMs = 29_999L,
-                timeoutMs = CrocResumeTimeout.VPN_TIMEOUT_MS,
-            ),
-        )
-        assertEquals(
-            CrocResumeTimeout.Action.TIMED_OUT,
-            CrocResumeTimeout.evaluateRetainedResume(
-                initialDone = 1024L,
-                initialFilesDone = 1,
-                currentDone = 1024L,
-                currentFilesDone = 1,
-                phase = "Transferring",
-                hasCrocReview = false,
-                hasPartialPrompt = false,
-                waitingDurationMs = 30_000L,
-                timeoutMs = CrocResumeTimeout.VPN_TIMEOUT_MS,
-            ),
-        )
+        assertEquals(CrocResumeTimeout.Action.CONTINUE_WAITING,evalRetained(29_999L,timeoutMs=CrocResumeTimeout.VPN_TIMEOUT_MS))
+        assertEquals(CrocResumeTimeout.Action.TIMED_OUT,evalRetained(30_000L,timeoutMs=CrocResumeTimeout.VPN_TIMEOUT_MS))
     }
 
     @Test fun relaySwitchDelayMatchesVpnAndLeavesFinalHopTime() {
@@ -260,123 +131,15 @@ class CrocResumeTimeoutTest {
     }
 
     @Test fun networkChangeFastFailsOnlyStalledCrocRelayOrDirectPayloads() {
-        assertFalse(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "Croc",
-                payloadStarted = true,
-                route = "relay",
-                terminalPhase = false,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = null,
-                lastProgressAtMs = 1_000L,
-                nowMs = 60_000L,
-            ),
-        )
-        assertFalse(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "Croc",
-                payloadStarted = true,
-                route = "relay",
-                terminalPhase = false,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = 10_000L,
-                lastProgressAtMs = 12_000L,
-                nowMs = 16_999L,
-            ),
-        )
-        assertTrue(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "Croc",
-                payloadStarted = true,
-                route = "relay",
-                terminalPhase = false,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = 10_000L,
-                lastProgressAtMs = 12_000L,
-                nowMs = 17_000L,
-            ),
-        )
-        assertTrue(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "Croc",
-                payloadStarted = true,
-                route = "direct",
-                terminalPhase = false,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = 10_000L,
-                lastProgressAtMs = 10_000L,
-                nowMs = 15_000L,
-            ),
-        )
-        assertFalse(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "Croc",
-                payloadStarted = true,
-                route = "tailcat",
-                terminalPhase = false,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = 10_000L,
-                lastProgressAtMs = 10_000L,
-                nowMs = 30_000L,
-            ),
-        )
-        assertFalse(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "EasySendMe",
-                payloadStarted = true,
-                route = "relay",
-                terminalPhase = false,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = 10_000L,
-                lastProgressAtMs = 10_000L,
-                nowMs = 30_000L,
-            ),
-        )
-        assertFalse(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "Croc",
-                payloadStarted = true,
-                route = "relay",
-                terminalPhase = true,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = 10_000L,
-                lastProgressAtMs = 10_000L,
-                nowMs = 30_000L,
-            ),
-        )
+        assertFalse(fastFail(networkChangedAtMs=null,lastProgressAtMs=1_000L,nowMs=60_000L))
+        assertFalse(fastFail(lastProgressAtMs=12_000L,nowMs=16_999L))
+        assertTrue(fastFail(lastProgressAtMs=12_000L,nowMs=17_000L))
+        assertTrue(fastFail(nowMs=15_000L,route="direct"))
+        assertFalse(fastFail(route="tailcat"))
+        assertFalse(fastFail(mode="EasySendMe"))
+        assertFalse(fastFail(terminalPhase=true))
         // Buffered progress 112ms after network change anchors the 5s fast-fail to 10_112 + 5_000 = 15_112ms.
-        assertFalse(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "Croc",
-                payloadStarted = true,
-                route = "relay",
-                terminalPhase = false,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = 10_000L,
-                lastProgressAtMs = 10_112L,
-                nowMs = 15_111L,
-            ),
-        )
-        assertTrue(
-            CrocResumeTimeout.shouldFastFailCrocOnNetworkChange(
-                mode = "Croc",
-                payloadStarted = true,
-                route = "relay",
-                terminalPhase = false,
-                hasActivePrompt = false,
-                connectionRetained = false,
-                networkChangedAtMs = 10_000L,
-                lastProgressAtMs = 10_112L,
-                nowMs = 15_112L,
-            ),
-        )
+        assertFalse(fastFail(lastProgressAtMs=10_112L,nowMs=15_111L))
+        assertTrue(fastFail(lastProgressAtMs=10_112L,nowMs=15_112L))
     }
 }

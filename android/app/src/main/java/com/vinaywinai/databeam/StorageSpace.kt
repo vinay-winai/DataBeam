@@ -46,7 +46,7 @@ object StorageSpace {
             if (volumeFree != null) return Destination(volumeFree, sameAsInternal = false, directCroc = false)
         }
         val fdFree = runCatching {
-            val docUri = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+            val docUri = Storage.treeRoot(uri)
             c.contentResolver.openFileDescriptor(docUri, "r")?.use { pfd ->
                 val stat = Os.fstatvfs(pfd.fileDescriptor)
                 stat.f_bavail * stat.f_frsize

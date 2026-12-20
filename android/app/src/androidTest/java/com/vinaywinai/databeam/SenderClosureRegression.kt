@@ -11,7 +11,7 @@ import java.util.UUID
 object SenderClosureRegression {
     fun run(runner:Instrumentation){
         val c=runner.targetContext;val preference="sender-closure-${UUID.randomUUID()}"
-        val fake=object:ContextWrapper(c){override fun getSharedPreferences(name:String,mode:Int)=c.getSharedPreferences(preference,mode)}
+        val fake=c.isolatedTestContext(preference)
         var code=1;val out=Bundle()
         try {
             check(!TransferService.isBusy()){"A transfer is active"}

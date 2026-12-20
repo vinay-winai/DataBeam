@@ -95,7 +95,7 @@ class MainActivity:ComponentActivity() {
     private val folderPicker=registerForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
         if(uri!=null && !configurationLocked())runCatching {
             contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            val doc=android.provider.DocumentsContract.buildDocumentUriUsingTree(uri,android.provider.DocumentsContract.getTreeDocumentId(uri))
+            val doc=Storage.treeRoot(uri)
             val label=Storage.name(this,doc)
             AppSettings.setFolder(this,uri,label)
             updateSaveLocation()
@@ -282,6 +282,89 @@ class MainActivity:ComponentActivity() {
     private var updateDialog:AlertDialog?=null
     private lateinit var troubleshootButton:Button
     private lateinit var troubleshootBadge:View
+    private fun tintOf(color:Int=accent)=android.content.res.ColorStateList.valueOf(color)
+    private fun formatTimestamp(ms:Long):String=java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(ms))
+    private fun View.setSafeClick(fallback:String="Operation failed",action:()->Unit)=
+        setOnClickListener{runCatching(action).onFailure{alert(it.message ?: fallback)}}
+    private fun styleTabButton(button:Button,active:Boolean,inactiveBg:Int=28){
+        button.background=rounded(if(active)accent else Color.rgb(inactiveBg,inactiveBg,inactiveBg))
+        button.setTextColor(if(active)Color.BLACK else ink)
+    }
+    private fun spinnerAdapter(items:List<String>)=
+        ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,items)
+    private fun Spinner.onItemSelected(onSelect:(Int)->Unit){
+        onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
+            override fun onNothingSelected(parent:AdapterView<*>?){}
+            override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long)=onSelect(position)
+        }
+    }
+    private fun label(parent:LinearLayout,text:String,size:Float=14f,topPad:Int=6)=TextView(this).apply{
+        this.text=text;textSize=size;setTextColor(ink);setPadding(0,dp(topPad),0,dp(6));parent.addView(this)
+    }
+    private fun row(parent:LinearLayout)=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;parent.addView(this)}
+    private fun card(parent:LinearLayout)=LinearLayout(this).apply{
+        orientation=LinearLayout.VERTICAL;background=rounded(Color.rgb(10,10,10))
+        setPadding(dp(16),dp(10),dp(16),dp(12))
+        parent.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
+    }
+    private fun button(parent:LinearLayout,text:String,emphasized:Boolean=false,styled:Boolean=true,action:()->Unit)=Button(this).apply{
+        this.text=text;isAllCaps=false
+        if(styled){
+            textSize=14f;minHeight=0;minimumHeight=0
+            setTextColor(if(emphasized)Color.BLACK else ink);background=rounded(if(emphasized)accent else Color.rgb(28,28,28))
+            val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(46),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
+            parent.addView(this,params)
+        } else parent.addView(this)
+        setSafeClick(action=action)
+    }
+    private fun infoButton(parent:LinearLayout,description:String,sizeDp:Int,bgShade:Int,onClick:()->Unit)=ImageButton(this).apply{
+        setImageResource(R.drawable.ic_info)
+        imageTintList=tintOf(ink)
+        background=rounded(Color.rgb(bgShade,bgShade,bgShade))
+        contentDescription=description
+        parent.addView(this,LinearLayout.LayoutParams(dp(sizeDp),dp(sizeDp)))
+        setOnClickListener{onClick()}
+    }
+    private fun compactSymbolButton(
+        parent:LinearLayout,description:String,textSizeSp:Float,textColor:Int,bgShade:Int,
+        params:LinearLayout.LayoutParams,hidden:Boolean=false,action:()->Unit,
+    )=Button(this).apply{
+        text="×";isAllCaps=false;textSize=textSizeSp;includeFontPadding=false;gravity=Gravity.CENTER
+        setPadding(0,0,0,0);minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
+        setTextColor(textColor);background=rounded(Color.rgb(bgShade,bgShade,bgShade))
+        contentDescription=description;if(hidden)visibility=View.GONE
+        parent.addView(this,params);setSafeClick(action=action)
+    }
+    private fun ensureOnlineForMode(mode:String,browserSend:Boolean,relay:String):Boolean=
+        ensureOnlineForTransfer(NetworkStatus.allowsOfflineLanCroc(mode=mode,browserSend=browserSend,customRelay=relay))
+    private fun openExternalUrl(url:String,errorMessage:String,afterOpen:(()->Unit)?=null){
+        if(!ensureOnlineForAction())return
+        runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)));afterOpen?.invoke()}.onFailure{alert(errorMessage)}
+    }
+    private fun <T> runAsyncUi(work:()->T,onUi:(Result<T>)->Unit){
+        Thread{
+            val outcome=runCatching(work)
+            runOnUiThread{if(!isDestroyed)onUi(outcome)}
+        }.start()
+    }
+    private fun confirmAsyncAction(prompt:String,positiveLabel:String,errorFallback:String,work:()->Unit,onDone:()->Unit){
+        AlertDialog.Builder(this).setMessage(prompt).setNegativeButton("Cancel",null).setPositiveButton(positiveLabel){_,_->
+            runAsyncUi(work){outcome->
+                outcome.onFailure{alert(it.message ?: errorFallback)}
+                onDone()
+            }
+        }.show()
+    }
+    private fun updateRecentVisibility(selected:String=selectedMode(),hideSendCode:Boolean=selected=="Sendme" || (selected=="Croc" && browserSend)){
+        sendRecent.visibility=if(!hideSendCode && AppSettings.recent(this,selected,"send").isNotEmpty())View.VISIBLE else View.GONE
+        receiveRecent.visibility=if(selected!="Sendme" && AppSettings.recent(this,selected,"receive").isNotEmpty())View.VISIBLE else View.GONE
+    }
+    private fun buildQrInputPanel(showScan:Boolean,onScan:()->Unit,initInput:EditText.()->Unit):Pair<LinearLayout,EditText>{
+        val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),0,dp(20),0)}
+        val input=EditText(this).apply{setSingleLine();initInput();panel.addView(this)}
+        if(showScan)Button(this).apply{text="Scan QR";isAllCaps=false;panel.addView(this);setOnClickListener{onScan()}}
+        return panel to input
+    }
     private fun dp(value:Int)=(resources.displayMetrics.density*value).toInt()
     private fun rounded(color:Int)=android.graphics.drawable.GradientDrawable().apply{setColor(color);cornerRadius=dp(14).toFloat()}
     private fun quickBackArrowIcon():android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
@@ -452,15 +535,6 @@ class MainActivity:ComponentActivity() {
             }
             insets
         }
-        fun label(parent:LinearLayout,text:String,size:Float=14f)=TextView(this).apply{this.text=text;textSize=size;setTextColor(ink);setPadding(0,dp(6),0,dp(6));parent.addView(this)}
-        fun row(parent:LinearLayout)=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;parent.addView(this)}
-        fun card(parent:LinearLayout)=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;background=rounded(Color.rgb(10,10,10));setPadding(dp(16),dp(10),dp(16),dp(12));parent.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})}
-        fun button(parent:LinearLayout,text:String,emphasized:Boolean=false,action:()->Unit)=Button(this).apply{
-            this.text=text;isAllCaps=false;textSize=14f;minHeight=0;minimumHeight=0
-            setTextColor(if(emphasized)Color.BLACK else ink);background=rounded(if(emphasized)accent else Color.rgb(28,28,28))
-            val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(46),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
-            parent.addView(this,params);setOnClickListener{runCatching(action).onFailure{alert(it.message ?: "Operation failed")}}
-        }
         val header=row(layout).apply{gravity=Gravity.CENTER_VERTICAL}
         header.addView(ImageView(this).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(44),dp(48)).apply{marginEnd=dp(10)})
         pageTitle=label(header,"",26f).apply{setTypeface(typeface,android.graphics.Typeface.BOLD);layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
@@ -502,7 +576,7 @@ class MainActivity:ComponentActivity() {
         quickActions=Button(this).apply{
             text="☰  Quick actions";isAllCaps=false;textSize=14f;minHeight=0;minimumHeight=0
             setTextColor(ink);background=rounded(Color.rgb(28,28,28))
-            setOnClickListener{runCatching{showQuickActions()}.onFailure{alert(it.message ?: "Operation failed")}}
+            setSafeClick{showQuickActions()}
             quickActionsRow.addView(this,LinearLayout.LayoutParams(0,dp(48),0.6f))
         }
         val quickBackSpacer=LinearLayout(this).apply{
@@ -515,7 +589,7 @@ class MainActivity:ComponentActivity() {
             stateListAnimator=null;elevation=0f;translationZ=0f
             background=android.graphics.drawable.LayerDrawable(arrayOf(rounded(Color.rgb(28,28,28)),quickBackArrowIcon()))
             contentDescription="Return from quick action";visibility=View.GONE
-            setOnClickListener{runCatching{returnFromQuickAction()}.onFailure{alert(it.message ?: "Cannot change the active transfer")}}
+            setSafeClick("Cannot change the active transfer"){returnFromQuickAction()}
             quickBackSpacer.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)))
         }
         browserGuidance=label(layout,"Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR.",14f).apply{
@@ -542,17 +616,10 @@ class MainActivity:ComponentActivity() {
                 return super.performClick()
             }
         }.apply{
-            adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,engines)
+            adapter=spinnerAdapter(engines)
             enginePicker.addView(this,LinearLayout.LayoutParams(0,-2,1f))
         }
-        ImageButton(this).apply{
-            setImageResource(R.drawable.ic_info)
-            imageTintList=android.content.res.ColorStateList.valueOf(ink)
-            background=rounded(Color.rgb(28,28,28))
-            contentDescription="About transfer engines"
-            enginePicker.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)))
-            setOnClickListener{showEngineInfo()}
-        }
+        infoButton(enginePicker,"About transfer engines",48,28){showEngineInfo()}
         mode.setSelection(engines.indexOf(initialMode))
         engineDescription=label(engine,"",12f).apply{setTextColor(Color.LTGRAY)}
         sendPanel=card(layout)
@@ -587,17 +654,11 @@ class MainActivity:ComponentActivity() {
         val pick=row(fileSelectionPanel).apply{(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(8)}
         button(pick,"Add files"){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addCategory(Intent.CATEGORY_OPENABLE),10)}
         button(pick,"Add folder"){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
-        fun clearInputButton(parent:LinearLayout,description:String,gravity:Int,action:()->Unit)=Button(this).apply{
-            text="×";isAllCaps=false;textSize=18f;includeFontPadding=false;this.gravity=Gravity.CENTER
-            setPadding(0,0,0,0);minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
-            setTextColor(ink);background=rounded(Color.rgb(36,36,36))
-            contentDescription=description;visibility=View.GONE
-            val params=LinearLayout.LayoutParams(dp(34),dp(34)).apply{
+        fun clearInputButton(parent:LinearLayout,description:String,gravity:Int,action:()->Unit)=
+            compactSymbolButton(parent,description,18f,ink,36,LinearLayout.LayoutParams(dp(34),dp(34)).apply{
                 this.gravity=gravity;marginStart=dp(6)
                 if((gravity and Gravity.TOP)!=0)topMargin=dp(6) else bottomMargin=dp(2)
-            }
-            parent.addView(this,params);setOnClickListener{runCatching(action).onFailure{alert(it.message ?: "Operation failed")}}
-        }
+            },hidden=true,action=action)
         fun fieldWithClear(parent:LinearLayout,hint:String,clearDescription:String,multiline:Boolean=false,action:()->Unit):Triple<LinearLayout,EditText,Button>{
             val box=LinearLayout(this).apply{
                 orientation=LinearLayout.HORIZONTAL
@@ -656,7 +717,7 @@ class MainActivity:ComponentActivity() {
         sendRecent=button(sendCodeActions,"Recent codes"){showRecent("send",sendCode)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         broadcastChoice=CheckBox(this).apply{
             text="Broadcast · keep sharing for multiple receivers";setTextColor(ink)
-            buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+            buttonTintList=tintOf()
             isChecked=savedInstanceState?.getBoolean("broadcast") ?: if(current.optString("mode")=="Sendme" && current.optString("action")=="send" && current.optString("status") in listOf("running","stopping"))current.optBoolean("broadcast") else AppSettings.broadcast(this@MainActivity)
             setOnCheckedChangeListener{_,checked->if(!configurationLocked())AppSettings.setBroadcast(this@MainActivity,checked)}
             sendPanel.addView(this)
@@ -699,9 +760,9 @@ class MainActivity:ComponentActivity() {
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
         relayNotice=label(transfer,"").apply{setTextColor(Color.rgb(255,205,110))}
         sharing=row(transfer)
-        copyCode=button(sharing,"Copy code"){val value=shareValue();(getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("DataBeam",value));Toast.makeText(this,"Copied",Toast.LENGTH_SHORT).show()}
+        copyCode=button(sharing,"Copy code"){copyTextToClipboard("DataBeam",shareValue(),"Copied")}
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER}
-        copyBrowserLink=button(sharing,"Copy link"){val value=browserShareUrl();copyTextToClipboard("DataBeam link",value);Toast.makeText(this,"Browser link copied",Toast.LENGTH_SHORT).show()}
+        copyBrowserLink=button(sharing,"Copy link"){copyTextToClipboard("DataBeam link",browserShareUrl(),"Browser link copied")}
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;visibility=View.GONE}
         button(sharing,"Show QR"){showQr()}
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
@@ -729,36 +790,17 @@ class MainActivity:ComponentActivity() {
         historyReceiveTab=button(historyTabsRow,"Incoming"){historyDirection="receive";renderedHistorySignature="";refreshHistoryPanel(true)}
         historySendTab=button(historyTabsRow,"Outgoing"){historyDirection="send";renderedHistorySignature="";refreshHistoryPanel(true)}
         val historyFiltersRow=row(historyPanel).apply{(layoutParams as LinearLayout.LayoutParams).topMargin=dp(8)}
-        Spinner(this).apply{
-            adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,HistoryStatusFilter.entries.map{it.label})
-            historyFiltersRow.addView(this,LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(6)})
-            onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
-                override fun onNothingSelected(parent:AdapterView<*>?){}
-                override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long){
-                    historyStatusFilter=HistoryStatusFilter.entries[position];renderedHistorySignature="";refreshHistoryPanel(true)
-                }
-            }
+        fun filterSpinner(labels:List<String>,onSelect:(Int)->Unit)=Spinner(this).apply{
+            adapter=spinnerAdapter(labels)
+            onItemSelected{pos->onSelect(pos);renderedHistorySignature="";refreshHistoryPanel(true)}
         }
-        Spinner(this).apply{
-            adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,HistoryEngineFilter.entries.map{it.label})
-            historyFiltersRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))
-            onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
-                override fun onNothingSelected(parent:AdapterView<*>?){}
-                override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long){
-                    historyEngineFilter=HistoryEngineFilter.entries[position];renderedHistorySignature="";refreshHistoryPanel(true)
-                }
-            }
-        }
+        historyFiltersRow.addView(filterSpinner(HistoryStatusFilter.entries.map{it.label}){historyStatusFilter=HistoryStatusFilter.entries[it]},LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(6)})
+        historyFiltersRow.addView(filterSpinner(HistoryEngineFilter.entries.map{it.label}){historyEngineFilter=HistoryEngineFilter.entries[it]},LinearLayout.LayoutParams(0,-2,1f))
         historyClearCompleted=button(historyPanel,"Clear completed"){
             check(!TransferService.isBusy()){"Finish the active transfer first"}
             val direction=historyDirection
             val prompt=if(direction=="send")"Remove all completed outgoing history entries? Your source files will stay." else "Remove all completed incoming history entries? Saved files will stay."
-            AlertDialog.Builder(this).setMessage(prompt).setNegativeButton("Cancel",null).setPositiveButton("Clear"){_,_->
-                Thread{
-                    val outcome=runCatching{TransferCleanup.clearCompleted(this,direction)}
-                    runOnUiThread{if(!isDestroyed){outcome.onFailure{alert(it.message ?: "Could not clear history")};refreshHistoryPanel(true);render()}}
-                }.start()
-            }.show()
+            confirmAsyncAction(prompt,"Clear","Could not clear history",{TransferCleanup.clearCompleted(this,direction)}){refreshHistoryPanel(true);render()}
         }.apply{
             visibility=View.GONE;textSize=13f
             (layoutParams as? LinearLayout.LayoutParams)?.apply{topMargin=dp(8);height=dp(40)}
@@ -778,11 +820,9 @@ class MainActivity:ComponentActivity() {
             text="?";textSize=20f;isAllCaps=false;setTextColor(ink);setPadding(0,0,0,0);background=rounded(Color.rgb(28,28,28));contentDescription="Troubleshoot"
             help.addView(this,FrameLayout.LayoutParams(-1,-1))
             setOnClickListener{
-                if(!ensureOnlineForAction())return@setOnClickListener
-                runCatching{
-                    startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(TroubleshootNews.GUIDE_URL)))
+                openExternalUrl(TroubleshootNews.GUIDE_URL,"Could not open troubleshooting guidance"){
                     TroubleshootNews.markRead(this@MainActivity);updateTroubleshootBadge()
-                }.onFailure{alert("Could not open troubleshooting guidance")}
+                }
             }
         }
         troubleshootBadge=View(this).apply{
@@ -829,22 +869,15 @@ class MainActivity:ComponentActivity() {
             } else if(paths!=null)for(i in 0 until paths.length())sources.add(Uri.fromFile(File(paths.getString(i))))
             if(current.optString("mode")=="Croc" && current.optString("text").isNotEmpty()){sendKind="text";message.setText(current.getString("text"))}
         }
-        mode.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
-            override fun onNothingSelected(p:AdapterView<*>?){}
-            override fun onItemSelected(p:AdapterView<*>?,v:View?,position:Int,id:Long){
-                if(temporaryEngine!=null && selectedMode() in AppSettings.modes(this@MainActivity)){
-                    selectMode(selectedMode())
-                }
-                updatePanels()
+        mode.onItemSelected{
+            if(temporaryEngine!=null && selectedMode() in AppSettings.modes(this@MainActivity)){
+                selectMode(selectedMode())
             }
+            updatePanels()
         }
-        message.addTextChangedListener(object:android.text.TextWatcher{
-            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
-            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){clearSendSasToken();updatePrimaryLabel()}
-            override fun afterTextChanged(s:android.text.Editable?){
-                clearText.visibility=if(selectedMode()=="Croc" && sendKind=="text" && !s.isNullOrEmpty())View.VISIBLE else View.GONE
-            }
-        })
+        message.watchText(onChanged={clearSendSasToken();updatePrimaryLabel()}){s->
+            clearText.visibility=if(selectedMode()=="Croc" && sendKind=="text" && !s.isNullOrEmpty())View.VISIBLE else View.GONE
+        }
         if(savedInstanceState==null)acceptShare(intent)
         refreshSelection()
         if(tab=="settings")showSettings() else selectTab(tab)
@@ -869,33 +902,32 @@ class MainActivity:ComponentActivity() {
         updateBackgroundStatus()
         if(compatCleared)showTopToast("Cleared previous transfers and partials after an incompatible update.")
     }
-    private fun sendCodeValidationError():String? {
-        val selected=selectedMode()
-        if(selected=="Sendme" || (selected=="Croc" && browserSend))return null
-        val raw=sendCode.text.toString().trim()
+    private fun validateShortCode(selected:String,raw:String,isSend:Boolean):String? {
         if(raw.isEmpty())return null
         return if(selected=="Croc") {
             when {
-                raw.endsWith("esm",ignoreCase=true)->"Choose a Croc code phrase that doesn’t end with esm."
-                raw.codePointCount(0,raw.length)<7->"Custom Croc code must be at least 7 characters."
+                isSend && raw.endsWith("esm",ignoreCase=true)->"Choose a Croc code phrase that doesn’t end with esm."
+                raw.codePointCount(0,raw.length)<7->if(isSend)"Custom Croc code must be at least 7 characters." else "Croc code must be at least 7 characters."
                 else->null
             }
         } else {
             val normalized=QrSharing.newEasySendMeCode(raw)
-            if(QrSharing.easySendMeCode(normalized)==null)"EasySendMe code must be at least 7 characters (and no spaces)." else null
+            if(QrSharing.easySendMeCode(normalized)==null){
+                if(isSend)"EasySendMe code must be at least 7 characters (and no spaces)." else "Code must be at least 7 characters (before -esm) with no spaces."
+            } else null
         }
+    }
+    private fun sendCodeValidationError():String? {
+        val selected=selectedMode()
+        if(selected=="Sendme" || (selected=="Croc" && browserSend))return null
+        return validateShortCode(selected,sendCode.text.toString().trim(),isSend=true)
     }
     private fun receiveCodeValidationError():String? {
         val selected=selectedMode()
         if(selected !in listOf("Croc","EasySendMe"))return null
         val raw=code.text.toString().trim()
-        if(raw.isEmpty() || QrSharing.looksLikeLink(raw))return null
-        return if(selected=="EasySendMe") {
-            val normalized=QrSharing.newEasySendMeCode(raw)
-            if(QrSharing.easySendMeCode(normalized)==null)"Code must be at least 7 characters (before -esm) with no spaces." else null
-        } else {
-            if(raw.codePointCount(0,raw.length)<7)"Croc code must be at least 7 characters." else null
-        }
+        if(QrSharing.looksLikeLink(raw))return null
+        return validateShortCode(selected,raw,isSend=false)
     }
     private fun updateValidationAndPrimary(state:JSONObject?=null){
         if(!::primary.isInitialized)return
@@ -967,7 +999,7 @@ class MainActivity:ComponentActivity() {
     private fun sourceName(uri:Uri):String=restartedNames.getOrPut(uri) {
         runCatching{
             if(uri.scheme=="file")File(uri.path.orEmpty()).name else {
-                val document=if(android.provider.DocumentsContract.isTreeUri(uri))android.provider.DocumentsContract.buildDocumentUriUsingTree(uri,android.provider.DocumentsContract.getTreeDocumentId(uri)) else uri
+                val document=if(android.provider.DocumentsContract.isTreeUri(uri))Storage.treeRoot(uri) else uri
                 Storage.name(this,document)
             }
         }.getOrElse{uri.lastPathSegment?.substringAfterLast('/') ?: "Selected item"}
@@ -980,7 +1012,9 @@ class MainActivity:ComponentActivity() {
             val name=sourceName(uri)
             val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
             row.addView(TextView(this).apply{text=name;setTextColor(ink);textSize=14f;maxLines=3;setPadding(0,dp(6),dp(8),dp(6))},LinearLayout.LayoutParams(0,-2,1f))
-            row.addView(Button(this).apply{text="×";textSize=22f;isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER;minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0;setPadding(0,0,0,0);setTextColor(accent);background=rounded(Color.rgb(28,28,28));contentDescription="Remove $name";setOnClickListener{if(!configurationLocked()){clearSendSasToken();val removed=sources.removeAt(index);shareAttachmentMimes.remove(removed.toString());if(sources.isEmpty())clearShareAlternate();refreshSelection()}}},LinearLayout.LayoutParams(dp(48),dp(48)))
+            compactSymbolButton(row,"Remove $name",22f,accent,28,LinearLayout.LayoutParams(dp(48),dp(48))){
+                if(!configurationLocked()){clearSendSasToken();val removed=sources.removeAt(index);shareAttachmentMimes.remove(removed.toString());if(sources.isEmpty())clearShareAlternate();refreshSelection()}
+            }
             selectionList.addView(row,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
         }
         enableTree(selectionList,!configurationLocked())
@@ -1073,7 +1107,7 @@ class MainActivity:ComponentActivity() {
     private fun sasCheckBox(parent:LinearLayout,isSend:Boolean)=CheckBox(this).apply{
         val key=if(isSend)"send" else "receive"
         text="Verify 2 code words before transfer (2FA)";setTextColor(ink)
-        buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+        buttonTintList=tintOf()
         isChecked=AppSettings.verifySas(this@MainActivity,key)
         setOnCheckedChangeListener{_,checked->
             if(!updatingVerifySasUi){
@@ -1098,11 +1132,8 @@ class MainActivity:ComponentActivity() {
         sendmeEngineToggle=null;crocEngineToggle=null;easySendMeEngineToggle=null;defaultEngineButton=null
         val panel=settingsPanel
         panel.removeAllViews()
-        fun label(parent:LinearLayout,value:String)=TextView(this).apply{text=value;setTextColor(ink);setPadding(0,dp(8),0,dp(6));parent.addView(this)}
-        fun button(parent:LinearLayout,value:String,action:()->Unit)=Button(this).apply{text=value;isAllCaps=false;parent.addView(this);setOnClickListener{runCatching(action).onFailure{alert(it.message ?: "Operation failed")}}}
-        button(panel,"How to use DataBeam"){
-            if(!ensureOnlineForAction())return@button
-            runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(HOW_TO_USE_URL)))}.onFailure{alert("Could not open how-to guide")}
+        button(panel,"How to use DataBeam",styled=false){
+            openExternalUrl(HOW_TO_USE_URL,"Could not open how-to guide")
         }.apply{(layoutParams as? LinearLayout.LayoutParams)?.bottomMargin=dp(8)}
         var resettingDefaults=false
         val profileCard=LinearLayout(this).apply{
@@ -1119,17 +1150,10 @@ class MainActivity:ComponentActivity() {
             text="Settings profile";textSize=15f;setTextColor(ink)
             setTypeface(typeface,android.graphics.Typeface.BOLD)
         },LinearLayout.LayoutParams(0,-2,1f))
-        settingsProfileInfo=ImageButton(this).apply{
-            setImageResource(R.drawable.ic_info)
-            imageTintList=android.content.res.ColorStateList.valueOf(ink)
-            background=rounded(Color.rgb(38,38,38))
-            contentDescription="About settings profile"
-            profileHeader.addView(this,LinearLayout.LayoutParams(dp(44),dp(44)))
-            setOnClickListener{
-                AlertDialog.Builder(this@MainActivity).setTitle("Settings profile")
-                    .setMessage("Switch to Pro only if you understand all the settings.")
-                    .setPositiveButton("Close",null).show()
-            }
+        settingsProfileInfo=infoButton(profileHeader,"About settings profile",44,38){
+            AlertDialog.Builder(this@MainActivity).setTitle("Settings profile")
+                .setMessage("Switch to Pro only if you understand all the settings.")
+                .setPositiveButton("Close",null).show()
         }
         val profileRow=LinearLayout(this).apply{
             orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
@@ -1242,118 +1266,91 @@ class MainActivity:ComponentActivity() {
         easySendMeEngineToggle=toggle("EasySendMe")
         label(transfers,"Quick actions, QR codes, and saved transfers can still use hidden engines.").textSize=12f
         label(transfers,"EasySendMe requires Croc and Sendme.").textSize=12f
-        defaultEngineButton=button(transfers,"Default engine · ${AppSettings.defaultEngine(this)}"){
-            val modes=AppSettings.modes(this)
-            AlertDialog.Builder(this).setTitle("Default engine")
-                .setSingleChoiceItems(modes.toTypedArray(),modes.indexOf(AppSettings.defaultEngine(this))){dialog,index->
-                    runCatching{AppSettings.setDefaultEngine(this,modes[index])}
-                        .onSuccess{defaultEngineButton?.text="Default engine · ${AppSettings.defaultEngine(this)}"}
-                        .onFailure{alert(it.message ?: "Could not save the default engine")}
-                    dialog.dismiss()
-                }.setNegativeButton("Cancel",null).show()
-        }.also{settingsConfiguration.add(it)}
-        val crocRouteButton=Button(this).apply{
-            text="Croc file routing · ${AppSettings.crocRoutePreference(this@MainActivity).label}"
-            isAllCaps=false
-            transfers.addView(this)
-            setOnClickListener{
-                val modes=CrocRoutePreference.entries
-                AlertDialog.Builder(this@MainActivity).setTitle("Croc file routing")
-                    .setSingleChoiceItems(modes.map{it.label}.toTypedArray(),AppSettings.crocRoutePreference(this@MainActivity).ordinal){dialog,index->
-                        val mode=modes[index]
-                        AppSettings.setCrocRoutePreference(this@MainActivity,mode)
-                        text="Croc file routing · ${mode.label}"
+        fun <T> singleChoiceSettingButton(
+            parent:LinearLayout,title:String,items:()->List<T>,labelOf:(T)->String,currentIndex:(List<T>)->Int,
+            errorFallback:String="Could not save $title",onSelect:(T)->Unit,
+        ):Button{
+            lateinit var btn:Button
+            btn=button(parent,"",styled=false){
+                val list=items()
+                AlertDialog.Builder(this).setTitle(title)
+                    .setSingleChoiceItems(list.map(labelOf).toTypedArray(),currentIndex(list)){dialog,index->
+                        runCatching{onSelect(list[index])}
+                            .onSuccess{val fresh=items();btn.text="$title · ${labelOf(fresh[currentIndex(fresh)])}"}
+                            .onFailure{alert(it.message ?: errorFallback)}
                         dialog.dismiss()
                     }.setNegativeButton("Cancel",null).show()
             }
+            val initial=items()
+            btn.text="$title · ${labelOf(initial[currentIndex(initial)])}"
+            settingsConfiguration.add(btn)
+            return btn
         }
-        settingsConfiguration.add(crocRouteButton)
+        fun settingSwitch(parent:LinearLayout,title:String,checked:Boolean,onChanged:(Boolean)->Unit)=
+            settingsConfiguration.add(Switch(this).apply{
+                text=title;isChecked=checked;setTextColor(ink);parent.addView(this)
+                setOnCheckedChangeListener{_,value->onChanged(value)}
+            })
+        defaultEngineButton=singleChoiceSettingButton(
+            transfers,"Default engine",{AppSettings.modes(this)},{it},{it.indexOf(AppSettings.defaultEngine(this))},
+            errorFallback="Could not save the default engine",{AppSettings.setDefaultEngine(this,it)},
+        )
+        singleChoiceSettingButton(
+            transfers,"Croc file routing",{CrocRoutePreference.entries},{it.label},{AppSettings.crocRoutePreference(this).ordinal},
+        ){AppSettings.setCrocRoutePreference(this,it)}
         label(transfers,"Prefer Direct tries Tailcat at any size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.").textSize=12f
-        val connectionDelayButton=Button(this).apply{
-            text="Connection wait timeout · ${AppSettings.connectionDelayMode(this@MainActivity).label}"
-            isAllCaps=false
-            transfers.addView(this)
-            setOnClickListener{
-                val modes=ConnectionDelayMode.entries
-                AlertDialog.Builder(this@MainActivity).setTitle("Connection wait timeout")
-                    .setSingleChoiceItems(modes.map{it.label}.toTypedArray(),AppSettings.connectionDelayMode(this@MainActivity).ordinal){dialog,index->
-                        val mode=modes[index]
-                        AppSettings.setConnectionDelayMode(this@MainActivity,mode)
-                        text="Connection wait timeout · ${mode.label}"
-                        updateVpnBadges()
-                        dialog.dismiss()
-                    }.setNegativeButton("Cancel",null).show()
-            }
-        }
-        settingsConfiguration.add(connectionDelayButton)
+        singleChoiceSettingButton(
+            transfers,"Connection wait timeout",{ConnectionDelayMode.entries},{it.label},{AppSettings.connectionDelayMode(this).ordinal},
+        ){AppSettings.setConnectionDelayMode(this,it);updateVpnBadges()}
         label(transfers,"Auto uses 7s normally and 30s on VPN or slow paths. Choose 30s if the other device is on a slow or VPN connection.").textSize=12f
-        settingsConfiguration.add(Switch(this).apply{
-            text="Skip identical files when sending"
-            isChecked=AppSettings.skipDuplicateFiles(this@MainActivity)
-            setTextColor(ink);transfers.addView(this)
-            setOnCheckedChangeListener{_,checked->AppSettings.setSkipDuplicateFiles(this@MainActivity,checked)}
-        })
+        settingSwitch(transfers,"Skip identical files when sending",AppSettings.skipDuplicateFiles(this)){
+            AppSettings.setSkipDuplicateFiles(this,it)
+        }
         label(transfers,"Applies to individually selected files. Folder contents are kept.").textSize=12f
 
         val storage=section("storage","Files and storage")
-        label(storage,"Download folder")
+        label(storage,"Download folder",topPad=8)
         val locationRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}
         settingsFolder=TextView(this).apply{text=AppSettings.folderLabel(this@MainActivity);setTextColor(accent);setPadding(0,dp(10),dp(8),dp(8));locationRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))}
         Button(this).apply{
             text="Open";isAllCaps=false;contentDescription="Open download folder"
             locationRow.addView(this,LinearLayout.LayoutParams(-2,dp(48)))
-            setOnClickListener{runCatching{openDownloadFolder(AppSettings.folder(this@MainActivity))}.onFailure{alert(it.message ?: "Could not open this folder")}}
+            setSafeClick("Could not open this folder"){openDownloadFolder(AppSettings.folder(this@MainActivity))}
         }
-        settingsConfiguration.add(button(storage,"Change folder…"){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
-        settingsConfiguration.add(button(storage,"Use Downloads / DataBeam"){AppSettings.setFolder(this,null);updateSaveLocation()})
+        settingsConfiguration.add(button(storage,"Change folder…",styled=false){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
+        settingsConfiguration.add(button(storage,"Use Downloads / DataBeam",styled=false){AppSettings.setFolder(this,null);updateSaveLocation()})
         label(storage,"Folder changes apply to new transfers.").textSize=12f
         settingsFolderWarning=label(storage,"").apply{textSize=12f;visibility=View.GONE}
         updateSaveLocation()
-        settingsConfiguration.add(Switch(this).apply{
-            text="Always unwrap payload after download"
-            isChecked=AppSettings.unwrapPayload(this@MainActivity)
-            setTextColor(ink);storage.addView(this)
-            setOnCheckedChangeListener{_,checked->AppSettings.setUnwrapPayload(this@MainActivity,checked)}
-        })
+        settingSwitch(storage,"Always unwrap payload after download",AppSettings.unwrapPayload(this)){
+            AppSettings.setUnwrapPayload(this,it)
+        }
         label(storage,"Save verified files and folders directly in the download folder.").textSize=12f
         label(storage,"Auto-clear history and partials").textSize=13f
         val cleanupOptions=listOf(0,7,30)
         settingsConfiguration.add(Spinner(this).apply{
-            adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("Off","After 1 week","After 1 month"))
+            adapter=spinnerAdapter(listOf("Off","After 1 week","After 1 month"))
             setSelection(cleanupOptions.indexOf(AppSettings.cleanupDays(this@MainActivity)))
-            onItemSelectedListener=object:android.widget.AdapterView.OnItemSelectedListener{
-                override fun onNothingSelected(parent:android.widget.AdapterView<*>?){}
-                override fun onItemSelected(parent:android.widget.AdapterView<*>?,view:View?,position:Int,id:Long){
-                    if(!configurationLocked())AppSettings.setCleanupDays(this@MainActivity,cleanupOptions[position])
-                }
-            }
+            onItemSelected{pos->if(!configurationLocked())AppSettings.setCleanupDays(this@MainActivity,cleanupOptions[pos])}
             storage.addView(this)
         })
         label(storage,"Saved files are kept.").textSize=12f
-        settingsConfiguration.add(Switch(this).apply{
-            text="Cap transfer history (20 send, 20 receive)"
-            isChecked=AppSettings.historyCapEnabled(this@MainActivity)
-            setTextColor(ink);storage.addView(this)
-            setOnCheckedChangeListener{_,checked->
-                if(resettingDefaults || configurationLocked())return@setOnCheckedChangeListener
-                AppSettings.setHistoryCapEnabled(this@MainActivity,checked)
-                if(checked)Thread{
-                    TransferCleanup.capHistory(applicationContext)
-                    runOnUiThread{if(!isDestroyed)refreshHistoryPanel(true)}
-                }.start()
-            }
-        })
+        settingSwitch(storage,"Cap transfer history (20 send, 20 receive)",AppSettings.historyCapEnabled(this)){checked->
+            if(resettingDefaults || configurationLocked())return@settingSwitch
+            AppSettings.setHistoryCapEnabled(this,checked)
+            if(checked)runAsyncUi({TransferCleanup.capHistory(applicationContext)}){refreshHistoryPanel(true)}
+        }
         label(storage,"Keeps the 20 most recent send and 20 most recent receive entries.").textSize=12f
-        settingsConfiguration.add(button(storage,"Review and clean transfer storage"){showStorageCleanup(true)})
+        settingsConfiguration.add(button(storage,"Review and clean transfer storage",styled=false){showStorageCleanup(true)})
 
         val background=section("background","Background transfers")
         settingsBackground=label(background,"").apply{setTextColor(accent)}
-        batteryButton=button(background,"Battery settings"){
+        batteryButton=button(background,"Battery settings",styled=false){
             // Application details is supported across vendors; Samsung exposes Battery here.
             startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
         }
         if(!unrestricted())label(background,"Open Battery and choose Unrestricted.").textSize=12f
-        notificationsButton=button(background,"Notifications"){
+        notificationsButton=button(background,"Notifications",styled=false){
             val manager=getSystemService(NotificationManager::class.java)
             val channel=manager.getNotificationChannel(TransferService.CHANNEL)
             val intent=if(manager.areNotificationsEnabled() && channel?.importance==NotificationManager.IMPORTANCE_NONE)
@@ -1497,7 +1494,7 @@ class MainActivity:ComponentActivity() {
                 text="None (Auto public relays)"
                 isChecked=activeId==null
                 setTextColor(ink)
-                buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+                buttonTintList=tintOf()
                 setOnClickListener{
                     if(configurationLocked())return@setOnClickListener
                     AppSettings.selectCustomRelay(this@MainActivity,null)
@@ -1518,7 +1515,7 @@ class MainActivity:ComponentActivity() {
                     text="${entry.endpoint} $tag"
                     isChecked=entry.id==activeId
                     setTextColor(if(!isPublic && entry.password.isBlank())Color.rgb(255,205,110) else ink)
-                    buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+                    buttonTintList=tintOf()
                     setOnClickListener{
                         if(configurationLocked())return@setOnClickListener
                         AppSettings.selectCustomRelay(this@MainActivity,entry.id)
@@ -1547,7 +1544,7 @@ class MainActivity:ComponentActivity() {
                     orientation=LinearLayout.HORIZONTAL
                     customRelaysContainer.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(4)})
                 }
-                val checkOne=button(btnRow,if(checkingCustomRelayId==entry.id)"Checking…" else "Check"){
+                val checkOne=button(btnRow,if(checkingCustomRelayId==entry.id)"Checking…" else "Check",styled=false){
                     val host=RelayDns.parseEndpoint(entry.endpoint)?.first ?: entry.endpoint
                     val allowOffline=NetworkStatus.isPrivateOrLocalRelayHost(host) || RelayDns.isLoopbackEndpoint(entry.endpoint)
                     if(!allowOffline && !ensureOnlineForAction())return@button
@@ -1564,8 +1561,8 @@ class MainActivity:ComponentActivity() {
                         }
                     }.start()
                 }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
-                val editBtn=button(btnRow,"Edit"){openCustomRelayEditor(entry)}.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
-                val delBtn=button(btnRow,"Delete"){
+                val editBtn=button(btnRow,"Edit",styled=false){openCustomRelayEditor(entry)}.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
+                val delBtn=button(btnRow,"Delete",styled=false){
                     AppSettings.deleteCustomRelay(this@MainActivity,entry.id)
                     customRelayHealth.remove(entry.id)
                     renderCustomRelaysList()
@@ -1573,7 +1570,7 @@ class MainActivity:ComponentActivity() {
                 }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
                 dynamicRelaySettingsViews.addAll(listOf(checkOne,editBtn,delBtn))
             }
-            val addRelay=button(customRelaysContainer,"+ Add custom relay"){openCustomRelayEditor(null)}
+            val addRelay=button(customRelaysContainer,"+ Add custom relay",styled=false){openCustomRelayEditor(null)}
             dynamicRelaySettingsViews.add(addRelay)
             settingsConfiguration.addAll(dynamicRelaySettingsViews)
             for(v in dynamicRelaySettingsViews){
@@ -1584,7 +1581,7 @@ class MainActivity:ComponentActivity() {
         renderCustomRelaysList()
         label(relays,"Applies strictly to non-browser Croc transfers. Send to browser and EasySendMe always use public/ESM relays.").textSize=12f
         val results=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
-        val check=button(relays,"Check Croc public relays"){}
+        val check=button(relays,"Check Croc public relays",styled=false){}
         check.setOnClickListener{
             if(!ensureOnlineForAction())return@setOnClickListener
             check.isEnabled=false;results.visibility=View.VISIBLE;results.text="Checking Croc public relays…"
@@ -1610,7 +1607,7 @@ class MainActivity:ComponentActivity() {
             }.start()
         }
         val sendmeResults=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
-        val checkSendme=button(relays,"Check Sendme public relay"){}
+        val checkSendme=button(relays,"Check Sendme public relay",styled=false){}
         checkSendme.setOnClickListener{
             if(!ensureOnlineForAction())return@setOnClickListener
             checkSendme.isEnabled=false;sendmeResults.visibility=View.VISIBLE;sendmeResults.text="Connecting to a Sendme public relay…"
@@ -1627,11 +1624,10 @@ class MainActivity:ComponentActivity() {
                 }
             }.start()
         }
-        button(panel,"Privacy policy"){
-            if(!ensureOnlineForAction())return@button
-            runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(PRIVACY_POLICY_URL)))}.onFailure{alert("Could not open privacy policy")}
+        button(panel,"Privacy policy",styled=false){
+            openExternalUrl(PRIVACY_POLICY_URL,"Could not open privacy policy")
         }.apply{(layoutParams as? LinearLayout.LayoutParams)?.topMargin=dp(12)}
-        settingsConfiguration.add(button(panel,"Reset to defaults"){
+        settingsConfiguration.add(button(panel,"Reset to defaults",styled=false){
             require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
             AlertDialog.Builder(this).setTitle("Reset settings?")
                 .setMessage("Restore the default engines, routing, download location, and other preferences. Transfer history, saved files, and partial downloads are kept.")
@@ -1712,10 +1708,9 @@ class MainActivity:ComponentActivity() {
             screenScroll.smoothScrollTo(0,0)
         }
         if(receives.size==1){populate(receives.single());return}
-        val formatter=java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT)
         val labels=receives.map{draft->
             val name=if(draft.mode=="EasySendMe")"${draft.mode} · ${draft.input}" else draft.mode
-            if(draft.updatedAt>0)"$name · ${formatter.format(java.util.Date(draft.updatedAt))}" else name
+            if(draft.updatedAt>0)"$name · ${formatTimestamp(draft.updatedAt)}" else name
         }
         AlertDialog.Builder(this).setTitle("Continue which receive?").setItems(labels.toTypedArray()){_,index->populate(receives[index])}
             .setNegativeButton("Cancel",null).show()
@@ -1737,14 +1732,14 @@ class MainActivity:ComponentActivity() {
         val engines=enabled+listOfNotNull(temporary)
         if(temporaryEngine!=temporary){
             temporaryEngine=temporary
-            mode.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,engines)
+            mode.adapter=spinnerAdapter(engines)
         }
         mode.setSelection(engines.indexOf(value))
     }
     private fun refreshEngines(previousMode:String){
         val engines=AppSettings.modes(this)
         temporaryEngine=null
-        mode.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,engines)
+        mode.adapter=spinnerAdapter(engines)
         selectMode(previousMode.takeIf{it in AppSettings.modes(this)} ?: AppSettings.defaultEngine(this))
         if(previousMode !in AppSettings.modes(this))code.setText("")
         quickPanel?.dismiss();updatePanels();previous="";render()
@@ -1776,7 +1771,7 @@ class MainActivity:ComponentActivity() {
         transferAccent=color
         route.setTextColor(color)
         ticket.setTextColor(color)
-        val tint=android.content.res.ColorStateList.valueOf(color)
+        val tint=tintOf(color)
         bar.progressTintList=tint
         bar.indeterminateTintList=tint
         listOf(resumeButton,resend,openReceived,receiveTextTicket).forEach{it.background=rounded(color)}
@@ -1785,7 +1780,7 @@ class MainActivity:ComponentActivity() {
         val color=engineAccent(mode)
         if(accent==color)return
         accent=color
-        val tint=android.content.res.ColorStateList.valueOf(color)
+        val tint=tintOf(color)
         primary.background=rounded(color)
         listOf(browserGuidance,saveLocation,settingsFolder,settingsBackground).forEach{it?.setTextColor(color)}
         browserGuidance.setLinkTextColor(color)
@@ -1851,8 +1846,7 @@ class MainActivity:ComponentActivity() {
         clearSendCode.visibility=if(!hideSendCode && sendCode.text.isNotEmpty())View.VISIBLE else View.GONE
         clearReceiveCode.visibility=if(code.text.isNotEmpty())View.VISIBLE else View.GONE
         sendCodeActions.visibility=sendCodeRow.visibility
-        sendRecent.visibility=if(!hideSendCode && AppSettings.recent(this,selected,"send").isNotEmpty())View.VISIBLE else View.GONE
-        receiveRecent.visibility=if(selected!="Sendme" && AppSettings.recent(this,selected,"receive").isNotEmpty())View.VISIBLE else View.GONE
+        updateRecentVisibility(selected,hideSendCode)
         val croc=selectedMode()=="Croc"
         contentSwitch.visibility=if(croc)View.VISIBLE else View.GONE
         val textMode=croc && sendKind=="text"
@@ -1861,8 +1855,8 @@ class MainActivity:ComponentActivity() {
         messageRow.visibility=if(textMode)View.VISIBLE else View.GONE
         message.visibility=messageRow.visibility
         clearText.visibility=if(textMode && message.text.isNotEmpty())View.VISIBLE else View.GONE
-        filesChoice.background=rounded(if(!textMode)accent else Color.rgb(28,28,28));filesChoice.setTextColor(if(!textMode)Color.BLACK else ink)
-        textChoice.background=rounded(if(textMode)accent else Color.rgb(28,28,28));textChoice.setTextColor(if(textMode)Color.BLACK else ink)
+        styleTabButton(filesChoice,!textMode)
+        styleTabButton(textChoice,textMode)
         val activeCustomRelay=AppSettings.relay(this)
         fun updateRelayBadge(badge:TextView,offButton:Button?,show:Boolean,endpoint:String){
             badge.visibility=if(show)View.VISIBLE else View.GONE
@@ -1901,10 +1895,8 @@ class MainActivity:ComponentActivity() {
         container.addView(scroll,LinearLayout.LayoutParams(-1,dp(320)))
 
         fun renderTab(){
-            prosTab.background=rounded(if(!showCons)accent else Color.rgb(36,36,36))
-            prosTab.setTextColor(if(!showCons)Color.BLACK else ink)
-            consTab.background=rounded(if(showCons)accent else Color.rgb(36,36,36))
-            consTab.setTextColor(if(showCons)Color.BLACK else ink)
+            styleTabButton(prosTab,!showCons,inactiveBg=36)
+            styleTabButton(consTab,showCons,inactiveBg=36)
             body.removeAllViews()
             scroll.scrollTo(0,0)
             for(info in EngineOptions.details){
@@ -1943,10 +1935,7 @@ class MainActivity:ComponentActivity() {
         val heading=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;panel.addView(this)}
         heading.addView(TextView(this).apply{text="Quick actions";textSize=20f;setTextColor(ink)},
             LinearLayout.LayoutParams(0,dp(48),1f))
-        heading.addView(Button(this).apply{
-            text="×";textSize=20f;isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER;minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0;setPadding(0,0,0,0);setTextColor(ink);background=rounded(Color.rgb(28,28,28))
-            contentDescription="Close quick actions";setOnClickListener{dialog.dismiss()}
-        },LinearLayout.LayoutParams(dp(48),dp(48)))
+        compactSymbolButton(heading,"Close quick actions",20f,ink,28,LinearLayout.LayoutParams(dp(48),dp(48))){dialog.dismiss()}
         val actions=if(tab=="receive"){
             listOf(6 to "Sendme",7 to "EasySendMe",8 to "Croc")
         }else{
@@ -2043,8 +2032,7 @@ class MainActivity:ComponentActivity() {
             .setMessage("Installed version: v$installed\n\nIf you installed via Google Play, check Play Store updates. Otherwise download the signed Android APK from GitHub Releases.")
             .setNegativeButton("Close",null)
             .setPositiveButton("Open GitHub Releases"){_,_->
-                if(!ensureOnlineForAction())return@setPositiveButton
-                runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(update.url)))}.onFailure{alert("Could not open release page")}
+                openExternalUrl(update.url,"Could not open release page")
             }
             .show()
     }
@@ -2108,12 +2096,7 @@ class MainActivity:ComponentActivity() {
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
         if(action=="receive")normalizeInput()
         val effectiveMode=selectedMode()
-        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(
-            mode=effectiveMode,
-            browserSend=action=="send" && effectiveMode=="Croc" && browserSend,
-            customRelay=AppSettings.relay(this),
-        )
-        if(!ensureOnlineForTransfer(allowLanCroc))return
+        if(!ensureOnlineForMode(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,AppSettings.relay(this)))return
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
         var entered=""
         if(action=="receive") {
@@ -2196,7 +2179,7 @@ class MainActivity:ComponentActivity() {
         when(uri.scheme){
             "file"->File(requireNotNull(uri.path)).let{it.canRead() && (it.isFile || it.isDirectory)}
             "content"->if(android.provider.DocumentsContract.isTreeUri(uri)){
-                val doc=android.provider.DocumentsContract.buildDocumentUriUsingTree(uri,android.provider.DocumentsContract.getTreeDocumentId(uri))
+                val doc=Storage.treeRoot(uri)
                 contentResolver.query(doc,arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID),null,null,null)
                     ?.use{it.moveToFirst()}==true
             } else {
@@ -2207,12 +2190,7 @@ class MainActivity:ComponentActivity() {
     }.getOrDefault(false)
 
     private fun restoreSendPayload(saved:JSONObject=TransferService.state(this),allowCompleted:Boolean=false){
-        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(
-            mode=saved.optString("mode"),
-            browserSend=saved.optBoolean("browserSend"),
-            customRelay=saved.optString("relay").ifBlank{AppSettings.relay(this)},
-        )
-        if(!ensureOnlineForTransfer(allowLanCroc))return
+        if(!ensureOnlineForMode(saved.optString("mode"),saved.optBoolean("browserSend"),saved.optString("relay").ifBlank{AppSettings.relay(this)}))return
         require(!configurationLocked()){"Stop the active transfer first"}
         if(allowCompleted)require(saved.optString("action")=="send" && TransferLabels.hasSendPayload(saved)){"There is no send payload to restore."}
         else require(TransferLabels.canResend(saved)){"There is no interrupted send to restore."}
@@ -2251,12 +2229,7 @@ class MainActivity:ComponentActivity() {
     private fun showResume(){
         val saved=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
         if(saved.optBoolean("nativeReadyToSave")){start(saved);return}
-        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(
-            mode=saved.optString("mode"),
-            browserSend=false,
-            customRelay=saved.optString("relay").ifBlank{AppSettings.relay(this)},
-        )
-        if(!ensureOnlineForTransfer(allowLanCroc))return
+        if(!ensureOnlineForMode(saved.optString("mode"),false,saved.optString("relay").ifBlank{AppSettings.relay(this)}))return
         if(saved.optString("mode")=="Croc"){
             if(!saved.optBoolean("connectionRetained")){showCrocResume(saved);return}
             val dialog=AlertDialog.Builder(this).setTitle("Resume Croc")
@@ -2299,10 +2272,10 @@ class MainActivity:ComponentActivity() {
         renderedHistorySignature=""
         selectTab("history")
     }
-    private fun copyTextToClipboard(label:String,text:String){
+    private fun copyTextToClipboard(label:String,text:String,toastMessage:String="Text copied"){
         runCatching{
             (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label,text))
-            Toast.makeText(this,"Text copied",Toast.LENGTH_SHORT).show()
+            Toast.makeText(this,toastMessage,Toast.LENGTH_SHORT).show()
         }.onFailure{alert(it.message ?: "Could not copy text")}
     }
     private fun sendHistoryTitle(entry:JSONObject):String {
@@ -2320,10 +2293,8 @@ class MainActivity:ComponentActivity() {
         if(!::historyPanel.isInitialized)return
         if(force || historyDirection!=lastHistoryTabDirection){
             lastHistoryTabDirection=historyDirection
-            historyReceiveTab.background=rounded(if(historyDirection=="receive")accent else Color.rgb(28,28,28))
-            historyReceiveTab.setTextColor(if(historyDirection=="receive")Color.BLACK else ink)
-            historySendTab.background=rounded(if(historyDirection=="send")accent else Color.rgb(28,28,28))
-            historySendTab.setTextColor(if(historyDirection=="send")Color.BLACK else ink)
+            styleTabButton(historyReceiveTab,historyDirection=="receive")
+            styleTabButton(historySendTab,historyDirection=="send")
         }
         val busy=TransferService.isBusy()
         // Stat-signature gate BEFORE the disk load (A1): unchanged catalog +
@@ -2397,11 +2368,7 @@ class MainActivity:ComponentActivity() {
                 }
             }
             val metaList=if(historyDirection=="send"){
-                details.ifEmpty{
-                    entry.optLong("updatedAt").takeIf{it>0L}?.let{
-                        listOf(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(it)))
-                    } ?: emptyList()
-                }
+                historyDetailsWithFallback(entry)
             } else if(complete) details else emptyList()
             val card=LinearLayout(this).apply{
                 orientation=LinearLayout.VERTICAL
@@ -2441,19 +2408,15 @@ class MainActivity:ComponentActivity() {
                         background=rounded(Color.rgb(32,32,32));setPadding(dp(12),0,dp(12),0)
                         minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
                         actionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(38)).apply{marginEnd=dp(8)})
-                        setOnClickListener{runCatching(action).onFailure{alert(it.message ?: "Operation failed")}}
+                        setSafeClick(action=action)
                     }
                     if(isText && complete)itemButton("Copy"){
                         val id=entry.optString("id")
-                        Thread{
-                            val text=TransferCleanup.readReceivedText(this@MainActivity,id)
-                            runOnUiThread{
-                                if(!isDestroyed){
-                                    if(text!=null)copyTextToClipboard("Received text",text)
-                                    else alert("Saved text is no longer available")
-                                }
-                            }
-                        }.start()
+                        runAsyncUi({TransferCleanup.readReceivedText(this@MainActivity,id)}){outcome->
+                            val text=outcome.getOrNull()
+                            if(text!=null)copyTextToClipboard("Received text",text)
+                            else alert("Saved text is no longer available")
+                        }
                     }
                     if(canUnwrap)itemButton("Unwrap"){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}
                     if(historyDirection=="send"){
@@ -2482,42 +2445,24 @@ class MainActivity:ComponentActivity() {
     }
     private fun unwrapHistoryEntry(entry:JSONObject,onChanged:(()->Unit)?=null){
         check(!TransferService.isBusy()){"Finish the active transfer first"}
-        Thread{
-            val result=runCatching{TransferCleanup.moveReceive(this,entry)}
-            runOnUiThread{
-                if(!isDestroyed){
-                    result.onSuccess{
-                        alert("Files moved to Downloads / DataBeam")
-                        onChanged?.invoke()
-                        render()
-                    }.onFailure{alert(it.message ?: "Could not move files")}
-                }
-            }
-        }.start()
+        runAsyncUi({TransferCleanup.moveReceive(this,entry)}){result->
+            result.onSuccess{
+                alert("Files moved to Downloads / DataBeam")
+                onChanged?.invoke()
+                render()
+            }.onFailure{alert(it.message ?: "Could not move files")}
+        }
     }
-    private fun confirmRemoveSendHistory(entry:JSONObject,onChanged:()->Unit){
-        AlertDialog.Builder(this).setMessage("Remove this send history entry? Your source files will stay.")
-            .setNegativeButton("Cancel",null).setPositiveButton("Remove"){_,_->
-                Thread{
-                    val outcome=runCatching{TransferCleanup.discardSend(this,entry.getString("id"))}
-                    runOnUiThread{
-                        if(!isDestroyed){
-                            outcome.onFailure{alert(it.message ?: "Could not remove transfer")}
-                            onChanged();render()
-                        }
-                    }
-                }.start()
-            }.show()
-    }
+    private fun confirmRemoveSendHistory(entry:JSONObject,onChanged:()->Unit)=
+        confirmAsyncAction("Remove this send history entry? Your source files will stay.","Remove","Could not remove transfer",
+            {TransferCleanup.discardSend(this,entry.getString("id"))},{onChanged();render()})
+    private fun historyDetailsWithFallback(entry:JSONObject):List<String> =
+        crocHistoryDetails(entry).ifEmpty{entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()}
     private fun showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObject)->String,onChanged:()->Unit){
         val mode=entry.optString("mode")
         val complete=entry.optString("status")=="complete"
         val active=entry.optString("status") in listOf("running","stopping")
-        val details=crocHistoryDetails(entry).ifEmpty{
-            entry.optLong("updatedAt").takeIf{it>0L}?.let{
-                listOf(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(it)))
-            } ?: emptyList()
-        }
+        val details=historyDetailsWithFallback(entry)
         val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
         val dialog=AlertDialog.Builder(this).setTitle(titleOf(entry))
             .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
@@ -2536,9 +2481,7 @@ class MainActivity:ComponentActivity() {
         dialog.show()
     }
     private fun crocHistoryDetails(entry:JSONObject):List<String> = buildList {
-        entry.optLong("completedAt").takeIf{it>0L}?.let{
-            add(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(it)))
-        }
+        entry.optLong("completedAt").takeIf{it>0L}?.let{add(formatTimestamp(it))}
         TransferTiming.elapsedText(entry).takeIf(String::isNotBlank)?.let(::add)
         entry.optString("route").takeIf(TransferRoute::isKnown)?.let{add(TransferRoute.label(listOf(it)))}
     }
@@ -2552,29 +2495,26 @@ class MainActivity:ComponentActivity() {
         val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+crocHistoryDetails(entry)
         if(entry.optBoolean("isText")){
             val id=entry.optString("id")
-            Thread{
-                val savedText=TransferCleanup.readReceivedText(this,id)
-                runOnUiThread{
-                    if(isDestroyed)return@runOnUiThread
-                    val previewTitle=entry.optString("textPreview").ifBlank{"Text receive"}
-                    val body=when {
-                        savedText==null->"Saved text is no longer available."
-                        savedText.length>4000->savedText.take(4000)+"\n… (copy for full text)"
-                        else->savedText
-                    }
-                    val messageText=(summary.filter(String::isNotBlank).distinct()+body).joinToString("\n\n")
-                    val dialog=AlertDialog.Builder(this).setTitle(previewTitle)
-                        .setMessage(messageText)
-                        .setNegativeButton("Close",null)
-                    if(savedText!=null)dialog.setPositiveButton("Copy text"){_,_->
-                        copyTextToClipboard("Received text",savedText)
-                    }
-                    if(!active && !TransferService.isBusy())dialog.setNeutralButton("Clear"){_,_->
-                        confirmRemoveCrocHistory(entry,complete,onChanged)
-                    }
-                    dialog.show()
+            runAsyncUi({TransferCleanup.readReceivedText(this,id)}){outcome->
+                val savedText=outcome.getOrNull()
+                val previewTitle=entry.optString("textPreview").ifBlank{"Text receive"}
+                val body=when {
+                    savedText==null->"Saved text is no longer available."
+                    savedText.length>4000->savedText.take(4000)+"\n… (copy for full text)"
+                    else->savedText
                 }
-            }.start()
+                val messageText=(summary.filter(String::isNotBlank).distinct()+body).joinToString("\n\n")
+                val dialog=AlertDialog.Builder(this).setTitle(previewTitle)
+                    .setMessage(messageText)
+                    .setNegativeButton("Close",null)
+                if(savedText!=null)dialog.setPositiveButton("Copy text"){_,_->
+                    copyTextToClipboard("Received text",savedText)
+                }
+                if(!active && !TransferService.isBusy())dialog.setNeutralButton("Clear"){_,_->
+                    confirmRemoveCrocHistory(entry,complete,onChanged)
+                }
+                dialog.show()
+            }
             return
         }
         val dialog=AlertDialog.Builder(this).setTitle(wrapper.ifBlank{"$mode receive"})
@@ -2609,13 +2549,8 @@ class MainActivity:ComponentActivity() {
             complete->"Remove this history entry? Saved files will stay."
             else->"Delete the partial data for this transfer? Files already saved will stay."
         }
-        AlertDialog.Builder(this).setMessage(prompt)
-                .setNegativeButton("Cancel",null).setPositiveButton("Remove"){_,_->
-                    Thread{
-                        val outcome=runCatching{TransferCleanup.discardReceive(this,entry.getString("id"))}
-                        runOnUiThread{if(!isDestroyed){outcome.onFailure{alert(it.message ?: "Could not remove transfer")};onChanged?.invoke();render()}}
-                    }.start()
-                }.show()
+        confirmAsyncAction(prompt,"Remove","Could not remove transfer",
+            {TransferCleanup.discardReceive(this,entry.getString("id"))},{onChanged?.invoke();render()})
     }
     private fun crocResumeCode(raw:String):String =
         QrSharing.reconnectValue(raw,"Croc"){NativeBridge.hash(it).isNotEmpty()}
@@ -2623,16 +2558,12 @@ class MainActivity:ComponentActivity() {
     private fun showCrocResume(entry:JSONObject,draft:String?=null){
         require(!TransferService.isBusy() && !configurationLocked()){"Finish or end the active transfer first"}
         if(entry.optBoolean("crocReadyToSave")){start(JSONObject(entry.toString()).put("resumingCroc",true));return}
+        if(!ensureOnlineForMode("Croc",false,entry.optString("relay").ifBlank{AppSettings.relay(this)}))return
         val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entry.optString("relay").ifBlank{AppSettings.relay(this)})
-        if(!ensureOnlineForTransfer(allowLanCroc))return
         val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
         val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
-        val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),0,dp(20),0)}
-        val input=EditText(this).apply{setSingleLine();setText(draft ?: entry.optString("code"));isEnabled=canChange;panel.addView(this)}
-        if(canChange)Button(this).apply{
-            text="Scan QR";isAllCaps=false
-            panel.addView(this)
-            setOnClickListener{launchQrScanner(crocHistoryScanner)}
+        val (panel,input)=buildQrInputPanel(canChange,{launchQrScanner(crocHistoryScanner)}){
+            setText(draft ?: entry.optString("code"));isEnabled=canChange
         }
         var updatingDialogSas=false
         val sasCheckbox=CheckBox(this).apply{
@@ -2723,9 +2654,7 @@ class MainActivity:ComponentActivity() {
         val readyToSave=prompt.optBoolean("readyToSave")
         val total=prompt.optLong("total")
         val saved=prompt.optLong("saved")
-        val updated=prompt.optLong("updatedAt").takeIf{it>0L}?.let{
-            "\nSaved "+java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(it))
-        }.orEmpty()
+        val updated=prompt.optLong("updatedAt").takeIf{it>0L}?.let{"\nSaved ${formatTimestamp(it)}"}.orEmpty()
         val detail=if(readyToSave)
             "$summary\n\nA completed download (${ProgressEvents.size(total)}) matching these file hashes is waiting in receive history.$updated"
         else
@@ -2785,12 +2714,9 @@ class MainActivity:ComponentActivity() {
         require(c.optString("status") !in listOf("running","stopping")){"Transfer is still running"}
         if(replace) {
             val ticketMode=c.optString("mode")=="Sendme"
-            val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),0,dp(20),0)}
-            val entry=EditText(this).apply{setSingleLine();hint=if(ticketMode)"Paste the sender’s new ticket" else "Sender’s current EasySendMe code";if(draftText!=null)setText(draftText) else if(!ticketMode)setText(c.optString("code"));panel.addView(this)}
-            Button(this).apply{
-                text="Scan QR";isAllCaps=false
-                panel.addView(this)
-                setOnClickListener{launchQrScanner(reconnectScanner)}
+            val (panel,entry)=buildQrInputPanel(true,{launchQrScanner(reconnectScanner)}){
+                hint=if(ticketMode)"Paste the sender’s new ticket" else "Sender’s current EasySendMe code"
+                if(draftText!=null)setText(draftText) else if(!ticketMode)setText(c.optString("code"))
             }
             val guidance=if(!ticketMode && !EasyReceive.hasSavedTicket(c,NativeBridge::hash))
                 "Enter the code shown by the sender. Keep the sender sharing until the ticket is received."
@@ -2936,9 +2862,7 @@ class MainActivity:ComponentActivity() {
         setTextIfChanged(transferDirection,"${s.optString("mode")} · ${if(receiving)"Receive on this phone" else "Send from this phone"}")
         sendCode.isEnabled=!running && !stopping;clearSendCode.isEnabled=!running && !stopping;clearReceiveCode.isEnabled=!running && !stopping;sendCodeActions.isEnabled=!running && !stopping
         for(index in 0 until sendCodeActions.childCount)sendCodeActions.getChildAt(index).isEnabled=!running && !stopping
-        val hideSendCode=selectedMode()=="Sendme" || (selectedMode()=="Croc" && browserSend)
-        sendRecent.visibility=if(!hideSendCode && AppSettings.recent(this,selectedMode(),"send").isNotEmpty())View.VISIBLE else View.GONE
-        receiveRecent.visibility=if(selectedMode()!="Sendme" && AppSettings.recent(this,selectedMode(),"receive").isNotEmpty())View.VISIBLE else View.GONE
+        updateRecentVisibility()
         status.text=TransferLabels.title(s)
         val connectionText=TransferRoute.connectionSummary(s)
         route.text=connectionText.orEmpty()
@@ -3021,7 +2945,9 @@ class MainActivity:ComponentActivity() {
     @Deprecated("Legacy result API") override fun onActivityResult(request:Int,result:Int,data:Intent?){
         super.onActivityResult(request,result,data);if(request !in listOf(10,11,12) || result!=RESULT_OK || data==null)return
         if(request==12){val source=File(TransferService.state(this).optString("output"));val uri=data.data ?: return
-            Thread {runCatching{Storage.export(this,source,uri)}.onSuccess{runOnUiThread{alert("Saved received files")}}.onFailure{runOnUiThread{alert(it.message ?: "Export failed")}}}.start();return}
+            runAsyncUi({Storage.export(this,source,uri)}){outcome->
+                outcome.onSuccess{alert("Saved received files")}.onFailure{alert(it.message ?: "Export failed")}
+            };return}
         if(configurationLocked()){Toast.makeText(this,"Finish or pause the transfer before changing files",Toast.LENGTH_SHORT).show();return}
         val incoming=mutableListOf<Uri>()
         data.clipData?.let{for(i in 0 until it.itemCount)incoming.add(it.getItemAt(i).uri)} ?: data.data?.let{incoming.add(it)}

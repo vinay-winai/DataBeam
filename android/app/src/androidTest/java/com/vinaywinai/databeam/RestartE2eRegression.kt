@@ -30,12 +30,8 @@ object RestartE2eRegression {
             if(s!=null)record.put(phase,JSONObject(s.toString()).apply{remove("log")})
             save();runner.sendStatus(1,Bundle().apply{putString("restart_e2e_step",phase)})
         }
-        fun main(block:()->Unit){
-            var failure:Throwable?=null
-            runner.runOnMainSync{try{block()}catch(error:Throwable){failure=error}}
-            failure?.let{throw it}
-        }
-        fun field(name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
+        fun main(block:()->Unit)=runner.runOnMain(block)
+        fun field(name:String)=activity.mainField(name)
         fun waitFor(timeout:Long=75000,ignoreInterruptedId:String="",predicate:(JSONObject)->Boolean):JSONObject {
             val end=System.currentTimeMillis()+timeout
             while(System.currentTimeMillis()<end){
@@ -60,11 +56,7 @@ object RestartE2eRegression {
             check(TransferService.state(c).optString("status")=="running"){TransferService.state(c).optString("message")}
             return TransferService.state(c)
         }
-        fun hash(file:File):String {
-            val digest=MessageDigest.getInstance("SHA-256")
-            file.inputStream().use{input->val b=ByteArray(65536);while(true){val n=input.read(b);if(n<0)break;digest.update(b,0,n)}}
-            return digest.digest().joinToString(""){"%02x".format(it)}
-        }
+        fun hash(file:File):String = file.inputStream().use(::sha256Hex)
         fun writePayload(out:OutputStream,size:Long):String {
             val random=java.util.Random(id.hashCode().toLong());val digest=MessageDigest.getInstance("SHA-256");val block=ByteArray(65536)
             var remaining=size
@@ -143,7 +135,7 @@ object RestartE2eRegression {
                 }
                 record.put("paths",paths);save()
                 AppSettings.setRelay(c,args.getString("relay"))
-                activity=runner.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                activity=runner.launchMainActivity()
                 runner.waitForIdleSync()
                 main{
                     activity!!.selectEngineForTest(mode)
@@ -171,7 +163,7 @@ object RestartE2eRegression {
                 if(mode!="Croc")record.put("first_hash",NativeBridge.hash(first.getString("ticket")))
                 emit("prepared",first)
             } else {
-                activity=runner.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                activity=runner.launchMainActivity()
                 runner.waitForIdleSync();Thread.sleep(750)
                 val prior=TransferService.state(c)
                 check(prior.optString("status")=="interrupted"){"Closed sender did not restore as interrupted"}
@@ -219,10 +211,10 @@ object RestartE2eRegression {
                                     check(!TransferService.isBusy()){"Normal send kept the engine running"}
                                 }
                                 main{activity?.finish()}
-                                activity=runner.startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                activity=runner.launchMainActivity()
                                 runner.waitForIdleSync()
                                 main{
-                                    MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)
+                                    activity.renderMain()
                                     val heading=(field("status") as TextView).text.toString()
                                     check(heading=="Sent"){"Unexpected completed heading: $heading"}
                                     val path=(field("route") as TextView).text.toString()
@@ -239,7 +231,7 @@ object RestartE2eRegression {
                                 check(done.getJSONObject("timing").getLong("elapsedMs")>=0){"Invalid sender elapsed time"}
                                 if(done.getJSONObject("timing").optLong("payloadMs")>0)check(TransferTiming.average(done)?.let{it.isFinite() && it>0}==true){"Sender average missing"}
                                 main{
-                                    MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)
+                                    activity.renderMain()
                                     val shown=(field("detail") as TextView).text
                                     check(shown.contains("Elapsed")){"Sender timing summary not displayed"}
                                 }
@@ -258,11 +250,7 @@ object RestartE2eRegression {
         }finally{
             val current=TransferService.state(c)
             val own=record.optJSONArray("sessions")?.let{a->(0 until a.length()).any{a.getString(it)==current.optString("id")}} ?: false
-            if(own && current.optString("status") in listOf("running","stopping")){
-                c.startService(Intent(c,TransferService::class.java).setAction("stop"))
-                val until=System.currentTimeMillis()+15000
-                while(System.currentTimeMillis()<until && TransferService.state(c).optString("status") in listOf("running","stopping"))Thread.sleep(100)
-            }
+            if(own)stopTransferIfBusy(c)
             main{activity?.finish()}
         }
         runner.finish(outcome,result)

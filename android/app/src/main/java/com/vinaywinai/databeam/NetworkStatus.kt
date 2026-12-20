@@ -3,9 +3,14 @@ package com.vinaywinai.databeam
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.SystemClock
+import java.io.ByteArrayOutputStream
 import java.net.InetAddress
+import java.net.URL
+import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
 
 object NetworkStatus {
     internal val SLOW_PATH_PROBE_THRESHOLD_NS = TimeUnit.SECONDS.toNanos(1)
@@ -147,4 +152,43 @@ object NetworkStatus {
 
     fun allowsOfflineLanCroc(mode: String, browserSend: Boolean, customRelay: String): Boolean =
         mode == "Croc" && !browserSend && isPrivateOrLocalRelayHost(customRelay)
+
+    fun fetchHttpsText(
+        url: String,
+        maxBytes: Int,
+        accept: String? = null,
+        bufferSize: Int = 16384,
+        httpError: (Int) -> String,
+        timeoutError: String,
+        sizeError: String,
+    ): String {
+        val start = SystemClock.elapsedRealtime()
+        val connection = URL(url).openConnection() as HttpsURLConnection
+        try {
+            connection.useCaches = false
+            connection.setRequestProperty("Cache-Control", "no-cache")
+            if (accept != null) connection.setRequestProperty("Accept", accept)
+            connection.setRequestProperty("User-Agent", "DataBeam-Android")
+            connection.connectTimeout = 5000
+            connection.readTimeout = 10000
+            connection.instanceFollowRedirects = false
+            check(connection.responseCode == 200) { httpError(connection.responseCode) }
+            val bytes = ByteArrayOutputStream()
+            connection.inputStream.use { input ->
+                val buffer = ByteArray(bufferSize)
+                while (true) {
+                    val remaining = 15000 - (SystemClock.elapsedRealtime() - start)
+                    check(remaining > 0) { timeoutError }
+                    connection.readTimeout = minOf(10000, remaining.toInt())
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    check(bytes.size() + n <= maxBytes) { sizeError }
+                    bytes.write(buffer, 0, n)
+                }
+            }
+            return Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes.toByteArray())).toString()
+        } finally {
+            connection.disconnect()
+        }
+    }
 }

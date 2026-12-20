@@ -14,7 +14,7 @@ object ShareEntryRegression {
         val context=runner.targetContext;val created=mutableListOf<Uri>();val opened=mutableListOf<Activity>()
         val prefs=context.getSharedPreferences("transfer",0);val original=prefs.getString("state",null)
         var resultCode=0;var result=Bundle()
-        fun field(activity:Activity,name:String)=MainActivity::class.java.getDeclaredField(name).apply{isAccessible=true}.get(activity)
+        fun field(activity:Activity,name:String)=activity.mainField(name)
         // startActivitySync cannot match an alias name to the instantiated target
         // class. Alias discovery is checked above; exercise its MainActivity here.
         fun open(intent:Intent):Activity {
@@ -55,12 +55,7 @@ object ShareEntryRegression {
             }
             runner.addMonitor(helpMonitor)
             runner.runOnMainSync{
-                fun find(view:android.view.View):android.view.View? {
-                    if(view.contentDescription=="Troubleshoot")return view
-                    if(view is android.view.ViewGroup)for(i in 0 until view.childCount)find(view.getChildAt(i))?.let{return it}
-                    return null
-                }
-                check(find(activity.window.decorView)?.performClick()==true){"Bottom help button missing"}
+                check(activity.window.decorView.findView{it.contentDescription=="Troubleshoot"}?.performClick()==true){"Bottom help button missing"}
             }
             runner.waitForIdleSync();runner.removeMonitor(helpMonitor)
             check(helpTarget=="https://github.com/vinay-winai/DataBeam/blob/main/troubleshoot.md"){"Help redirect was incorrect"}
@@ -70,13 +65,7 @@ object ShareEntryRegression {
             opened.add(activity);runner.removeMonitor(monitor);runner.waitForIdleSync();checkText(activity)
             activity=open(Intent(Intent.ACTION_PROCESS_TEXT).setType("text/plain").putExtra(Intent.EXTRA_PROCESS_TEXT,text).putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY,true));checkText(activity)
             val fixtureFolder="share-entry-${UUID.randomUUID()}"
-            fun document(folder:String,name:String,text:String):Uri {
-                val uri=context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
-                    put(MediaStore.Downloads.DISPLAY_NAME,name)
-                    put(MediaStore.Downloads.MIME_TYPE,"text/plain")
-                    put(MediaStore.Downloads.RELATIVE_PATH,"Download/DataBeam/$fixtureFolder/$folder/")
-                })!!;created.add(uri);context.contentResolver.openOutputStream(uri)!!.use{it.write(text.toByteArray())};return uri
-            }
+            fun document(folder:String,name:String,text:String)=context.insertDownloadsTextFixture(name,text,"Download/DataBeam/$fixtureFolder/$folder/",created)
             val first=document("first","report.txt","first source")
             val second=document("second","report.txt","second source")
             val third=document("third","report (1).txt","original suffix")
@@ -126,7 +115,7 @@ object ShareEntryRegression {
         }catch(error:Throwable){resultCode=1;result.putString("error",error.stackTraceToString())}
         finally {
             runner.runOnMainSync{opened.forEach{it.finish()}}
-            if(original==null)prefs.edit().remove("state").commit() else prefs.edit().putString("state",original).commit()
+            restoreTransferState(context,original,clearFirst=false)
             created.forEach{runCatching{context.contentResolver.delete(it,null,null)}}
         }
         runner.finish(resultCode,result)

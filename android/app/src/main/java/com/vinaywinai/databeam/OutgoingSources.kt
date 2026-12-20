@@ -37,7 +37,7 @@ class OutgoingSources(private val context:Context,val directory:File,private val
     fun addAll(uris: List<Uri>): List<File> = stageEntries(uris.map { uri ->
         check(!stopped()) { "Stopped" }
         when {
-            D.isTreeUri(uri) -> document(D.buildDocumentUriUsingTree(uri, D.getTreeDocumentId(uri)))
+            D.isTreeUri(uri) -> document(Storage.treeRoot(uri))
             uri.scheme == "file" -> {
                 val local = File(requireNotNull(uri.path) { "Missing file path" })
                 Entry(uri, safe(local.name), local.isDirectory)

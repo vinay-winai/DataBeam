@@ -121,23 +121,24 @@ object TransferCleanup {
     } catch(_:Exception){
         false
     }
+    private fun writeFileAtomicallyLocked(file:File,temp:File,content:String,strictSync:Boolean,errorMessage:String) {
+        try {
+            FileOutputStream(temp).use { stream ->
+                stream.write(content.toByteArray(Charsets.UTF_8))
+                stream.flush()
+                if (strictSync) stream.fd.sync() else runCatching { stream.fd.sync() }
+            }
+            if (!moveReplacingAtomically(temp, file)) throw java.io.IOException(errorMessage)
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+    }
     private fun writeAtomicUtf8(file:File,content:String) {
         // Unique temp name (no fixed "$name.tmp" relying on caller locking),
         // and no delete-then-rename / copyTo fallback: either the rename
         // lands atomically or the write fails leaving the old file intact.
         val tmp=File(file.parentFile,"${file.name}.${java.util.UUID.randomUUID()}.tmp")
-        try {
-            FileOutputStream(tmp).use{stream->
-                stream.write(content.toByteArray(Charsets.UTF_8))
-                stream.flush()
-                runCatching{stream.fd.sync()}
-            }
-            if(!moveReplacingAtomically(tmp,file)){
-                throw java.io.IOException("Could not replace ${file.name}")
-            }
-        } finally {
-            if(tmp.exists())tmp.delete()
-        }
+        writeFileAtomicallyLocked(file,tmp,content,strictSync=false,errorMessage="Could not replace ${file.name}")
     }
     private val recordSequenceById=mutableMapOf<String,Long>()
 
@@ -220,12 +221,7 @@ object TransferCleanup {
                 val prev=recordSequenceById[id] ?: Long.MIN_VALUE
                 if(expectedSequence<prev)return@synchronized false
             }
-            FileOutputStream(temp).use { fos ->
-                fos.write(encoded.toByteArray(Charsets.UTF_8))
-                fos.flush()
-                fos.fd.sync()
-            }
-            check(moveReplacingAtomically(temp,file)){"Cannot record transfer cleanup state"}
+            writeFileAtomicallyLocked(file,temp,encoded,strictSync=true,errorMessage="Cannot record transfer cleanup state")
             if(expectedSequence!=null)recordSequenceById[id]=expectedSequence
             recordCache[file.absolutePath]=encoded to jsonText
             true
@@ -750,18 +746,20 @@ object TransferCleanup {
     }
     private fun isSafeDestinationUri(c:Context,uri:Uri):Boolean =
         !(uri.scheme=="file" && File(uri.path!!).canonicalFile.toPath().startsWith(File(c.applicationInfo.dataDir).canonicalFile.toPath()))
-    fun matchedDigest(c:Context,file:File,uri:Uri,check:()->Unit={}):Pair<Long,ByteArray>? = runCatching {
+    private fun verifyDestinationDigest(
+        c:Context,file:File,uri:Uri,expectedLength:Long?=null,check:()->Unit,computeExpected:()->Pair<Long,ByteArray>
+    ):Pair<Long,ByteArray>? = runCatching {
         if(!isSafeDestinationUri(c,uri))return@runCatching null
         if(Files.isSymbolicLink(file.toPath()) || !file.isFile)return@runCatching null
-        val original=hash(file.inputStream(),check);val saved=c.contentResolver.openInputStream(uri)?.let{hash(it,check)} ?: return@runCatching null
+        if(expectedLength!=null && file.length()!=expectedLength)return@runCatching null
+        val original=computeExpected()
+        val saved=c.contentResolver.openInputStream(uri)?.let{hash(it,check)} ?: return@runCatching null
         if(original.first==saved.first && original.second.contentEquals(saved.second)) original else null
     }.getOrNull()
-    private fun matchesDigest(c:Context,file:File,uri:Uri,expected:Pair<Long,ByteArray>,check:()->Unit={}):Boolean = runCatching {
-        if(!isSafeDestinationUri(c,uri))return@runCatching false
-        if(Files.isSymbolicLink(file.toPath()) || !file.isFile || file.length()!=expected.first)return@runCatching false
-        val saved=c.contentResolver.openInputStream(uri)?.let{hash(it,check)} ?: return@runCatching false
-        expected.first==saved.first && expected.second.contentEquals(saved.second)
-    }.getOrDefault(false)
+    fun matchedDigest(c:Context,file:File,uri:Uri,check:()->Unit={}):Pair<Long,ByteArray>? =
+        verifyDestinationDigest(c,file,uri,check=check){hash(file.inputStream(),check)}
+    private fun matchesDigest(c:Context,file:File,uri:Uri,expected:Pair<Long,ByteArray>,check:()->Unit={}):Boolean =
+        verifyDestinationDigest(c,file,uri,expected.first,check){expected}!=null
     fun matches(c:Context,file:File,uri:Uri,check:()->Unit={}):Boolean = matchedDigest(c,file,uri,check)!=null
     private fun verify(
         c:Context,
@@ -823,7 +821,7 @@ object TransferCleanup {
                 c.contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI,arrayOf(MediaStore.Downloads._ID),"${MediaStore.Downloads.RELATIVE_PATH}=? AND ${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.SIZE}=?",arrayOf(parent,file.name,file.length().toString()),null)?.use{cursor->while(cursor.moveToNext())candidates.add(android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI,cursor.getLong(0)))}
                 val found=candidates.firstOrNull{matches(c,file,it,check)} ?: return null;published.put(relative,found.toString())
             } else if(file!=directory && file.list()?.isEmpty()==true){
-                val destination=File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),"DataBeam/$relative")
+                val destination=File(Storage.downloadsRoot(),relative)
                 if(!destination.isDirectory)return null;dirs.put(relative,Uri.fromFile(destination).toString())
             }
         }
