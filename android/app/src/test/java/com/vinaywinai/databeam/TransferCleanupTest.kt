@@ -189,4 +189,29 @@ class TransferCleanupTest {
         assertFalse(TransferCleanup.record(ctx,staleRunning,"running",allowCap=false,expectedSequence=99L))
         assertTrue(TransferCleanup.receiveHistory(ctx).none{it.optString("id")==id})
     }
+
+    @Test fun savedRefusesDeletionWhenCompletionReceiptSequenceIsRejected(){
+        val ctx=installFakeContext()
+        val id="seq_saved_reject_1"
+        val dir=File(ctx.filesDir,"received/$id").apply{mkdirs()}
+        val running=org.json.JSONObject().put("id",id).put("action","receive").put("mode","Croc")
+        assertTrue(TransferCleanup.record(ctx,running,"running",allowCap=false,expectedSequence=5L))
+
+        val result=runCatching{TransferCleanup.saved(ctx,running,expectedSequence=4L)}
+        assertTrue(result.isFailure)
+        assertTrue(dir.isDirectory)
+    }
+
+    @Test fun ensureCompatEpochDeletesInvalidNameChildrenAndAdvancesEpoch(){
+        val ctx=installFakeContext()
+        val legacy=File(ctx.filesDir,"received/legacy.cache").apply{mkdirs()}
+        File(legacy,"old.bin").writeText("stale")
+
+        assertTrue(TransferCleanup.ensureCompatEpoch(ctx))
+        assertFalse(legacy.exists())
+        assertEquals(
+            TransferCleanup.CURRENT_STORAGE_COMPAT_EPOCH.toString(),
+            File(ctx.filesDir,"compat-epoch").readText().trim(),
+        )
+    }
 }

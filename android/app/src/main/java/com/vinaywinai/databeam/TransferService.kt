@@ -263,6 +263,7 @@ class TransferService : Service() {
     private var job: Thread? = null
     private var lastProgressNotice=0L
     private var lastCheckpointMs=-1000L
+    private var finalizingComplete=false
     @Volatile private var lastNotifiedContent:String?=null
     private val checkpointExecutor=Executors.newSingleThreadExecutor{runnable->Thread(runnable,"databeam-checkpoint").apply{isDaemon=true}}
     @Volatile private var lastSpeedAdvanceMs=0L
@@ -539,6 +540,7 @@ class TransferService : Service() {
             if(state.optString("action")=="send") state.remove("ticket")
             state.put("connectionRetained",false)
             slowRelayAdvisor.reset()
+            finalizingComplete=false
             lastSpeedAdvanceMs=0L
             val initialPeerVpn=state.optBoolean("peerVpnDetected")
             val (localVpn,delayMode,baseWaitMs)=computeBaseWait(initialPeerVpn)
@@ -654,12 +656,14 @@ class TransferService : Service() {
                                 snapshotPublished(rows,directories,targets,includeTargets=true,durable=true)
                             }
                         }
-                        val (recordState,recordRev)=recordStateSnapshot{
+                        val recordState=synchronized(this){
                             state.put("published",JSONObject(rows.toString())).put("publishedDirectories",JSONObject(directories.toString())).put("workingCleaned",true)
                             if(unwrap)state.put("crocMoved",true).put("crocMoveTargets",state.optJSONObject("crocMoveTargets") ?: JSONObject())
                             state.remove("crocUnwrapPending")
+                            JSONObject(state.toString())
                         }
-                        TransferCleanup.record(this,recordState,"complete",expectedSequence=recordRev)
+                        val recordRev=acquireCommitSequence()
+                        check(TransferCleanup.record(this,recordState,"complete",expectedSequence=recordRev)){"Could not record completed transfer receipt. Working copies were kept."}
                         TransferCleanup.remove(filesDir,"received/${config.getString("id")}")
                         CrocBatchReview.clear(this,config.getString("id"))
                         synchronized(this){state.remove("crocPending");state.remove("crocReadyToSave");state.remove("code");state.remove("receiveCode")}
@@ -692,8 +696,8 @@ class TransferService : Service() {
                             checkpointJsonCopy("published",published,crocFiles,durable=true)
                         }
                         if(unwrap)synchronized(this){state.put(if(crocFiles)"crocMoved" else "nativeMoved",true)}
-                        val (receipt,receiptRev)=recordStateSnapshot{}
-                        TransferCleanup.saved(this,receipt,sourceDigests,{stopping.get()},expectedSequence=receiptRev)
+                        val receipt=synchronized(this){JSONObject(state.toString())}
+                        TransferCleanup.saved(this,receipt,sourceDigests,{stopping.get()},acquireCommitSequence=::acquireCommitSequence)
                         synchronized(this){
                             state.put("workingCleaned",true)
                             state.remove("nativeReadyToSave")
@@ -802,6 +806,7 @@ class TransferService : Service() {
                     }else{
                         update(terminal,terminalMessage)
                     }
+                    synchronized(this@TransferService){finalizingComplete=false}
                     busy.set(false)
                     if(!cancelledPartialPrompt)TransferCleanup.enqueue{if(!isBusy())TransferCleanup.capHistory(applicationContext)}
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -812,6 +817,7 @@ class TransferService : Service() {
         } catch(error:Throwable) {
             main.removeCallbacks(poll)
             releaseLocks()
+            synchronized(this){finalizingComplete=false}
             busy.set(false)
             runCatching{stopForeground(STOP_FOREGROUND_REMOVE);stopSelfResult(startId)}
             throw error
@@ -950,7 +956,7 @@ class TransferService : Service() {
         val revision:Long
         synchronized(this){
             val now=SystemClock.elapsedRealtime()
-            if(!force && now-lastCheckpointMs<500L)return false
+            if(finalizingComplete || (!force && now-lastCheckpointMs<500L))return false
             lastCheckpointMs=now
             snapshot=state.toString()
             revision=stateRevision.incrementAndGet()
@@ -981,6 +987,14 @@ class TransferService : Service() {
         val waiting=state.optString("phase")!="Transferring"
         if(waiting)state.put("preparing",false).put("phase","Waiting for receiver")
         return waiting
+    }
+    private fun acquireCommitSequence():Long {
+        val rev=synchronized(this){
+            finalizingComplete=true
+            stateRevision.incrementAndGet()
+        }
+        runCatching{checkpointExecutor.submit{}.get()}
+        return rev
     }
     private fun recordStateSnapshot(mutate:()->Unit):Pair<JSONObject,Long> = synchronized(this){
         mutate()

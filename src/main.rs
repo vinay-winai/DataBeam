@@ -8774,7 +8774,7 @@ impl DataBeamApp {
                             let (resume_relay, resume_relay_password) =
                                 match self.active_custom_croc_relay_and_password() {
                                     Ok(Some((ep, pass))) => (Some(ep), pass),
-                                    Ok(None) => (None, None),
+                                    Ok(None) => (parsed.relay.clone(), None),
                                     Err(error) => {
                                         self.show_toast(error, ERROR);
                                         return;
@@ -8785,6 +8785,11 @@ impl DataBeamApp {
                         let review_entry = entry.id.clone();
                         self.refresh_vpn_status();
                         let verify_sas = self.croc_verify_sas_receive;
+                        let prev_peer_vpn = self.peer_vpn_detected;
+                        let apply_peer_vpn = !entry.ready_to_save && parsed.peer_vpn;
+                        if apply_peer_vpn {
+                            self.peer_vpn_detected = true;
+                        }
                         let (wait_secs, _) = self.effective_wait_for_direction(false, true);
                         let wait_duration = std::time::Duration::from_secs(wait_secs);
                         let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
@@ -8812,6 +8817,9 @@ impl DataBeamApp {
                                 self.switch_tool(SelectedTool::Croc);
                                 self.reset_transfer();
                                 self.transfer_is_send = Some(false);
+                                if apply_peer_vpn {
+                                    self.peer_vpn_detected = true;
+                                }
                                 self.begin_transfer_wait_budget(false, true);
                                 self.view = AppView::Receive;
                                 self.receive_code = code.clone();
@@ -8825,7 +8833,10 @@ impl DataBeamApp {
                                 self.history_review_entry = Some(review_entry);
                                 self.invalidate_history_cache();
                             }
-                            Err(error) => self.show_toast(error.to_string(), ERROR),
+                            Err(error) => {
+                                self.peer_vpn_detected = prev_peer_vpn;
+                                self.show_toast(error.to_string(), ERROR);
+                            }
                         }
                     }
                 });
@@ -10577,15 +10588,39 @@ impl DataBeamApp {
         });
 
         // Handle button actions (deferred because we can't borrow &mut self inside card_frame closure)
-        if wants_sendme {
-            self.reset_transfer(); self.switch_tool(SelectedTool::Sendme);
-            if self.view == AppView::Receive { self.receive_code.clear(); }
-            self.show_toast("Sendme selected. Sender: share a new ticket. Receiver: paste the sender's ticket.".into(), WARNING);
-        }
-        if wants_croc {
-            self.reset_transfer(); self.switch_tool(SelectedTool::Croc);
-            if self.view == AppView::Receive { self.receive_code.clear(); }
-            self.show_toast("Croc selected. Ask the sender to share a Croc code instead.".into(), WARNING);
+        let fallback = if wants_sendme {
+            Some((
+                SelectedTool::Sendme,
+                "Sendme selected. Sender: share a new ticket. Receiver: paste the sender's ticket.",
+            ))
+        } else if wants_croc {
+            Some((
+                SelectedTool::Croc,
+                "Croc selected. Ask the sender to share a Croc code instead.",
+            ))
+        } else {
+            None
+        };
+        if let Some((target, toast)) = fallback {
+            let keep_items = if self.view == AppView::Send
+                && !(self.selected_tool == SelectedTool::Croc && self.croc_text_mode)
+            {
+                std::mem::take(&mut self.send_items)
+            } else {
+                Vec::new()
+            };
+            self.reset_transfer();
+            self.switch_tool(target);
+            if !keep_items.is_empty() {
+                self.send_items = keep_items;
+                if target == SelectedTool::Croc {
+                    self.croc_text_mode = false;
+                }
+            }
+            if self.view == AppView::Receive {
+                self.receive_code.clear();
+            }
+            self.show_toast(toast.into(), WARNING);
         }
         if wants_show_qr {
             self.croc_qr_popup_open = true;

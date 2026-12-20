@@ -42,10 +42,11 @@ object TransferCleanup {
         if(Files.isSymbolicLink(file.toPath()))return 0
         return if(file.isFile)runCatching{android.system.Os.lstat(file.absolutePath).st_blocks*512}.getOrDefault(file.length()) else file.listFiles()?.sumOf{size(it)} ?: 0
     }
-    fun remove(root:File,relative:String):Long {
-        val file=target(root,relative);if(!file.exists())return 0
+    private fun deleteTreeNoFollow(file:File):Long {
+        val root=file.toPath()
+        if(!Files.exists(root,java.nio.file.LinkOption.NOFOLLOW_LINKS))return 0
         var bytes=0L
-        Files.walkFileTree(file.toPath(),object:SimpleFileVisitor<java.nio.file.Path>(){
+        Files.walkFileTree(root,object:SimpleFileVisitor<java.nio.file.Path>(){
             override fun visitFile(path:java.nio.file.Path,attributes:BasicFileAttributes):FileVisitResult {
                 if(!attributes.isSymbolicLink){
                     bytes+=runCatching{android.system.Os.lstat(path.toString()).st_blocks*512}.getOrDefault(attributes.size())
@@ -57,6 +58,7 @@ object TransferCleanup {
         })
         return bytes
     }
+    fun remove(root:File,relative:String):Long = deleteTreeNoFollow(target(root,relative))
     private fun catalog(c:Context)=File(c.filesDir,"transfer-records").apply{mkdirs()}
     internal fun textTitle(raw:String,maxChars:Int=40):String? {
         val sb=StringBuilder()
@@ -461,9 +463,12 @@ object TransferCleanup {
             for(entry in runCatching{records(c).values}.getOrDefault(emptyList())){
                 if(entry.optString("action")=="receive")discardDirectCroc(c,entry,ignoreErrors=true)
             }
+            val canonicalBase=c.filesDir.canonicalFile
             for(kind in namespaces){
-                for(child in File(c.filesDir,kind).listFiles().orEmpty()){
-                    runCatching{remove(c.filesDir,"$kind/${child.name}")}
+                val parent=File(canonicalBase,kind)
+                if(!parent.isDirectory || parent.canonicalFile!=parent)continue
+                for(child in parent.listFiles().orEmpty()){
+                    if(child.toPath().parent==parent.toPath())runCatching{deleteTreeNoFollow(child)}
                 }
             }
             runCatching{File(c.filesDir,"croc-resume").deleteRecursively()}
@@ -823,18 +828,20 @@ object TransferCleanup {
         sourceDigests:Map<String,Pair<Long,ByteArray>> = emptyMap(),
         cancelled:()->Boolean = {false},
         expectedSequence:Long? = null,
+        acquireCommitSequence:(()->Long)? = null,
     ):Long {
         val id=state.getString("id");val directory=target(c.filesDir,"received/$id")
         val check:()->Unit={check(!cancelled()){"Paused"}}
         val verified=verify(c,directory,state.optJSONObject("published") ?: JSONObject(),state.optJSONObject("publishedDirectories") ?: JSONObject(),check,state.optString("nativeWrapper"),sourceDigests)
         check()
         require(verified){"Saved files could not be verified. Working copies were kept; resume to save them again."}
-        record(c,state,"complete",expectedSequence=expectedSequence) // Durable publication receipts precede deletion.
+        val commitSequence=acquireCommitSequence?.invoke() ?: expectedSequence
+        check(record(c,state,"complete",expectedSequence=commitSequence)){"Could not record completed transfer receipt. Working copies were kept."} // Durable publication receipts precede deletion.
         var reclaimed=remove(c.filesDir,"received/$id")
         if(state.optString("mode")=="Croc")CrocBatchReview.clear(c,id)
         if(state.optString("mode") in listOf("Sendme","EasySendMe") && NativeBridge.hash(state.optString("ticket")).isNotEmpty())deleteUnsharedReceiveCache(c,id,state.getString("ticket"))
         reclaimed+=remove(c.filesDir,"blobs/$id")
-        state.put("workingCleaned",true);record(c,state,"complete",expectedSequence=expectedSequence);return reclaimed
+        state.put("workingCleaned",true);record(c,state,"complete",expectedSequence=commitSequence);return reclaimed
     }
     private fun migratePublished(c:Context,directory:File,check:()->Unit):JSONObject? {
         if(android.os.Build.VERSION.SDK_INT<29)return null
