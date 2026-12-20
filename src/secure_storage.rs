@@ -181,8 +181,16 @@ pub(crate) fn is_encrypted_file(path: &Path) -> bool {
 
 #[derive(Deserialize)]
 struct EnvelopeKeyProbe {
-    #[serde(default)]
-    databeam_enc: Option<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "deserialize_key_present")]
+    databeam_enc: bool,
+}
+
+fn deserialize_key_present<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(true)
 }
 
 fn contains_envelope_key(bytes: &[u8]) -> bool {
@@ -191,13 +199,12 @@ fn contains_envelope_key(bytes: &[u8]) -> bool {
         return true;
     }
     // JSON string escapes require '\' (e.g. "\u0064atabeam_enc"). Without one,
-    // the literal byte probe above is exact; with one, probe with serde using
-    // IgnoredAny so escaped keys are decoded without allocating a DOM.
+    // the literal byte probe above is exact; with one, probe with serde so
+    // escaped keys are decoded without allocating a DOM (including null values).
     if !bytes.contains(&b'\\') || !bytes.contains(&b'{') {
         return false;
     }
-    serde_json::from_slice::<EnvelopeKeyProbe>(bytes)
-        .is_ok_and(|probe| probe.databeam_enc.is_some())
+    serde_json::from_slice::<EnvelopeKeyProbe>(bytes).is_ok_and(|probe| probe.databeam_enc)
 }
 
 fn try_parse_envelope_checked(bytes: &[u8]) -> io::Result<Option<EncryptedEnvelope>> {
@@ -1116,6 +1123,25 @@ mod tests {
             err.to_string().contains("envelope"),
             "escaped databeam_enc must fail as an envelope error: {err}"
         );
+
+        let null_marker_path = dir.path().join("settings-null.json");
+        fs::write(&null_marker_path, br#"{"\u0064atabeam_enc":null}"#).unwrap();
+        let null_err = read_encrypted_or_legacy_json::<DefaultingRecord>(
+            dir.path(),
+            &null_marker_path,
+            b"databeam:settings:v1",
+        )
+        .unwrap_err();
+        assert_eq!(null_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            null_err.to_string().contains("envelope"),
+            "escaped null databeam_enc must fail as an envelope error: {null_err}"
+        );
+        assert!(file_has_encrypted_envelope(&null_marker_path));
+        assert!(dir_has_encrypted_json(dir.path()));
+        let fallback = dir.path().join("storage.key.fallback");
+        assert!(load_or_create_guarded_fallback_key(dir.path(), &fallback, true).is_err());
+        assert!(!fallback.exists());
 
         let dir_plain = tempfile::tempdir().unwrap();
         let plain_path = dir_plain.path().join("settings.json");
