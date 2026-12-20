@@ -169,6 +169,7 @@ def run_case(
     mib: int,
     timeout_s: int,
     keep_artifacts: bool,
+    cellular: bool = False,
 ) -> dict:
     case_id = f"cmx-{vpn_state}-{relay_mode}-{pref.lower()}-{direction}-{mib}m-{uuid.uuid4().hex[:6]}"
     case_dir = work / case_id
@@ -381,7 +382,7 @@ def run_case(
             errors.append("ALWAYS_RELAY unexpectedly used Tailcat")
         elif pref == "PREFER_RELAY_KEEP_LAN" and (route == "derp" or pc_info.get("tailcat_used")):
             errors.append(f"PREFER_RELAY_KEEP_LAN unexpectedly used Tailcat/DERP (route={route!r})")
-        elif pref == "PREFER_DIRECT" and vpn_state == "off" and route != "direct":
+        elif pref == "PREFER_DIRECT" and vpn_state == "off" and not cellular and route != "direct":
             errors.append(f"PREFER_DIRECT on LAN off-VPN expected direct, got {route!r}")
         elif pref == "AUTO" and mib < 128 and (route == "derp" or pc_info.get("tailcat_used")):
             errors.append(f"AUTO at {mib} MiB (<128 MiB) unexpectedly used Tailcat (route={route!r})")
@@ -465,6 +466,7 @@ def main() -> int:
     parser.add_argument("--public-relay", default="1.getcroc.com:9009")
     parser.add_argument("--timeout", type=int, default=150)
     parser.add_argument("--keep-artifacts", action="store_true")
+    parser.add_argument("--cellular", action="store_true", help="Treat off-VPN run as non-LAN cellular (do not require LAN direct for PREFER_DIRECT)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
 
@@ -505,7 +507,7 @@ def main() -> int:
                         run_case(
                             work, args.vpn_state, expected_pc_vpn, expected_mobile_vpn,
                             relay_mode, args.custom_relay, custom_password, args.public_relay,
-                            pref, direction, args.mib, args.timeout, args.keep_artifacts,
+                            pref, direction, args.mib, args.timeout, args.keep_artifacts, args.cellular,
                         )
                     )
         if args.auto_large_mib >= 128:
@@ -514,7 +516,7 @@ def main() -> int:
                     run_case(
                         work, args.vpn_state, expected_pc_vpn, expected_mobile_vpn,
                         relay_mode, args.custom_relay, custom_password, args.public_relay,
-                        "AUTO", "send", args.auto_large_mib, max(args.timeout, 300), args.keep_artifacts,
+                        "AUTO", "send", args.auto_large_mib, max(args.timeout, 300), args.keep_artifacts, args.cellular,
                     )
                 )
     finally:
