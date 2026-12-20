@@ -1174,6 +1174,7 @@ async fn show_provide_progress_with_logging(
         started: bool,
         payload_completed: bool,
         pending_failure: Option<&'static str>,
+        failure_emitted: bool,
         generation: u64,
         last_request: Option<Instant>,
     }
@@ -1190,6 +1191,7 @@ async fn show_provide_progress_with_logging(
             state.started = false;
             state.payload_completed = false;
             state.pending_failure = None;
+            state.failure_emitted = false;
             state.generation = state.generation.wrapping_add(1);
             state.last_request = None;
         }
@@ -1197,6 +1199,16 @@ async fn show_provide_progress_with_logging(
         fn record_failure_locked(state: &mut CycleState, event: &'static str) {
             if state.pending_failure.is_none() || event == "transfer-interrupted" {
                 state.pending_failure = Some(event);
+            }
+        }
+
+        fn drain_failure_locked(state: &mut CycleState) -> Option<&'static str> {
+            if state.pending_failure.is_some() && state.finished >= state.requests {
+                let ev = state.pending_failure.take().filter(|_| !state.failure_emitted);
+                Self::reset_locked(state);
+                ev
+            } else {
+                None
             }
         }
 
@@ -1520,13 +1532,7 @@ async fn show_provide_progress_with_logging(
                                                     st.payload_completed = true;
                                                 }
                                                 if st.pending_failure.is_some() {
-                                                    let failure = if st.finished >= st.requests {
-                                                        let ev = st.pending_failure;
-                                                        TransferCycle::reset_locked(&mut st);
-                                                        ev
-                                                    } else {
-                                                        None
-                                                    };
+                                                    let failure = TransferCycle::drain_failure_locked(&mut st);
                                                     (st.finished, st.requests, false, failure, st.generation)
                                                 } else {
                                                     (st.finished, st.requests, st.payload_completed, None, st.generation)
@@ -1596,13 +1602,7 @@ async fn show_provide_progress_with_logging(
                                                 if payload_started {
                                                     TransferCycle::record_failure_locked(&mut st, terminal_event);
                                                 }
-                                                if st.pending_failure.is_some() && st.finished >= st.requests {
-                                                    let ev = st.pending_failure;
-                                                    TransferCycle::reset_locked(&mut st);
-                                                    ev
-                                                } else {
-                                                    None
-                                                }
+                                                TransferCycle::drain_failure_locked(&mut st)
                                             };
 
                                             // Size discovery deliberately stops reading once
@@ -1640,14 +1640,12 @@ async fn show_provide_progress_with_logging(
                                         TransferCycle::record_failure_locked(&mut st, terminal_event);
                                     }
                                     if payload_started && terminal_event == "transfer-interrupted" {
-                                        TransferCycle::reset_locked(&mut st);
-                                        Some(terminal_event)
-                                    } else if st.pending_failure.is_some() && st.finished >= st.requests {
-                                        let ev = st.pending_failure;
-                                        TransferCycle::reset_locked(&mut st);
-                                        ev
+                                        let emit_now = !st.failure_emitted;
+                                        st.failure_emitted = true;
+                                        let _ = TransferCycle::drain_failure_locked(&mut st);
+                                        emit_now.then_some(terminal_event)
                                     } else {
-                                        None
+                                        TransferCycle::drain_failure_locked(&mut st)
                                     }
                                 };
                                 if let Some(ev) = drained_failure {
@@ -1657,8 +1655,16 @@ async fn show_provide_progress_with_logging(
                                 }
                             }
                             if !is_size_probe && !cycle_accounted {
-                                let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.finished += 1;
+                                let drained_failure = {
+                                    let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.finished += 1;
+                                    TransferCycle::drain_failure_locked(&mut st)
+                                };
+                                if let Some(ev) = drained_failure {
+                                    if current_receiver() {
+                                        emit_event(&app_handle_task, ev);
+                                    }
+                                }
                             }
                             // Also release display state when a request failed
                             // before its first Started update.
