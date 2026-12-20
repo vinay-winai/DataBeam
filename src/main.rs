@@ -2408,13 +2408,7 @@ impl DataBeamApp {
             self.transfer_total_bytes = Some(frame.total_bytes);
         }
 
-        if self.transfer_phase != TransferPhase::Transferring {
-            self.transfer_phase = TransferPhase::Transferring;
-            self.preparing_progress = 1.0;
-            if self.transfer_payload_start_time.is_none() {
-                self.transfer_payload_start_time = Some(self.animation_time);
-            }
-        }
+        self.enter_transferring_phase(true, false);
 
         let overall_done = self
             .croc_completed_bytes
@@ -2930,7 +2924,73 @@ impl DataBeamApp {
         }
     }
 
-    fn mark_sendme_one_shot_completed(&mut self) {
+    fn enter_transferring_phase(&mut self, mark_prepared: bool, mark_sendme_had_transfer: bool) {
+        if self.transfer_phase != TransferPhase::Transferring {
+            self.transfer_phase = TransferPhase::Transferring;
+            if mark_prepared {
+                self.preparing_progress = 1.0;
+            }
+            if self.transfer_payload_start_time.is_none() {
+                self.transfer_payload_start_time = Some(self.animation_time);
+            }
+        }
+        if mark_sendme_had_transfer {
+            self.sendme_had_transfer = true;
+        }
+    }
+
+    fn cleanup_completed_native_artifacts(&mut self) {
+        // Standalone Sendme / EasySendMe receives do not keep local blob cache
+        // after a successful export.
+        let blob_cleanup_dir = self
+            .native_receive_entry
+            .as_ref()
+            .and_then(|entry| entry.blob_root.clone())
+            .or_else(|| self.effective_sendme_blob_dir());
+        if self.selected_tool == SelectedTool::Sendme && !self.active_transfer_is_send() {
+            if let Some(ticket) = self.transfer_code.clone() {
+                crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
+                    &ticket,
+                    blob_cleanup_dir.as_deref(),
+                );
+            }
+        }
+        let code_key = self.easy_receive_code().to_owned();
+        let mut cleaned_easy = false;
+        if let Some(entry) = self.eazysendme_code_ticket_map.get(&code_key).cloned() {
+            if let Some(hash) = native_ticket_to_hex_hash(&entry.ticket) {
+                self.cleanup_eazy_cache_by_hash(&hash, true);
+                cleaned_easy = true;
+            } else {
+                self.eazysendme_code_ticket_map.remove(&code_key);
+                crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
+                    &entry.ticket,
+                    blob_cleanup_dir.as_deref(),
+                );
+                cleaned_easy = true;
+                self.mark_settings_dirty();
+            }
+        }
+        if !cleaned_easy {
+            if let Some(ticket) = self
+                .eazysendme_ticket
+                .as_deref()
+                .or_else(|| self.native_receive_entry.as_ref().and_then(|e| e.ticket.as_deref()))
+            {
+                crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
+                    ticket,
+                    blob_cleanup_dir.as_deref(),
+                );
+            }
+        }
+    }
+
+    fn finish_completed_transfer_state(
+        &mut self,
+        zero_total_updates_done: bool,
+        clear_sendme_session: bool,
+        clear_send: bool,
+    ) {
         self.transfer_state = TransferState::Completed;
         self.eazy_retry_count = 0;
         self.eazy_next_retry_time = None;
@@ -2938,23 +2998,34 @@ impl DataBeamApp {
         self.eazysendme_retry_confirm_sas = false;
         self.transfer_progress = 1.0;
         self.preparing_progress = 1.0;
-        self.transfer_end_time = Some(self.animation_time);
         if let Some(total) = self.transfer_total_bytes {
-            if total > 0 {
+            if zero_total_updates_done || total > 0 {
                 self.transfer_done_bytes = Some(total);
             }
         }
-        self.sendme_peer_connected = false;
-        self.sendme_had_transfer = false;
-        self.sendme_waiting_after_cycle = false;
-        self.sendme_last_activity = None;
-        self.sendme_active_transfers = 0;
-        self.sendme_sender_payload_complete = false;
-        self.update_send_history(true, None);
-        if let Some(handle) = &self.transfer_handle {
-            handle.request_cancel();
+        if clear_sendme_session {
+            self.sendme_peer_connected = false;
+            self.sendme_had_transfer = false;
+            self.sendme_waiting_after_cycle = false;
+            self.sendme_last_activity = None;
+            self.sendme_active_transfers = 0;
+            self.sendme_sender_payload_complete = false;
         }
-        self.clear_completed_inputs_for(true);
+        self.update_send_history(true, None);
+        if clear_sendme_session {
+            if let Some(handle) = &self.transfer_handle {
+                handle.request_cancel();
+            }
+        } else {
+            self.invalidate_history_cache();
+            self.cleanup_completed_native_artifacts();
+        }
+        self.clear_completed_inputs_for(clear_send);
+    }
+
+    fn mark_sendme_one_shot_completed(&mut self) {
+        self.transfer_end_time = Some(self.animation_time);
+        self.finish_completed_transfer_state(false, true, true);
         // NOTE: we intentionally do NOT evict the map entry here. The blob dir is cleaned up
         // by iroh after export, so the map entry becomes a dead link — but leaving it in the
         // map doesn’t cause incorrect behavior: next time the code is used, the dir won’t
@@ -3730,15 +3801,8 @@ impl DataBeamApp {
                 self.latest_cli_progress_line = Some(compact_cli_progress_line(line));
             }
         }
-        if self.selected_tool == SelectedTool::Croc
-            && self.transfer_phase != TransferPhase::Transferring
-            && parse_croc_direction(line).is_some()
-        {
-            self.transfer_phase = TransferPhase::Transferring;
-            self.preparing_progress = 1.0;
-            if self.transfer_payload_start_time.is_none() {
-                self.transfer_payload_start_time = Some(self.animation_time);
-            }
+        if self.selected_tool == SelectedTool::Croc && parse_croc_direction(line).is_some() {
+            self.enter_transferring_phase(true, false);
         }
 
         if let Some(p) = parse_stage_progress(line) {
@@ -3796,12 +3860,7 @@ impl DataBeamApp {
                         }
                         self.transfer_progress =
                             (next_done as f32 / counter_total as f32).clamp(0.0, 1.0);
-                        if self.transfer_phase != TransferPhase::Transferring {
-                            self.transfer_phase = TransferPhase::Transferring;
-                            if self.transfer_payload_start_time.is_none() {
-                                self.transfer_payload_start_time = Some(self.animation_time);
-                            }
-                        }
+                        self.enter_transferring_phase(false, false);
                     }
                 }
             }
@@ -3956,10 +4015,7 @@ impl DataBeamApp {
                         || contains(b"[4/4]")
                         || (contains(b"downloading") && self.sendme_peer_connected);
                     if active_transfer_line {
-                        self.transfer_phase = TransferPhase::Transferring;
-                        if self.transfer_payload_start_time.is_none() {
-                            self.transfer_payload_start_time = Some(self.animation_time);
-                        }
+                        self.enter_transferring_phase(false, false);
                     } else {
                         // Keep sender in waiting while still in connect/prep stages.
                         return;
@@ -4697,17 +4753,12 @@ impl DataBeamApp {
                                 }
                                 if self.selected_tool == SelectedTool::Sendme
                                     && !self.active_transfer_is_send()
-                                    && self.transfer_phase != TransferPhase::Transferring
                                     && (contains(b"[2/4] downloading")
                                         || contains(b"[3/4] downloading")
                                         || contains(b"[4/4] writing files to disk")
                                         || contains(b"[4/4] writing..."))
                                 {
-                                    self.transfer_phase = TransferPhase::Transferring;
-                                    self.preparing_progress = 1.0;
-                                    if self.transfer_payload_start_time.is_none() {
-                                        self.transfer_payload_start_time = Some(self.animation_time);
-                                    }
+                                    self.enter_transferring_phase(true, false);
                                 }
                                 if self.ticket_verification_deadline.is_some()
                                     && (contains(b"[local] blobs complete locally, exporting")
@@ -4743,12 +4794,7 @@ impl DataBeamApp {
                                         && self.transfer_phase == TransferPhase::WaitingForReceiver
                                         && parse_croc_direction(&line).is_some()
                                     {
-                                        self.transfer_phase = TransferPhase::Transferring;
-                                        self.sendme_had_transfer = true;
-                                        if self.transfer_payload_start_time.is_none() {
-                                            self.transfer_payload_start_time =
-                                                Some(self.animation_time);
-                                        }
+                                        self.enter_transferring_phase(false, true);
                                     }
                                 }
                                 if !skip_log_line
@@ -4800,12 +4846,7 @@ impl DataBeamApp {
                                             && self.transfer_phase
                                                 == TransferPhase::WaitingForReceiver
                                         {
-                                            self.transfer_phase = TransferPhase::Transferring;
-                                            self.sendme_had_transfer = true;
-                                            if self.transfer_payload_start_time.is_none() {
-                                                self.transfer_payload_start_time =
-                                                    Some(self.animation_time);
-                                            }
+                                            self.enter_transferring_phase(false, true);
                                         }
                                     }
                                     if self.active_transfer_is_send()
@@ -4817,16 +4858,9 @@ impl DataBeamApp {
                                         && (!self.sendme_waiting_after_cycle
                                             || self.sendme_peer_connected)
                                     {
-                                        self.sendme_had_transfer = true;
                                         self.sendme_waiting_after_cycle = false;
                                         self.sendme_last_activity = Some(self.animation_time);
-                                        if self.transfer_phase != TransferPhase::Transferring {
-                                            self.transfer_phase = TransferPhase::Transferring;
-                                            if self.transfer_payload_start_time.is_none() {
-                                                self.transfer_payload_start_time =
-                                                    Some(self.animation_time);
-                                            }
-                                        }
+                                        self.enter_transferring_phase(false, true);
                                     }
                                 }
                             }
@@ -4844,9 +4878,8 @@ impl DataBeamApp {
                                     self.croc_has_overall_progress = true;
                                     self.croc_verifying = false;
                                     self.croc_has_live_rate = true;
-                                    self.transfer_phase = TransferPhase::Transferring;
+                                    self.enter_transferring_phase(true, false);
                                     self.preparing_progress = 1.0;
-                                    self.transfer_payload_start_time.get_or_insert(self.animation_time);
                                     self.transfer_done_bytes = Some(progress.done);
                                     self.transfer_total_bytes = Some(progress.total);
                                     self.transfer_speed_bps = (progress.speed_bps > 0.0).then_some(progress.speed_bps);
@@ -4907,14 +4940,7 @@ impl DataBeamApp {
                                         SelectedTool::Sendme | SelectedTool::EazySendme
                                     )
                                 {
-                                    if self.transfer_phase != TransferPhase::Transferring {
-                                        self.transfer_phase = TransferPhase::Transferring;
-                                        self.preparing_progress = 1.0;
-                                        if self.transfer_payload_start_time.is_none() {
-                                            self.transfer_payload_start_time =
-                                                Some(self.animation_time);
-                                        }
-                                    }
+                                    self.enter_transferring_phase(true, false);
                                     if total > 0 {
                                         let done = done.min(total);
                                         self.transfer_total_bytes = Some(total);
@@ -5021,17 +5047,11 @@ impl DataBeamApp {
                                                     disable_clipboard: !self.croc_copy_to_clipboard,
                                                     relay_password: None,
                                                     easy_sendme: true,
+                                                    relay: self.easy_sendme_croc_relay(),
+                                                    reconnect_timeout: Some(self.connection_wait_duration()),
+                                                    ..Default::default()
                                                 };
-                                                let (croc_rx, croc_handle) =
-                                                    backend::croc_send_with_mode_and_network_wait(
-                                                        opts,
-                                                        &binary,
-                                                        false,
-                                                        self.easy_sendme_croc_relay(),
-                                                        false,
-                                                        Some(self.connection_wait_duration()),
-                                                        None,
-                                                    );
+                                                let (croc_rx, croc_handle) = backend::croc_send(opts, &binary);
                                                 self.eazysendme_croc_handle = Some(croc_handle);
                                                 self.eazysendme_croc_rx = Some(croc_rx);
                                             } else {
@@ -5108,13 +5128,7 @@ impl DataBeamApp {
                                     }
                                     self.sendme_waiting_after_cycle = false;
                                     self.sendme_last_activity = Some(self.animation_time);
-                                    if self.transfer_phase != TransferPhase::Transferring {
-                                        self.transfer_phase = TransferPhase::Transferring;
-                                        if self.transfer_payload_start_time.is_none() {
-                                            self.transfer_payload_start_time =
-                                                Some(self.animation_time);
-                                        }
-                                    }
+                                    self.enter_transferring_phase(false, false);
                                 }
                             }
                             TransferMsg::ActiveTransfers(count) => {
@@ -5133,11 +5147,7 @@ impl DataBeamApp {
                                         self.sendme_last_activity = Some(self.animation_time);
                                         if self.transfer_phase == TransferPhase::WaitingForReceiver
                                         {
-                                            self.transfer_phase = TransferPhase::Transferring;
-                                            if self.transfer_payload_start_time.is_none() {
-                                                self.transfer_payload_start_time =
-                                                    Some(self.animation_time);
-                                            }
+                                            self.enter_transferring_phase(false, false);
                                         }
                                     } else {
                                         self.sendme_peer_connected = false;
@@ -5220,61 +5230,12 @@ impl DataBeamApp {
                                             );
                                         }
                                     } else {
-                                        self.transfer_state = TransferState::Completed;
-                                        self.eazy_retry_count = 0;
-                                        self.eazy_next_retry_time = None;
-                                        self.eazysendme_confirm_sas = false;
-                                        self.eazysendme_retry_confirm_sas = false;
-                                        self.transfer_progress = 1.0;
-                                        self.preparing_progress = 1.0;
-                                        if let Some(total) = self.transfer_total_bytes {
-                                            self.transfer_done_bytes = Some(total);
-                                        }
-                                        self.update_send_history(true, None);
-                                        self.invalidate_history_cache();
-                                         // Standalone Sendme / EasySendMe receives do not keep local blob cache
-                                         // after a successful export.
-                                         let blob_cleanup_dir = self.native_receive_entry.as_ref()
-                                             .and_then(|entry| entry.blob_root.clone())
-                                             .or_else(|| self.effective_sendme_blob_dir());
-                                         if self.selected_tool == SelectedTool::Sendme
-                                             && !self.active_transfer_is_send()
-                                         {
-                                             if let Some(ticket) = self.transfer_code.clone() {
-                                                 crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
-                                                     &ticket,
-                                                     blob_cleanup_dir.as_deref(),
-                                                 );
-                                             }
-                                         }
-                                         let code_key = self.easy_receive_code().to_owned();
-                                         let mut cleaned_easy = false;
-                                         if let Some(entry) = self.eazysendme_code_ticket_map.get(&code_key).cloned() {
-                                             if let Some(hash) = native_ticket_to_hex_hash(&entry.ticket) {
-                                                 self.cleanup_eazy_cache_by_hash(&hash, true);
-                                                 cleaned_easy = true;
-                                             } else {
-                                                 self.eazysendme_code_ticket_map.remove(&code_key);
-                                                 crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
-                                                     &entry.ticket,
-                                                     blob_cleanup_dir.as_deref(),
-                                                 );
-                                                 cleaned_easy = true;
-                                                 self.mark_settings_dirty();
-                                             }
-                                         }
-                                         if !cleaned_easy {
-                                             if let Some(ticket) = self.eazysendme_ticket.as_deref()
-                                                 .or_else(|| self.native_receive_entry.as_ref().and_then(|e| e.ticket.as_deref()))
-                                             {
-                                                 crate::backend::cleanup_sendme_receive_artifacts_for_ticket(
-                                                     ticket,
-                                                     blob_cleanup_dir.as_deref(),
-                                                 );
-                                             }
-                                         }
-                                         let completed_is_send = self.active_transfer_is_send();
-                                         self.clear_completed_inputs_for(completed_is_send);
+                                        let completed_is_send = self.active_transfer_is_send();
+                                        self.finish_completed_transfer_state(
+                                            true,
+                                            false,
+                                            completed_is_send,
+                                        );
                                     }
                                 }
                             }
@@ -5330,21 +5291,14 @@ impl DataBeamApp {
                                         self.invalidate_history_cache();
                                         self.mark_sendme_sender_waiting();
                                     } else {
-                                        self.transfer_progress = 0.0;
-                                        self.transfer_phase = if self.selected_tool == SelectedTool::EazySendme
+                                        let next_phase = if self.selected_tool == SelectedTool::EazySendme
                                             && self.active_transfer_is_send()
                                         {
                                             TransferPhase::EazyWaitingForPeer
                                         } else {
                                             TransferPhase::Preparing
                                         };
-                                        self.preparing_progress = 0.0;
-                                        self.transfer_payload_start_time = None;
-                                        self.transfer_done_bytes = None;
-                                        self.transfer_total_bytes = None;
-                                        self.sendme_had_transfer = false;
-                                        self.sendme_waiting_after_cycle = false;
-                                        self.sendme_active_transfers = 0;
+                                        self.reset_cycle_progress_fields(next_phase);
                                     }
                                 }
                             }
@@ -5681,31 +5635,31 @@ impl DataBeamApp {
         self.start_send_inner(is_auto, false);
     }
 
-    fn start_send_inner(&mut self, is_auto: bool, online_verified: bool) {
-        if self.app_updater.installing {
-            self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
-            return;
-        }
-        self.refresh_vpn_status();
-        let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
+    fn check_not_updating_and_online(
+        &mut self,
+        online_verified: bool,
+        allow_lan_croc: bool,
+        tool: SelectedTool,
+        is_auto: bool,
+    ) -> bool {
         if !online_verified && !allow_lan_croc && !(self.online_check)() {
-            if is_auto && self.selected_tool == SelectedTool::EazySendme {
+            if is_auto && tool == SelectedTool::EazySendme {
                 self.eazy_next_retry_time = Some(self.animation_time + 5.0);
             } else if !is_auto {
                 self.show_toast(OFFLINE_TRANSFER_TOAST.to_owned(), WARNING);
             }
-            return;
+            return false;
         }
+        true
+    }
+
+    fn ensure_croc_not_updating(&mut self, needs_croc_guard: bool, is_auto: bool) -> bool {
         // Never overlap a croc self-update: the binary file may be replaced
         // mid-transfer (fatal on Windows file locks, version skew elsewhere).
         // Sendme legs never touch the croc binary, so they are exempt.
         // Updates take seconds; manual attempts get a toast, Eazy auto-retries
         // re-arm briefly instead of being swallowed.
-        if matches!(
-            self.selected_tool,
-            SelectedTool::Croc | SelectedTool::EazySendme
-        ) && self.croc_update_phase != CrocUpdatePhase::Idle
-        {
+        if needs_croc_guard && self.croc_update_phase != CrocUpdatePhase::Idle {
             if is_auto && self.selected_tool == SelectedTool::EazySendme {
                 self.eazy_next_retry_time = Some(self.animation_time + 5.0);
             } else if !is_auto {
@@ -5714,6 +5668,61 @@ impl DataBeamApp {
                     WARNING,
                 );
             }
+            return false;
+        }
+        true
+    }
+
+    fn init_transfer_session(
+        &mut self,
+        is_send: bool,
+        is_auto: bool,
+        sas_setting: bool,
+        peer_vpn: bool,
+    ) -> (std::time::Duration, bool, bool) {
+        let verify_sas = if is_auto {
+            self.eazysendme_retry_confirm_sas
+        } else {
+            self.eazysendme_retry_confirm_sas =
+                sas_setting && self.selected_tool == SelectedTool::EazySendme;
+            sas_setting
+        };
+        let prev_auto_extended = is_auto && self.active_transfer_extended_timeout;
+        self.reset_transfer();
+        self.transfer_is_send = Some(is_send);
+        self.active_transfer_extended_timeout = prev_auto_extended;
+        if peer_vpn {
+            self.peer_vpn_detected = true;
+        }
+        let wait_duration = self.begin_transfer_wait_budget(is_send, !is_auto);
+        self.local_vpn_flag
+            .store(self.vpn_detected, std::sync::atomic::Ordering::Relaxed);
+        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
+        (wait_duration, verify_sas, allow_peer_vpn_wait)
+    }
+
+    fn attach_transfer_stream(
+        &mut self,
+        rx: mpsc::Receiver<TransferMsg>,
+        handle: backend::ProcessHandle,
+    ) {
+        self.transfer_rx = Some(rx);
+        self.transfer_handle = Some(handle);
+    }
+
+    fn start_send_inner(&mut self, is_auto: bool, online_verified: bool) {
+        if self.app_updater.installing {
+            self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
+            return;
+        }
+        self.refresh_vpn_status();
+        let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
+        if !self.check_not_updating_and_online(online_verified, allow_lan_croc, self.selected_tool, is_auto)
+            || !self.ensure_croc_not_updating(
+                matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme),
+                is_auto,
+            )
+        {
             return;
         }
         if !is_auto {
@@ -5817,22 +5826,9 @@ impl DataBeamApp {
             SelectedTool::Sendme => {}
         }
 
-        let verify_sas = if is_auto {
-            self.eazysendme_retry_confirm_sas
-        } else {
-            self.eazysendme_retry_confirm_sas =
-                self.croc_verify_sas_send && self.selected_tool == SelectedTool::EazySendme;
-            self.croc_verify_sas_send
-        };
+        let (wait_duration, verify_sas, allow_peer_vpn_wait) =
+            self.init_transfer_session(true, is_auto, self.croc_verify_sas_send, false);
         let croc_confirm_sas = !self.croc_browser_send && verify_sas;
-        let prev_auto_extended = is_auto && self.active_transfer_extended_timeout;
-        self.reset_transfer();
-        self.transfer_is_send = Some(true);
-        self.active_transfer_extended_timeout = prev_auto_extended;
-        let wait_duration = self.begin_transfer_wait_budget(true, !is_auto);
-        self.local_vpn_flag
-            .store(self.vpn_detected, std::sync::atomic::Ordering::Relaxed);
-        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
         let known_total = self.known_total_size().filter(|_| !self.skip_duplicate_files);
 
         match self.selected_tool {
@@ -5869,6 +5865,11 @@ impl DataBeamApp {
                     disable_clipboard: !self.croc_copy_to_clipboard,
                     relay_password,
                     easy_sendme: false,
+                    skip_duplicates: self.skip_duplicate_files,
+                    relay,
+                    browser_send: self.croc_browser_send,
+                    reconnect_timeout: Some(wait_duration),
+                    network_watch: Some(self.croc_network_watch(true)),
                 };
                 self.record_send_draft(opts.text_value.clone(), opts.custom_code.clone());
                 self.begin_send_history(
@@ -5877,17 +5878,8 @@ impl DataBeamApp {
                     known_total.unwrap_or(0),
                     is_auto,
                 );
-                let (rx, handle) = backend::croc_send_with_mode_and_network_wait(
-                    opts,
-                    &binary,
-                    self.skip_duplicate_files,
-                    relay,
-                    self.croc_browser_send,
-                    Some(wait_duration),
-                    Some(self.croc_network_watch(true)),
-                );
-                self.transfer_rx = Some(rx);
-                self.transfer_handle = Some(handle);
+                let (rx, handle) = backend::croc_send(opts, &binary);
+                self.attach_transfer_stream(rx, handle);
             }
             SelectedTool::Sendme => {
                 let opts = SendmeSendOptions {
@@ -5904,8 +5896,7 @@ impl DataBeamApp {
                     self.skip_duplicate_files,
                     backend::NativeRelayModeOption::Default,
                 );
-                self.transfer_rx = Some(rx);
-                self.transfer_handle = Some(handle);
+                self.attach_transfer_stream(rx, handle);
             }
             SelectedTool::EazySendme => {
                 // Stop after confirmed delivery, keeping the ticket usable through interruptions.
@@ -5934,8 +5925,7 @@ impl DataBeamApp {
                     self.skip_duplicate_files,
                     backend::NativeRelayModeOption::Default,
                 );
-                self.transfer_rx = Some(rx);
-                self.transfer_handle = Some(handle);
+                self.attach_transfer_stream(rx, handle);
             }
         }
 
@@ -5957,12 +5947,7 @@ impl DataBeamApp {
         let easy_code = easy_sendme_code(&self.receive_code).map(str::to_owned);
         let effective_tool = if easy_code.is_some() { SelectedTool::EazySendme } else { self.selected_tool };
         let allow_lan_croc = self.allows_offline_lan_croc(effective_tool, false);
-        if !online_verified && !allow_lan_croc && !(self.online_check)() {
-            if is_auto && effective_tool == SelectedTool::EazySendme {
-                self.eazy_next_retry_time = Some(self.animation_time + 5.0);
-            } else if !is_auto {
-                self.show_toast(OFFLINE_TRANSFER_TOAST.to_owned(), WARNING);
-            }
+        if !self.check_not_updating_and_online(online_verified, allow_lan_croc, effective_tool, is_auto) {
             return;
         }
         if easy_code.is_some() && self.selected_tool != SelectedTool::EazySendme {
@@ -5991,15 +5976,7 @@ impl DataBeamApp {
             self.selected_tool,
             SelectedTool::Croc | SelectedTool::EazySendme
         );
-        if needs_croc && self.croc_update_phase != CrocUpdatePhase::Idle {
-            if is_auto && self.selected_tool == SelectedTool::EazySendme {
-                self.eazy_next_retry_time = Some(self.animation_time + 5.0);
-            } else if !is_auto {
-                self.show_toast(
-                    "croc is updating itself, try again in a moment".to_string(),
-                    WARNING,
-                );
-            }
+        if !self.ensure_croc_not_updating(needs_croc, is_auto) {
             return;
         }
         if !is_auto {
@@ -6043,26 +6020,11 @@ impl DataBeamApp {
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
             self.remember_sendme_blob_dir();
         }
-        let verify_sas = if is_auto {
-            self.eazysendme_retry_confirm_sas
-        } else {
-            self.eazysendme_retry_confirm_sas =
-                self.croc_verify_sas_receive && self.selected_tool == SelectedTool::EazySendme;
-            self.croc_verify_sas_receive
-        };
         let croc_input = (self.selected_tool == SelectedTool::Croc)
             .then(|| parse_croc_receive_input(&self.receive_code));
-        let prev_auto_extended = is_auto && self.active_transfer_extended_timeout;
-        self.reset_transfer();
-        self.transfer_is_send = Some(false);
-        self.active_transfer_extended_timeout = prev_auto_extended;
-        if croc_input.as_ref().is_some_and(|parsed| parsed.peer_vpn) {
-            self.peer_vpn_detected = true;
-        }
-        let wait_duration = self.begin_transfer_wait_budget(false, !is_auto);
-        self.local_vpn_flag
-            .store(self.vpn_detected, std::sync::atomic::Ordering::Relaxed);
-        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
+        let peer_vpn = croc_input.as_ref().is_some_and(|parsed| parsed.peer_vpn);
+        let (wait_duration, verify_sas, allow_peer_vpn_wait) =
+            self.init_transfer_session(false, is_auto, self.croc_verify_sas_receive, peer_vpn);
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
             self.ticket_verification_deadline = Some(Instant::now() + wait_duration);
             self.ticket_verification_status = if cached_ticket.is_some() {
@@ -6114,27 +6076,29 @@ impl DataBeamApp {
                     .zip(self.effective_receive_folder())
                     .ok_or_else(|| std::io::Error::other("Choose a receive destination"))
                     .and_then(|(history, destination)| {
-                        croc_history::start_with_sas_vpn_network_and_relay_password(
+                        croc_history::start(
                             history,
                             destination,
-                            parsed.code,
                             &binary,
                             None,
                             self.always_unwrap,
-                            relay,
-                            relay_password,
-                            verify_sas,
-                            alternate_wait,
-                            wait_duration,
-                            self.vpn_detected,
-                            allow_peer_vpn_wait,
-                            Some(self.croc_network_watch(true)),
+                            backend::CrocReceiveOptions {
+                                code: parsed.code,
+                                confirm_sas: verify_sas,
+                                local_vpn: self.vpn_detected,
+                                allow_peer_vpn_wait,
+                                relay,
+                                relay_password,
+                                alternate_relay_wait: Some(alternate_wait),
+                                reconnect_timeout: Some(wait_duration),
+                                network_watch: Some(self.croc_network_watch(true)),
+                                ..Default::default()
+                            },
                         )
                     });
                 match result {
                     Ok((rx, handle)) => {
-                        self.transfer_rx = Some(rx);
-                        self.transfer_handle = Some(handle);
+                        self.attach_transfer_stream(rx, handle);
                         self.invalidate_history_cache();
                     }
                     Err(error) => { self.fail_transfer(error.to_string()); return; }
@@ -6143,8 +6107,7 @@ impl DataBeamApp {
             SelectedTool::Sendme => {
                 let opts = self.native_receive_options(self.receive_code.trim().to_string());
                 let (rx, handle) = sendme_receive(opts, &binary);
-                self.transfer_rx = Some(rx);
-                self.transfer_handle = Some(handle);
+                self.attach_transfer_stream(rx, handle);
             }
             SelectedTool::EazySendme => {
                 let code_key = raw_code;
@@ -6170,8 +6133,7 @@ impl DataBeamApp {
 
                     let opts = self.native_receive_options(ticket);
                     let (rx, handle) = sendme_check_local(opts);
-                    self.transfer_rx = Some(rx);
-                    self.transfer_handle = Some(handle);
+                    self.attach_transfer_stream(rx, handle);
                     self.transfer_phase = TransferPhase::Transferring;
                     self.transfer_state = TransferState::Running;
                     self.transfer_start_time = Some(self.animation_time);
@@ -6180,15 +6142,18 @@ impl DataBeamApp {
 
                 // Fall back to Phase 1 (Croc)
                 let alternate_wait = backend::croc_alternate_relay_wait(true, wait_duration);
-                let (rx, handle) = match crate::backend::croc_receive_ticket_with_vpn_timeouts(
-                    code_key,
+                let (rx, handle) = match crate::backend::croc_receive_ticket(
+                    backend::CrocReceiveOptions {
+                        code: code_key,
+                        confirm_sas: verify_sas,
+                        local_vpn: self.vpn_detected,
+                        allow_peer_vpn_wait,
+                        relay: self.easy_sendme_croc_relay(),
+                        alternate_relay_wait: Some(alternate_wait),
+                        reconnect_timeout: Some(wait_duration),
+                        ..Default::default()
+                    },
                     &binary,
-                    self.easy_sendme_croc_relay(),
-                    verify_sas,
-                    alternate_wait,
-                    Some(wait_duration),
-                    self.vpn_detected,
-                    allow_peer_vpn_wait,
                 ) {
                     Ok(transfer) => transfer,
                     Err(error) => {
@@ -6200,8 +6165,7 @@ impl DataBeamApp {
                         return;
                     }
                 };
-                self.transfer_rx = Some(rx);
-                self.transfer_handle = Some(handle);
+                self.attach_transfer_stream(rx, handle);
             }
         }
 
@@ -6403,57 +6367,53 @@ impl DataBeamApp {
                 });
                 egui::CollapsingHeader::new("Transfers").default_open(true).show(ui, |ui| {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
-                        let previous = self.croc_route_preference;
-                        egui::ComboBox::from_label("Croc file routing")
-                            .selected_text(previous.label())
-                            .show_ui(ui, |ui| {
-                                for mode in CrocRoutePreference::ALL {
-                                    ui.selectable_value(&mut self.croc_route_preference, mode, mode.label());
-                                }
-                            })
-                            .response.on_hover_text("Auto uses Tailcat remotely for 128 MiB+. Prefer Direct tries Tailcat at any file size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.");
-                        if previous != self.croc_route_preference {
+                        if Self::settings_enum_combo(
+                            ui,
+                            "Croc file routing",
+                            &CrocRoutePreference::ALL,
+                            &mut self.croc_route_preference,
+                            CrocRoutePreference::label,
+                            "Auto uses Tailcat remotely for 128 MiB+. Prefer Direct tries Tailcat at any file size. Prefer Relay (keep LAN) skips Tailcat remotely while keeping LAN Direct. Always Relay skips all Direct attempts.",
+                        ) {
                             self.mark_settings_dirty();
                         }
-                        let previous_delay = self.connection_delay_mode;
-                        egui::ComboBox::from_label("Connection wait timeout")
-                            .selected_text(previous_delay.label())
-                            .show_ui(ui, |ui| {
-                                for mode in ConnectionDelayMode::ALL {
-                                    ui.selectable_value(&mut self.connection_delay_mode, mode, mode.label());
-                                }
-                            })
-                            .response.on_hover_text("How long Receive and relay reconnects wait before timing out. Auto uses 7s normally and 30s on VPN or slow paths; choose 30s if the other device is on a slow or VPN connection.");
-                        if previous_delay != self.connection_delay_mode {
+                        if Self::settings_enum_combo(
+                            ui,
+                            "Connection wait timeout",
+                            &ConnectionDelayMode::ALL,
+                            &mut self.connection_delay_mode,
+                            ConnectionDelayMode::label,
+                            "How long Receive and relay reconnects wait before timing out. Auto uses 7s normally and 30s on VPN or slow paths; choose 30s if the other device is on a slow or VPN connection.",
+                        ) {
                             self.clear_thirty_sec_escalations();
                             self.mark_settings_dirty();
                         }
-                        if ui.checkbox(&mut self.skip_duplicate_files, "Skip identical files when sending")
-                            .on_hover_text("Compares the contents of files selected individually. Selected folders keep their contents.")
-                            .changed()
-                        {
+                        if Self::settings_checkbox(
+                            ui,
+                            &mut self.skip_duplicate_files,
+                            "Skip identical files when sending",
+                            "Compares the contents of files selected individually. Selected folders keep their contents.",
+                        ) {
                             self.mark_settings_dirty();
                         }
-                        if ui
-                            .checkbox(
-                                &mut self.croc_copy_to_clipboard,
-                                "Auto-copy Croc code to clipboard",
-                            )
-                            .on_hover_text(
-                                "Automatically copies the sharing code on send (Croc and EasySendMe).",
-                            )
-                            .changed()
-                        {
+                        if Self::settings_checkbox(
+                            ui,
+                            &mut self.croc_copy_to_clipboard,
+                            "Auto-copy Croc code to clipboard",
+                            "Automatically copies the sharing code on send (Croc and EasySendMe).",
+                        ) {
                             self.mark_settings_dirty();
                         }
                     });
                 });
                 egui::CollapsingHeader::new("Files and storage").show(ui, |ui| {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
-                        if ui.checkbox(&mut self.always_unwrap, "Always unwrap payload after download")
-                            .on_hover_text("Save verified files and folders directly in the receive location. Keep both items when their names match.")
-                            .changed()
-                        {
+                        if Self::settings_checkbox(
+                            ui,
+                            &mut self.always_unwrap,
+                            "Always unwrap payload after download",
+                            "Save verified files and folders directly in the receive location. Keep both items when their names match.",
+                        ) {
                             self.mark_settings_dirty();
                         }
                         let previous = self.transfer_cleanup_days;
@@ -6473,15 +6433,17 @@ impl DataBeamApp {
                             self.last_transfer_cleanup = None;
                             self.mark_settings_dirty();
                         }
-                        if ui.checkbox(&mut self.transfer_history_cap, "Cap transfer history (20 send, 20 receive)")
-                            .on_hover_text("Automatically keeps only the 20 most recent send and 20 most recent receive entries.")
-                            .changed()
-                        {
-                            self.mark_settings_dirty();
-                            if self.transfer_history_cap {
-                                self.apply_transfer_history_cap();
-                            }
-                        }
+        if Self::settings_checkbox(
+            ui,
+            &mut self.transfer_history_cap,
+            "Cap transfer history (20 send, 20 receive)",
+            "Automatically keeps only the 20 most recent send and 20 most recent receive entries.",
+        ) {
+            self.mark_settings_dirty();
+            if self.transfer_history_cap {
+                self.apply_transfer_history_cap();
+            }
+        }
                         ui.label(RichText::new("Keeps the 20 most recent send and 20 most recent receive entries.").size(11.0).color(p.text_muted));
                     });
                     ui.add_space(6.0);
@@ -7400,6 +7362,23 @@ impl DataBeamApp {
     }
 
     /// Render the Croc browser Copy Link button and copy `qr_payload` to clipboard.
+    fn reset_cycle_progress_fields(&mut self, next_phase: TransferPhase) {
+        self.transfer_progress = 0.0;
+        self.transfer_phase = next_phase;
+        self.preparing_progress = 0.0;
+        self.transfer_payload_start_time = None;
+        self.transfer_done_bytes = None;
+        self.transfer_total_bytes = None;
+        self.sendme_had_transfer = false;
+        self.sendme_waiting_after_cycle = false;
+        self.sendme_active_transfers = 0;
+    }
+
+    fn copy_with_toast(&mut self, ctx: &egui::Context, text: String, toast: &str) {
+        ctx.copy_text(text);
+        self.show_toast(toast.to_string(), SUCCESS);
+    }
+
     fn copy_browser_link_button(
         &mut self,
         ui: &mut egui::Ui,
@@ -7407,8 +7386,7 @@ impl DataBeamApp {
         accent: Color32,
     ) {
         if accent_button_sized(ui, "🔗 Copy Link", accent, Vec2::new(100.0, 24.0)).clicked() {
-            ui.ctx().copy_text(qr_payload.to_owned());
-            self.show_toast("Browser link copied".to_string(), SUCCESS);
+            self.copy_with_toast(ui.ctx(), qr_payload.to_owned(), "Browser link copied");
         }
     }
 
@@ -7450,8 +7428,7 @@ impl DataBeamApp {
                     } else if accent_button_sized(ui, "📋 Copy Code", accent, Vec2::new(100.0, 24.0))
                         .clicked()
                     {
-                        ui.ctx().copy_text(code.clone());
-                        self.show_toast("Code copied".to_string(), SUCCESS);
+                        self.copy_with_toast(ui.ctx(), code.clone(), "Code copied");
                     }
                 });
                 ui.add_space(4.0);
@@ -8457,13 +8434,8 @@ impl DataBeamApp {
         self.ensure_history_cache(ui.ctx(), &directory, busy);
         match self.history_tab {
             croc_history::HistoryDirection::Receive => {
-                if self.cached_receive_history.iter().any(|(e, _)| e.complete) {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if ui.button("Clear completed").clicked() {
-                            self.history_clear_completed = Some(croc_history::HistoryDirection::Receive);
-                        }
-                    });
-                    ui.add_space(4.0);
+                if Self::history_clear_completed_button(ui, busy, self.cached_receive_history.iter().any(|(e, _)| e.complete)) {
+                    self.history_clear_completed = Some(croc_history::HistoryDirection::Receive);
                 }
                 let mut any_matching = false;
                 for (index, (entry, title)) in self.cached_receive_history.iter().enumerate() {
@@ -8493,14 +8465,13 @@ impl DataBeamApp {
                                 ));
                             }
                             if entry.complete {
-                                let meta = Self::format_history_metadata(
+                                Self::history_metadata_label(
+                                    ui,
+                                    p,
                                     entry.completed_at,
                                     entry.elapsed_ms,
                                     entry.route,
                                 );
-                                if !meta.is_empty() {
-                                    ui.label(RichText::new(meta).color(p.text_muted).size(11.5));
-                                }
                             }
                             if !entry.complete && !entry.error.is_empty() {
                                 ui.label(RichText::new(&entry.error).color(p.text_muted));
@@ -8536,24 +8507,17 @@ impl DataBeamApp {
                         ui.add_space(4.0);
                     });
                 }
-                if self.cached_receive_history.is_empty() {
-                    card_frame(ui, |ui| {
-                        ui.label("Received files, text, and unfinished downloads will appear here.");
-                    });
-                } else if !any_matching {
-                    card_frame(ui, |ui| {
-                        ui.label("No matching receive transfers.");
-                    });
-                }
+                Self::history_empty_state_card(
+                    ui,
+                    self.cached_receive_history.is_empty(),
+                    any_matching,
+                    "Received files, text, and unfinished downloads will appear here.",
+                    "No matching receive transfers.",
+                );
             }
             croc_history::HistoryDirection::Send => {
-                if self.cached_send_history.iter().any(|e| e.complete) {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if ui.button("Clear completed").clicked() {
-                            self.history_clear_completed = Some(croc_history::HistoryDirection::Send);
-                        }
-                    });
-                    ui.add_space(4.0);
+                if Self::history_clear_completed_button(ui, busy, self.cached_send_history.iter().any(|e| e.complete)) {
+                    self.history_clear_completed = Some(croc_history::HistoryDirection::Send);
                 }
                 let mut any_matching = false;
                 for (index, entry) in self.cached_send_history.iter().enumerate() {
@@ -8572,14 +8536,13 @@ impl DataBeamApp {
                                 String::new()
                             };
                             ui.label(format!("{}{mode_note} · {status}{size_part}", entry.mode.label()));
-                            let meta = Self::format_history_metadata(
+                            Self::history_metadata_label(
+                                ui,
+                                p,
                                 entry.completed_at.or(Some(entry.updated)),
                                 entry.elapsed_ms,
                                 entry.route,
                             );
-                            if !meta.is_empty() {
-                                ui.label(RichText::new(meta).color(p.text_muted).size(11.5));
-                            }
                             if !entry.complete && !entry.error.is_empty() {
                                 ui.label(RichText::new(&entry.error).color(p.text_muted));
                             }
@@ -8596,15 +8559,13 @@ impl DataBeamApp {
                         ui.add_space(4.0);
                     });
                 }
-                if self.cached_send_history.is_empty() {
-                    card_frame(ui, |ui| {
-                        ui.label("Sent files and unfinished shares will appear here.");
-                    });
-                } else if !any_matching {
-                    card_frame(ui, |ui| {
-                        ui.label("No matching send transfers.");
-                    });
-                }
+                Self::history_empty_state_card(
+                    ui,
+                    self.cached_send_history.is_empty(),
+                    any_matching,
+                    "Sent files and unfinished shares will appear here.",
+                    "No matching send transfers.",
+                );
             }
         }
 
@@ -8623,23 +8584,16 @@ impl DataBeamApp {
                     }
                 }
             }
-            Some(HistoryAction::ViewText(index)) => {
+            Some(HistoryAction::ViewText(index) | HistoryAction::CopyText(index)) => {
+                let is_copy = matches!(action, Some(HistoryAction::CopyText(_)));
                 if let Some((entry, title)) = self.cached_receive_history.get(index) {
                     match croc_history::read_received_text(&directory, &entry.id) {
+                        Ok(text) if is_copy => {
+                            self.copy_with_toast(ui.ctx(), text, "Text copied");
+                        }
                         Ok(text) => {
                             self.history_view_text = Some((title.clone(), text));
                             self.history_text_copied_until = None;
-                        }
-                        Err(_) => self.show_toast("Saved received text is no longer available.".to_string(), ERROR),
-                    }
-                }
-            }
-            Some(HistoryAction::CopyText(index)) => {
-                if let Some((entry, _)) = self.cached_receive_history.get(index) {
-                    match croc_history::read_received_text(&directory, &entry.id) {
-                        Ok(text) => {
-                            ui.ctx().copy_text(text);
-                            self.show_toast("Text copied".to_string(), SUCCESS);
                         }
                         Err(_) => self.show_toast("Saved received text is no longer available.".to_string(), ERROR),
                     }
@@ -8811,11 +8765,24 @@ impl DataBeamApp {
                                     return;
                                 }
                             };
-                        match croc_history::start_with_sas_vpn_network_and_relay_password(
-                            directory.clone(), entry.destination.clone(), code.clone(), &binary,
-                            Some(entry), self.always_unwrap, resume_relay, resume_relay_password, verify_sas,
-                            alternate_wait, wait_duration, self.vpn_detected, allow_peer_vpn_wait,
-                            Some(self.croc_network_watch(true)),
+                        match croc_history::start(
+                            directory.clone(),
+                            entry.destination.clone(),
+                            &binary,
+                            Some(entry),
+                            self.always_unwrap,
+                            backend::CrocReceiveOptions {
+                                code: code.clone(),
+                                confirm_sas: verify_sas,
+                                local_vpn: self.vpn_detected,
+                                allow_peer_vpn_wait,
+                                relay: resume_relay,
+                                relay_password: resume_relay_password,
+                                alternate_relay_wait: Some(alternate_wait),
+                                reconnect_timeout: Some(wait_duration),
+                                network_watch: Some(self.croc_network_watch(true)),
+                                ..Default::default()
+                            },
                         ) {
                             Ok((rx, handle)) => {
                                 self.switch_tool(SelectedTool::Croc);
@@ -8841,47 +8808,44 @@ impl DataBeamApp {
             });
         }
         if let Some(entry) = self.history_discard.clone() {
-            egui::Window::new("Remove transfer").collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(if entry.complete && entry.is_text {
-                    "Remove this received text from history?"
-                } else if entry.complete {
-                    "Remove this history entry? Saved files will stay."
-                } else {
-                    "Delete the partial data for this transfer? Files already saved will stay."
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() { self.history_discard = None; }
-                    if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
-                        if let Err(error) = croc_history::discard(&directory, &entry) {
-                            self.show_toast(error.to_string(), ERROR);
-                        } else {
-                            self.history_discard = None;
-                            if entry.is_text {
-                                self.history_view_text = None;
-                                self.history_text_copied_until = None;
-                            }
-                            self.invalidate_history_cache();
+            let prompt = if entry.complete && entry.is_text {
+                "Remove this received text from history?"
+            } else if entry.complete {
+                "Remove this history entry? Saved files will stay."
+            } else {
+                "Delete the partial data for this transfer? Files already saved will stay."
+            };
+            match Self::show_history_confirm_modal(ctx, "Remove transfer", prompt, "Remove", busy) {
+                Some(false) => self.history_discard = None,
+                Some(true) => match croc_history::discard(&directory, &entry) {
+                    Err(error) => self.show_toast(error.to_string(), ERROR),
+                    Ok(()) => {
+                        self.history_discard = None;
+                        if entry.is_text {
+                            self.history_view_text = None;
+                            self.history_text_copied_until = None;
                         }
+                        self.invalidate_history_cache();
                     }
-                });
-            });
+                },
+                None => {}
+            }
         }
         if let Some(direction) = self.history_clear_completed {
-            egui::Window::new("Clear completed history").collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(match direction {
-                    croc_history::HistoryDirection::Receive => "Remove all completed receive history entries? Saved files will stay.",
-                    croc_history::HistoryDirection::Send => "Remove all completed send history entries? Your source files will stay.",
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() { self.history_clear_completed = None; }
-                    if ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
-                        let outcome = match direction {
-                            croc_history::HistoryDirection::Receive => croc_history::clear_completed_receive(&directory),
-                            croc_history::HistoryDirection::Send => croc_history::clear_completed_send(&send_directory),
-                        };
-                        if let Err(error) = outcome {
-                            self.show_toast(error.to_string(), ERROR);
-                        } else {
+            let prompt = match direction {
+                croc_history::HistoryDirection::Receive => "Remove all completed receive history entries? Saved files will stay.",
+                croc_history::HistoryDirection::Send => "Remove all completed send history entries? Your source files will stay.",
+            };
+            match Self::show_history_confirm_modal(ctx, "Clear completed history", prompt, "Clear", busy) {
+                Some(false) => self.history_clear_completed = None,
+                Some(true) => {
+                    let outcome = match direction {
+                        croc_history::HistoryDirection::Receive => croc_history::clear_completed_receive(&directory),
+                        croc_history::HistoryDirection::Send => croc_history::clear_completed_send(&send_directory),
+                    };
+                    match outcome {
+                        Err(error) => self.show_toast(error.to_string(), ERROR),
+                        Ok(_) => {
                             self.history_clear_completed = None;
                             if direction == croc_history::HistoryDirection::Receive {
                                 self.history_view_text = None;
@@ -8890,25 +8854,89 @@ impl DataBeamApp {
                             self.invalidate_history_cache();
                         }
                     }
-                });
-            });
+                }
+                None => {}
+            }
         }
         if let Some(entry) = self.history_send_discard.clone() {
-            egui::Window::new("Remove send record").collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label("Remove this send history entry? Your source files will stay.");
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() { self.history_send_discard = None; }
-                    if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
-                        if let Err(error) = croc_history::discard_send(&send_directory, &entry.id) {
-                            self.show_toast(error.to_string(), ERROR);
-                        } else {
-                            self.history_send_discard = None;
-                            self.invalidate_history_cache();
-                        }
+            match Self::show_history_confirm_modal(
+                ctx,
+                "Remove send record",
+                "Remove this send history entry? Your source files will stay.",
+                "Remove",
+                busy,
+            ) {
+                Some(false) => self.history_send_discard = None,
+                Some(true) => match croc_history::discard_send(&send_directory, &entry.id) {
+                    Err(error) => self.show_toast(error.to_string(), ERROR),
+                    Ok(()) => {
+                        self.history_send_discard = None;
+                        self.invalidate_history_cache();
                     }
-                });
-            });
+                },
+                None => {}
+            }
         }
+    }
+
+    fn history_clear_completed_button(ui: &mut egui::Ui, busy: bool, has_completed: bool) -> bool {
+        if !has_completed {
+            return false;
+        }
+        let clicked = ui
+            .add_enabled_ui(!busy, |ui| ui.button("Clear completed").clicked())
+            .inner;
+        ui.add_space(4.0);
+        clicked
+    }
+
+    fn history_metadata_label(
+        ui: &mut egui::Ui,
+        p: Palette,
+        at: Option<u64>,
+        elapsed_ms: Option<u64>,
+        route: Option<CrocRoute>,
+    ) {
+        let meta = Self::format_history_metadata(at, elapsed_ms, route);
+        if !meta.is_empty() {
+            ui.label(RichText::new(meta).color(p.text_muted).size(11.5));
+        }
+    }
+
+    fn history_empty_state_card(
+        ui: &mut egui::Ui,
+        is_empty: bool,
+        any_matching: bool,
+        empty_msg: &str,
+        no_match_msg: &str,
+    ) {
+        if is_empty {
+            card_frame(ui, |ui| { ui.label(empty_msg); });
+        } else if !any_matching {
+            card_frame(ui, |ui| { ui.label(no_match_msg); });
+        }
+    }
+
+    fn show_history_confirm_modal(
+        ctx: &egui::Context,
+        title: &str,
+        prompt: &str,
+        confirm_label: &str,
+        busy: bool,
+    ) -> Option<bool> {
+        let mut choice = None;
+        egui::Window::new(title).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label(prompt);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+                if ui.add_enabled(!busy, egui::Button::new(confirm_label)).clicked() {
+                    choice = Some(true);
+                }
+            });
+        });
+        choice
     }
 
     fn show_home(&mut self, ui: &mut egui::Ui) {
@@ -9695,18 +9723,7 @@ impl DataBeamApp {
                 }
             });
         } else if self.selected_tool == SelectedTool::EazySendme {
-            ui.add_space(4.0);
-            ui.add_enabled_ui(!send_locked, |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.eazysendme_auto_retry,
-                        RichText::new("Auto-retry on failure").size(12.0),
-                    )
-                    .changed()
-                {
-                    self.mark_settings_dirty();
-                }
-            });
+            self.eazysendme_auto_retry_checkbox(ui, send_locked);
         }
 
         ui.add_space(8.0);
@@ -9838,6 +9855,21 @@ impl DataBeamApp {
                     }
                 }
             });
+        });
+    }
+
+    fn eazysendme_auto_retry_checkbox(&mut self, ui: &mut egui::Ui, locked: bool) {
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!locked, |ui| {
+            if ui
+                .checkbox(
+                    &mut self.eazysendme_auto_retry,
+                    RichText::new("Auto-retry on failure").size(12.0),
+                )
+                .changed()
+            {
+                self.mark_settings_dirty();
+            }
         });
     }
 
@@ -10056,22 +10088,11 @@ impl DataBeamApp {
         }
 
         if self.selected_tool == SelectedTool::EazySendme {
-            ui.add_space(4.0);
             let receive_locked = !matches!(
                 self.transfer_state,
                 TransferState::Idle | TransferState::Failed(_) | TransferState::Completed
             );
-            ui.add_enabled_ui(!receive_locked, |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.eazysendme_auto_retry,
-                        RichText::new("Auto-retry on failure").size(12.0),
-                    )
-                    .changed()
-                {
-                    self.mark_settings_dirty();
-                }
-            });
+            self.eazysendme_auto_retry_checkbox(ui, receive_locked);
         }
 
         ui.add_space(8.0);
@@ -10213,22 +10234,14 @@ impl DataBeamApp {
                                     .size(11.0),
                             );
                         }
-                        if let Some(route) = self.sendme_route {
-                            ui.label(
-                                RichText::new(format!("Transfer mode: {}", route.label()))
-                                    .color(p.text_muted)
-                                    .size(11.0),
-                            );
-                        }
-                        if self.selected_tool == SelectedTool::Croc {
-                            if let Some(route) = self.croc_route {
-                                ui.label(
-                                    RichText::new(route.label())
-                                        .color(p.text_muted)
-                                        .size(11.0),
-                                );
-                            }
-                        }
+                        Self::render_transfer_route_labels(
+                            ui,
+                            p,
+                            self.sendme_route,
+                            self.selected_tool,
+                            self.croc_route,
+                            false,
+                        );
                     });
                     if matches!(
                         self.transfer_phase,
@@ -10278,49 +10291,28 @@ impl DataBeamApp {
                             ui.horizontal_wrapped(|ui| match self.transfer_phase {
                             TransferPhase::Preparing
                             | TransferPhase::EazySharingTicket
-                            | TransferPhase::EazyWaitingForPeer => {
+                            | TransferPhase::EazyWaitingForPeer
+                            | TransferPhase::WaitingForReceiver => {
                                 let label = match self.transfer_phase {
-                                    TransferPhase::EazySharingTicket => {
-                                        "Sharing ticket via Croc..."
-                                    }
-                                    TransferPhase::EazyWaitingForPeer => {
-                                        "Waiting for peer (Sendme)..."
-                                    }
-                                    _ => if self.croc_status_detail.is_empty() { "Preparing ..." } else { self.croc_status_detail },
+                                    TransferPhase::EazySharingTicket => "Sharing ticket via Croc...",
+                                    TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)...",
+                                    TransferPhase::WaitingForReceiver => "Waiting for receiver...",
+                                    _ if !self.croc_status_detail.is_empty() => self.croc_status_detail,
+                                    _ => "Preparing ...",
                                 };
                                 ui.label(RichText::new(label).size(10.0).color(p.text_secondary));
                                 if total > 0 {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Total: {:>9}",
-                                            format_file_size(total)
-                                        ))
-                                        .size(10.0)
-                                        .color(p.text_muted)
-                                        .monospace(),
-                                    );
-                                }
-                            }
-                            TransferPhase::WaitingForReceiver => {
-                                ui.label(
-                                    RichText::new("Waiting for receiver...")
-                                        .size(10.0)
-                                        .color(p.text_secondary),
-                                );
-                                if total > 0 {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Total: {:>9}",
-                                            format_file_size(total)
-                                        ))
-                                        .size(10.0)
-                                        .color(p.text_muted)
-                                        .monospace(),
+                                        RichText::new(format!("Total: {:>9}", format_file_size(total)))
+                                            .size(10.0)
+                                            .color(p.text_muted)
+                                            .monospace(),
                                     );
                                 }
                             }
                             TransferPhase::Transferring => {
-                                let progress_label = if self.view == AppView::Send {
+                                let is_send_view = self.view == AppView::Send;
+                                let progress_label = if is_send_view {
                                     format!("Upload progress (sender): {}", pct_text)
                                 } else {
                                     format!("Download progress: {}", pct_text)
@@ -10331,68 +10323,29 @@ impl DataBeamApp {
                                         .color(p.text_secondary)
                                         .monospace(),
                                 );
-                                if total > 0 {
-                                    let data_label = if self.view == AppView::Send {
-                                        "Uploaded (sender)"
-                                    } else {
-                                        "Downloaded"
-                                    };
+                                Self::render_transfer_data_and_speed(
+                                    ui,
+                                    p,
+                                    is_send_view,
+                                    done,
+                                    total,
+                                    self.transfer_speed_bps,
+                                    false,
+                                );
+                                let files_progress = match self.selected_tool {
+                                    SelectedTool::Croc => self.croc_file_progress,
+                                    SelectedTool::Sendme => self.sendme_total_items.map(|total_files| {
+                                        let done_files = ((effective_progress * total_files as f32).round() as u64).min(total_files);
+                                        (done_files, total_files)
+                                    }),
+                                    SelectedTool::EazySendme => None,
+                                };
+                                if let Some((done_files, total_files)) = files_progress {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{}: {:>9} / {:>9}",
-                                            data_label,
-                                            format_file_size(done),
-                                            format_file_size(total)
-                                        ))
-                                        .size(10.0)
-                                        .color(p.text_muted)
-                                        .monospace(),
-                                    );
-                                }
-                                if let Some(speed) = self.transfer_speed_bps {
-                                    let speed_label = if self.view == AppView::Send {
-                                        "Upload speed"
-                                    } else {
-                                        "Download speed"
-                                    };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}: {:>9}/s",
-                                            speed_label,
-                                            format_file_size(speed as u64)
-                                        ))
-                                        .size(10.0)
-                                        .color(p.text_muted)
-                                        .monospace(),
-                                    );
-                                }
-                                if self.selected_tool == SelectedTool::Croc {
-                                    if let Some((done_files, total_files)) = self.croc_file_progress
-                                    {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Files: {}/{}",
-                                                done_files, total_files
-                                            ))
+                                        RichText::new(format!("Files: {done_files}/{total_files}"))
                                             .size(10.0)
                                             .color(p.text_muted),
-                                        );
-                                    }
-                                } else if self.selected_tool == SelectedTool::Sendme {
-                                    if let Some(total_files) = self.sendme_total_items {
-                                        let done_files = ((effective_progress * total_files as f32)
-                                            .round()
-                                            as u64)
-                                            .min(total_files);
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Files: {}/{}",
-                                                done_files, total_files
-                                            ))
-                                            .size(10.0)
-                                            .color(p.text_muted),
-                                        );
-                                    }
+                                    );
                                 }
                             }
                         });
@@ -10438,63 +10391,23 @@ impl DataBeamApp {
                     });
                     let done = self.transfer_done_bytes.unwrap_or(0);
                     let total = self.transfer_total_bytes.unwrap_or(0);
+                    let is_send_view = self.view == AppView::Send;
+                    // Show the whole-transfer average (bytes / elapsed) like
+                    // getcroc's Rate; the last live sample is a wire burst and
+                    // wildly overstates real throughput.
+                    let speed = self
+                        .average_transfer_speed_bps()
+                        .or(self.transfer_speed_bps);
                     ui.horizontal_wrapped(|ui| {
-                        if total > 0 {
-                            let data_label = if self.view == AppView::Send {
-                                "Uploaded (sender)"
-                            } else {
-                                "Downloaded"
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}: {:>9} / {:>9}",
-                                    data_label,
-                                    format_file_size(done),
-                                    format_file_size(total)
-                                ))
-                                .size(10.0)
-                                .color(p.text_muted)
-                                .monospace(),
-                            );
-                            let progress_label = if self.view == AppView::Send {
-                                "Upload progress (sender)"
-                            } else {
-                                "Download progress"
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}: {:>5.1}%",
-                                    progress_label,
-                                    (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
-                                ))
-                                .size(10.0)
-                                .color(p.text_secondary)
-                                .monospace(),
-                            );
-                        }
-                        // Show the whole-transfer average (bytes / elapsed) like
-                        // getcroc's Rate; the last live sample is a wire burst and
-                        // wildly overstates real throughput.
-                        let speed = self
-                            .average_transfer_speed_bps()
-                            .or(self.transfer_speed_bps);
-                        if let Some(speed) = speed {
-                            let speed_label = if self.view == AppView::Send {
-                                "Avg upload speed"
-                            } else {
-                                "Avg download speed"
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}: {:>9}/s",
-                                    speed_label,
-                                    format_file_size(speed as u64)
-                                ))
-                                .size(10.0)
-                                .color(p.text_muted)
-                                .monospace(),
-                            );
-                        }
+                        Self::render_transfer_data_and_speed(
+                            ui,
+                            p,
+                            is_send_view,
+                            done,
+                            total,
+                            speed,
+                            true,
+                        );
                         // Elapsed wall time next to the speed, same value as
                         // the header above (payload start if known, else send
                         // start, through completion).
@@ -10506,25 +10419,14 @@ impl DataBeamApp {
                                 .monospace(),
                             );
                         }
-                        if let Some(route) = self.sendme_route {
-                            ui.label(
-                                RichText::new(format!("Transfer mode: {}", route.label()))
-                                    .size(10.0)
-                                    .color(p.text_muted)
-                                    .monospace(),
-                            );
-                        }
-                        // Data path seen on this transfer (Croc mode only).
-                        if self.selected_tool == SelectedTool::Croc {
-                            if let Some(route) = self.croc_route {
-                                ui.label(
-                                    RichText::new(route.label())
-                                        .size(10.0)
-                                        .color(p.text_muted)
-                                        .monospace(),
-                                );
-                            }
-                        }
+                        Self::render_transfer_route_labels(
+                            ui,
+                            p,
+                            self.sendme_route,
+                            self.selected_tool,
+                            self.croc_route,
+                            true,
+                        );
                     });
                 }
                 TransferState::Failed(e) => {
@@ -10623,8 +10525,8 @@ impl DataBeamApp {
                 )
                 .clicked()
                 {
-                    ui.ctx().copy_text(self.transfer_log.join("\n"));
-                    self.show_toast("Log copied".to_string(), SUCCESS);
+                    let joined = self.transfer_log.join("\n");
+                    self.copy_with_toast(ui.ctx(), joined, "Log copied");
                 }
                 let stick_bottom = self.transfer_state == TransferState::Running;
                 egui::CollapsingHeader::new(RichText::new("Log").color(p.text_muted).size(10.0))
@@ -10648,6 +10550,109 @@ impl DataBeamApp {
         }
         if wants_show_qr {
             self.croc_qr_popup_open = true;
+        }
+    }
+
+    fn settings_enum_combo<T: Copy + PartialEq + 'static>(
+        ui: &mut egui::Ui,
+        label: &str,
+        variants: &[T],
+        value: &mut T,
+        variant_label: fn(T) -> &'static str,
+        hover: &str,
+    ) -> bool {
+        let previous = *value;
+        egui::ComboBox::from_label(label)
+            .selected_text(variant_label(previous))
+            .show_ui(ui, |ui| {
+                for &item in variants {
+                    ui.selectable_value(value, item, variant_label(item));
+                }
+            })
+            .response
+            .on_hover_text(hover);
+        previous != *value
+    }
+
+    fn settings_checkbox(
+        ui: &mut egui::Ui,
+        value: &mut bool,
+        label: &str,
+        hover: &str,
+    ) -> bool {
+        ui.checkbox(value, label).on_hover_text(hover).changed()
+    }
+
+    fn render_transfer_route_labels(
+        ui: &mut egui::Ui,
+        p: Palette,
+        sendme_route: Option<SendmeRoute>,
+        tool: SelectedTool,
+        croc_route: Option<CrocRoute>,
+        completed: bool,
+    ) {
+        let size = if completed { 10.0 } else { 11.0 };
+        let styled = |text: String| {
+            let rich = RichText::new(text).color(p.text_muted).size(size);
+            if completed { rich.monospace() } else { rich }
+        };
+        if let Some(route) = sendme_route {
+            ui.label(styled(format!("Transfer mode: {}", route.label())));
+        }
+        if tool == SelectedTool::Croc {
+            if let Some(route) = croc_route {
+                ui.label(styled(route.label().to_string()));
+            }
+        }
+    }
+
+    fn render_transfer_data_and_speed(
+        ui: &mut egui::Ui,
+        p: Palette,
+        is_send: bool,
+        done: u64,
+        total: u64,
+        speed: Option<f64>,
+        completed: bool,
+    ) {
+        if total > 0 {
+            let data_label = if is_send { "Uploaded (sender)" } else { "Downloaded" };
+            ui.label(
+                RichText::new(format!(
+                    "{data_label}: {:>9} / {:>9}",
+                    format_file_size(done),
+                    format_file_size(total)
+                ))
+                .size(10.0)
+                .color(p.text_muted)
+                .monospace(),
+            );
+            if completed {
+                let progress_label = if is_send { "Upload progress (sender)" } else { "Download progress" };
+                ui.label(
+                    RichText::new(format!(
+                        "{progress_label}: {:>5.1}%",
+                        (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                    ))
+                    .size(10.0)
+                    .color(p.text_secondary)
+                    .monospace(),
+                );
+            }
+        }
+        if let Some(speed) = speed {
+            let speed_label = match (completed, is_send) {
+                (true, true) => "Avg upload speed",
+                (true, false) => "Avg download speed",
+                (false, true) => "Upload speed",
+                (false, false) => "Download speed",
+            };
+            ui.label(
+                RichText::new(format!("{speed_label}: {:>9}/s", format_file_size(speed as u64)))
+                    .size(10.0)
+                    .color(p.text_muted)
+                    .monospace(),
+            );
         }
     }
 }
@@ -11898,37 +11903,17 @@ mod parse_tests {
 
     #[test]
     fn desktop_header_keeps_history_engine_and_settings_visible_when_narrow() {
-        fn inspect(shape: &egui::Shape, labels: &mut Vec<(String, egui::Rect)>, paths: &mut usize) {
-            match shape {
-                egui::Shape::Text(text) => {
-                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
-                    labels.push((text.galley.job.text.clone(), rect));
-                }
-                egui::Shape::Path(_) => *paths += 1,
-                egui::Shape::Vec(shapes) => {
-                    for shape in shapes {
-                        inspect(shape, labels, paths);
-                    }
-                }
-                _ => {}
-            }
-        }
         for width in [super::WINDOW_MIN_W, 340.0] {
             for vpn_on in [false, true] {
                 let mut app = DataBeamApp::default();
                 app.selected_tool = SelectedTool::EazySendme;
                 app.vpn_detected = vpn_on;
-                let context = egui::Context::default();
-                crate::theme::apply_theme(&context);
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.0));
-                let output = context.run(
-                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                    |context| app.show_top_bar(context),
-                );
+                let output = run_themed_ui(screen.size(), Vec::new(), |context| app.show_top_bar(context)).1;
                 let mut labels = Vec::new();
                 let mut paths = 0;
                 for shape in &output.shapes {
-                    inspect(&shape.shape, &mut labels, &mut paths);
+                    collect_test_labels_inner(&shape.shape, &mut labels, Some(&mut paths));
                 }
                 assert!(paths >= 3, "the history icon should have a drawn outline and hands");
                 let bounds = |name: &str| labels.iter().find(|(text, _)| text.ends_with(name))
@@ -13522,21 +13507,8 @@ mod parse_tests {
                     _ => crate::croc_history::TransferEngine::Sendme,
                 },
                 title: "payload.bin".into(),
-                paths: Vec::new(),
-                text: None,
-                code: None,
-                ticket: None,
-                broadcast: false,
-                browser: false,
                 total: 1024,
-                complete: false,
-                updated: 0,
-                updated_subsec_nanos: 0,
-                completed_at: None,
-                elapsed_ms: None,
-                route: None,
-                sas_resume_token: None,
-                error: String::new(),
+                ..Default::default()
             });
             let (tx, rx) = mpsc::channel();
             app.transfer_rx = Some(rx);
@@ -14055,6 +14027,133 @@ mod parse_tests {
         }
     }
 
+    struct TestSettingsEnv {
+        _guard: SettingsFileGuard,
+        settings: std::path::PathBuf,
+        dir: tempfile::TempDir,
+    }
+    impl TestSettingsEnv {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = dir.path().join("settings.json");
+            let guard = SettingsFileGuard::set(&settings);
+            Self { _guard: guard, settings, dir }
+        }
+        fn in_subdir(sub: &str, clear_keys: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let sub_dir = dir.path().join(sub);
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            let settings = sub_dir.join("settings.json");
+            let guard = SettingsFileGuard::set(&settings);
+            if clear_keys {
+                super::secure_storage::clear_cached_keys_for_tests();
+            }
+            Self { _guard: guard, settings, dir }
+        }
+        fn path(&self) -> &std::path::Path {
+            self.dir.path()
+        }
+        fn cfg_dir(&self) -> &std::path::Path {
+            self.settings.parent().unwrap()
+        }
+    }
+
+    fn collect_test_labels_inner(
+        shape: &egui::Shape,
+        labels: &mut Vec<(String, egui::Rect)>,
+        mut paths: Option<&mut usize>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => {
+                labels.push((
+                    text.galley.job.text.clone(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                ));
+            }
+            egui::Shape::Path(_) => {
+                if let Some(count) = paths.as_deref_mut() {
+                    *count += 1;
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for inner in shapes {
+                    collect_test_labels_inner(inner, labels, paths.as_deref_mut());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_test_labels(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            collect_test_labels_inner(&shape.shape, &mut labels, None);
+        }
+        labels
+    }
+
+    fn run_themed_ui(
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        ui_fn: impl FnMut(&egui::Context),
+    ) -> (egui::Context, egui::FullOutput) {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let output = ctx.run(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            ui_fn,
+        );
+        (ctx, output)
+    }
+
+    fn render_themed_labels(
+        size: egui::Vec2,
+        ui_fn: impl FnMut(&egui::Context),
+    ) -> Vec<(String, egui::Rect)> {
+        extract_test_labels(&run_themed_ui(size, Vec::new(), ui_fn).1)
+    }
+
+    fn pointer_click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn assert_labels_in_screen(
+        labels: &[(String, egui::Rect)],
+        expected_list: &[&str],
+        screen: egui::Rect,
+        width: f32,
+        kind: &str,
+    ) {
+        for expected in expected_list {
+            let found = labels
+                .iter()
+                .find(|(text, _)| text == expected)
+                .unwrap_or_else(|| {
+                    panic!("missing {kind} label {expected} at width {width}: {labels:?}")
+                });
+            assert!(
+                screen.contains_rect(found.1),
+                "label {expected} clipped outside screen at width {width}: {:?}",
+                found.1
+            );
+        }
+    }
+
     #[test]
     fn test_settings_never_fall_back_to_user_config_dir() {
         {
@@ -14126,9 +14225,8 @@ mod parse_tests {
     #[test]
     fn startup_prompts_for_a_remembered_easy_sendme_partial() {
         let _lock = super::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let temp = tempfile::tempdir().unwrap();
-        let _settings = SettingsFileGuard::set(&temp.path().join("settings.json"));
-        let root = temp.path().join("blobs");
+        let env = TestSettingsEnv::new();
+        let root = env.path().join("blobs");
         let code = "test-easy-receive";
         let ticket = "blobacxfr74igmsbvsbnn73wcecg5vt3kbzncqwfrdiampuufwnhkublmaaaaafyju2y4tel43bymjvsdax7k5mbrotl2p2lsbdetff6ctftksqhe";
         let hash = super::native_ticket_to_hex_hash(ticket).unwrap();
@@ -14167,10 +14265,9 @@ mod parse_tests {
     #[test]
     fn blob_cleanup_history_survives_destination_change_and_prunes_after_removal() {
         let _lock = super::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let temp = tempfile::tempdir().unwrap();
-        let _settings = SettingsFileGuard::set(&temp.path().join("settings.json"));
-        let old = temp.path().join("old");
-        let new = temp.path().join("new");
+        let env = TestSettingsEnv::new();
+        let old = env.path().join("old");
+        let new = env.path().join("new");
         let cache = old.join(format!(".sendme-recv-{}", "a".repeat(64)));
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::create_dir(&new).unwrap();
@@ -14192,7 +14289,7 @@ mod parse_tests {
         assert_eq!(restarted.cleanup_targets, [cache.clone()]);
         assert!(restarted.cleanup_prompt_open);
 
-        assert!(cache.starts_with(temp.path()));
+        assert!(cache.starts_with(env.path()));
         std::fs::remove_dir_all(&cache).unwrap();
         restarted.apply_blob_cleanup_scan(crate::blob_cleanup::scan(vec![old.clone()], false));
         let mut restored = DataBeamApp::default();
@@ -14384,9 +14481,8 @@ mod parse_tests {
 
     #[test]
     fn send_history_records_and_updates_completion_and_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let _guard = SettingsFileGuard::set(&dir.path().join("settings.json"));
-        let file = dir.path().join("report.pdf");
+        let env = TestSettingsEnv::new();
+        let file = env.path().join("report.pdf");
         std::fs::write(&file, "hello").unwrap();
 
         let mut app = DataBeamApp::default();
@@ -14416,102 +14512,37 @@ mod parse_tests {
 
     #[test]
     fn desktop_inline_history_renders_in_central_panel_without_popup() {
-        let directory = tempfile::tempdir().unwrap();
-        let _settings = SettingsFileGuard::set(&directory.path().join("settings.json"));
+        let _env = TestSettingsEnv::new();
         for width in [super::WINDOW_MIN_W, 340.0] {
             let mut app = DataBeamApp::default();
             app.view = AppView::History;
-            let context = egui::Context::default();
-            crate::theme::apply_theme(&context);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 640.0));
-            let output = context.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ctx| {
-                    app.show_top_bar(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        app.show_history_page(ui);
-                    });
-                },
-            );
-            let mut labels = Vec::new();
-            for shape in &output.shapes {
-                collect_test_labels(&shape.shape, &mut labels);
-            }
-            for expected in ["Transfer history", "Receive", "Send"] {
-                let found = labels
-                    .iter()
-                    .find(|(text, _)| text == expected)
-                    .unwrap_or_else(|| {
-                        panic!("missing inline history label {expected} at width {width}: {labels:?}")
-                    });
-                assert!(
-                    screen.contains_rect(found.1),
-                    "label {expected} clipped outside screen at width {width}: {:?}",
-                    found.1
-                );
-            }
-        }
-    }
-
-    fn collect_test_labels(shape: &egui::Shape, labels: &mut Vec<(String, egui::Rect)>) {
-        match shape {
-            egui::Shape::Text(text) => {
-                labels.push((
-                    text.galley.job.text.clone(),
-                    egui::Rect::from_min_size(text.pos, text.galley.size()),
-                ));
-            }
-            egui::Shape::Vec(shapes) => {
-                for inner in shapes {
-                    collect_test_labels(inner, labels);
-                }
-            }
-            _ => {}
+            let labels = render_themed_labels(screen.size(), |ctx| {
+                app.show_top_bar(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.show_history_page(ui));
+            });
+            assert_labels_in_screen(&labels, &["Transfer history", "Receive", "Send"], screen, width, "inline history");
         }
     }
 
     #[test]
     fn desktop_inline_settings_renders_in_central_panel_without_popup() {
-        let directory = tempfile::tempdir().unwrap();
-        let _settings = SettingsFileGuard::set(&directory.path().join("settings.json"));
+        let _env = TestSettingsEnv::new();
         for width in [super::WINDOW_MIN_W, 340.0] {
             let mut app = DataBeamApp::default();
             app.view = AppView::Settings;
-            let context = egui::Context::default();
-            crate::theme::apply_theme(&context);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 720.0));
-            let output = context.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                },
-                |ctx| {
-                    app.show_top_bar(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        app.show_settings_page(ui, ctx);
-                    });
-                },
+            let labels = render_themed_labels(screen.size(), |ctx| {
+                app.show_top_bar(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.show_settings_page(ui, ctx));
+            });
+            assert_labels_in_screen(
+                &labels,
+                &["Settings", "Transfers", "Files and storage", "Relays"],
+                screen,
+                width,
+                "inline settings",
             );
-            let mut labels = Vec::new();
-            for shape in &output.shapes {
-                collect_test_labels(&shape.shape, &mut labels);
-            }
-            for expected in ["Settings", "Transfers", "Files and storage", "Relays"] {
-                let found = labels
-                    .iter()
-                    .find(|(text, _)| text == expected)
-                    .unwrap_or_else(|| {
-                        panic!("missing inline settings label {expected} at width {width}: {labels:?}")
-                    });
-                assert!(
-                    screen.contains_rect(found.1),
-                    "label {expected} clipped outside screen at width {width}: {:?}",
-                    found.1
-                );
-            }
         }
     }
 
@@ -14553,41 +14584,18 @@ mod parse_tests {
         app.add_path(file.clone());
         assert_eq!(app.send_paths(), [file.clone()]);
 
-        let context = egui::Context::default();
-        crate::theme::apply_theme(&context);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 720.0));
-        let mut receive_rect = None;
-        let output = context.run(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ctx| {
-                app.show_top_bar(ctx);
-            },
-        );
-        let mut labels = Vec::new();
-        for shape in &output.shapes {
-            collect_test_labels(&shape.shape, &mut labels);
-        }
-        if let Some((_, rect)) = labels.iter().find(|(text, _)| text.contains("Receive")) {
-            receive_rect = Some(rect.center());
-        }
-        let pos = receive_rect.expect("Receive tab button");
-        let events = vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ];
+        let (context, output) = run_themed_ui(screen.size(), Vec::new(), |ctx| {
+            app.show_top_bar(ctx);
+        });
+        let labels = extract_test_labels(&output);
+        let pos = labels
+            .iter()
+            .find(|(text, _)| text.contains("Receive"))
+            .map(|(_, rect)| rect.center())
+            .expect("Receive tab button");
         let _ = context.run(
-            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            egui::RawInput { screen_rect: Some(screen), events: pointer_click_events(pos), ..Default::default() },
             |ctx| {
                 app.show_top_bar(ctx);
             },
@@ -14615,34 +14623,14 @@ mod parse_tests {
             )
         };
         let initial = render(&mut app, Vec::new());
-        let mut labels = Vec::new();
-        for shape in &initial.shapes {
-            collect_test_labels(&shape.shape, &mut labels);
-        }
+        let labels = extract_test_labels(&initial);
         let (_, hint_rect) = labels
             .iter()
             .find(|(text, _)| text.contains("1234-ocean-monkey"))
             .expect("receive code hint");
-        let pos = hint_rect.center();
-        render(
-            &mut app,
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::Text("i".to_string()),
-            ],
-        );
+        let mut events = pointer_click_events(hint_rect.center());
+        events.push(egui::Event::Text("i".to_string()));
+        render(&mut app, events);
         assert_eq!(app.receive_code, "i");
         assert_eq!(context.memory(|m| m.focused()), Some(egui::Id::new("receive_code_input")));
 
@@ -14660,21 +14648,11 @@ mod parse_tests {
         app.transfer_state = TransferState::Completed;
         app.transfer_total_bytes = Some(1024 * 1024);
         app.transfer_done_bytes = Some(1024 * 1024);
-        let context = egui::Context::default();
-        crate::theme::apply_theme(&context);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
-        let output = context.run(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    app.show_receive(ui);
-                });
-            },
-        );
-        let mut labels = Vec::new();
-        for shape in &output.shapes {
-            collect_test_labels(&shape.shape, &mut labels);
-        }
+        let labels = render_themed_labels(egui::vec2(560.0, 680.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_receive(ui);
+            });
+        });
         let all_text: Vec<&str> = labels.iter().map(|(text, _)| text.as_str()).collect();
         assert!(all_text.iter().any(|t| t.contains("Complete")), "{all_text:?}");
         assert!(all_text.iter().any(|t| t.contains("New Transfer")), "{all_text:?}");
@@ -14684,12 +14662,10 @@ mod parse_tests {
 
     #[test]
     fn eazysendme_send_records_custom_code_immediately_and_shows_recent_picker() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings_path = dir.path().join("settings.json");
-        let _settings = SettingsFileGuard::set(&settings_path);
-        let fake_sendme = dir.path().join("sendme-fake.exe");
+        let env = TestSettingsEnv::new();
+        let fake_sendme = env.path().join("sendme-fake.exe");
         std::fs::write(&fake_sendme, b"").unwrap();
-        let payload = dir.path().join("sample.bin");
+        let payload = env.path().join("sample.bin");
         std::fs::write(&payload, b"payload").unwrap();
 
         let mut app = DataBeamApp::default();
@@ -14717,21 +14693,11 @@ mod parse_tests {
         assert_eq!(super::strip_easy_sendme_wire_suffix("teamshare-esm"), "teamshare");
 
         app.eazysendme_random_code = true;
-        let context = egui::Context::default();
-        crate::theme::apply_theme(&context);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
-        let output = context.run(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    app.show_send(ui);
-                });
-            },
-        );
-        let mut labels = Vec::new();
-        for shape in &output.shapes {
-            collect_test_labels(&shape.shape, &mut labels);
-        }
+        let labels = render_themed_labels(egui::vec2(560.0, 680.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.show_send(ui);
+            });
+        });
         assert!(
             labels.iter().any(|(text, _)| text.contains("Recent codes")),
             "EasySendMe send must surface Recent codes even when Random code is active"
@@ -14740,15 +14706,13 @@ mod parse_tests {
 
     #[test]
     fn croc_history_resume_rejects_easysendme_code_with_clear_guidance() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings_path = dir.path().join("settings.json");
-        let _settings = SettingsFileGuard::set(&settings_path);
+        let env = TestSettingsEnv::new();
         let history_dir = DataBeamApp::croc_history_path().unwrap();
         let id = format!("{:032x}", 0xabu128);
         let entry: super::croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
             "id": id,
             "mode": "Croc",
-            "destination": dir.path(),
+            "destination": env.path(),
             "original_code": "alpha-bravo-charlie",
             "code": "alpha-bravo-charlie",
             "done": 100,
@@ -14781,10 +14745,7 @@ mod parse_tests {
                     app.show_croc_history(ctx);
                 },
             );
-            labels.clear();
-            for shape in &output.shapes {
-                collect_test_labels(&shape.shape, &mut labels);
-            }
+            labels = extract_test_labels(&output);
         }
         let combined = labels.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join(" ");
         assert!(
@@ -15363,20 +15324,11 @@ mod parse_tests {
             mode: super::croc_history::TransferEngine::Croc,
             title: "one.bin".into(),
             paths: vec![payload1.clone()],
-            text: None,
             code: Some("alpha-bravo-charlie".into()),
-            ticket: None,
-            broadcast: false,
-            browser: false,
             total: 5,
-            complete: false,
             updated: 1,
-            updated_subsec_nanos: 0,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
             sas_resume_token: Some(expected_token.into()),
-            error: String::new(),
+            ..Default::default()
         };
         super::croc_history::save_send(&send_dir, &mut send_incomplete).unwrap();
 
@@ -15394,10 +15346,7 @@ mod parse_tests {
                 });
             },
         );
-        let mut labels = Vec::new();
-        for shape in &output.shapes {
-            collect_test_labels(&shape.shape, &mut labels);
-        }
+        let labels = extract_test_labels(&output);
         let checkbox_pos = labels
             .iter()
             .find(|(text, _)| text.contains("Verify 2 code words"))
@@ -15405,21 +15354,7 @@ mod parse_tests {
             .expect("2FA checkbox label");
         let click_input = egui::RawInput {
             screen_rect: Some(screen),
-            events: vec![
-                egui::Event::PointerMoved(checkbox_pos),
-                egui::Event::PointerButton {
-                    pos: checkbox_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::PointerButton {
-                    pos: checkbox_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
+            events: pointer_click_events(checkbox_pos),
             ..Default::default()
         };
         let _ = ctx.run(click_input, |ctx| {
@@ -15439,21 +15374,7 @@ mod parse_tests {
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
-                events: vec![
-                    egui::Event::PointerMoved(checkbox_pos),
-                    egui::Event::PointerButton {
-                        pos: checkbox_pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: checkbox_pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: pointer_click_events(checkbox_pos),
                 ..Default::default()
             },
             |ctx| {
@@ -15477,11 +15398,8 @@ mod parse_tests {
 
     #[test]
     fn desktop_encrypted_storage_hides_secrets_and_migrates_legacy_plaintext() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_dir = dir.path().join("databeam");
-        let settings_path = cfg_dir.join("settings.json");
-        let _guard = SettingsFileGuard::set(&settings_path);
-        super::secure_storage::clear_cached_keys_for_tests();
+        let env = TestSettingsEnv::in_subdir("databeam", true);
+        let settings_path = &env.settings;
 
         let secret_code = "super-secret-custom-code";
         let secret_relay = "private-relay.internal:9009";
@@ -15489,9 +15407,8 @@ mod parse_tests {
         let secret_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         // 1. Seed legacy plaintext settings & unfinished-send draft and verify auto-migration.
-        std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(
-            &settings_path,
+            settings_path,
             serde_json::json!({
                 "croc_recent_codes": [secret_code],
                 "croc_custom_relay": secret_relay,
@@ -15578,7 +15495,7 @@ mod parse_tests {
 
         // 4. Domain AAD mismatch & tampered ciphertext must fail cleanly (never return legacy/partial data).
         assert!(super::secure_storage::read_encrypted_or_legacy_json::<super::UserSettings>(
-            &cfg_dir,
+            env.cfg_dir(),
             &draft_path,
             b"databeam:settings:v1",
         )
@@ -15586,10 +15503,10 @@ mod parse_tests {
 
         let mut env_json: serde_json::Value = serde_json::from_str(&disk_settings).unwrap();
         env_json["ciphertext"] = serde_json::Value::String("AAAA".into());
-        let tampered_path = cfg_dir.join("tampered.json");
+        let tampered_path = env.cfg_dir().join("tampered.json");
         std::fs::write(&tampered_path, env_json.to_string()).unwrap();
         assert!(super::secure_storage::read_encrypted_or_legacy_json::<super::UserSettings>(
-            &cfg_dir,
+            env.cfg_dir(),
             &tampered_path,
             b"databeam:settings:v1",
         )
@@ -15598,12 +15515,8 @@ mod parse_tests {
 
     #[test]
     fn unreadable_settings_file_blocks_overwrite_on_persist() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_dir = dir.path().join("databeam");
-        let settings_path = cfg_dir.join("settings.json");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let _guard = SettingsFileGuard::set(&settings_path);
-        super::secure_storage::clear_cached_keys_for_tests();
+        let env = TestSettingsEnv::in_subdir("databeam", true);
+        let settings_path = &env.settings;
 
         let future_envelope = r#"{"databeam_enc":2,"alg":"aes-256-gcm","nonce":"a","ciphertext":"b"}"#;
         std::fs::write(&settings_path, future_envelope).unwrap();
@@ -15618,13 +15531,8 @@ mod parse_tests {
 
     #[test]
     fn storage_compat_break_clears_history_partials_drafts_and_tickets() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_dir = dir.path().join("databeam");
-        let settings_path = cfg_dir.join("settings.json");
-        let _guard = SettingsFileGuard::set(&settings_path);
-        super::secure_storage::clear_cached_keys_for_tests();
-
-        let blob_root = dir.path().join("blobs");
+        let env = TestSettingsEnv::in_subdir("databeam", true);
+        let blob_root = env.path().join("blobs");
         let recv_partial_dir = blob_root.join(format!(".sendme-recv-{}", "a".repeat(64)));
         let send_partial_dir = blob_root.join(".sendme-send-abc");
         std::fs::create_dir_all(&recv_partial_dir).unwrap();
@@ -15649,7 +15557,7 @@ mod parse_tests {
 
         let history_dir = DataBeamApp::croc_history_path().unwrap();
         let send_dir = DataBeamApp::send_history_path().unwrap();
-        let dest = dir.path().join("downloads");
+        let dest = env.path().join("downloads");
         std::fs::create_dir_all(&dest).unwrap();
         let id = "55555555555545558555555555555555";
         let croc_work = dest.join(format!(".databeam-croc-{id}"));
@@ -15804,12 +15712,7 @@ mod parse_tests {
 
     #[test]
     fn send_history_and_sas_token_follow_transfer_is_send_across_tab_switches() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_dir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let settings_path = cfg_dir.join("settings.json");
-        let _guard = SettingsFileGuard::set(&settings_path);
-        super::secure_storage::clear_cached_keys_for_tests();
+        let _env = TestSettingsEnv::in_subdir("cfg", true);
 
         let mut app = DataBeamApp::default();
         app.view = AppView::Send;
@@ -15841,12 +15744,7 @@ mod parse_tests {
 
     #[test]
     fn tray_hidden_history_review_entry_without_file_does_not_force_restore() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_dir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let settings_path = cfg_dir.join("settings.json");
-        let _guard = SettingsFileGuard::set(&settings_path);
-        super::secure_storage::clear_cached_keys_for_tests();
+        let _env = TestSettingsEnv::in_subdir("cfg", true);
 
         let mut app = DataBeamApp::default();
         app.window_in_tray = true;
@@ -15866,12 +15764,8 @@ mod parse_tests {
 
     #[test]
     fn compat_break_wipes_tampered_settings_and_advances_epoch() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_dir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let settings_path = cfg_dir.join("settings.json");
-        let _guard = SettingsFileGuard::set(&settings_path);
-        super::secure_storage::clear_cached_keys_for_tests();
+        let env = TestSettingsEnv::in_subdir("cfg", true);
+        let settings_path = &env.settings;
 
         let mut app = DataBeamApp::default();
         app.croc_recent_codes = vec!["stale-code-9999".into()];
@@ -15900,12 +15794,7 @@ mod parse_tests {
 
     #[test]
     fn blobs_incomplete_receive_starts_phase2_even_when_user_switched_tabs() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_dir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let settings_path = cfg_dir.join("settings.json");
-        let _guard = SettingsFileGuard::set(&settings_path);
-        super::secure_storage::clear_cached_keys_for_tests();
+        let _env = TestSettingsEnv::in_subdir("cfg", true);
 
         let mut app = DataBeamApp::default();
         app.selected_tool = SelectedTool::EazySendme;
@@ -15929,15 +15818,10 @@ mod parse_tests {
 
     #[test]
     fn receive_history_renders_text_entry_with_view_and_copy_actions_instead_of_open_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_dir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let settings_path = cfg_dir.join("settings.json");
-        let _guard = SettingsFileGuard::set(&settings_path);
-        super::secure_storage::clear_cached_keys_for_tests();
+        let env = TestSettingsEnv::in_subdir("cfg", true);
 
         let history_dir = DataBeamApp::croc_history_path().unwrap();
-        let dest = dir.path().join("dest");
+        let dest = env.path().join("dest");
         std::fs::create_dir_all(&dest).unwrap();
         let id = format!("{:032x}", 42);
         let payload = "Hello from macOS";
@@ -15960,20 +15844,9 @@ mod parse_tests {
         let mut app = DataBeamApp::default();
         app.view = AppView::History;
         app.history_tab = super::croc_history::HistoryDirection::Receive;
-        let context = egui::Context::default();
-        crate::theme::apply_theme(&context);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 720.0));
-        let output = context.run(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| app.show_history_page(ui));
-            },
-        );
-
-        let mut labels = Vec::new();
-        for clipped in &output.shapes {
-            collect_test_labels(&clipped.shape, &mut labels);
-        }
+        let labels = render_themed_labels(egui::vec2(640.0, 720.0), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.show_history_page(ui));
+        });
         assert!(labels.iter().any(|(s, _)| s == "Text: Hello from macOS"));
         assert!(labels.iter().any(|(s, _)| s == "View"));
         assert!(labels.iter().any(|(s, _)| s == "Copy text"));
@@ -16048,20 +15921,9 @@ mod parse_tests {
             mode: super::croc_history::TransferEngine::Croc,
             title: "clip.bin".into(),
             paths: vec![dir.path().join("clip.bin")],
-            text: None,
-            code: None,
-            ticket: None,
-            broadcast: false,
             browser: true,
             total: 10,
-            complete: false,
-            updated: 0,
-            updated_subsec_nanos: 0,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
-            sas_resume_token: None,
-            error: String::new(),
+            ..Default::default()
         };
         super::croc_history::save_send(&send_dir, &mut entry).unwrap();
         let loaded = super::croc_history::send_entries(&send_dir);
@@ -16215,21 +16077,15 @@ mod parse_tests {
 
     #[test]
     fn blob_cache_controls_moved_to_settings_files_and_storage() {
-        let ctx = egui::Context::default();
-        crate::theme::apply_theme(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 900.0));
         // Open "Files and storage" header in Settings even while Croc is selected.
         let mut app = DataBeamApp::default();
         app.selected_tool = SelectedTool::Croc;
         app.view = AppView::Settings;
-        let prime_out = ctx.run(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ui_ctx| {
-                egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
-            },
-        );
-        let mut prime_texts = Vec::new();
-        prime_out.shapes.iter().for_each(|s| collect_test_labels(&s.shape, &mut prime_texts));
+        let (ctx, prime_out) = run_themed_ui(screen.size(), Vec::new(), |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
+        });
+        let prime_texts = extract_test_labels(&prime_out);
         let header_pos = prime_texts
             .iter()
             .find(|(text, _)| text == "Files and storage")
@@ -16239,21 +16095,7 @@ mod parse_tests {
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
-                events: vec![
-                    egui::Event::PointerMoved(header_pos),
-                    egui::Event::PointerButton {
-                        pos: header_pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: header_pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: pointer_click_events(header_pos),
                 ..Default::default()
             },
             |ui_ctx| {
@@ -16261,7 +16103,6 @@ mod parse_tests {
             },
         );
         // Advance past egui collapsing animation and inspect Settings with "Files and storage" open.
-        let mut settings_texts = Vec::new();
         let settings_out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -16272,7 +16113,7 @@ mod parse_tests {
                 egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
             },
         );
-        settings_out.shapes.iter().for_each(|s| collect_test_labels(&s.shape, &mut settings_texts));
+        let settings_texts = extract_test_labels(&settings_out);
         assert!(
             settings_texts.iter().any(|(t, _)| t == "Blob Cache"),
             "Settings -> Files and storage must contain Blob Cache; got {:?}",
@@ -16281,14 +16122,9 @@ mod parse_tests {
 
         app.selected_tool = SelectedTool::Sendme;
         app.view = AppView::Receive;
-        let receive_out = ctx.run(
-            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ui_ctx| {
-                egui::CentralPanel::default().show(ui_ctx, |ui| app.show_receive(ui));
-            },
-        );
-        let mut receive_texts = Vec::new();
-        receive_out.shapes.iter().for_each(|s| collect_test_labels(&s.shape, &mut receive_texts));
+        let receive_texts = render_themed_labels(screen.size(), |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_receive(ui));
+        });
         assert!(
             !receive_texts.iter().any(|(t, _)| t == "Blob Cache"),
             "Receive view must no longer render Blob Cache"
@@ -16506,8 +16342,7 @@ mod parse_tests {
 
     #[test]
     fn croc_copy_to_clipboard_defaults_on_and_persists_when_toggled() {
-        let dir = tempfile::tempdir().unwrap();
-        let _guard = SettingsFileGuard::set(&dir.path().join("settings.json"));
+        let _env = TestSettingsEnv::new();
 
         let app = DataBeamApp::default();
         assert!(app.croc_copy_to_clipboard);
@@ -16536,25 +16371,14 @@ mod parse_tests {
         app.croc_browser_send = true;
         app.croc_qr_popup_open = true;
 
-        let ctx = egui::Context::default();
-        crate::theme::apply_theme(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 560.0));
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ui_ctx| {
-                egui::CentralPanel::default().show(ui_ctx, |ui| {
-                    app.show_transfer_status(ui);
-                });
-                app.render_croc_qr_popup(ui_ctx);
-            },
-        );
-        let mut labels = Vec::new();
-        for shape in &output.shapes {
-            collect_test_labels(&shape.shape, &mut labels);
-        }
+        let (ctx, output) = run_themed_ui(screen.size(), Vec::new(), |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| {
+                app.show_transfer_status(ui);
+            });
+            app.render_croc_qr_popup(ui_ctx);
+        });
+        let labels = extract_test_labels(&output);
         assert!(
             labels.iter().any(|(text, _)| text.contains("Share this link:")),
             "expected browser link label in card: {labels:?}"
@@ -16593,10 +16417,7 @@ mod parse_tests {
                 app.render_croc_qr_popup(ui_ctx);
             },
         );
-        let mut regular_labels = Vec::new();
-        for shape in &regular_out.shapes {
-            collect_test_labels(&shape.shape, &mut regular_labels);
-        }
+        let regular_labels = extract_test_labels(&regular_out);
         assert!(
             !regular_labels.iter().any(|(text, _)| text.contains("Copy Link")),
             "non-browser Croc send must not show Copy Link: {regular_labels:?}"
@@ -16612,25 +16433,11 @@ mod parse_tests {
     }
 
     fn transfer_card_labels(app: &mut DataBeamApp) -> Vec<(String, egui::Rect)> {
-        let ctx = egui::Context::default();
-        crate::theme::apply_theme(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 560.0));
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ui_ctx| {
-                egui::CentralPanel::default().show(ui_ctx, |ui| {
-                    app.show_transfer_status(ui);
-                });
-            },
-        );
-        let mut labels = Vec::new();
-        for shape in &output.shapes {
-            collect_test_labels(&shape.shape, &mut labels);
-        }
-        labels
+        render_themed_labels(egui::vec2(520.0, 560.0), |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| {
+                app.show_transfer_status(ui);
+            });
+        })
     }
 
     #[test]
@@ -16682,25 +16489,12 @@ mod parse_tests {
             "the transfer card must not repeat the header's VPN/timeout badge: {card:?}"
         );
 
-        let ctx = egui::Context::default();
-        crate::theme::apply_theme(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 560.0));
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ui_ctx| {
-                app.show_top_bar(ui_ctx);
-                egui::CentralPanel::default().show(ui_ctx, |ui| {
-                    app.show_transfer_status(ui);
-                });
-            },
-        );
-        let mut labels = Vec::new();
-        for shape in &output.shapes {
-            collect_test_labels(&shape.shape, &mut labels);
-        }
+        let labels = render_themed_labels(egui::vec2(520.0, 560.0), |ui_ctx| {
+            app.show_top_bar(ui_ctx);
+            egui::CentralPanel::default().show(ui_ctx, |ui| {
+                app.show_transfer_status(ui);
+            });
+        });
         let vpn_badges: Vec<_> = labels
             .iter()
             .filter(|(text, _)| text.contains("VPN detected") || text.contains("Local & Peer VPN"))
@@ -16767,8 +16561,7 @@ mod parse_tests {
 
     #[test]
     fn saved_custom_croc_relay_management_password_rules_and_isolation() {
-        let dir = tempfile::tempdir().unwrap();
-        let _guard = SettingsFileGuard::set(&dir.path().join("settings.json"));
+        let _env = TestSettingsEnv::new();
         let mut app = DataBeamApp::default();
 
         // Non-public, non-loopback custom relay requires password before saving or transferring.

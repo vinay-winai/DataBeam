@@ -1,7 +1,7 @@
 use crate::backend::{
-    available_disk_space, croc_receive_working_with_network_timeouts, format_size_unit,
-    parse_croc_direction, CrocNetworkWatch, CrocOfferAction, CrocPartialDecision,
-    CrocReceiveOptions, CrocRoute, ProcessHandle, TransferMsg,
+    available_disk_space, croc_receive_working, format_size_unit, parse_croc_direction,
+    CrocManagedReceive, CrocOfferAction, CrocPartialDecision, CrocReceiveOptions, CrocRoute,
+    ProcessHandle, TransferMsg,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -244,6 +244,7 @@ struct Offer {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct SendEntry {
     pub id: String,
     pub mode: TransferEngine,
@@ -340,6 +341,18 @@ fn write_json_atomic_with_sync<T: Serialize>(
     Ok(())
 }
 
+fn upgrade_legacy_json<T: Serialize>(dir: &Path, path: &Path, value: &T, aad: &[u8]) {
+    let _ = crate::secure_storage::write_encrypted_json_atomic(
+        key_dir_for_history(dir),
+        dir,
+        path,
+        value,
+        aad,
+        false,
+        false,
+    );
+}
+
 fn load_json_entries<T: Serialize + for<'de> Deserialize<'de>>(
     dir: &Path,
     kind: &str,
@@ -378,15 +391,7 @@ fn load_json_entries<T: Serialize + for<'de> Deserialize<'de>>(
                 return None;
             }
             if was_legacy {
-                let _ = crate::secure_storage::write_encrypted_json_atomic(
-                    key_dir,
-                    dir,
-                    &path,
-                    &entry,
-                    aad.as_bytes(),
-                    false,
-                    false,
-                );
+                upgrade_legacy_json(dir, &path, &entry, aad.as_bytes());
             }
             Some(entry)
         })
@@ -713,15 +718,7 @@ pub fn read_received_text(history: &Path, id: &str) -> io::Result<String> {
         aad.as_bytes(),
     )?;
     if was_legacy {
-        let _ = crate::secure_storage::write_encrypted_json_atomic(
-            key_dir_for_history(history),
-            history,
-            &path,
-            &text,
-            aad.as_bytes(),
-            false,
-            false,
-        );
+        upgrade_legacy_json(history, &path, &text, aad.as_bytes());
     }
     Ok(text)
 }
@@ -780,14 +777,20 @@ pub fn clear_completed_receive(history: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
-pub fn clear_all_receive_sas_tokens(history: &Path) -> io::Result<()> {
-    for mut entry in read_entries(history) {
-        if entry.sas_resume_token.take().is_some() {
-            let aad = format!("databeam:history-recv:{}", entry.id);
+fn clear_sas_tokens_in<T: Serialize>(
+    dir: &Path,
+    entries: Vec<T>,
+    kind: &str,
+    mut path_and_aad_id: impl FnMut(&mut T) -> Option<(PathBuf, String)>,
+) -> io::Result<()> {
+    let key_dir = key_dir_for_history(dir);
+    for mut entry in entries {
+        if let Some((path, id)) = path_and_aad_id(&mut entry) {
+            let aad = format!("databeam:history-{kind}:{id}");
             crate::secure_storage::write_encrypted_json_atomic(
-                key_dir_for_history(history),
-                history,
-                &entry.receipt(history),
+                key_dir,
+                dir,
+                &path,
                 &entry,
                 aad.as_bytes(),
                 true,
@@ -798,22 +801,22 @@ pub fn clear_all_receive_sas_tokens(history: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn clear_all_receive_sas_tokens(history: &Path) -> io::Result<()> {
+    clear_sas_tokens_in(history, read_entries(history), "recv", |entry| {
+        entry
+            .sas_resume_token
+            .take()
+            .map(|_| (entry.receipt(history), entry.id.clone()))
+    })
+}
+
 pub fn clear_all_send_sas_tokens(send_dir: &Path) -> io::Result<()> {
-    for mut entry in send_entries(send_dir) {
-        if entry.sas_resume_token.take().is_some() {
-            let aad = format!("databeam:history-send:{}", entry.id);
-            crate::secure_storage::write_encrypted_json_atomic(
-                key_dir_for_history(send_dir),
-                send_dir,
-                &send_dir.join(format!("{}.json", entry.id)),
-                &entry,
-                aad.as_bytes(),
-                true,
-                false,
-            )?;
-        }
-    }
-    Ok(())
+    clear_sas_tokens_in(send_dir, send_entries(send_dir), "send", |entry| {
+        entry
+            .sas_resume_token
+            .take()
+            .map(|_| (send_dir.join(format!("{}.json", entry.id)), entry.id.clone()))
+    })
 }
 
 pub fn clear_all_for_compat_break(history: &Path, send_dir: &Path, receive_dests: &[PathBuf]) {
@@ -1224,34 +1227,6 @@ fn wait_for_partial_decision(
     }
 }
 
-#[cfg(test)]
-pub fn start(
-    history: PathBuf,
-    destination: PathBuf,
-    code: String,
-    binary: &str,
-    previous: Option<ReceiveEntry>,
-    unwrap_on_save: bool,
-    relay: Option<String>,
-) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
-    start_with_sas_vpn_network_and_relay_password(
-        history,
-        destination,
-        code,
-        binary,
-        previous,
-        unwrap_on_save,
-        relay,
-        None,
-        false,
-        Duration::from_secs(6),
-        Duration::from_secs(30),
-        false,
-        false,
-        None,
-    )
-}
-
 fn effective_receive_sas_resume_token(confirm_sas: bool, token: &Option<String>) -> Option<String> {
     if confirm_sas {
         token.clone()
@@ -1260,23 +1235,20 @@ fn effective_receive_sas_resume_token(confirm_sas: bool, token: &Option<String>)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn start_with_sas_vpn_network_and_relay_password(
+pub fn start(
     history: PathBuf,
     destination: PathBuf,
-    code: String,
     binary: &str,
     previous: Option<ReceiveEntry>,
     unwrap_on_save: bool,
-    relay: Option<String>,
-    relay_password: Option<String>,
-    confirm_sas: bool,
-    alternate_relay_wait: std::time::Duration,
-    connection_wait: std::time::Duration,
-    local_vpn: bool,
-    allow_peer_vpn_wait: bool,
-    network_watch: Option<CrocNetworkWatch>,
+    mut opts: CrocReceiveOptions,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
+    let code = std::mem::take(&mut opts.code);
+    let connection_wait = *opts
+        .reconnect_timeout
+        .get_or_insert_with(|| Duration::from_secs(30));
+    opts.alternate_relay_wait.get_or_insert_with(|| Duration::from_secs(6));
+    let allow_peer_vpn_wait = opts.allow_peer_vpn_wait;
     fs::create_dir_all(&history)?;
     let is_fresh = previous.is_none();
     let review_changes = previous.as_ref().is_some_and(|entry| entry.can_change_code(&history));
@@ -1397,29 +1369,20 @@ pub fn start_with_sas_vpn_network_and_relay_password(
             check_croc_offer_storage(&gate_destination, &gate_work, &offer)
                 .map(|()| CrocOfferAction::Ready)
         });
-        croc_receive_working_with_network_timeouts(
-            CrocReceiveOptions {
-                code: code.clone(),
-                output_dir: Some(work),
-                confirm_sas,
-                sas_resume_token: effective_receive_sas_resume_token(
-                    confirm_sas,
-                    &entry.sas_resume_token,
-                ),
-                local_vpn,
-                allow_peer_vpn_wait,
-                relay_password,
-                easy_sendme: false,
-            },
+        opts.code = code.clone();
+        opts.output_dir = Some(work);
+        opts.sas_resume_token =
+            effective_receive_sas_resume_token(opts.confirm_sas, &entry.sas_resume_token);
+        opts.easy_sendme = false;
+        croc_receive_working(
+            opts,
             binary,
-            entry.offer(&history),
-            changed,
-            review_changes,
-            relay,
-            Some(offer_gate),
-            alternate_relay_wait,
-            Some(connection_wait),
-            network_watch,
+            CrocManagedReceive {
+                offer: entry.offer(&history),
+                replacement_code: changed,
+                review_changes,
+                offer_gate: Some(offer_gate),
+            },
         )
     };
     let connect_handle = ProcessHandle {
@@ -1616,24 +1579,20 @@ pub fn start_with_sas_vpn_network_and_relay_password(
 mod tests {
     use super::*;
 
-    #[test]
-    fn always_unwrap_saves_in_destination_and_preserves_collisions() {
-        let temp = tempfile::tempdir().unwrap();
-        let history = temp.path().join("history");
-        fs::create_dir(&history).unwrap();
-        let mut entry = ReceiveEntry {
-            id: format!("{:032x}", 1),
+    fn test_receive_entry(id: impl Into<String>, destination: PathBuf) -> ReceiveEntry {
+        ReceiveEntry {
+            id: id.into(),
             mode: ReceiveMode::Croc,
             ticket: None,
             blob_root: None,
-            destination: temp.path().to_owned(),
-            original_code: Some("example-code".into()),
-            code: Some("example-code".into()),
+            destination,
+            original_code: None,
+            code: None,
             wrapper: None,
             done: 0,
-            total: 10,
+            total: 0,
             complete: false,
-            ready_to_save: true,
+            ready_to_save: false,
             unwrap_on_save: true,
             is_text: false,
             updated: 0,
@@ -1643,6 +1602,20 @@ mod tests {
             name: String::new(),
             sas_resume_token: None,
             error: String::new(),
+        }
+    }
+
+    #[test]
+    fn always_unwrap_saves_in_destination_and_preserves_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let history = temp.path().join("history");
+        fs::create_dir(&history).unwrap();
+        let mut entry = ReceiveEntry {
+            original_code: Some("example-code".into()),
+            code: Some("example-code".into()),
+            total: 10,
+            ready_to_save: true,
+            ..test_receive_entry(format!("{:032x}", 1), temp.path().to_owned())
         };
         let work = entry.work();
         fs::create_dir_all(work.join("Photos/empty")).unwrap();
@@ -1740,11 +1713,10 @@ mod tests {
         let (events, receiver) = start(
             history.clone(),
             destination.clone(),
-            code,
             &binary,
             None,
             false,
-            None,
+            CrocReceiveOptions { code, ..Default::default() },
         )
         .unwrap();
         let _receiver = CancelOnDrop(receiver);
@@ -1821,11 +1793,10 @@ mod tests {
         let (events, receiver) = start(
             history.clone(),
             destination,
-            code,
             &binary,
             None,
             false,
-            None,
+            CrocReceiveOptions { code, ..Default::default() },
         )
         .unwrap();
         let _receiver = CancelOnDrop(receiver);
@@ -1902,21 +1873,17 @@ mod tests {
         });
         use crate::backend::CancelOnDrop;
         let s1_guard = CancelOnDrop(s1);
-        let (r1_rx, r1) = start_with_sas_vpn_network_and_relay_password(
+        let (r1_rx, r1) = start(
             history.clone(),
             destination.clone(),
-            code1,
             &binary,
             None,
             true,
-            None,
-            None,
-            true,
-            Duration::from_secs(6),
-            Duration::from_secs(30),
-            false,
-            false,
-            None,
+            CrocReceiveOptions {
+                code: code1,
+                confirm_sas: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let r1_guard = CancelOnDrop(r1);
@@ -1972,21 +1939,17 @@ mod tests {
         });
         let _s2_guard = CancelOnDrop(s2);
         let entry_id = partial.id.clone();
-        let (r2_rx, r2) = start_with_sas_vpn_network_and_relay_password(
+        let (r2_rx, r2) = start(
             history.clone(),
             destination.clone(),
-            code2,
             &binary,
             Some(partial),
             true,
-            None,
-            None,
-            true,
-            Duration::from_secs(6),
-            Duration::from_secs(30),
-            false,
-            false,
-            None,
+            CrocReceiveOptions {
+                code: code2,
+                confirm_sas: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let _r2_guard = CancelOnDrop(r2);
@@ -2061,27 +2024,13 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         let make_entry = |id: &str, code: &str, total: u64, ready_to_save: bool| ReceiveEntry {
-            id: id.into(),
-            mode: ReceiveMode::Croc,
-            ticket: None,
-            blob_root: None,
-            destination: dest.clone(),
             original_code: Some(code.into()),
             code: Some(code.into()),
-            wrapper: None,
             done: if ready_to_save { total } else { 4096 },
             total,
-            complete: false,
             ready_to_save,
             unwrap_on_save: false,
-            is_text: false,
-            updated: 0,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
-            name: String::new(),
-            sas_resume_token: None,
-            error: String::new(),
+            ..test_receive_entry(id, dest.clone())
         };
 
         let id1 = format!("{:032x}", 1);
@@ -2165,40 +2114,23 @@ mod tests {
             mode: TransferEngine::Croc,
             title: "clip.mp4".into(),
             paths: vec![dir.path().join("clip.mp4")],
-            text: None,
             code: Some("1234-alpha-beta".into()),
-            ticket: None,
-            broadcast: false,
-            browser: false,
             total: 5000,
-            complete: false,
-            updated: 0,
-            updated_subsec_nanos: 0,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
-            sas_resume_token: None,
             error: "Stopped".into(),
+            ..Default::default()
         };
         let mut e2 = SendEntry {
             id: id_complete.clone(),
             mode: TransferEngine::Sendme,
             title: "notes.txt".into(),
-            paths: vec![],
             text: Some("hello world".into()),
-            code: None,
             ticket: Some("blob123".into()),
-            broadcast: false,
-            browser: false,
             total: 11,
             complete: true,
-            updated: 0,
-            updated_subsec_nanos: 0,
             completed_at: Some(100),
             elapsed_ms: Some(250),
             route: Some(CrocRoute::Direct),
-            sas_resume_token: None,
-            error: String::new(),
+            ..Default::default()
         };
         save_send(&send_dir, &mut e1).unwrap();
         save_send(&send_dir, &mut e2).unwrap();
@@ -2256,21 +2188,13 @@ mod tests {
                 id,
                 mode: TransferEngine::Croc,
                 title: format!("file-{index}.bin"),
-                paths: vec![],
-                text: None,
                 code: Some("alpha-beta-gamma".into()),
-                ticket: None,
-                broadcast: false,
-                browser: false,
                 total: 100,
                 complete: true,
-                updated: 0,
-                updated_subsec_nanos: 0,
                 completed_at: Some(1_000 + u64::from(index)),
                 elapsed_ms: Some(10),
                 route: Some(CrocRoute::Direct),
-                sas_resume_token: None,
-                error: String::new(),
+                ..Default::default()
             };
             save_send(&send_dir, &mut entry).unwrap();
             entry.updated = 1_000 + u64::from(index);
@@ -2289,27 +2213,18 @@ mod tests {
         for index in 1..=23u32 {
             let id = format!("{:032x}", 100 + index);
             let entry = ReceiveEntry {
-                id: id.clone(),
                 mode: ReceiveMode::Sendme,
-                destination: dest.clone(),
-                original_code: None,
-                code: None,
                 ticket: Some(format!("ticket-{index}")),
-                blob_root: None,
-                wrapper: None,
                 complete: true,
                 ready_to_save: index == 2,
                 unwrap_on_save: false,
-                is_text: false,
                 updated: 2_000 + u64::from(index),
                 completed_at: Some(2_000 + u64::from(index)),
                 elapsed_ms: Some(10),
                 route: Some(CrocRoute::Relay),
                 done: 100,
                 total: 100,
-                name: String::new(),
-                sas_resume_token: None,
-                error: String::new(),
+                ..test_receive_entry(id, dest.clone())
             };
             write_json_atomic(&recv_dir, &entry.receipt(&recv_dir), &entry).unwrap();
         }
@@ -2362,27 +2277,14 @@ mod tests {
 
         let id_ready = format!("{:032x}", 20);
         let mut ready = ReceiveEntry {
-            id: id_ready.clone(),
-            mode: ReceiveMode::Croc,
-            ticket: None,
-            blob_root: None,
-            destination: dest.clone(),
             original_code: Some("ready-code-1".into()),
             code: Some("ready-code-1".into()),
             wrapper: Some("bundle_databeam".into()),
             done: 4096,
             total: 4096,
-            complete: false,
             ready_to_save: true,
             unwrap_on_save: false,
-            is_text: false,
-            updated: 0,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
-            name: String::new(),
-            sas_resume_token: None,
-            error: String::new(),
+            ..test_receive_entry(id_ready.clone(), dest.clone())
         };
         fs::create_dir_all(ready.work()).unwrap();
         fs::write(ready.work().join("clip.bin"), vec![9u8; 4096]).unwrap();
@@ -2414,35 +2316,31 @@ mod tests {
         ready.save(&history).unwrap();
         assert!(matching_partial_croc(&history, &incoming, "new-probe", "other-code").is_none());
 
-        let Err(err) = start(history.clone(), dest.clone(), "other-code".into(), "croc", Some(ready), false, None) else {
+        let Err(err) = start(
+            history.clone(),
+            dest.clone(),
+            "croc",
+            Some(ready),
+            false,
+            CrocReceiveOptions { code: "other-code".into(), ..Default::default() },
+        ) else {
             panic!("completed entry should not resume");
         };
         assert!(err.to_string().contains("Cannot resume"), "{err}");
 
         let invalid = ReceiveEntry {
-            id: "../bad-id".into(),
-            mode: ReceiveMode::Croc,
-            ticket: None,
-            blob_root: None,
-            destination: dest.clone(),
-            original_code: None,
             code: Some("c".into()),
-            wrapper: None,
-            done: 0,
-            total: 0,
-            complete: false,
-            ready_to_save: false,
             unwrap_on_save: false,
-            is_text: false,
-            updated: 0,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
-            name: String::new(),
-            sas_resume_token: None,
-            error: String::new(),
+            ..test_receive_entry("../bad-id", dest.clone())
         };
-        let Err(err) = start(history, dest, "c".into(), "croc", Some(invalid), false, None) else {
+        let Err(err) = start(
+            history,
+            dest,
+            "croc",
+            Some(invalid),
+            false,
+            CrocReceiveOptions { code: "c".into(), ..Default::default() },
+        ) else {
             panic!("invalid id should not resume");
         };
         assert!(err.to_string().contains("Cannot resume"), "{err}");
@@ -2457,27 +2355,14 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         let make_recv = |id: &str, complete: bool| ReceiveEntry {
-            id: id.into(),
-            mode: ReceiveMode::Croc,
-            ticket: None,
-            blob_root: None,
-            destination: dest.clone(),
-            original_code: None,
             code: Some("code".into()),
-            wrapper: None,
             done: if complete { 10 } else { 5 },
             total: 10,
             complete,
-            ready_to_save: false,
-            unwrap_on_save: true,
-            is_text: false,
             updated: 1,
             completed_at: complete.then_some(2),
-            elapsed_ms: None,
-            route: None,
             name: "item.bin".into(),
-            sas_resume_token: None,
-            error: String::new(),
+            ..test_receive_entry(id, dest.clone())
         };
         let done_id = "11111111111141118111111111111111";
         let part_id = "22222222222242228222222222222222";
@@ -2492,20 +2377,10 @@ mod tests {
             mode: ReceiveMode::Sendme,
             title: "sent.bin".into(),
             total: 10,
-            paths: Vec::new(),
-            text: None,
-            code: None,
-            ticket: None,
-            broadcast: false,
-            browser: false,
             updated: 1,
-            updated_subsec_nanos: 0,
             completed_at: complete.then_some(2),
-            elapsed_ms: None,
-            route: None,
-            sas_resume_token: None,
             complete,
-            error: String::new(),
+            ..Default::default()
         };
         let mut s_done = make_send(done_id, true);
         let mut s_part = make_send(part_id, false);
@@ -2541,27 +2416,12 @@ mod tests {
         let id = "33333333333343338333333333333333";
         fs::create_dir_all(dest.join(format!(".databeam-croc-{id}"))).unwrap();
         let recv = ReceiveEntry {
-            id: id.into(),
-            mode: ReceiveMode::Croc,
-            ticket: None,
-            blob_root: None,
-            destination: dest,
-            original_code: None,
             code: Some("123-alpha-beta".into()),
-            wrapper: None,
-            done: 0,
             total: 10,
-            complete: false,
-            ready_to_save: false,
-            unwrap_on_save: true,
-            is_text: false,
             updated: 1,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
             name: "item.bin".into(),
             sas_resume_token: Some("legacy-tok".into()),
-            error: String::new(),
+            ..test_receive_entry(id, dest)
         };
         let recv_path = recv.receipt(&history);
         write_json_atomic(&history, &recv_path, &recv).unwrap();
@@ -2577,20 +2437,11 @@ mod tests {
             mode: ReceiveMode::Croc,
             title: "sent.bin".into(),
             total: 10,
-            paths: Vec::new(),
             text: Some("secret".into()),
             code: Some("123-alpha-beta".into()),
-            ticket: None,
-            broadcast: false,
-            browser: false,
             updated: 1,
-            updated_subsec_nanos: 0,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
             sas_resume_token: Some("send-tok".into()),
-            complete: false,
-            error: String::new(),
+            ..Default::default()
         };
         let send_path = send_dir.join(format!("{id}.json"));
         write_json_atomic(&send_dir, &send_path, &send).unwrap();
@@ -2627,27 +2478,12 @@ mod tests {
         fs::write(work.join("part.bin"), b"partial").unwrap();
 
         ReceiveEntry {
-            id: id.into(),
-            mode: ReceiveMode::Croc,
-            ticket: None,
-            blob_root: None,
-            destination: dest.clone(),
-            original_code: None,
             code: Some("code".into()),
-            wrapper: None,
             done: 5,
             total: 10,
-            complete: false,
-            ready_to_save: false,
-            unwrap_on_save: true,
-            is_text: false,
             updated: 1,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
             name: "item.bin".into(),
-            sas_resume_token: None,
-            error: String::new(),
+            ..test_receive_entry(id, dest.clone())
         }
         .save(&history)
         .unwrap();
@@ -2684,27 +2520,14 @@ mod tests {
         let token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         let recv_id = "66666666666666668666666666666666";
         let recv = ReceiveEntry {
-            id: recv_id.into(),
-            mode: ReceiveMode::Croc,
-            ticket: None,
-            blob_root: None,
-            destination: dest,
             original_code: Some("old-code".into()),
             code: Some("old-code".into()),
-            wrapper: None,
             done: 12,
             total: 24,
-            complete: false,
-            ready_to_save: false,
-            unwrap_on_save: true,
-            is_text: false,
             updated: 111_222,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
             name: "part.bin".into(),
             sas_resume_token: Some(token.into()),
-            error: String::new(),
+            ..test_receive_entry(recv_id, dest)
         };
         fs::create_dir_all(recv.work()).unwrap();
         let aad_r = format!("databeam:history-recv:{recv_id}");
@@ -2725,20 +2548,12 @@ mod tests {
             mode: TransferEngine::Croc,
             title: "file.bin".into(),
             paths: vec![dir.path().join("file.bin")],
-            text: None,
             code: Some("send-code".into()),
-            ticket: None,
-            broadcast: false,
-            browser: false,
             total: 24,
-            complete: false,
             updated: 333_444,
             updated_subsec_nanos: 555_666,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
             sas_resume_token: Some(token.into()),
-            error: String::new(),
+            ..Default::default()
         };
         let aad_s = format!("databeam:history-send:{send_id}");
         crate::secure_storage::write_encrypted_json_atomic(
@@ -2813,11 +2628,10 @@ mod tests {
         let (rx, _handle) = start(
             history.clone(),
             dest.clone(),
-            "test-word-code".into(),
             script.to_str().unwrap(),
             None,
             true,
-            None,
+            CrocReceiveOptions { code: "test-word-code".into(), ..Default::default() },
         )
         .unwrap();
 
@@ -2881,27 +2695,12 @@ mod tests {
 
         let id = format!("{:032x}", 901);
         let mut entry = ReceiveEntry {
-            id: id.clone(),
-            mode: ReceiveMode::Croc,
-            ticket: None,
-            blob_root: None,
-            destination: dest.clone(),
             original_code: Some("1234-secret".into()),
             code: Some("1234-secret".into()),
-            wrapper: None,
-            done: 0,
-            total: 0,
-            complete: false,
-            ready_to_save: false,
             unwrap_on_save: false,
-            is_text: false,
             updated: 1,
-            completed_at: None,
-            elapsed_ms: None,
-            route: None,
-            name: String::new(),
             sas_resume_token: Some("tok".into()),
-            error: String::new(),
+            ..test_receive_entry(id.clone(), dest.clone())
         };
         let huge = format!("{}☕{}", "x".repeat(MAX_HISTORY_TEXT_BYTES - 1), "tail");
         finish_text_receive(&history, &mut entry, &huge).unwrap();

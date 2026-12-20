@@ -471,16 +471,23 @@ impl AppUpdater {
         self.online_probe = Some(probe);
     }
 
-    pub fn check(&mut self, ctx: &egui::Context) {
-        if self.busy() || self.installing {
-            return;
-        }
-        self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+    fn check_online_or_set_offline(&mut self) -> bool {
         if matches!(&self.online_probe, Some(probe) if !probe()) {
             self.status = Some(OFFLINE_CHECK_MESSAGE.into());
-            return;
+            false
+        } else {
+            true
         }
-        self.status = Some("Checking for updates…".into());
+    }
+
+    fn spawn_task<T: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        status: String,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        wrap: impl FnOnce(Result<T, String>) -> Event + Send + 'static,
+    ) {
+        self.status = Some(status);
         let check_live_route = self.online_probe.is_none();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -489,11 +496,22 @@ impl AppUpdater {
             let result = if check_live_route && !has_internet_route() {
                 Err(offline_error_message(crate::vpn::is_vpn_active()))
             } else {
-                fetch_update()
+                work()
             };
-            let _ = tx.send(Event::Checked(result));
+            let _ = tx.send(wrap(result));
             wake.request_repaint();
         });
+    }
+
+    pub fn check(&mut self, ctx: &egui::Context) {
+        if self.busy() || self.installing {
+            return;
+        }
+        self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+        if !self.check_online_or_set_offline() {
+            return;
+        }
+        self.spawn_task(ctx, "Checking for updates…".into(), fetch_update, Event::Checked);
     }
 
     pub fn install(&mut self, ctx: &egui::Context) {
@@ -504,26 +522,18 @@ impl AppUpdater {
             self.check(ctx);
             return;
         };
-        if matches!(&self.online_probe, Some(probe) if !probe()) {
+        if !self.check_online_or_set_offline() {
             self.next_check = Some(Instant::now() + CHECK_INTERVAL);
-            self.status = Some(OFFLINE_CHECK_MESSAGE.into());
             return;
         }
         self.installing = true;
-        self.status = Some(format!("Downloading and verifying v{}…", update.version));
-        let check_live_route = self.online_probe.is_none();
-        let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
-        let wake = ctx.clone();
-        crate::backend::spawn_worker(move || {
-            let result = if check_live_route && !has_internet_route() {
-                Err(offline_error_message(crate::vpn::is_vpn_active()))
-            } else {
-                install::prepare(&update).and_then(|prepared| prepared.launch())
-            };
-            let _ = tx.send(Event::Prepared(result));
-            wake.request_repaint();
-        });
+        let status = format!("Downloading and verifying v{}…", update.version);
+        self.spawn_task(
+            ctx,
+            status,
+            move || install::prepare(&update).and_then(|prepared| prepared.launch()),
+            Event::Prepared,
+        );
     }
 
     /// Returns true when a replacement helper is ready and the app should exit.

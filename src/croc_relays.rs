@@ -916,24 +916,39 @@ fn fetch_manifest() -> Result<CrocRelayPool, String> {
     parse_manifest(&body)
 }
 
+fn select_esm_relays(
+    current: &CrocRelayPool,
+    manifest: Option<&CrocRelayPool>,
+) -> (Vec<String>, u64) {
+    match manifest {
+        Some(manifest) if manifest.esm_revision >= current.esm_revision => {
+            (manifest.esm_relays.clone(), manifest.esm_revision)
+        }
+        _ => (current.esm_relays.clone(), current.esm_revision),
+    }
+}
+
 fn merge_pool_sources(
     current: &CrocRelayPool,
     dns_result: Result<CrocRelayPool, String>,
     manifest_result: Result<CrocRelayPool, String>,
 ) -> Result<CrocRelayPool, String> {
     match (dns_result, manifest_result) {
-        (Ok(dns), Ok(manifest)) => {
-            let fresh_manifest = manifest.revision >= current.revision;
+        (Ok(dns), manifest_result) => {
+            let manifest = manifest_result.ok();
+            let fresh_manifest = manifest
+                .as_ref()
+                .filter(|m| m.revision >= current.revision);
             let (override_public_relays, min_compat_pool_size, prev_pool_size, relays, compat_pool_sizes) =
-                if fresh_manifest && manifest.override_public_relays {
+                if let Some(m) = fresh_manifest.filter(|m| m.override_public_relays) {
                     (
                         true,
-                        manifest.min_compat_pool_size,
-                        manifest.prev_pool_size,
-                        manifest.relays,
-                        manifest.compat_pool_sizes,
+                        m.min_compat_pool_size,
+                        m.prev_pool_size,
+                        m.relays.clone(),
+                        m.compat_pool_sizes.clone(),
                     )
-                } else if !fresh_manifest && current.override_public_relays {
+                } else if fresh_manifest.is_none() && current.override_public_relays {
                     (
                         true,
                         current.min_compat_pool_size,
@@ -942,16 +957,9 @@ fn merge_pool_sources(
                         current.compat_pool_sizes.clone(),
                     )
                 } else {
-                    let min_compat = if fresh_manifest {
-                        manifest.min_compat_pool_size
-                    } else {
-                        current.min_compat_pool_size
-                    };
-                    let manifest_prev = if fresh_manifest {
-                        manifest.prev_pool_size
-                    } else {
-                        None
-                    };
+                    let min_compat = fresh_manifest
+                        .map_or(current.min_compat_pool_size, |m| m.min_compat_pool_size);
+                    let manifest_prev = fresh_manifest.and_then(|m| m.prev_pool_size);
                     let (compat, prev) = resolve_doh_compat(
                         current,
                         &dns,
@@ -961,17 +969,10 @@ fn merge_pool_sources(
                     );
                     (false, min_compat, prev, dns.relays, compat)
                 };
-            let (esm_relays, esm_revision) = if manifest.esm_revision >= current.esm_revision {
-                (manifest.esm_relays, manifest.esm_revision)
-            } else {
-                (current.esm_relays.clone(), current.esm_revision)
-            };
             // Keep public revision strictly independent from esm_revision (A6).
-            let next_rev = if fresh_manifest {
-                dns.revision.max(manifest.revision)
-            } else {
-                dns.revision.max(current.revision)
-            };
+            let (esm_relays, esm_revision) = select_esm_relays(current, manifest.as_ref());
+            let next_rev = fresh_manifest
+                .map_or_else(|| dns.revision.max(current.revision), |m| dns.revision.max(m.revision));
             Ok(CrocRelayPool {
                 version: dns.version,
                 revision: next_rev,
@@ -984,42 +985,13 @@ fn merge_pool_sources(
                 esm_revision,
             })
         }
-        (Ok(dns), Err(_)) => {
-            let (relays, compat_pool_sizes, prev_pool_size) = if current.override_public_relays {
-                (
-                    current.relays.clone(),
-                    current.compat_pool_sizes.clone(),
-                    current.prev_pool_size,
-                )
-            } else {
-                let (compat, prev) = resolve_doh_compat(
-                    current,
-                    &dns,
-                    current.min_compat_pool_size,
-                    None,
-                    false,
-                );
-                (dns.relays, compat, prev)
-            };
-            Ok(CrocRelayPool {
-                version: dns.version,
-                revision: dns.revision.max(current.revision),
-                relays,
-                compat_pool_sizes,
-                override_public_relays: current.override_public_relays,
-                min_compat_pool_size: current.min_compat_pool_size,
-                prev_pool_size,
-                esm_relays: current.esm_relays.clone(),
-                esm_revision: current.esm_revision,
-            })
-        }
         (Err(_), Ok(manifest)) => {
             let fresh_manifest = manifest.revision >= current.revision;
             let (relays, compat_pool_sizes, override_public_relays, min_compat_pool_size, prev_pool_size) =
                 if fresh_manifest {
                     (
-                        manifest.relays,
-                        manifest.compat_pool_sizes,
+                        manifest.relays.clone(),
+                        manifest.compat_pool_sizes.clone(),
                         manifest.override_public_relays,
                         manifest.min_compat_pool_size,
                         manifest.prev_pool_size,
@@ -1033,12 +1005,8 @@ fn merge_pool_sources(
                         current.prev_pool_size,
                     )
                 };
-            let (esm_relays, esm_revision) = if manifest.esm_revision >= current.esm_revision {
-                (manifest.esm_relays, manifest.esm_revision)
-            } else {
-                (current.esm_relays.clone(), current.esm_revision)
-            };
             // Keep public revision strictly independent from esm_revision (A6).
+            let (esm_relays, esm_revision) = select_esm_relays(current, Some(&manifest));
             Ok(CrocRelayPool {
                 version: manifest.version,
                 revision: manifest.revision.max(current.revision),
