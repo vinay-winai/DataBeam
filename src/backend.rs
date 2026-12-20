@@ -1270,8 +1270,10 @@ pub enum TransferMsg {
     CrocRoute(Option<CrocRoute>),
     /// Croc joined the room on an external relay (control connection ready).
     /// Carries the relay endpoint this attempt is using (custom override,
-    /// rotation candidate, or the code-derived public relay).
-    CrocRelayJoined(String),
+    /// rotation candidate, or the code-derived public relay) plus whether
+    /// this attempt was configured with an explicit relay (attempt-local,
+    /// immune to later Settings changes).
+    CrocRelayJoined(String, bool),
     PeerVpn(bool),
 }
 
@@ -3987,6 +3989,7 @@ where
             let effective_relay = relay_override.as_deref().or(rotation_relay.as_deref());
             // Endpoint reported once the relay room is joined. ESM attempts
             // keep the old silent behavior (their relay choice is internal).
+            let joined_custom_relay = relay_override.is_some();
             let joined_relay = effective_relay.map(str::to_owned).or_else(|| {
                 if custom_relay || easy_sendme {
                     None
@@ -4060,6 +4063,7 @@ where
                 let transfer_watch = transfer_watch.clone();
                 let network_watch = network_watch.clone();
                 let joined_relay = joined_relay.clone();
+                let joined_custom_relay = joined_custom_relay;
                 spawn_worker_join(move || {
                     if is_stdout && !announce_code {
                         // Croc writes the exact text payload to stdout, while
@@ -4095,8 +4099,10 @@ where
                                     && strip_ansi(line).trim() == "DATABEAM_RELAY_JOINED_V1"
                                 {
                                     if let Some(endpoint) = &joined_relay {
-                                        let _ =
-                                            tx.send(TransferMsg::CrocRelayJoined(endpoint.clone()));
+                                        let _ = tx.send(TransferMsg::CrocRelayJoined(
+                                            endpoint.clone(),
+                                            joined_custom_relay,
+                                        ));
                                     }
                                     return;
                                 }

@@ -1780,7 +1780,7 @@ class MainActivity:ComponentActivity() {
             Toast.makeText(this,"Finish or stop the current transfer first",Toast.LENGTH_SHORT).show();return
         }
         AppSettings.selectCustomRelay(this,null)
-        renderCustomRelaysList()
+        if(::renderCustomRelaysList.isInitialized)renderCustomRelaysList()
         updatePanels()
         Toast.makeText(this,"Custom relay turned off — using public relays",Toast.LENGTH_SHORT).show()
     }

@@ -4567,6 +4567,12 @@ impl DataBeamApp {
                                 self.ticket_verification_status = status;
                             }
                             TransferMsg::CrocRoute(route) => {
+                                if self.selected_tool == SelectedTool::Croc && route.is_none() {
+                                    // Attempt ended (e.g. relay rotation): the
+                                    // joined-room notice names the old relay.
+                                    // Clear even if croc_route is already None.
+                                    self.croc_custom_relay_notice = None;
+                                }
                                 if self.selected_tool == SelectedTool::Croc && self.croc_route != route {
                                     self.croc_route = route;
                                     if route == Some(backend::CrocRoute::Direct) {
@@ -4579,21 +4585,16 @@ impl DataBeamApp {
                                     }
                                 }
                             }
-                            TransferMsg::CrocRelayJoined(endpoint) => {
+                            TransferMsg::CrocRelayJoined(endpoint, is_custom) => {
                                 // The relay room is joined. With a custom relay the
                                 // rendezvous now depends on the peer using the same
                                 // custom relay (and password); with a public relay
                                 // both sides derive it from the code, so the peer
                                 // needs no setup — the notice just names the relay.
+                                // Classification is attempt-local (backend flag):
+                                // receive-link relays and mid-transfer Settings
+                                // changes must not flip the wording.
                                 if self.selected_tool == SelectedTool::Croc {
-                                    let is_custom = match (
-                                        self.custom_croc_relay().as_deref()
-                                            .and_then(croc_relays::normalize_relay_for_match),
-                                        croc_relays::normalize_relay_for_match(&endpoint),
-                                    ) {
-                                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
-                                        _ => false,
-                                    };
                                     let message = if is_custom {
                                         if self.active_transfer_is_send() {
                                             format!("Sending via custom relay {endpoint} — make sure the receiver selected the same custom relay (and password).")
@@ -12546,8 +12547,11 @@ mod parse_tests {
             let (tx, rx) = mpsc::channel();
             app.transfer_rx = Some(rx);
             tx.send(TransferMsg::Started).unwrap();
-            tx.send(TransferMsg::CrocRelayJoined("relay.example.com:9009".to_string()))
-                .unwrap();
+            tx.send(TransferMsg::CrocRelayJoined(
+                "relay.example.com:9009".to_string(),
+                true,
+            ))
+            .unwrap();
             app.poll_transfer();
             assert_eq!(app.croc_custom_relay_notice.as_deref(), Some(expected), "send={send}");
             assert!(app.transfer_log.iter().any(|line| line == expected));
@@ -12560,14 +12564,27 @@ mod parse_tests {
         let (tx, rx) = mpsc::channel();
         app.transfer_rx = Some(rx);
         tx.send(TransferMsg::Started).unwrap();
-        tx.send(TransferMsg::CrocRelayJoined("1.getcroc.com:9009".to_string()))
-            .unwrap();
+        tx.send(TransferMsg::CrocRelayJoined(
+            "1.getcroc.com:9009".to_string(),
+            false,
+        ))
+        .unwrap();
         app.poll_transfer();
         assert_eq!(
             app.croc_custom_relay_notice.as_deref(),
             Some("Sending via public relay 1.getcroc.com:9009")
         );
-        // A direct/local route makes the relay-room notice stale: it clears.
+        // Route reset (relay rotation) clears the notice even though
+        // croc_route is already None in this app.
+        tx.send(TransferMsg::CrocRoute(None)).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.croc_custom_relay_notice, None);
+        // Rejoin, then a direct/local route makes the notice stale: it clears.
+        tx.send(TransferMsg::CrocRelayJoined(
+            "1.getcroc.com:9009".to_string(),
+            false,
+        ))
+        .unwrap();
         tx.send(TransferMsg::CrocRoute(Some(CrocRoute::Direct)))
             .unwrap();
         app.poll_transfer();
