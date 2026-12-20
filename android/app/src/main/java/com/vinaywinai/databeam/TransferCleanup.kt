@@ -805,9 +805,13 @@ object TransferCleanup {
         c:Context,
         state:JSONObject,
         sourceDigests:Map<String,Pair<Long,ByteArray>> = emptyMap(),
+        cancelled:()->Boolean = {false},
     ):Long {
         val id=state.getString("id");val directory=target(c.filesDir,"received/$id")
-        require(verify(c,directory,state.optJSONObject("published") ?: JSONObject(),state.optJSONObject("publishedDirectories") ?: JSONObject(),{},state.optString("nativeWrapper"),sourceDigests)){"Saved files could not be verified. Working copies were kept; resume to save them again."}
+        val check:()->Unit={check(!cancelled()){"Paused"}}
+        val verified=verify(c,directory,state.optJSONObject("published") ?: JSONObject(),state.optJSONObject("publishedDirectories") ?: JSONObject(),check,state.optString("nativeWrapper"),sourceDigests)
+        check()
+        require(verified){"Saved files could not be verified. Working copies were kept; resume to save them again."}
         record(c,state,"complete") // Durable publication receipts precede deletion.
         var reclaimed=remove(c.filesDir,"received/$id")
         if(state.optString("mode")=="Croc")CrocBatchReview.clear(c,id)

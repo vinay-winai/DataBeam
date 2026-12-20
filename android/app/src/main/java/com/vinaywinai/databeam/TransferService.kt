@@ -726,7 +726,7 @@ class TransferService : Service() {
                         }
                         if(unwrap)synchronized(this){state.put(if(crocFiles)"crocMoved" else "nativeMoved",true)}
                         val receipt=synchronized(this){JSONObject(state.toString())}
-                        TransferCleanup.saved(this,receipt,sourceDigests)
+                        TransferCleanup.saved(this,receipt,sourceDigests,{stopping.get()})
                         synchronized(this){
                             state.put("workingCleaned",true)
                             state.remove("nativeReadyToSave")
