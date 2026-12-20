@@ -1174,7 +1174,7 @@ async fn show_provide_progress_with_logging(
         started: bool,
         payload_completed: bool,
         pending_failure: Option<&'static str>,
-        failure_emitted: bool,
+        epoch: u64,
         generation: u64,
         last_request: Option<Instant>,
     }
@@ -1191,7 +1191,7 @@ async fn show_provide_progress_with_logging(
             state.started = false;
             state.payload_completed = false;
             state.pending_failure = None;
-            state.failure_emitted = false;
+            state.epoch = state.epoch.wrapping_add(1);
             state.generation = state.generation.wrapping_add(1);
             state.last_request = None;
         }
@@ -1204,7 +1204,7 @@ async fn show_provide_progress_with_logging(
 
         fn drain_failure_locked(state: &mut CycleState) -> Option<&'static str> {
             if state.pending_failure.is_some() && state.finished >= state.requests {
-                let ev = state.pending_failure.take().filter(|_| !state.failure_emitted);
+                let ev = state.pending_failure.take();
                 Self::reset_locked(state);
                 ev
             } else {
@@ -1212,8 +1212,11 @@ async fn show_provide_progress_with_logging(
             }
         }
 
-        fn mark_started(&self) -> bool {
+        fn mark_started(&self, epoch: u64) -> bool {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.epoch != epoch {
+                return true;
+            }
             let prev = st.started;
             st.started = true;
             prev
@@ -1295,12 +1298,15 @@ async fn show_provide_progress_with_logging(
                         } else {
                             broadcast_cycle.clone()
                         };
-                        if !is_size_probe {
+                        let request_epoch = if !is_size_probe {
                             let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.requests += 1;
                             st.generation = st.generation.wrapping_add(1);
                             st.last_request = Some(Instant::now());
-                        }
+                            st.epoch
+                        } else {
+                            0
+                        };
 
                         let app_handle_task = app_handle.clone();
                         let connections_task = connections.clone();
@@ -1423,7 +1429,7 @@ async fn show_provide_progress_with_logging(
                                         if !transfer_started {
                                             emit_active_connection_count(&app_handle_task, active_count);
 
-                                            if !cycle.mark_started() {
+                                            if !cycle.mark_started(request_epoch) {
                                                 emit_event(&app_handle_task, "transfer-started");
                                             }
 
@@ -1439,7 +1445,7 @@ async fn show_provide_progress_with_logging(
 
                                             emit_active_connection_count(&app_handle_task, active_count);
 
-                                            if !cycle.mark_started() {
+                                            if !cycle.mark_started(request_epoch) {
                                                 emit_event(&app_handle_task, "transfer-started");
                                             }
                                             transfer_started = true;
@@ -1524,18 +1530,23 @@ async fn show_provide_progress_with_logging(
 
                                             let (completed, active, should_wait, pending_failure, gen_before_wait) = {
                                                 let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
-                                                if !cycle_accounted {
-                                                    st.finished += 1;
+                                                if st.epoch != request_epoch {
                                                     cycle_accounted = true;
-                                                }
-                                                if payload_started {
-                                                    st.payload_completed = true;
-                                                }
-                                                if st.pending_failure.is_some() {
-                                                    let failure = TransferCycle::drain_failure_locked(&mut st);
-                                                    (st.finished, st.requests, false, failure, st.generation)
+                                                    (0, 1, false, None, st.generation)
                                                 } else {
-                                                    (st.finished, st.requests, st.payload_completed, None, st.generation)
+                                                    if !cycle_accounted {
+                                                        st.finished += 1;
+                                                        cycle_accounted = true;
+                                                    }
+                                                    if payload_started {
+                                                        st.payload_completed = true;
+                                                    }
+                                                    if st.pending_failure.is_some() {
+                                                        let failure = TransferCycle::drain_failure_locked(&mut st);
+                                                        (st.finished, st.requests, false, failure, st.generation)
+                                                    } else {
+                                                        (st.finished, st.requests, st.payload_completed, None, st.generation)
+                                                    }
                                                 }
                                             };
 
@@ -1556,7 +1567,8 @@ async fn show_provide_progress_with_logging(
                                                     let last_request_recent = st
                                                         .last_request
                                                         .is_some_and(|time| time.elapsed() < Duration::from_millis(500));
-                                                    if st.payload_completed
+                                                    if st.epoch == request_epoch
+                                                        && st.payload_completed
                                                         && st.pending_failure.is_none()
                                                         && st.generation == gen_before_wait
                                                         && st.finished >= st.requests
@@ -1595,14 +1607,19 @@ async fn show_provide_progress_with_logging(
 
                                             let drained_failure = {
                                                 let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
-                                                if !cycle_accounted {
-                                                    st.finished += 1;
+                                                if st.epoch != request_epoch {
                                                     cycle_accounted = true;
+                                                    None
+                                                } else {
+                                                    if !cycle_accounted {
+                                                        st.finished += 1;
+                                                        cycle_accounted = true;
+                                                    }
+                                                    if payload_started {
+                                                        TransferCycle::record_failure_locked(&mut st, terminal_event);
+                                                    }
+                                                    TransferCycle::drain_failure_locked(&mut st)
                                                 }
-                                                if payload_started {
-                                                    TransferCycle::record_failure_locked(&mut st, terminal_event);
-                                                }
-                                                TransferCycle::drain_failure_locked(&mut st)
                                             };
 
                                             // Size discovery deliberately stops reading once
@@ -1632,20 +1649,25 @@ async fn show_provide_progress_with_logging(
                                 let terminal_event = failure_event();
                                 let drained_failure = {
                                     let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    if !cycle_accounted {
-                                        st.finished += 1;
+                                    if st.epoch != request_epoch {
                                         cycle_accounted = true;
-                                    }
-                                    if payload_started {
-                                        TransferCycle::record_failure_locked(&mut st, terminal_event);
-                                    }
-                                    if payload_started && terminal_event == "transfer-interrupted" {
-                                        let emit_now = !st.failure_emitted;
-                                        st.failure_emitted = true;
-                                        let _ = TransferCycle::drain_failure_locked(&mut st);
-                                        emit_now.then_some(terminal_event)
+                                        None
                                     } else {
-                                        TransferCycle::drain_failure_locked(&mut st)
+                                        if !cycle_accounted {
+                                            st.finished += 1;
+                                            cycle_accounted = true;
+                                        }
+                                        if payload_started {
+                                            TransferCycle::record_failure_locked(&mut st, terminal_event);
+                                        }
+                                        if payload_started && terminal_event == "transfer-interrupted" {
+                                            // Advance epoch immediately so stale requests from the interrupted
+                                            // cycle are ignored while fresh retries start a clean cycle.
+                                            TransferCycle::reset_locked(&mut st);
+                                            Some(terminal_event)
+                                        } else {
+                                            TransferCycle::drain_failure_locked(&mut st)
+                                        }
                                     }
                                 };
                                 if let Some(ev) = drained_failure {
@@ -1657,8 +1679,12 @@ async fn show_provide_progress_with_logging(
                             if !is_size_probe && !cycle_accounted {
                                 let drained_failure = {
                                     let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.finished += 1;
-                                    TransferCycle::drain_failure_locked(&mut st)
+                                    if st.epoch != request_epoch {
+                                        None
+                                    } else {
+                                        st.finished += 1;
+                                        TransferCycle::drain_failure_locked(&mut st)
+                                    }
                                 };
                                 if let Some(ev) = drained_failure {
                                     if current_receiver() {
