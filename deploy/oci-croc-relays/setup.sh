@@ -29,12 +29,21 @@ fi
 /usr/local/bin/croc --version
 
 echo "[3/5] Installing systemd units and personal relay secret..."
-sudo install -d -m 755 /etc/croc
+sudo install -d -m 700 /etc/croc
 if [ ! -f /etc/croc/personal-relay.env ]; then
   if [ -n "${CROC_PERSONAL_PASS:-}" ]; then
-    printf 'CROC_PASS=%s\n' "${CROC_PERSONAL_PASS}" | sudo tee /etc/croc/personal-relay.env > /dev/null
+    case "${CROC_PERSONAL_PASS}" in
+      *$'\n'*|*$'\r'*)
+        echo "ERROR: CROC_PERSONAL_PASS must not contain newlines." >&2
+        exit 1
+        ;;
+    esac
+    ESCAPED_PASS="${CROC_PERSONAL_PASS//\\/\\\\}"
+    ESCAPED_PASS="${ESCAPED_PASS//\"/\\\"}"
+    sudo install -m 600 -o root -g root /dev/null /etc/croc/personal-relay.env
+    printf 'CROC_PASS="%s"\n' "${ESCAPED_PASS}" | sudo tee /etc/croc/personal-relay.env > /dev/null
   else
-    sudo install -m 600 "${SCRIPT_DIR}/personal-relay.env.example" /etc/croc/personal-relay.env
+    sudo install -m 600 -o root -g root "${SCRIPT_DIR}/personal-relay.env.example" /etc/croc/personal-relay.env
   fi
 fi
 sudo chmod 600 /etc/croc/personal-relay.env
@@ -44,53 +53,73 @@ sudo install -m 644 "${SCRIPT_DIR}/croc-personal-relay.service" /etc/systemd/sys
 sudo systemctl daemon-reload
 
 echo "[4/5] Applying idempotent OCI iptables rules (50 KB cap ONLY on TCP 9010)..."
-# Clean prior DataBeam rules if re-run so setup.sh stays idempotent.
-while sudo iptables -C INPUT -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset 2>/dev/null; do
-  sudo iptables -D INPUT -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset
-done
-for RULE in \
-  "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m connlimit --connlimit-above 16 --connlimit-mask 32 -j DROP" \
-  "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m hashlimit --hashlimit-name croc_esm_rate --hashlimit-mode srcip --hashlimit-above 20/min --hashlimit-burst 30 -j DROP" \
-  "-p tcp --dport 9009:9010 -j ACCEPT" \
-  "-p tcp --dport 9109:9113 -j ACCEPT"
-do
-  # shellcheck disable=SC2086
-  while sudo iptables -C INPUT $RULE 2>/dev/null; do
-    sudo iptables -D INPUT $RULE
+apply_family_rules() {
+  local ipt="$1"
+  local mask="$2"
+  # Clean prior DataBeam rules if re-run so setup.sh stays idempotent.
+  while sudo "$ipt" -C INPUT -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset 2>/dev/null; do
+    sudo "$ipt" -D INPUT -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset
   done
-done
-
-# 50 KB cap on data port 9010 MUST sit at index 1 BEFORE OCI's RELATED,ESTABLISHED rule
-# so established data streams over 51,200 bytes terminate immediately with TCP RST.
-sudo iptables -I INPUT 1 -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset
-
-REJECT_LINE="$(sudo iptables -L INPUT -n --line-numbers | awk '/icmp-host-prohibited/{print $1; exit}')"
-insert_before_reject() {
-  if [ -n "${REJECT_LINE}" ]; then
+  for RULE in \
+    "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m connlimit --connlimit-above 16 --connlimit-mask ${mask} -j DROP" \
+    "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m hashlimit --hashlimit-name croc_esm_rate --hashlimit-mode srcip --hashlimit-above 20/min --hashlimit-burst 30 -j DROP" \
+    "-p tcp --dport 9009:9010 -j ACCEPT" \
+    "-p tcp --dport 9109:9113 -m conntrack --ctstate NEW -m connlimit --connlimit-above 32 --connlimit-mask ${mask} -j DROP" \
+    "-p tcp --dport 9109:9113 -m conntrack --ctstate NEW -m hashlimit --hashlimit-name croc_personal_rate --hashlimit-mode srcip --hashlimit-above 60/min --hashlimit-burst 60 -j DROP" \
+    "-p tcp --dport 9109:9113 -j ACCEPT"
+  do
     # shellcheck disable=SC2086
-    sudo iptables -I INPUT "${REJECT_LINE}" $1
-    REJECT_LINE=$((REJECT_LINE + 1))
-  else
-    # shellcheck disable=SC2086
-    sudo iptables -A INPUT $1
-  fi
+    while sudo "$ipt" -C INPUT $RULE 2>/dev/null; do
+      sudo "$ipt" -D INPUT $RULE
+    done
+  done
+
+  # 50 KB cap on data port 9010 MUST sit at index 1 BEFORE OCI's RELATED,ESTABLISHED rule
+  # so established data streams over 51,200 bytes terminate immediately with TCP RST.
+  sudo "$ipt" -I INPUT 1 -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset
+
+  local reject_line
+  reject_line="$(sudo "$ipt" -L INPUT -n --line-numbers | awk '/icmp(6)?-(host|adm)-prohibited/{print $1; exit}')"
+  insert_before_reject() {
+    if [ -n "${reject_line}" ]; then
+      # shellcheck disable=SC2086
+      sudo "$ipt" -I INPUT "${reject_line}" $1
+      reject_line=$((reject_line + 1))
+    else
+      # shellcheck disable=SC2086
+      sudo "$ipt" -A INPUT $1
+    fi
+  }
+
+  insert_before_reject "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m connlimit --connlimit-above 16 --connlimit-mask ${mask} -j DROP"
+  insert_before_reject "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m hashlimit --hashlimit-name croc_esm_rate --hashlimit-mode srcip --hashlimit-above 20/min --hashlimit-burst 30 -j DROP"
+  insert_before_reject "-p tcp --dport 9009:9010 -j ACCEPT"
+  insert_before_reject "-p tcp --dport 9109:9113 -m conntrack --ctstate NEW -m connlimit --connlimit-above 32 --connlimit-mask ${mask} -j DROP"
+  insert_before_reject "-p tcp --dport 9109:9113 -m conntrack --ctstate NEW -m hashlimit --hashlimit-name croc_personal_rate --hashlimit-mode srcip --hashlimit-above 60/min --hashlimit-burst 60 -j DROP"
+  insert_before_reject "-p tcp --dport 9109:9113 -j ACCEPT"
 }
 
-insert_before_reject "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m connlimit --connlimit-above 16 --connlimit-mask 32 -j DROP"
-insert_before_reject "-p tcp --dport 9009:9010 -m conntrack --ctstate NEW -m hashlimit --hashlimit-name croc_esm_rate --hashlimit-mode srcip --hashlimit-above 20/min --hashlimit-burst 30 -j DROP"
-insert_before_reject "-p tcp --dport 9009:9010 -j ACCEPT"
-insert_before_reject "-p tcp --dport 9109:9113 -j ACCEPT"
+apply_family_rules iptables 32
+if command -v ip6tables >/dev/null 2>&1; then
+  apply_family_rules ip6tables 128
+fi
 
 sudo netfilter-persistent save
 
 echo "[5/5] Starting relay services..."
 sudo systemctl enable --now croc-esm-relay
-if grep -q 'CHANGE_THIS_TO_A_LONG_RANDOM_PASSWORD' /etc/croc/personal-relay.env; then
-  sudo systemctl enable croc-personal-relay
-  echo "NOTE: Set a real password in /etc/croc/personal-relay.env, then run:"
-  echo "  sudo systemctl restart croc-personal-relay"
-else
+set +e
+sudo grep -q 'CHANGE_THIS_TO_A_LONG_RANDOM_PASSWORD' /etc/croc/personal-relay.env
+PLACEHOLDER_RC=$?
+set -e
+if [ "${PLACEHOLDER_RC}" -eq 0 ]; then
+  echo "NOTE: croc-personal-relay was NOT enabled because /etc/croc/personal-relay.env still uses the placeholder password."
+  echo "Set a real password, then run: sudo systemctl enable --now croc-personal-relay"
+elif [ "${PLACEHOLDER_RC}" -eq 1 ]; then
   sudo systemctl enable --now croc-personal-relay
+else
+  echo "ERROR: Could not read /etc/croc/personal-relay.env (grep exit ${PLACEHOLDER_RC})." >&2
+  exit 1
 fi
 
 echo "Done. Check status with:"

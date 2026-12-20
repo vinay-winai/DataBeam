@@ -39,7 +39,9 @@ Copy this deployment directory (`deploy/oci-croc-relays`) to the VM as well, the
 
 ```bash
 chmod +x deploy/oci-croc-relays/setup.sh
-CROC_PERSONAL_PASS='your-strong-secret' ./deploy/oci-croc-relays/setup.sh
+read -rsp 'Personal relay password: ' CROC_PERSONAL_PASS; echo
+CROC_PERSONAL_PASS="$CROC_PERSONAL_PASS" ./deploy/oci-croc-relays/setup.sh
+unset CROC_PERSONAL_PASS
 ```
 
 ## 3. Verification on VM & Clients

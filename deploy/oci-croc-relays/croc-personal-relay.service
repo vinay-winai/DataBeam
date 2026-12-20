@@ -5,8 +5,20 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=nobody
-Group=nogroup
+DynamicUser=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+MemoryMax=1G
+TasksMax=512
 LimitNOFILE=65535
 EnvironmentFile=/etc/croc/personal-relay.env
 ExecStart=/usr/local/bin/croc relay --ports 9109,9110,9111,9112,9113
