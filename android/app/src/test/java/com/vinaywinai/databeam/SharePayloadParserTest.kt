@@ -132,5 +132,35 @@ class SharePayloadParserTest {
             "https://example.com/a/b",
             SharePayloadParser.extractHttpUrl("See (https://example.com/a/b)."),
         )
+        assertEquals(
+            "https://en.wikipedia.org/wiki/Function_(mathematics)",
+            SharePayloadParser.extractHttpUrl("https://en.wikipedia.org/wiki/Function_(mathematics)"),
+        )
+    }
+
+    @Test fun knownDocumentMimeUnderPreviewPathStillDefaultsToFiles() {
+        for (declared in listOf("*/*", "text/plain")) {
+            val decision = SharePayloadParser.decide(
+                intentMime = declared,
+                attachments = listOf(
+                    SharePayloadParser.Attachment(
+                        "content://provider/preview/report.pdf",
+                        "application/pdf",
+                    ),
+                ),
+                rawText = "https://example.com/doc",
+            )
+            assertEquals("declared=$declared must keep PDF as file", "files", decision.defaultKind)
+            assertTrue(decision.hasBoth)
+        }
+        val unknownMime = SharePayloadParser.decide(
+            intentMime = "*/*",
+            attachments = listOf(
+                SharePayloadParser.Attachment("content://provider/preview/thumb", null),
+            ),
+            rawText = "https://example.com/post",
+        )
+        assertEquals("text", unknownMime.defaultKind)
+        assertEquals("https://example.com/post", unknownMime.textValue)
     }
 }

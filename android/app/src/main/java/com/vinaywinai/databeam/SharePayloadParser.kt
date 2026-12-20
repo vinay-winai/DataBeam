@@ -30,8 +30,21 @@ object SharePayloadParser {
 
     fun extractHttpUrl(rawText: String): String? {
         val match = HTTP_URL_REGEX.find(rawText) ?: return null
-        return match.value.trimEnd('.', ',', ';', ':', ')', ']', '>', '"', '\'')
-            .takeIf { it.length > "https://".length || (it.startsWith("http://", true) && it.length > "http://".length) }
+        var value = match.value
+        while (value.isNotEmpty()) {
+            val last = value.last()
+            val shouldTrim = when (last) {
+                '.', ',', ';', ':', ']', '>', '"', '\'' -> true
+                ')' -> value.count { it == ')' } > value.count { it == '(' }
+                else -> false
+            }
+            if (!shouldTrim) break
+            value = value.dropLast(1)
+        }
+        return value.takeIf {
+            (it.startsWith("https://", true) && it.length > "https://".length) ||
+                (it.startsWith("http://", true) && it.length > "http://".length)
+        }
     }
 
     fun isMediaStoreUri(uriString: String): Boolean {
@@ -44,6 +57,12 @@ object SharePayloadParser {
         if (isMediaStoreUri(attachment.uriString)) return false
         val declared = intentMime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
         val resolved = attachment.resolvedMime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        // Never treat a known non-image attachment (e.g. PDF, document, archive,
+        // video, audio, text file) as a preview thumbnail even if its URI path
+        // happens to contain "/preview/".
+        if (resolved.isNotEmpty() && resolved != "*/*" && !resolved.startsWith("image/")) {
+            return false
+        }
         val lowerUri = attachment.uriString.lowercase()
         val hasPreviewPath = PREVIEW_PATH_MARKERS.any { lowerUri.contains(it) }
         return when {
