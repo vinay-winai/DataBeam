@@ -1254,7 +1254,6 @@ async fn show_provide_progress_with_logging(
         started_at: None,
         resume: super::sender_progress::SenderProgress::new(file_sizes),
     }));
-    let broadcast_cycle = Arc::new(TransferCycle::default());
     let mut peer_cycles = std::collections::HashMap::<u64, Arc<TransferCycle>>::new();
     let latest_receiver = Arc::new(std::sync::Mutex::new(None));
 
@@ -1292,11 +1291,13 @@ async fn show_provide_progress_with_logging(
                         // must not delay or decide whether a separate payload GET completed.
                         let is_size_probe = msg.request.ranges
                             == iroh_blobs::protocol::ChunkRangesSeq::verified_child_sizes();
-                        let cycle = if complete_on_first_receiver && !is_size_probe {
-                            *latest_receiver.lock().unwrap() = Some(connection_id);
+                        let cycle = if !is_size_probe {
+                            if complete_on_first_receiver {
+                                *latest_receiver.lock().unwrap() = Some(connection_id);
+                            }
                             peer_cycles.entry(connection_id).or_default().clone()
                         } else {
-                            broadcast_cycle.clone()
+                            Arc::new(TransferCycle::default())
                         };
                         let request_epoch = if !is_size_probe {
                             let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
