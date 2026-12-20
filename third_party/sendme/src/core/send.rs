@@ -589,12 +589,28 @@ fn collect_sources_and_empty_dirs(
                 }
             };
             if let Some(parent) = dir_parent {
-                if entry.file_type().is_dir() && std::fs::read_dir(entry.path())?.next().is_none() {
-                    empty_dirs.push(canonicalized_path_to_string(
-                        entry.path().strip_prefix(parent)?,
-                        true,
-                    )?);
-                    continue;
+                if entry.file_type().is_dir() {
+                    let empty = match std::fs::read_dir(entry.path()) {
+                        Ok(mut rd) => rd.next().is_none(),
+                        Err(e) => {
+                            tracing::warn!("skipping unreadable directory {}: {}", entry.path().display(), e);
+                            continue;
+                        }
+                    };
+                    if empty {
+                        let rel = match entry.path().strip_prefix(parent) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::warn!("skipping directory outside root {}: {}", entry.path().display(), e);
+                                continue;
+                            }
+                        };
+                        match canonicalized_path_to_string(rel, true) {
+                            Ok(name) => empty_dirs.push(name),
+                            Err(e) => tracing::warn!("skipping directory with invalid name {}: {}", entry.path().display(), e),
+                        }
+                        continue;
+                    }
                 }
             }
             let is_registered = source_files.contains_key(entry.path());
@@ -1132,7 +1148,6 @@ async fn show_provide_progress_with_logging(
     complete_on_first_receiver: bool,
 ) -> anyhow::Result<()> {
     use n0_future::FuturesUnordered;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -1159,18 +1174,37 @@ async fn show_provide_progress_with_logging(
     }
 
     #[derive(Default)]
+    struct CycleState {
+        requests: usize,
+        finished: usize,
+        started: bool,
+        generation: u64,
+        last_request: Option<Instant>,
+    }
+
+    #[derive(Default)]
     struct TransferCycle {
-        requests: AtomicUsize,
-        finished: AtomicUsize,
-        started: AtomicBool,
-        last_request: Mutex<Option<Instant>>,
+        state: std::sync::Mutex<CycleState>,
     }
 
     impl TransferCycle {
+        fn reset_locked(state: &mut CycleState) {
+            state.requests = 0;
+            state.finished = 0;
+            state.started = false;
+            state.generation = state.generation.wrapping_add(1);
+            state.last_request = None;
+        }
+
         fn reset(&self) {
-            self.requests.store(0, Ordering::SeqCst);
-            self.finished.store(0, Ordering::SeqCst);
-            self.started.store(false, Ordering::SeqCst);
+            Self::reset_locked(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+
+        fn mark_started(&self) -> bool {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = st.started;
+            st.started = true;
+            prev
         }
     }
 
@@ -1250,8 +1284,10 @@ async fn show_provide_progress_with_logging(
                             broadcast_cycle.clone()
                         };
                         if !is_size_probe {
-                            cycle.requests.fetch_add(1, Ordering::SeqCst);
-                            *cycle.last_request.lock().await = Some(Instant::now());
+                            let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.requests += 1;
+                            st.generation = st.generation.wrapping_add(1);
+                            st.last_request = Some(Instant::now());
                         }
 
                         let app_handle_task = app_handle.clone();
@@ -1272,6 +1308,7 @@ async fn show_provide_progress_with_logging(
                             let mut transfer_started = false;
                             let mut request_completed = false;
                             let mut payload_started = false;
+                            let mut cycle_accounted = false;
                             let mut last_progress_emit: Option<Instant> = None;
                             let current_receiver = || {
                                 !complete_on_first_receiver
@@ -1374,7 +1411,7 @@ async fn show_provide_progress_with_logging(
                                         if !transfer_started {
                                             emit_active_connection_count(&app_handle_task, active_count);
 
-                                            if !cycle.started.swap(true, Ordering::SeqCst) {
+                                            if !cycle.mark_started() {
                                                 emit_event(&app_handle_task, "transfer-started");
                                             }
 
@@ -1390,7 +1427,7 @@ async fn show_provide_progress_with_logging(
 
                                             emit_active_connection_count(&app_handle_task, active_count);
 
-                                            if !cycle.started.swap(true, Ordering::SeqCst) {
+                                            if !cycle.mark_started() {
                                                 emit_event(&app_handle_task, "transfer-started");
                                             }
                                             transfer_started = true;
@@ -1473,42 +1510,43 @@ async fn show_provide_progress_with_logging(
 
                                             request_completed = true;
 
-                                            let completed = cycle.finished.fetch_add(1, Ordering::SeqCst) + 1;
-                                            let active = cycle.requests.load(Ordering::SeqCst);
+                                            let (completed, active, gen_before_wait) = {
+                                                let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+                                                if !cycle_accounted {
+                                                    st.finished += 1;
+                                                    cycle_accounted = true;
+                                                }
+                                                (st.finished, st.requests, st.generation)
+                                            };
 
-                                            if payload_started && completed >= active {
-                                                let active_before_wait = active;
-
+                                            if payload_started && completed >= active && current_receiver() {
                                                 tokio::time::sleep(Duration::from_millis(500)).await;
 
-                                                let completed_after = cycle.finished.load(Ordering::SeqCst);
-                                                let active_after = cycle.requests.load(Ordering::SeqCst);
-
-                                                let new_requests_arrived = active_after > active_before_wait;
-
-                                                let has_active_transfers = {
-                                                    let tracker = progress_tracker_task.lock().await;
-                                                    tracker.transfers.keys().any(|(peer, _)| {
-                                                        !complete_on_first_receiver || *peer == connection_id
-                                                    })
-                                                };
-
-                                                let last_request_recent = {
-                                                    let last_time = cycle.last_request.lock().await;
-                                                    if let Some(time) = *last_time {
-                                                        time.elapsed() < Duration::from_millis(500)
+                                                // Always acquire progress_tracker before cycle.state to avoid lock cycles.
+                                                let tracker = progress_tracker_task.lock().await;
+                                                let has_active_transfers = tracker.transfers.keys().any(|(peer, _)| {
+                                                    !complete_on_first_receiver || *peer == connection_id
+                                                });
+                                                let should_complete = {
+                                                    let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+                                                    let last_request_recent = st
+                                                        .last_request
+                                                        .is_some_and(|time| time.elapsed() < Duration::from_millis(500));
+                                                    if st.generation == gen_before_wait
+                                                        && st.finished >= st.requests
+                                                        && !has_active_transfers
+                                                        && !last_request_recent
+                                                        && current_receiver()
+                                                    {
+                                                        TransferCycle::reset_locked(&mut st);
+                                                        true
                                                     } else {
                                                         false
                                                     }
                                                 };
-
-                                                if completed_after >= active_after
-                                                    && !new_requests_arrived
-                                                    && !has_active_transfers
-                                                    && !last_request_recent
-                                                {
+                                                drop(tracker);
+                                                if should_complete {
                                                     emit_event(&app_handle_task, "transfer-completed");
-                                                    cycle.reset();
                                                 }
                                             }
                                         }
@@ -1529,16 +1567,24 @@ async fn show_provide_progress_with_logging(
 
                                             request_completed = true;
 
-                                            let completed = cycle.finished.fetch_add(1, Ordering::SeqCst) + 1;
-                                            let active = cycle.requests.load(Ordering::SeqCst);
+                                            let should_emit = {
+                                                let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+                                                if !cycle_accounted {
+                                                    st.finished += 1;
+                                                    cycle_accounted = true;
+                                                }
+                                                if payload_started && st.finished >= st.requests {
+                                                    TransferCycle::reset_locked(&mut st);
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            };
 
                                             // Size discovery deliberately stops reading once
                                             // it has the sizes. Its reset is not payload loss.
-                                            if payload_started && completed >= active {
-                                                if current_receiver() {
-                                                    emit_event(&app_handle_task, terminal_event);
-                                                }
-                                                cycle.reset();
+                                            if should_emit && current_receiver() {
+                                                emit_event(&app_handle_task, terminal_event);
                                             }
                                         }
                                     }
@@ -1555,7 +1601,11 @@ async fn show_provide_progress_with_logging(
 
                                 emit_progress_event(&app_handle_task, done_bytes, total_bytes, speed_bps);
 
-                                cycle.finished.fetch_add(1, Ordering::SeqCst);
+                                if !cycle_accounted {
+                                    let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.finished += 1;
+                                    cycle_accounted = true;
+                                }
                                 // Losing the update stream is not a successful
                                 // payload completion, regardless of byte counts.
                                 let terminal_event = failure_event();
@@ -1565,6 +1615,10 @@ async fn show_provide_progress_with_logging(
                                         cycle.reset();
                                     }
                                 }
+                            }
+                            if !is_size_probe && !cycle_accounted {
+                                let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.finished += 1;
                             }
                             // Also release display state when a request failed
                             // before its first Started update.

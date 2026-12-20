@@ -3,7 +3,10 @@ use iroh_blobs::store::fs::FsStore;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
     time::Duration,
 };
 use iroh_blobs::store::fs::options::Options as FsStoreOptions;
@@ -28,7 +31,9 @@ fn is_sender_staging_wrapper(path: &Path) -> bool {
         let Some(name) = name.to_str() else {
             return false;
         };
-        name == ".probe" || is_exact_hex_suffix(name, ".sendme-send-", 32)
+        name == ".probe"
+            || name.starts_with(".probe-")
+            || is_exact_hex_suffix(name, ".sendme-send-", 32)
     })
 }
 
@@ -78,7 +83,12 @@ pub fn probe_store_dir(dir: &Path) -> anyhow::Result<()> {
     let existed = dir.exists();
     fs::create_dir_all(dir)
         .with_context(|| format!("cannot create staging directory {}", dir.display()))?;
-    let probe = dir.join(".probe");
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let probe = dir.join(format!(
+        ".probe-{}-{}",
+        std::process::id(),
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let result = (|| {
         let file = fs::File::create(&probe)
             .with_context(|| format!("staging directory is not writable: {}", dir.display()))?;
@@ -184,9 +194,6 @@ where
                         "Cannot stage send in {}, falling back to temp dir: {err:#}",
                         staged.display()
                     );
-                    if staged.is_dir() {
-                        remove_dir_with_retries(&staged).await;
-                    }
                     if !existed_base {
                         let _ = fs::remove_dir(req);
                     }
@@ -298,9 +305,6 @@ pub async fn open_recv_store(
                     "Cannot stage receive in {}, falling back to temp dir: {err:#}",
                     staged.display()
                 );
-                if staged.is_dir() {
-                    remove_dir_with_retries(&staged).await;
-                }
             }
         }
     }

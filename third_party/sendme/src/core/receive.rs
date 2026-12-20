@@ -455,7 +455,13 @@ pub async fn download(
             drop(poisoned_store);
             super::storage::remove_dir_with_retries(&poisoned_dir).await;
             opened = super::storage::open_recv_store(&dir_name, options.blob_dir.as_deref()).await?;
-            opened.store.remote().local(ticket.hash_and_format()).await?
+            match opened.store.remote().local(ticket.hash_and_format()).await {
+                Ok(local) => local,
+                Err(err) => {
+                    let _ = opened.store.shutdown().await;
+                    return Err(err.into());
+                }
+            }
         }
     };
     let iroh_data_dir = opened.store_dir;
@@ -743,7 +749,7 @@ pub async fn download(
                 };
                 
                 let check_path = output_dir_base.join(&name);
-                if !check_path.exists() {
+                if tokio::fs::symlink_metadata(&check_path).await.is_err() {
                     final_output_dir = check_path;
                     break;
                 }
@@ -753,7 +759,7 @@ pub async fn download(
                 // on its authority: move the old folder aside (preserving
                 // its contents) and export fresh into place.
                 let signature_path = check_path.join("databeam_hash.txt");
-                if let Ok(existing_hash) = std::fs::read_to_string(&signature_path) {
+                if let Some(existing_hash) = read_signature_marker(&signature_path).await {
                     if existing_hash.trim() == content_hash
                         && move_aside_for_overwrite(&check_path).await
                     {
@@ -926,6 +932,23 @@ async fn wrap_unwrapped_collection(db: &Store, collection: Collection) -> anyhow
     Ok(collection.iter().map(|(name, hash)| (format!("{wrapper}/{name}"), *hash)).collect())
 }
 
+async fn read_signature_marker(path: &Path) -> Option<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > 256 {
+            return None;
+        }
+        let mut buf = String::new();
+        std::fs::File::open(&path).ok()?.take(256).read_to_string(&mut buf).ok()?;
+        Some(buf)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Move an existing destination folder aside instead of deleting it.
 ///
 /// The matching `databeam_hash.txt` marker is unauthenticated plaintext: a
@@ -939,7 +962,7 @@ async fn move_aside_for_overwrite(check_path: &Path) -> bool {
     let Some(name) = check_path.file_name().and_then(|n| n.to_str()) else { return false };
     for suffix in 1..=100u32 {
         let aside = parent.join(format!(".databeam-replaced-{suffix}-{name}"));
-        if aside.exists() {
+        if tokio::fs::symlink_metadata(&aside).await.is_ok() {
             continue;
         }
         match tokio::fs::rename(check_path, &aside).await {
@@ -1063,6 +1086,38 @@ async fn export_blob_once(
     anyhow::bail!("Export stream ended before completion")
 }
 
+fn is_retryable_export_err(err: &anyhow::Error) -> bool {
+    #[cfg(windows)]
+    {
+        for cause in err.chain() {
+            if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+                if matches!(io_err.raw_os_error(), Some(2 | 3 | 32)) {
+                    return true;
+                }
+            }
+        }
+        let lower = format!("{err:#}").to_lowercase();
+        for code in ["2", "3", "32"] {
+            let needle = format!("os error {code}");
+            if let Some(idx) = lower.find(&needle) {
+                let after = lower.as_bytes().get(idx + needle.len());
+                if !after.is_some_and(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::Interrupted)
+        })
+    }
+}
+
 async fn export_file_with_mode(
     db: &Store,
     hash: iroh_blobs::Hash,
@@ -1079,14 +1134,14 @@ async fn export_file_with_mode(
         match export_blob_once(db, hash, target, mode, app_handle).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let details = format!("{err:#}");
-                let lower = details.to_lowercase();
-                let retryable = attempt < MAX_ATTEMPTS
-                    && (lower.contains("os error 2")
-                        || lower.contains("os error 3")
-                        || lower.contains("os error 32"));
+                let retryable = attempt < MAX_ATTEMPTS && is_retryable_export_err(&err);
                 if retryable {
-                    let _ = tokio::fs::remove_file(target).await;
+                    // Never delete `target` after a failed TryReference move: iroh-blobs
+                    // renames the owned blob before updating metadata, so target may be
+                    // the only surviving copy of the payload.
+                    if mode == ExportMode::Copy {
+                        let _ = tokio::fs::remove_file(target).await;
+                    }
                     tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
                     continue;
                 }
@@ -1110,7 +1165,9 @@ async fn export_file_with_retries(
             Ok(()) => return Ok(()),
             Err(err) => {
                 tracing::warn!("Move export failed for {name}, falling back to copy: {err:#}");
-                let _ = tokio::fs::remove_file(target).await;
+                // Do not unlink `target` here; if rename succeeded before metadata commit
+                // failed, `target` is the only surviving copy. Copy will only proceed if
+                // the owned source blob is still intact.
             }
         }
     }
@@ -1318,10 +1375,21 @@ pub async fn check_and_export_local_in_with_check(
         .unwrap_or_else(std::env::temp_dir);
     let zero_copy_move = super::storage::same_storage_volume(&actual_blob_base, &output_dir);
 
-    // Load collection from local store
-    let collection = wrap_unwrapped_collection(
-        db.as_ref(), Collection::load(hash_and_format.hash, db.as_ref()).await?,
-    ).await?;
+    // Load collection from local store (always shut down `db` on early errors)
+    let raw_collection = match Collection::load(hash_and_format.hash, db.as_ref()).await {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = db.shutdown().await;
+            return Err(err.into());
+        }
+    };
+    let collection = match wrap_unwrapped_collection(db.as_ref(), raw_collection).await {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = db.shutdown().await;
+            return Err(err);
+        }
+    };
 
     if let Some(check) = storage_check.0.as_ref() {
         let payload_size = collection_payload_size(db.as_ref(), &collection).await;
@@ -1352,7 +1420,10 @@ pub async fn check_and_export_local_in_with_check(
     
     let use_signature = uses_export_signature(&collection);
     if let Some(dir_component) = collection_root(&collection) {
-        validate_path_component(dir_component)?;
+        if let Err(err) = validate_path_component(dir_component) {
+            let _ = db.shutdown().await;
+            return Err(err);
+        }
         
         let mut attempt = 1;
         loop {
@@ -1363,13 +1434,13 @@ pub async fn check_and_export_local_in_with_check(
             };
             
             let check_path = output_dir.join(&name);
-            if !check_path.exists() {
+            if tokio::fs::symlink_metadata(&check_path).await.is_err() {
                 final_output_dir = check_path;
                 break;
             }
             
             let signature_path = check_path.join("databeam_hash.txt");
-            if let Ok(existing_hash) = std::fs::read_to_string(&signature_path) {
+            if let Some(existing_hash) = read_signature_marker(&signature_path).await {
                 if existing_hash.trim() == content_hash
                     && move_aside_for_overwrite(&check_path).await
                 {
@@ -1378,7 +1449,10 @@ pub async fn check_and_export_local_in_with_check(
                 }
             }
             attempt += 1;
-            if attempt > 100 { anyhow::bail!("Too many conflicting versions"); }
+            if attempt > 100 {
+                let _ = db.shutdown().await;
+                anyhow::bail!("Too many conflicting versions");
+            }
         }
     }
 
@@ -1436,14 +1510,15 @@ pub async fn check_and_export_local_in_with_check(
     }
     shutdown_res?;
 
-    emit_receive_output(&app_handle, &final_output_dir, wrapped);
-    emit_event(&app_handle, "receive-completed");
-    
-    // Remove the smart-overwrite signature file now that export is finished
+    // Remove the smart-overwrite signature file before signaling completion
+    // so downstream publishers never expose the temporary marker file.
     if use_signature {
         let signature_path = final_output_dir.join("databeam_hash.txt");
         let _ = tokio::fs::remove_file(&signature_path).await;
     }
+
+    emit_receive_output(&app_handle, &final_output_dir, wrapped);
+    emit_event(&app_handle, "receive-completed");
 
     // Clean up the temporary blob store after successful local export
     if let Ok(ticket) = BlobTicket::from_str(ticket_str) {

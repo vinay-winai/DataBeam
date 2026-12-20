@@ -125,7 +125,15 @@ fn event(kind: &str, payload: &str) {
     queue_event(&mut q, kind, payload);
 }
 fn queue_event(q: &mut Vec<Value>, kind: &str, payload: &str) {
-    if matches!(kind, "receive-progress" | "transfer-progress" | "preparation-progress") {
+    if kind == "receive-export-progress" {
+        if let Some(last) = q.iter().rposition(|e| e["kind"] == kind) {
+            let previous = q[last]["payload"].as_str().unwrap_or("");
+            if previous.split(':').nth(1) == payload.split(':').nth(1) {
+                q[last]["payload"] = json!(payload);
+                return;
+            }
+        }
+    } else if matches!(kind, "receive-progress" | "transfer-progress" | "preparation-progress") {
         let mut count = 0usize;
         let mut last_idx = None;
         for (i, e) in q.iter().enumerate() {
@@ -150,7 +158,19 @@ fn queue_event(q: &mut Vec<Value>, kind: &str, payload: &str) {
         // Progress/log bursts must not evict a route change or completion before
         // Android's next poll. These samples can be superseded safely.
         let discard = q.iter().position(|e| {
-            matches!(e["kind"].as_str(), Some("log" | "receive-progress" | "transfer-progress" | "preparation-progress" | "send-paths" | "receive-paths"))
+            matches!(
+                e["kind"].as_str(),
+                Some(
+                    "log"
+                        | "receive-progress"
+                        | "receive-export-progress"
+                        | "transfer-progress"
+                        | "preparation-progress"
+                        | "sender-request-progress"
+                        | "send-paths"
+                        | "receive-paths"
+                )
+            )
         }).unwrap_or(0);
         q.remove(discard);
     }
@@ -494,10 +514,10 @@ fn run(c: Config) -> anyhow::Result<Value> {
             while !cancel.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            let router_res = share.router.shutdown().await;
-            let store_res = share._store.shutdown().await;
-            router_res?;
-            store_res?;
+            match tokio::time::timeout(Duration::from_secs(10), share.router.shutdown()).await {
+                Ok(res) => res?,
+                Err(_) => return Err(anyhow::anyhow!("Timed out shutting down sender")),
+            }
             Ok(json!({"status":"stopped"}))
         } else {
             anyhow::ensure!(c.action == "receive", "Unknown action");
