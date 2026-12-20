@@ -273,11 +273,37 @@ object TransferCleanup {
         }
     }
 
+    private fun discardDirectCroc(c:Context,entry:JSONObject,ignoreErrors:Boolean=false) {
+        if(entry.optString("status")!="complete" && entry.optBoolean("crocDirect") && entry.optString("crocWrapper").isNotEmpty()){
+            val action={CrocDownloads.discard(c,entry.getString("crocWrapper"),entry.optJSONObject("crocPending") ?: JSONObject())}
+            if(ignoreErrors)runCatching(action) else action()
+        }
+    }
+
+    private fun deleteRecordsKeepingBlobs(
+        c:Context,
+        saved:Map<String,JSONObject>,
+        unreadableBlobs:Set<String>,
+        targetEntries:Map<String,JSONObject>,
+        current:JSONObject,
+        stopIfBusy:Boolean=false,
+    ):Long {
+        val currentId=current.optString("id")
+        val blobRoot=File(c.filesDir.canonicalFile,"blobs")
+        val keptBlobs=saved.filterKeys{it !in targetEntries}.values.flatMapTo(mutableSetOf()){blobsOf(it,blobRoot)}
+            .apply{addAll(unreadableBlobs)}
+        if(currentId !in targetEntries)keptBlobs.addAll(blobsOf(current,blobRoot))
+        var reclaimed=0L
+        for((id,entry) in targetEntries){
+            if(stopIfBusy && TransferService.isBusy())break
+            reclaimed+=runCatching{deleteRecordArtifacts(c,id,entry,keptBlobs,currentId)}.getOrDefault(0L)
+        }
+        return reclaimed
+    }
+
     private fun deleteRecordArtifacts(c:Context,id:String,entry:JSONObject,keptBlobs:Set<String>,currentId:String):Long {
         if(entry.optString("mode")=="Croc" && entry.optString("action")=="receive" && !entry.optBoolean("isText")){
-            if(entry.optString("status")!="complete" && entry.optBoolean("crocDirect") && entry.optString("crocWrapper").isNotEmpty()){
-                CrocDownloads.discard(c,entry.getString("crocWrapper"),entry.optJSONObject("crocPending") ?: JSONObject())
-            }
+            discardDirectCroc(c,entry)
             CrocBatchReview.clear(c,id)
         }
         var removed=remove(c.filesDir,"received/$id")+remove(c.filesDir,"outgoing/$id")
@@ -301,16 +327,7 @@ object TransferCleanup {
             val receiveEntries=saved.values.filter{it.optString("action")=="receive" && includeInReceiveHistory(c,it)}.sortedByDescending{it.optLong("updatedAt")}
             val pruneIds=(overflowIdsToPrune(sendEntries,limit,activeId)+overflowIdsToPrune(receiveEntries,limit,activeId)).toSet()
             if(pruneIds.isEmpty())return 0L
-            val blobRoot=File(c.filesDir.canonicalFile,"blobs")
-            val keptBlobs=saved.filterKeys{it !in pruneIds}.values.flatMapTo(mutableSetOf()){blobsOf(it,blobRoot)}
-                .apply{addAll(loaded.second)}
-            if(currentId !in pruneIds)keptBlobs.addAll(blobsOf(current,blobRoot))
-            var reclaimed=0L
-            for(id in pruneIds){
-                val entry=saved[id] ?: continue
-                reclaimed+=runCatching{deleteRecordArtifacts(c,id,entry,keptBlobs,currentId)}.getOrDefault(0L)
-            }
-            return reclaimed
+            return deleteRecordsKeepingBlobs(c,saved,loaded.second,saved.filterKeys{it in pruneIds},current)
         }finally{lock.unlock()}
     }
 
@@ -324,20 +341,12 @@ object TransferCleanup {
                     val loaded=readRecordsWithUnreadable(c)
                     val saved=loaded.first
                     val current=TransferService.state(c)
-                    val currentId=current.optString("id")
                     val expired=saved.filter { (id,entry)->
                         val age=entry.optLong("completedAt",entry.optLong("updatedAt"))
                         validId.matches(id) && age>0L && age<=cutoff && !isUnsavedReceiveExport(entry)
                     }
                     if(expired.isNotEmpty()){
-                        val blobRoot=File(c.filesDir.canonicalFile,"blobs")
-                        val keptBlobs=saved.filterKeys{it !in expired}.values.flatMapTo(mutableSetOf()){blobsOf(it,blobRoot)}
-                            .apply{addAll(loaded.second)}
-                        if(currentId !in expired)keptBlobs.addAll(blobsOf(current,blobRoot))
-                        for((id,entry) in expired){
-                            if(TransferService.isBusy())break
-                            reclaimed+=runCatching{deleteRecordArtifacts(c,id,entry,keptBlobs,currentId)}.getOrDefault(0L)
-                        }
+                        reclaimed+=deleteRecordsKeepingBlobs(c,saved,loaded.second,expired,current,stopIfBusy=true)
                     }
                 }
             }finally{lock.unlock()}
@@ -439,15 +448,7 @@ object TransferCleanup {
         val existing=readEpoch()
         if(existing!=null && existing>=CURRENT_STORAGE_COMPAT_EPOCH)return false
         if(TransferService.isBusy())return false
-        fun writeEpoch() {
-            val tmp=File(c.filesDir,"compat-epoch.tmp")
-            FileOutputStream(tmp).use { fos ->
-                fos.write(CURRENT_STORAGE_COMPAT_EPOCH.toString().toByteArray(Charsets.UTF_8))
-                fos.flush()
-                fos.fd.sync()
-            }
-            check(moveReplacingAtomically(tmp,epochFile)){"Cannot write compat-epoch marker"}
-        }
+        fun writeEpoch() = writeAtomicUtf8(epochFile,CURRENT_STORAGE_COMPAT_EPOCH.toString())
         lock.lock()
         try {
             val lockedExisting=readEpoch()
@@ -463,13 +464,7 @@ object TransferCleanup {
                 return false
             }
             for(entry in runCatching{records(c).values}.getOrDefault(emptyList())){
-                if(entry.optString("action")=="receive" && entry.optString("status")!="complete" &&
-                    entry.optBoolean("crocDirect") && entry.optString("crocWrapper").isNotEmpty()
-                ){
-                    runCatching{
-                        CrocDownloads.discard(c,entry.getString("crocWrapper"),entry.optJSONObject("crocPending") ?: JSONObject())
-                    }
-                }
+                if(entry.optString("action")=="receive")discardDirectCroc(c,entry,ignoreErrors=true)
             }
             for(kind in namespaces){
                 for(child in File(c.filesDir,kind).listFiles().orEmpty()){
@@ -638,8 +633,7 @@ object TransferCleanup {
             require(validId.matches(id)){"Invalid transfer"}
             val entry=receiveHistory(c).firstOrNull{it.optString("id")==id} ?: error("Transfer no longer available")
             if(entry.optString("status")!="complete"){
-                if(entry.optBoolean("crocDirect") && entry.optString("crocWrapper").isNotEmpty())
-                    CrocDownloads.discard(c,entry.getString("crocWrapper"),entry.optJSONObject("crocPending") ?: JSONObject())
+                discardDirectCroc(c,entry)
                 remove(c.filesDir,"received/$id")
                 remove(c.filesDir,"blobs/$id")
                 if(entry.optString("mode")=="Croc")CrocBatchReview.clear(c,id)

@@ -42,7 +42,14 @@ class TransferService : Service() {
         private val stateRevision=AtomicLong(0L)
         private var lastCommittedRevision=0L
 
-        fun saveState(c: Context, state: JSONObject, sync: Boolean = true, revision: Long = stateRevision.incrementAndGet()): Boolean {
+        private fun writeState(
+            c: Context,
+            state: JSONObject,
+            sync: Boolean,
+            revision: Long,
+            checkExpected: Boolean,
+            expectedRaw: String?,
+        ): Boolean {
             // Never persist the in-memory log tail (dead payload, A5): strip
             // a legacy "log" key from the snapshot being written.
             val jsonText=if(state.has("log")){
@@ -52,6 +59,7 @@ class TransferService : Service() {
             val prefs=c.getSharedPreferences("transfer",0)
             val committed=synchronized(stateCacheLock){
                 if(revision<lastCommittedRevision)return@synchronized false
+                if(checkExpected && prefs.getString("state",null)!=expectedRaw)return@synchronized false
                 val editor=prefs.edit().putString("state",encrypted)
                 val ok=if(sync)editor.commit() else {editor.apply();true}
                 if(!ok)return@synchronized false
@@ -64,29 +72,15 @@ class TransferService : Service() {
             if(committed)SecureStorage.recordMigrated(c,TRANSFER_STATE_AAD)
             return committed
         }
+
+        fun saveState(c: Context, state: JSONObject, sync: Boolean = true, revision: Long = stateRevision.incrementAndGet()): Boolean =
+            writeState(c, state, sync, revision, checkExpected = false, expectedRaw = null)
+
         // Guarded variant for read-modify-write transitions in state(): only
         // commits if the stored raw is still the one the caller read, so a
         // newer service-written state is never replaced by a stale snapshot.
         private fun saveStateIfUnchanged(c: Context, state: JSONObject, expectedRaw: String?, sync: Boolean = true) {
-            val revision=stateRevision.incrementAndGet()
-            val jsonText=if(state.has("log")){
-                val copy=JSONObject(state.toString());copy.remove("log");copy.toString()
-            } else state.toString()
-            val encrypted=SecureStorage.encryptString(c,TRANSFER_STATE_AAD,jsonText,markMigrated=false)
-            val prefs=c.getSharedPreferences("transfer",0)
-            val committed=synchronized(stateCacheLock){
-                if(revision<lastCommittedRevision)return@synchronized false
-                if(prefs.getString("state",null)!=expectedRaw)return@synchronized false
-                val editor=prefs.edit().putString("state",encrypted)
-                val ok=if(sync)editor.commit() else {editor.apply();true}
-                if(!ok)return@synchronized false
-                lastCommittedRevision=revision
-                lastStatePrefs=prefs
-                lastStateRaw=encrypted
-                lastDecryptedStateJson=jsonText
-                true
-            }
-            if(committed)SecureStorage.recordMigrated(c,TRANSFER_STATE_AAD)
+            writeState(c, state, sync, stateRevision.incrementAndGet(), checkExpected = true, expectedRaw = expectedRaw)
         }
         fun clearState(c: Context, sync: Boolean = true) {
             val revision=stateRevision.incrementAndGet()
@@ -458,19 +452,9 @@ class TransferService : Service() {
         }
         if(intent?.action in listOf("stop","pause")) {
             if(!busy.get()){stopSelf();return START_NOT_STICKY}
-            stopping.set(true)
-            sasDecision="reject";sasLatch?.countDown()
-            partialDecision="cancel";partialLatch?.countDown()
+            val child=abortProcessAndLatches()
             synchronized(this){state.put("connectionRetained",false)}
-            runCatching { NativeBridge.cancel() }
-            val child=process
-            val pid=crocPid
-            if(pid!=null){
-                runCatching{android.system.Os.kill(pid,android.system.OsConstants.SIGCONT)}
-                runCatching{android.system.Os.kill(pid,android.system.OsConstants.SIGTERM)}
-                    .onFailure{child?.destroy()}
-                main.postDelayed({if(process===child && child?.isAlive==true)child.destroy()},600L)
-            }else child?.destroy()
+            if(crocPid!=null)main.postDelayed({if(process===child && child?.isAlive==true)child.destroy()},600L)
             val actionSnapshot=synchronized(this){state.optString("action")}
             update("stopping",if(actionSnapshot=="send")"Ending sharing…" else if(intent?.action=="stop")"Ending transfer · notifying sender…" else "Pausing · saving received data…")
             return START_NOT_STICKY
@@ -819,16 +803,14 @@ class TransferService : Service() {
                             timing.finishPayload(SystemClock.elapsedRealtime())
                             state.remove("crocSasResumeToken")
                             AppSettings.setVerifySas(this@TransferService,state.optString("action"),false)
-                            if(state.optString("action")=="send" && !state.optBoolean("browserSend")){
+                            if(state.optString("action")=="send"){
                                 state.put("text","").put("uris",JSONArray());state.remove("paths")
-                                AppSettings.setCode(this@TransferService,state.optString("mode"),"")
-                            } else if(state.optString("action")=="send"){
-                                state.put("text","").put("uris",JSONArray());state.remove("paths")
+                                if(!state.optBoolean("browserSend"))AppSettings.setCode(this@TransferService,state.optString("mode"),"")
                             } else state.optJSONObject("published")?.let{published->state.put("payloadNames",JSONArray(published.keys().asSequence().toList()))}
                         }
                         timing.pause(SystemClock.elapsedRealtime());timing.save(state)
                     }
-                    wake?.let { if(it.isHeld) it.release() };wifiLock?.let { if(it.isHeld) runCatching { it.release() } };wifiLock=null
+                    releaseLocks()
                     if(cancelledPartialPrompt){
                         clearState(this@TransferService,sync=true)
                     }else{
@@ -1259,7 +1241,6 @@ class TransferService : Service() {
             }
         }
         effectiveDeadlineRef.get()?.let{main.postDelayed(watchdog,(it-SystemClock.elapsedRealtime()).coerceAtLeast(0L))}
-        val managedReceiveJob=action=="receive" && c.optString("mode")=="Croc"
         val sasRejected=AtomicBoolean(false)
         val errors=StringBuffer()
         val storageError=java.util.concurrent.atomic.AtomicReference<String?>(null)
@@ -1410,19 +1391,7 @@ class TransferService : Service() {
                 val latch=java.util.concurrent.CountDownLatch(1)
                 sasDecision=null
                 sasLatch=latch
-                synchronized(this){
-                    state.put("crocSasPrompt",prompt)
-                        .put("phase","Verify 2FA code words")
-                        .put("message","Compare the two code words on both devices")
-                }
-                persist()
-                try {
-                    while(!stopping.get() && p.isAlive && !latch.await(150,java.util.concurrent.TimeUnit.MILLISECONDS)){}
-                } finally {
-                    synchronized(this){state.remove("crocSasPrompt")}
-                    sasLatch=null
-                    persist()
-                }
+                awaitPromptDecision(p,"crocSasPrompt",prompt,"Verify 2FA code words","Compare the two code words on both devices",latch){sasLatch=null}
                 if(!p.isAlive && !stopping.get())return
                 val approved=!stopping.get() && sasDecision=="approve"
                 if(approved){
@@ -1499,19 +1468,7 @@ class TransferService : Service() {
                         val latch=java.util.concurrent.CountDownLatch(1)
                         partialDecision=null
                         partialLatch=latch
-                        synchronized(this){
-                            state.put("crocPartialPrompt",prompt)
-                                .put("phase","Matching partial download found")
-                                .put("message","")
-                        }
-                        persist()
-                        try {
-                            while(!stopping.get() && p.isAlive && !latch.await(150,java.util.concurrent.TimeUnit.MILLISECONDS)){}
-                        } finally {
-                            synchronized(this){state.remove("crocPartialPrompt")}
-                            partialLatch=null
-                            persist()
-                        }
+                        awaitPromptDecision(p,"crocPartialPrompt",prompt,"Matching partial download found","",latch){partialLatch=null}
                         if(!p.isAlive && !stopping.get())return
                         val decision=if(stopping.get())"cancel" else (partialDecision ?: "cancel")
                         if(decision=="cancel"){
@@ -1916,7 +1873,26 @@ class TransferService : Service() {
             .setProgress(1000,m.permille,m.total==0L && !snapshot.has("percent") && snapshot.optInt("filesTotal")==0)
             .setOnlyAlertOnce(true).setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(null,"Stop",stop).build()).build()
     }
-    private fun abortProcessAndLatches() {
+    private fun awaitPromptDecision(
+        p:java.lang.Process,
+        key:String,
+        prompt:JSONObject,
+        phase:String,
+        message:String,
+        latch:java.util.concurrent.CountDownLatch,
+        clearLatch:()->Unit,
+    ) {
+        synchronized(this){state.put(key,prompt).put("phase",phase).put("message",message)}
+        persist()
+        try {
+            while(!stopping.get() && p.isAlive && !latch.await(150,java.util.concurrent.TimeUnit.MILLISECONDS)){}
+        } finally {
+            synchronized(this){state.remove(key)}
+            clearLatch()
+            persist()
+        }
+    }
+    private fun abortProcessAndLatches():java.lang.Process? {
         stopping.set(true)
         sasDecision="reject";sasLatch?.countDown()
         partialDecision="cancel";partialLatch?.countDown()
@@ -1928,6 +1904,7 @@ class TransferService : Service() {
             runCatching{android.system.Os.kill(pid,android.system.OsConstants.SIGTERM)}
                 .onFailure{child?.destroy()}
         }else child?.destroy()
+        return child
     }
     private fun releaseLocks() {
         wake?.let{if(it.isHeld)runCatching{it.release()}}

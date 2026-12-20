@@ -23,16 +23,22 @@ struct NativeLogVisitor {
     fields: String,
 }
 
+impl NativeLogVisitor {
+    fn push_field(&mut self, name: &str, args: std::fmt::Arguments<'_>) {
+        if !self.fields.is_empty() {
+            self.fields.push(' ');
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut self.fields, "{name}={args}");
+    }
+}
+
 impl tracing::field::Visit for NativeLogVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             self.message = format!("{value:?}");
         } else {
-            if !self.fields.is_empty() {
-                self.fields.push(' ');
-            }
-            use std::fmt::Write;
-            let _ = write!(&mut self.fields, "{}={:?}", field.name(), value);
+            self.push_field(field.name(), format_args!("{value:?}"));
         }
     }
 
@@ -40,13 +46,15 @@ impl tracing::field::Visit for NativeLogVisitor {
         if field.name() == "message" {
             self.message = value.to_owned();
         } else {
-            if !self.fields.is_empty() {
-                self.fields.push(' ');
-            }
-            use std::fmt::Write;
-            let _ = write!(&mut self.fields, "{}={}", field.name(), value);
+            self.push_field(field.name(), format_args!("{value}"));
         }
     }
+}
+
+fn into_jstring(env: JNIEnv, text: String) -> jstring {
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 struct NativeLogSubscriber;
@@ -207,7 +215,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_inspectCache(
         Ok(Err(error)) => json!({"error":format!("{error:#}")}),
         Err(_) => json!({"error":"Could not inspect saved receive data"}),
     };
-    env.new_string(value.to_string()).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
+    into_jstring(env, value.to_string())
 }
 fn check_sendme_relay() -> anyhow::Result<Value> {
     shared_runtime()?.block_on(async {
@@ -239,9 +247,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_checkSendmeRela
         Ok(Err(error)) => json!({"reachable":false,"message":format!("{error:#}")}),
         Err(_) => json!({"reachable":false,"message":"Sendme relay check failed"}),
     };
-    env.new_string(result.to_string())
-        .map(|value| value.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    into_jstring(env, result.to_string())
 }
 impl sendme::EventEmitter for Emitter {
     fn emit_event(&self, n: &str) -> Result<(), String> {
@@ -560,9 +566,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_run(
         Ok(Err(e)) => json!({"status":"error","message":format!("{e:#}")}),
         Err(_) => json!({"status":"error","message":"Native engine panic"}),
     };
-    env.new_string(value.to_string())
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    into_jstring(env, value.to_string())
 }
 #[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_poll(
@@ -570,9 +574,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_poll(
     _: JClass,
 ) -> jstring {
     let values = std::mem::take(&mut *EVENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()));
-    env.new_string(serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string()))
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    into_jstring(env, serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string()))
 }
 #[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_cancel(_: JNIEnv, _: JClass) {
@@ -595,12 +597,10 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_hash(
 ) -> jstring {
     let text = env
         .get_string(&ticket)
-        .map(|s| String::from(s))
+        .map(String::from)
         .unwrap_or_default();
     let hash = sendme::ticket_to_hex_hash(&text).unwrap_or_default();
-    env.new_string(hash)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    into_jstring(env, hash)
 }
 
 #[cfg(target_os = "android")]

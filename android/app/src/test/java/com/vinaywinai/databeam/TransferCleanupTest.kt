@@ -1,95 +1,22 @@
 package com.vinaywinai.databeam
 
 import android.content.Context
-import android.content.ContextWrapper
-import android.content.SharedPreferences
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
-import java.lang.reflect.Proxy
 import java.nio.file.Files
-import java.security.SecureRandom
 
 class TransferCleanupTest {
-    private val key=ByteArray(32).also{SecureRandom().nextBytes(it)}
-    private val prefsBacking=mutableMapOf<String,MutableMap<String,Any?>>()
-    private val tempDirs=mutableListOf<File>()
+    private val env = FakeAndroidTestEnv("databeam-cleanup-ctx-")
 
-    private fun makePrefs(name:String):SharedPreferences {
-        val backing=prefsBacking.getOrPut(name){mutableMapOf()}
-        return Proxy.newProxyInstance(
-            SharedPreferences::class.java.classLoader,
-            arrayOf(SharedPreferences::class.java)
-        ){_,method,args->
-            when(method.name){
-                "getAll"->backing.toMap()
-                "getString"->backing[args[0] as String] as? String ?: args[1] as? String
-                "getBoolean"->backing[args[0] as String] as? Boolean ?: args[1] as Boolean
-                "getInt"->backing[args[0] as String] as? Int ?: args[1] as Int
-                "getLong"->backing[args[0] as String] as? Long ?: args[1] as Long
-                "contains"->backing.containsKey(args[0] as String)
-                "edit"->makeEditor(backing)
-                else->null
-            }
-        } as SharedPreferences
+    private fun installFakeContext(): Context {
+        env.installEngine(clearSecureCache = true)
+        return env.newContext()
     }
 
-    private fun makeEditor(backing:MutableMap<String,Any?>):SharedPreferences.Editor {
-        var clearFirst=false
-        val pending=mutableMapOf<String,Any?>()
-        val removals=mutableSetOf<String>()
-        fun flush(){
-            if(clearFirst)backing.clear()
-            for(k in removals)backing.remove(k)
-            for((k,v) in pending){if(v==null)backing.remove(k) else backing[k]=v}
-        }
-        lateinit var editor:SharedPreferences.Editor
-        editor=Proxy.newProxyInstance(
-            SharedPreferences.Editor::class.java.classLoader,
-            arrayOf(SharedPreferences.Editor::class.java)
-        ){_,method,args->
-            when(method.name){
-                "clear"->{clearFirst=true;editor}
-                "remove"->{removals.add(args[0] as String);pending.remove(args[0] as String);editor}
-                "putString"->{pending[args[0] as String]=args[1];editor}
-                "putBoolean"->{pending[args[0] as String]=args[1];editor}
-                "putInt"->{pending[args[0] as String]=args[1];editor}
-                "putLong"->{pending[args[0] as String]=args[1];editor}
-                "putStringSet"->{pending[args[0] as String]=args[1];editor}
-                "commit"->{flush();true}
-                "apply"->{flush();Unit}
-                else->editor
-            }
-        } as SharedPreferences.Editor
-        return editor
-    }
-
-    private fun installFakeContext():Context {
-        prefsBacking.clear()
-        AppSettings.resetCacheForTests()
-        SecureStorage.clearInMemoryCacheForTests()
-        SecureStorage.installTestEngine(object:SecureStorage.KeyEngine{
-            override fun encrypt(context:Context,aad:ByteArray,plaintext:ByteArray)=
-                SecureStorage.aesGcmEncryptWithRawKey(key,aad,plaintext)
-            override fun decrypt(context:Context,aad:ByteArray,payload:SecureStorage.EncryptedPayload)=
-                SecureStorage.aesGcmDecryptWithRawKey(key,aad,payload)
-        })
-        val dir=Files.createTempDirectory("databeam-cleanup-ctx-").toFile().also{tempDirs.add(it)}
-        return object:ContextWrapper(null){
-            override fun getApplicationContext():Context=this
-            override fun getSharedPreferences(name:String?,mode:Int):SharedPreferences=makePrefs(requireNotNull(name))
-            override fun getFilesDir():File=dir
-        }
-    }
-
-    @After fun tearDown(){
-        SecureStorage.installTestEngine(null)
-        SecureStorage.clearInMemoryCacheForTests()
-        AppSettings.resetCacheForTests()
-        prefsBacking.clear()
-        for(dir in tempDirs)dir.deleteRecursively()
-        tempDirs.clear()
+    @After fun tearDown() {
+        env.tearDown(clearSecureCache = true)
     }
     @Test fun deletionCannotTargetRootOtherNamespacesOrTraversal(){
         val root=Files.createTempDirectory("databeam-cleanup-").toFile()

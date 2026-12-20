@@ -4458,6 +4458,52 @@ impl DataBeamApp {
         }
     }
 
+    fn clear_verification_deadlines(&mut self) {
+        self.ticket_verification_deadline = None;
+        self.sas_reject_deadline = None;
+    }
+
+    fn push_transfer_log(&mut self, line: String) {
+        self.transfer_log.push(line);
+        if self.transfer_log.len() > 500 {
+            self.transfer_log.drain(0..100);
+        }
+    }
+
+    fn handle_croc_sas_prompt(
+        &mut self,
+        words: [String; 2],
+        session: String,
+        responder: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<bool>>>>,
+    ) {
+        self.clear_verification_deadlines();
+        self.croc_sas_prompt = Some(CrocSasPromptState {
+            words,
+            session,
+            responder,
+        });
+    }
+
+    fn finish_sendme_one_shot(&mut self, no_payload_error: &str, early_end_error: &str) {
+        let done = self.transfer_done_bytes.unwrap_or(0);
+        let total = self.transfer_total_bytes.unwrap_or(0);
+        let has_payload = done > 0 || self.sendme_had_transfer;
+        let complete = self.sendme_sender_payload_complete || (total > 0 && done >= total);
+        if !has_payload {
+            self.fail_transfer(no_payload_error.to_string());
+        } else if complete {
+            self.mark_sendme_one_shot_completed();
+        } else {
+            self.fail_transfer(early_end_error.to_string());
+        }
+    }
+
+    fn transfer_elapsed_secs(&self) -> Option<f64> {
+        let start = self.transfer_payload_start_time.or(self.transfer_start_time)?;
+        let end = self.transfer_end_time.unwrap_or(self.animation_time);
+        Some((end - start).max(0.0))
+    }
+
     fn poll_transfer(&mut self) {
         // Take the receiver out to satisfy borrow checker
         if let Some(rx) = self.transfer_rx.take() {
@@ -4484,13 +4530,7 @@ impl DataBeamApp {
                                 session,
                                 responder,
                             } => {
-                                self.ticket_verification_deadline = None;
-                                self.sas_reject_deadline = None;
-                                self.croc_sas_prompt = Some(CrocSasPromptState {
-                                    words,
-                                    session,
-                                    responder,
-                                });
+                                self.handle_croc_sas_prompt(words, session, responder);
                             }
                             TransferMsg::CrocSasResumeToken(token) => {
                                 if self.active_transfer_is_send()
@@ -4532,8 +4572,7 @@ impl DataBeamApp {
                                 }
                             }
                             TransferMsg::SendmeReceiveVerified => {
-                                self.ticket_verification_deadline = None;
-        self.sas_reject_deadline = None;
+                                self.clear_verification_deadlines();
                                 self.transfer_phase = TransferPhase::Transferring;
                             }
                             TransferMsg::SendmeTicketStatus(status) => {
@@ -4675,8 +4714,7 @@ impl DataBeamApp {
                                         || contains(b"[4/4] writing files to disk")
                                         || contains(b"[4/4] writing..."))
                                 {
-                                    self.ticket_verification_deadline = None;
-        self.sas_reject_deadline = None;
+                                    self.clear_verification_deadlines();
                                 }
                                 let sendme_counter_activity =
                                     parse_sendme_r_counter(&line).is_some();
@@ -4734,31 +4772,11 @@ impl DataBeamApp {
                                 {
                                     // Clone (not move): the contains/starts_with
                                     // closures below still borrow `line`.
-                                    self.transfer_log.push(line.clone());
-                                    if self.transfer_log.len() > 500 {
-                                        self.transfer_log.drain(0..100);
-                                    }
+                                    self.push_transfer_log(line.clone());
                                 }
                                 if self.selected_tool == SelectedTool::Sendme
                                     || self.selected_tool == SelectedTool::EazySendme
                                 {
-                                    let sendme_sender = self.active_transfer_is_send();
-                                    let sendme_end_signal = contains(b"client disconnected")
-                                        || contains(b"finished sending")
-                                        || contains(b"transfer complete")
-                                        || contains(b"peer disconnected");
-                                    let sendme_waiting_signal = contains(b"waiting for incoming transfer")
-                                        || contains(b"waiting for incoming")
-                                        || contains(b"waiting for receiver");
-                                    let sendme_cycle_finished = sendme_end_signal
-                                        || (sendme_sender
-                                            && self.sendme_had_transfer
-                                            && sendme_waiting_signal);
-
-                                    if !sendme_sender && sendme_cycle_finished {
-                                        // Receiver side still uses log hints for UX; sender-side
-                                        // cycle transitions are driven by explicit backend events.
-                                    }
                                     // Transition to Transferring only on actual connection acceptance or data flow
                                     if contains(b"disco_in{endpoint=")
                                         || contains(b"new direct addr for endpoint")
@@ -4928,8 +4946,7 @@ impl DataBeamApp {
                             TransferMsg::Progress(p) => {
                                 if self.selected_tool == SelectedTool::Croc && self.croc_has_overall_progress { continue; }
                                 if self.ticket_verification_deadline.is_some() && p > 0.0 {
-                                    self.ticket_verification_deadline = None;
-        self.sas_reject_deadline = None;
+                                    self.clear_verification_deadlines();
                                 }
                                 let sendme_broadcast_sender = (self.selected_tool
                                     == SelectedTool::Sendme
@@ -5131,8 +5148,7 @@ impl DataBeamApp {
                                 self.update_native_receive_entry(Some((path, wrapped)));
                             }
                             TransferMsg::Completed => {
-                                self.ticket_verification_deadline = None;
-        self.sas_reject_deadline = None;
+                                self.clear_verification_deadlines();
                                 self.transfer_end_time = Some(self.animation_time);
                                 if self.selected_tool == SelectedTool::Croc
                                     && self.active_transfer_is_send()
@@ -5215,9 +5231,6 @@ impl DataBeamApp {
                                             self.transfer_done_bytes = Some(total);
                                         }
                                         self.update_send_history(true, None);
-                                        if !self.active_transfer_is_send() {
-                                            self.apply_transfer_history_cap();
-                                        }
                                         self.invalidate_history_cache();
                                          // Standalone Sendme / EasySendMe receives do not keep local blob cache
                                          // after a successful export.
@@ -5290,23 +5303,10 @@ impl DataBeamApp {
                                     || self.selected_tool == SelectedTool::EazySendme)
                                     && self.sendme_one_shot
                                 {
-                                    let done = self.transfer_done_bytes.unwrap_or(0);
-                                    let total = self.transfer_total_bytes.unwrap_or(0);
-                                    let has_payload = done > 0 || self.sendme_had_transfer;
-                                    let complete = self.sendme_sender_payload_complete
-                                        || (total > 0 && done >= total);
-                                    if !has_payload {
-                                        self.fail_transfer(
-                                            "Peer disconnected before transfer started".to_string(),
-                                        );
-                                    } else if complete {
-                                        self.mark_sendme_one_shot_completed();
-                                    } else {
-                                        self.fail_transfer(
-                                            "Transfer was not completed (peer disconnected early)"
-                                                .to_string(),
-                                        );
-                                    }
+                                    self.finish_sendme_one_shot(
+                                        "Peer disconnected before transfer started",
+                                        "Transfer was not completed (peer disconnected early)",
+                                    );
                                 } else {
                                     // Keep running, maybe show a toast
                                     self.show_toast(
@@ -5327,9 +5327,6 @@ impl DataBeamApp {
                                         && !self.sendme_one_shot
                                     {
                                         self.update_send_history(true, None);
-                                        if !self.active_transfer_is_send() {
-                                            self.apply_transfer_history_cap();
-                                        }
                                         self.invalidate_history_cache();
                                         self.mark_sendme_sender_waiting();
                                     } else {
@@ -5380,8 +5377,7 @@ impl DataBeamApp {
                                 return;
                             }
                             TransferMsg::SendmeRecommendCroc(e) => {
-                                self.ticket_verification_deadline = None;
-        self.sas_reject_deadline = None;
+                                self.clear_verification_deadlines();
                                 if self.transfer_state != TransferState::Completed {
                                     self.sendme_suggest_croc = true;
                                     self.fail_transfer(e);
@@ -5392,9 +5388,7 @@ impl DataBeamApp {
                                     // Ignore late process-shutdown errors after completion.
                                 } else if e == "Transfer cancelled" {
                                     // Keep explicit completion from caller paths; otherwise stay idle-ish failed.
-                                    if self.transfer_state != TransferState::Completed {
-                                        self.fail_transfer("Transfer cancelled".to_string());
-                                    }
+                                    self.fail_transfer("Transfer cancelled".to_string());
                                 } else if e == "Send session ended before transfer completed"
                                     && (self.selected_tool == SelectedTool::Sendme
                                         || self.selected_tool == SelectedTool::EazySendme)
@@ -5402,23 +5396,10 @@ impl DataBeamApp {
                                     && (self.sendme_had_transfer
                                         || self.transfer_done_bytes.unwrap_or(0) > 0)
                                 {
-                                    let done = self.transfer_done_bytes.unwrap_or(0);
-                                    let total = self.transfer_total_bytes.unwrap_or(0);
-                                    let has_payload = done > 0 || self.sendme_had_transfer;
-                                    let complete = self.sendme_sender_payload_complete
-                                        || (total > 0 && done >= total);
-                                    if !has_payload {
-                                        self.fail_transfer(
-                                            "Send session ended before payload started".to_string(),
-                                        );
-                                    } else if complete {
-                                        self.mark_sendme_one_shot_completed();
-                                    } else {
-                                        self.fail_transfer(
-                                            "Transfer was not completed (session ended early)"
-                                                .to_string(),
-                                        );
-                                    }
+                                    self.finish_sendme_one_shot(
+                                        "Send session ended before payload started",
+                                        "Transfer was not completed (session ended early)",
+                                    );
                                 } else if e == "Send session ended before transfer completed"
                                     && (self.selected_tool == SelectedTool::Sendme
                                         || self.selected_tool == SelectedTool::EazySendme)
@@ -5527,22 +5508,13 @@ impl DataBeamApp {
                                 session,
                                 responder,
                             } => {
-                                self.ticket_verification_deadline = None;
-                                self.sas_reject_deadline = None;
-                                self.croc_sas_prompt = Some(CrocSasPromptState {
-                                    words,
-                                    session,
-                                    responder,
-                                });
+                                self.handle_croc_sas_prompt(words, session, responder);
                             }
                             TransferMsg::CrocSasResumeToken(_) => {}
                             TransferMsg::Output(line) => {
                                 let skip = self.update_croc_received_text_from_output(&line);
                                 if !skip {
-                                    self.transfer_log.push(format!("[Croc] {}", line));
-                                    if self.transfer_log.len() > 500 {
-                                        self.transfer_log.drain(0..100);
-                                    }
+                                    self.push_transfer_log(format!("[Croc] {}", line));
                                 }
                             }
                             TransferMsg::CrocRelayStatus { message, replacement, suggest_sendme } => {
@@ -6564,10 +6536,10 @@ impl DataBeamApp {
                         let is_public = croc_relays::is_known_public_relay(&relay.endpoint);
                         let is_loopback = croc_relays::is_loopback_relay_endpoint(&relay.endpoint);
                         let has_pass = !relay.password.trim().is_empty();
-                        let tag = if is_public || is_loopback {
-                            if has_pass { "Password set" } else { "Default password" }
-                        } else if has_pass {
+                        let tag = if has_pass {
                             "Password set"
+                        } else if is_public || is_loopback {
+                            "Default password"
                         } else {
                             "Password required"
                         };
@@ -7018,8 +6990,7 @@ impl DataBeamApp {
         }
     }
 
-    fn start_vpn_check(&mut self, ctx: &egui::Context) {
-        self.vpn_checked_at = Some(Instant::now());
+    fn ensure_vpn_monitor(&mut self, ctx: &egui::Context, active_polling: bool, force_refresh: bool) {
         self.vpn_monitor.ensure_started(
             ctx,
             &self.local_vpn_flag,
@@ -7027,9 +6998,14 @@ impl DataBeamApp {
             &self.net_snapshot_state,
             self.vpn_check,
             self.net_snapshot_check,
-            true,
-            true,
+            active_polling,
+            force_refresh,
         );
+    }
+
+    fn start_vpn_check(&mut self, ctx: &egui::Context) {
+        self.vpn_checked_at = Some(Instant::now());
+        self.ensure_vpn_monitor(ctx, true, true);
     }
 
     fn poll_vpn_check(&mut self, ctx: &egui::Context, active_polling: bool) {
@@ -7049,16 +7025,7 @@ impl DataBeamApp {
                 self.vpn_checked_at = Some(Instant::now());
             }
         }
-        self.vpn_monitor.ensure_started(
-            ctx,
-            &self.local_vpn_flag,
-            &self.network_epoch,
-            &self.net_snapshot_state,
-            self.vpn_check,
-            self.net_snapshot_check,
-            active_polling,
-            false,
-        );
+        self.ensure_vpn_monitor(ctx, active_polling, false);
     }
 
     fn direction_thirty_sec_remaining(&self, is_send: bool) -> u8 {
@@ -7897,7 +7864,7 @@ impl DataBeamApp {
                         if let Some(start) = self.transfer_start_time {
                             let e = self.animation_time - start;
                             ui.label(
-                                RichText::new(format!("{}:{:02}", e as u64 / 60, e as u64 % 60))
+                                RichText::new(format_mm_ss(e))
                                     .color(p.text_muted)
                                     .monospace()
                                     .size(11.0),
@@ -10177,7 +10144,6 @@ impl DataBeamApp {
     }
 
     fn show_transfer_status(&mut self, ui: &mut egui::Ui) {
-        let wants_cancel = false;
         let mut wants_show_qr = false;
         let mut wants_sendme = false;
         let mut wants_croc = false;
@@ -10242,7 +10208,7 @@ impl DataBeamApp {
                         if let Some(start) = self.transfer_start_time {
                             let e = self.animation_time - start;
                             ui.label(
-                                RichText::new(format!("{}:{:02}", e as u64 / 60, e as u64 % 60))
+                                RichText::new(format_mm_ss(e))
                                     .color(p.text_muted)
                                     .size(11.0),
                             );
@@ -10462,13 +10428,9 @@ impl DataBeamApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("✅").size(14.0));
                         ui.label(RichText::new("Complete").color(p.success_text).strong().size(13.0));
-                        if let Some(start) = self.transfer_payload_start_time
-                            .or(self.transfer_start_time)
-                        {
-                            let end = self.transfer_end_time.unwrap_or(self.animation_time);
-                            let e = (end - start).max(0.0);
+                        if let Some(e) = self.transfer_elapsed_secs() {
                             ui.label(
-                                RichText::new(format!("{}:{:02}", e as u64 / 60, e as u64 % 60))
+                                RichText::new(format_mm_ss(e))
                                     .color(p.text_muted)
                                     .size(11.0),
                             );
@@ -10503,11 +10465,7 @@ impl DataBeamApp {
                                 RichText::new(format!(
                                     "{}: {:>5.1}%",
                                     progress_label,
-                                    if total > 0 {
-                                        (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
-                                    } else {
-                                        100.0
-                                    }
+                                    (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
                                 ))
                                 .size(10.0)
                                 .color(p.text_secondary)
@@ -10540,18 +10498,9 @@ impl DataBeamApp {
                         // Elapsed wall time next to the speed, same value as
                         // the header above (payload start if known, else send
                         // start, through completion).
-                        if let Some(start) = self
-                            .transfer_payload_start_time
-                            .or(self.transfer_start_time)
-                        {
-                            let end = self.transfer_end_time.unwrap_or(self.animation_time);
-                            let e = (end - start).max(0.0);
+                        if let Some(e) = self.transfer_elapsed_secs() {
                             ui.label(
-                                RichText::new(format!(
-                                    "Elapsed: {}:{:02}",
-                                    e as u64 / 60,
-                                    e as u64 % 60
-                                ))
+                                RichText::new(format!("Elapsed: {}", format_mm_ss(e)))
                                 .size(10.0)
                                 .color(p.text_muted)
                                 .monospace(),
@@ -10585,14 +10534,9 @@ impl DataBeamApp {
                         // NOTE: failure-path elapsed is shown here for consistency;
                         // the original request was the Elapsed label in the
                         // Completed body row next to Avg speed.
-                        if let Some(start) = self
-                            .transfer_payload_start_time
-                            .or(self.transfer_start_time)
-                        {
-                            let end = self.transfer_end_time.unwrap_or(self.animation_time);
-                            let e = (end - start).max(0.0);
+                        if let Some(e) = self.transfer_elapsed_secs() {
                             ui.label(
-                                RichText::new(format!("{}:{:02}", e as u64 / 60, e as u64 % 60))
+                                RichText::new(format_mm_ss(e))
                                     .color(p.text_muted)
                                     .size(11.0),
                             );
@@ -10692,9 +10636,6 @@ impl DataBeamApp {
         });
 
         // Handle button actions (deferred because we can't borrow &mut self inside card_frame closure)
-        if wants_cancel {
-            self.cancel_transfer();
-        }
         if wants_sendme {
             self.reset_transfer(); self.selected_tool = SelectedTool::Sendme;
             if self.view == AppView::Receive { self.receive_code.clear(); }
@@ -10712,6 +10653,11 @@ impl DataBeamApp {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
+
+fn format_mm_ss(secs: f64) -> String {
+    let total = secs as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
 
 fn encode_uri_query_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
@@ -10789,20 +10735,17 @@ fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
                 .starts_with("getcroc.com?")
                 .then_some(trimmed)
         });
+    let plain = || ParsedCrocReceiveInput {
+        code: trimmed.to_string(),
+        relay: None,
+        peer_vpn: false,
+    };
     let Some(rest) = after_scheme else {
-        return ParsedCrocReceiveInput {
-            code: trimmed.to_string(),
-            relay: None,
-            peer_vpn: false,
-        };
+        return plain();
     };
     let no_frag = rest.split('#').next().unwrap_or(rest);
     let Some((authority_and_path, query)) = no_frag.split_once('?') else {
-        return ParsedCrocReceiveInput {
-            code: trimmed.to_string(),
-            relay: None,
-            peer_vpn: false,
-        };
+        return plain();
     };
     let host = authority_and_path
         .split('/')
@@ -10812,11 +10755,7 @@ fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
         .next()
         .unwrap_or("");
     if !host.eq_ignore_ascii_case("getcroc.com") {
-        return ParsedCrocReceiveInput {
-            code: trimmed.to_string(),
-            relay: None,
-            peer_vpn: false,
-        };
+        return plain();
     }
     let mut code = None;
     let mut relay = None;
@@ -10843,11 +10782,7 @@ fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
             peer_vpn,
         }
     } else {
-        ParsedCrocReceiveInput {
-            code: trimmed.to_string(),
-            relay: None,
-            peer_vpn: false,
-        }
+        plain()
     }
 }
 
@@ -14483,22 +14418,6 @@ mod parse_tests {
     fn desktop_inline_history_renders_in_central_panel_without_popup() {
         let directory = tempfile::tempdir().unwrap();
         let _settings = SettingsFileGuard::set(&directory.path().join("settings.json"));
-        fn collect_labels(shape: &egui::Shape, labels: &mut Vec<(String, egui::Rect)>) {
-            match shape {
-                egui::Shape::Text(text) => {
-                    labels.push((
-                        text.galley.job.text.clone(),
-                        egui::Rect::from_min_size(text.pos, text.galley.size()),
-                    ));
-                }
-                egui::Shape::Vec(shapes) => {
-                    for inner in shapes {
-                        collect_labels(inner, labels);
-                    }
-                }
-                _ => {}
-            }
-        }
         for width in [super::WINDOW_MIN_W, 340.0] {
             let mut app = DataBeamApp::default();
             app.view = AppView::History;
@@ -14519,7 +14438,7 @@ mod parse_tests {
             );
             let mut labels = Vec::new();
             for shape in &output.shapes {
-                collect_labels(&shape.shape, &mut labels);
+                collect_test_labels(&shape.shape, &mut labels);
             }
             for expected in ["Transfer history", "Receive", "Send"] {
                 let found = labels
@@ -16300,16 +16219,6 @@ mod parse_tests {
         crate::theme::apply_theme(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 900.0));
         // Open "Files and storage" header in Settings even while Croc is selected.
-        fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match shape {
-                egui::Shape::Text(t) => out.push((
-                    t.galley.job.text.clone(),
-                    egui::Rect::from_min_size(t.pos, t.galley.size()),
-                )),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, out)),
-                _ => {}
-            }
-        }
         let mut app = DataBeamApp::default();
         app.selected_tool = SelectedTool::Croc;
         app.view = AppView::Settings;
@@ -16320,7 +16229,7 @@ mod parse_tests {
             },
         );
         let mut prime_texts = Vec::new();
-        prime_out.shapes.iter().for_each(|s| collect_texts(&s.shape, &mut prime_texts));
+        prime_out.shapes.iter().for_each(|s| collect_test_labels(&s.shape, &mut prime_texts));
         let header_pos = prime_texts
             .iter()
             .find(|(text, _)| text == "Files and storage")
@@ -16363,7 +16272,7 @@ mod parse_tests {
                 egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
             },
         );
-        settings_out.shapes.iter().for_each(|s| collect_texts(&s.shape, &mut settings_texts));
+        settings_out.shapes.iter().for_each(|s| collect_test_labels(&s.shape, &mut settings_texts));
         assert!(
             settings_texts.iter().any(|(t, _)| t == "Blob Cache"),
             "Settings -> Files and storage must contain Blob Cache; got {:?}",
@@ -16379,7 +16288,7 @@ mod parse_tests {
             },
         );
         let mut receive_texts = Vec::new();
-        receive_out.shapes.iter().for_each(|s| collect_texts(&s.shape, &mut receive_texts));
+        receive_out.shapes.iter().for_each(|s| collect_test_labels(&s.shape, &mut receive_texts));
         assert!(
             !receive_texts.iter().any(|(t, _)| t == "Blob Cache"),
             "Receive view must no longer render Blob Cache"

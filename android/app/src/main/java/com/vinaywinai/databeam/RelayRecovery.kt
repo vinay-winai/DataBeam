@@ -137,9 +137,8 @@ object RelayRecovery {
         fun receiveCandidates(code: String): List<String> =
             receiveCandidatesForDigest(sha256Digest(code))
 
-        fun easySendMeSendCandidates(code: String): List<String> {
-            val hash = sha256Digest(code)
-            val out = ArrayList<String>(esmRelays.size + 1)
+        private fun esmCandidatesWithFallback(hash: ByteArray, fallback: List<String>): List<String> {
+            val out = ArrayList<String>(esmRelays.size + fallback.size)
             if (esmRelays.isNotEmpty()) {
                 val start = modFromDigest(hash, esmRelays.size)
                 for (offset in esmRelays.indices) {
@@ -147,26 +146,20 @@ object RelayRecovery {
                     if (candidate !in out) out.add(candidate)
                 }
             }
-            val pub = primaryRelayForDigest(hash)
-            if (pub !in out) out.add(pub)
+            for (candidate in fallback) {
+                if (candidate !in out) out.add(candidate)
+            }
             return out
+        }
+
+        fun easySendMeSendCandidates(code: String): List<String> {
+            val hash = sha256Digest(code)
+            return esmCandidatesWithFallback(hash, listOf(primaryRelayForDigest(hash)))
         }
 
         fun easySendMeReceiveCandidates(code: String): List<String> {
             val hash = sha256Digest(code)
-            val public = receiveCandidatesForDigest(hash)
-            val out = ArrayList<String>(esmRelays.size + public.size)
-            if (esmRelays.isNotEmpty()) {
-                val start = modFromDigest(hash, esmRelays.size)
-                for (offset in esmRelays.indices) {
-                    val candidate = esmRelays[(start + offset) % esmRelays.size]
-                    if (candidate !in out) out.add(candidate)
-                }
-            }
-            for (candidate in public) {
-                if (candidate !in out) out.add(candidate)
-            }
-            return out
+            return esmCandidatesWithFallback(hash, receiveCandidatesForDigest(hash))
         }
 
         fun isCompatIntersectionCode(code: String): Boolean =
@@ -271,12 +264,7 @@ object RelayRecovery {
         stopped: () -> Boolean,
         slowThresholdNs: Long = NetworkStatus.SLOW_PATH_PROBE_THRESHOLD_NS,
         onSlowPath: () -> Unit = { NetworkStatus.recordSlowPath() },
-        connect: (String) -> Boolean = { endpoint ->
-            val target = RelayDns.resolveEndpoint(endpoint, stopped = stopped)
-            val (host, port) = RelayDns.parseEndpoint(target) ?: (endpoint.substringBefore(':') to "9009")
-            Socket().use { socket -> socket.connect(InetSocketAddress(host, port.toIntOrNull() ?: 9009), 3000) }
-            true
-        },
+        connect: (String) -> Boolean = { endpoint -> tcpProbe(endpoint, stopped, TRANSFER_CONNECT_TIMEOUT_MS, { NetworkStatus.recordSlowPath() }) },
     ): String? {
         val candidates = compatIntersectionRelays()
         if (candidates.isEmpty() || stopped()) return null
@@ -684,20 +672,12 @@ object RelayRecovery {
             require(seen.add(valid)) { "Duplicate relay endpoint: $valid" }
             relays.add(valid)
         }
-        val minCompatPoolSize = if (json.has("min_compat_pool_size") && !json.isNull("min_compat_pool_size")) {
-            val value = json.getInt("min_compat_pool_size")
-            require(value in 1..MAX_RELAYS) { "Relay min_compat_pool_size out of range" }
-            value
-        } else {
-            null
-        }
-        val prevPoolSize = if (json.has("prev_pool_size") && !json.isNull("prev_pool_size")) {
-            val value = json.getInt("prev_pool_size")
-            require(value in 1..MAX_RELAYS) { "Relay prev_pool_size out of range" }
-            value
-        } else {
-            null
-        }
+        fun optRangedInt(key: String): Int? =
+            if (json.has(key) && !json.isNull(key)) {
+                json.getInt(key).also { require(it in 1..MAX_RELAYS) { "Relay $key out of range" } }
+            } else null
+        val minCompatPoolSize = optRangedInt("min_compat_pool_size")
+        val prevPoolSize = optRangedInt("prev_pool_size")
         val minFloor = minCompatPoolSize ?: 1
         val compatRaw = json.optJSONArray("compat_pool_sizes")
         val compat = if (compatRaw != null) {
@@ -1193,7 +1173,7 @@ object RelayRecovery {
     fun explainFailure(line:String):String {
         val clean=line.trim()
         val lower=clean.lowercase()
-        if(lower.contains("lookup ") && listOf("i/o timeout","no such host","server misbehaving","temporary failure in name resolution").any{lower.contains(it)}){
+        if(isDnsFailure(lower)){
             val host=Regex("lookup\\s+([^:\\s]+)",RegexOption.IGNORE_CASE).find(clean)?.groupValues?.get(1).orEmpty()
             return "Relay DNS lookup failed${if(host.isNotEmpty())" for $host" else ""} — your network or hotspot DNS did not respond."
         }

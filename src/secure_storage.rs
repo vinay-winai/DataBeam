@@ -511,16 +511,7 @@ fn file_has_encrypted_envelope(path: &Path) -> bool {
     let Ok(bytes) = fs::read(path) else {
         return path.exists();
     };
-    if serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| v.as_object().map(|obj| obj.contains_key("databeam_enc")))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    bytes
-        .windows(b"\"databeam_enc\"".len())
-        .any(|window| window == b"\"databeam_enc\"")
+    contains_envelope_key(&bytes)
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux", test)), allow(dead_code))]

@@ -3860,8 +3860,12 @@ where
         let mut early_refresh_attempted = false;
         let env_custom_relay = ["CROC_RELAY", "CROC_RELAY6"]
             .iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
-        let initial_custom_relay = relay_override.is_some() || env_custom_relay;
-        let custom_relay = initial_custom_relay;
+        let custom_relay = relay_override.is_some() || env_custom_relay;
+        let resolve_or_raw = |ep: &String| {
+            resolve_relay(ep)
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| ep.clone())
+        };
         let pool_snapshot = crate::croc_relays::current_pool();
         let mut receive_candidates = if !announce_code && !custom_relay {
             code.as_deref()
@@ -3888,20 +3892,11 @@ where
             if !announce_code {
                 if let (Some(first), Some(c)) = (receive_candidates.first(), code.as_deref()) {
                     if *first != croc_relay_for_code(c) {
-                        rotation_relay = Some(
-                            resolve_relay(first)
-                                .filter(|v| !v.trim().is_empty())
-                                .unwrap_or_else(|| first.clone()),
-                        );
+                        rotation_relay = Some(resolve_or_raw(first));
                     }
                 }
             } else if esm_send_candidates.len() > 1 {
-                let first = &esm_send_candidates[0];
-                rotation_relay = Some(
-                    resolve_relay(first)
-                        .filter(|v| !v.trim().is_empty())
-                        .unwrap_or_else(|| first.clone()),
-                );
+                rotation_relay = Some(resolve_or_raw(&esm_send_candidates[0]));
             }
         }
         let mut candidate_index = 0usize;
@@ -3909,6 +3904,16 @@ where
         let mut candidates_failed = 0usize;
         let mut tried_resolved_relays = std::collections::HashSet::<String>::new();
         let mut last_resolved_relay: Option<String> = None;
+        let seed_current_relay = |candidates: &[String],
+                                  idx: usize,
+                                  tried: &mut std::collections::HashSet<String>,
+                                  last: &mut Option<String>| {
+            if last.is_none() && !candidates.is_empty() {
+                let resolved = resolve_or_raw(&candidates[idx]);
+                tried.insert(resolved.clone());
+                *last = Some(resolved);
+            }
+        };
         const MAX_ROTATION_HOPS: u32 = 30;
         let mut announced_rotation = false;
         let _ = tx.send(TransferMsg::Started);
@@ -4244,14 +4249,12 @@ where
                                     if start.elapsed() >= alternate_relay_wait
                                         && !peer_joined.load(Ordering::Acquire)
                                     {
-                                        if last_resolved_relay.is_none() {
-                                            let current = &receive_candidates[candidate_index];
-                                            let current_resolved = resolve_relay(current)
-                                                .filter(|v| !v.trim().is_empty())
-                                                .unwrap_or_else(|| current.clone());
-                                            tried_resolved_relays.insert(current_resolved.clone());
-                                            last_resolved_relay = Some(current_resolved);
-                                        }
+                                        seed_current_relay(
+                                            &receive_candidates,
+                                            candidate_index,
+                                            &mut tried_resolved_relays,
+                                            &mut last_resolved_relay,
+                                        );
                                         if let Some(target) = next_distinct_relay_candidate(
                                             &receive_candidates,
                                             candidate_index,
@@ -4422,14 +4425,12 @@ where
                     .as_deref()
                     .is_some_and(|err| public_relay_connection_error(err) || output.dns_relay().is_some())
             {
-                if last_resolved_relay.is_none() {
-                    let current = &receive_candidates[candidate_index];
-                    let current_resolved = resolve_relay(current)
-                        .filter(|v| !v.trim().is_empty())
-                        .unwrap_or_else(|| current.clone());
-                    tried_resolved_relays.insert(current_resolved.clone());
-                    last_resolved_relay = Some(current_resolved);
-                }
+                seed_current_relay(
+                    &receive_candidates,
+                    candidate_index,
+                    &mut tried_resolved_relays,
+                    &mut last_resolved_relay,
+                );
                 if let Some((next_index, next_resolved)) = next_distinct_relay_candidate(
                     &receive_candidates,
                     candidate_index,
@@ -4463,10 +4464,7 @@ where
                 let prev = &esm_send_candidates[esm_send_index];
                 esm_send_index += 1;
                 let next = &esm_send_candidates[esm_send_index];
-                let next_resolved = resolve_relay(next)
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| next.clone());
-                rotation_relay = Some(next_resolved);
+                rotation_relay = Some(resolve_or_raw(next));
                 let _ = tx.send(TransferMsg::Output(format!(
                     "Dedicated EasySendMe relay {prev} unavailable; falling back to public Croc relay {next}…"
                 )));
@@ -4551,7 +4549,7 @@ where
                 .clone()
                 .unwrap_or_else(|| format!("Process exited with code: {status}"));
             if !announce_code
-                && !initial_custom_relay
+                && !custom_relay
                 && !output.payload_started
                 && !early_refresh_attempted
                 && crate::croc_relays::is_receive_mismatch_or_not_found_error(&error)
@@ -4559,14 +4557,12 @@ where
                 if let Some(active_code) = code.as_deref() {
                     early_refresh_attempted = true;
                     if let Some(updated_candidates) = early_refresh_candidates(active_code) {
-                        if last_resolved_relay.is_none() && !receive_candidates.is_empty() {
-                            let current = &receive_candidates[candidate_index];
-                            let current_resolved = resolve_relay(current)
-                                .filter(|v| !v.trim().is_empty())
-                                .unwrap_or_else(|| current.clone());
-                            tried_resolved_relays.insert(current_resolved.clone());
-                            last_resolved_relay = Some(current_resolved);
-                        }
+                        seed_current_relay(
+                            &receive_candidates,
+                            candidate_index,
+                            &mut tried_resolved_relays,
+                            &mut last_resolved_relay,
+                        );
                         let first_new_index = receive_candidates.len();
                         for candidate in updated_candidates {
                             if !receive_candidates.iter().any(|existing| existing == &candidate) {
@@ -4575,10 +4571,7 @@ where
                         }
                         if let Some((next_index, next_resolved)) =
                             (first_new_index..receive_candidates.len()).find_map(|idx| {
-                                let ep = &receive_candidates[idx];
-                                let resolved = resolve_relay(ep)
-                                    .filter(|v| !v.trim().is_empty())
-                                    .unwrap_or_else(|| ep.clone());
+                                let resolved = resolve_or_raw(&receive_candidates[idx]);
                                 (last_resolved_relay.as_deref() != Some(resolved.as_str())
                                     && !tried_resolved_relays.contains(&resolved))
                                 .then_some((idx, resolved))
@@ -5126,6 +5119,23 @@ pub(crate) fn spawn_sendme_sender(
         let mut waiting_seen_zero_connections = false;
         let mut cycle = SenderCycleState::default();
         let mut route_tracker = SenderRouteTracker::default();
+        let emit_activity = |cycle: &mut SenderCycleState| {
+            if !cycle.activity_emitted {
+                let _ = tx.send(TransferMsg::SenderTransferActivity);
+                cycle.activity_emitted = true;
+                true
+            } else {
+                false
+            }
+        };
+        let emit_upload_line = |done: u64, total: u64, speed_bps: f64| {
+            let _ = tx.send(TransferMsg::Output(format!(
+                "[3/4] Uploading ... {} / {} {}",
+                format_size_unit(done),
+                format_size_unit(total),
+                format_speed_unit(speed_bps)
+            )));
+        };
 
         loop {
             if cancel2.load(Ordering::Relaxed) {
@@ -5160,9 +5170,7 @@ pub(crate) fn spawn_sendme_sender(
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
                     }
-                    if !cycle.activity_emitted {
-                        let _ = tx.send(TransferMsg::SenderTransferActivity);
-                        cycle.activity_emitted = true;
+                    if emit_activity(&mut cycle) {
                         let _ = tx.send(TransferMsg::Progress(0.0));
                     }
                 }
@@ -5174,10 +5182,7 @@ pub(crate) fn spawn_sendme_sender(
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
                     }
-                    if !cycle.activity_emitted {
-                        let _ = tx.send(TransferMsg::SenderTransferActivity);
-                        cycle.activity_emitted = true;
-                    }
+                    emit_activity(&mut cycle);
 
                     let current_total = total.max(1);
                     let aggregate_done = done.min(current_total);
@@ -5197,13 +5202,7 @@ pub(crate) fn spawn_sendme_sender(
 
                     let should_log = aggregate_done > cycle.last_logged_done || aggregate_done == 0;
                     if should_log && last_progress_emit.elapsed() >= Duration::from_millis(200) {
-                        let line = format!(
-                            "[3/4] Uploading ... {} / {} {}",
-                            format_size_unit(aggregate_done),
-                            format_size_unit(current_total),
-                            format_speed_unit(speed_bps)
-                        );
-                        let _ = tx.send(TransferMsg::Output(line));
+                        emit_upload_line(aggregate_done, current_total, speed_bps);
                         cycle.last_logged_done = aggregate_done;
                         last_progress_emit = Instant::now();
                     }
@@ -5212,10 +5211,7 @@ pub(crate) fn spawn_sendme_sender(
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
                     }
-                    if !cycle.activity_emitted {
-                        let _ = tx.send(TransferMsg::SenderTransferActivity);
-                        cycle.activity_emitted = true;
-                    }
+                    emit_activity(&mut cycle);
 
                     let key = (started.connection_id, started.request_id);
                     if let Some(mut prev) = cycle.requests.remove(&key) {
@@ -5240,10 +5236,7 @@ pub(crate) fn spawn_sendme_sender(
                     if !opts.one_shot && waiting_for_new_connection {
                         continue;
                     }
-                    if !cycle.activity_emitted {
-                        let _ = tx.send(TransferMsg::SenderTransferActivity);
-                        cycle.activity_emitted = true;
-                    }
+                    emit_activity(&mut cycle);
 
                     let key = (progress_evt.connection_id, progress_evt.request_id);
                     let state = cycle
@@ -5288,29 +5281,17 @@ pub(crate) fn spawn_sendme_sender(
                         } else if waiting_seen_zero_connections {
                             waiting_for_new_connection = false;
                             waiting_seen_zero_connections = false;
-                            if !cycle.activity_emitted {
-                                let _ = tx.send(TransferMsg::SenderTransferActivity);
-                                cycle.activity_emitted = true;
-                            }
+                            emit_activity(&mut cycle);
                         }
                         continue;
                     }
                     if count > 0 {
-                        if !cycle.activity_emitted {
-                            let _ = tx.send(TransferMsg::SenderTransferActivity);
-                            cycle.activity_emitted = true;
-                        }
+                        emit_activity(&mut cycle);
                     }
                 }
                 Ok(NativeSendmeEvent::TransferCompleted) => {
                     if cycle.last_seen_total > 0 {
-                        let final_line = format!(
-                            "[3/4] Uploading ... {} / {} {}",
-                            format_size_unit(cycle.last_seen_total),
-                            format_size_unit(cycle.last_seen_total),
-                            format_speed_unit(cycle.last_seen_speed_bps)
-                        );
-                        let _ = tx.send(TransferMsg::Output(final_line));
+                        emit_upload_line(cycle.last_seen_total, cycle.last_seen_total, cycle.last_seen_speed_bps);
                     }
                     let _ = tx.send(TransferMsg::Progress(1.0));
                     let _ = tx.send(TransferMsg::Output(
@@ -5406,10 +5387,8 @@ pub(crate) fn spawn_sendme_sender(
         // A cancelled transfer must never clean a different sender's new cache.
         if !cancel2.load(Ordering::Relaxed) {
             if let Some(blob_base) = sender_blob_dir.as_ref() {
-                cleanup_sendme_send_dirs(blob_base);
                 cleanup_sendme_temp_artifacts(blob_base);
             }
-            cleanup_sendme_send_dirs(&std::env::temp_dir());
             cleanup_sendme_temp_artifacts(&std::env::temp_dir());
         }
     });
@@ -5445,6 +5424,7 @@ fn get_dir_size_capped(path: &Path, cancel: &AtomicBool, budget: &mut u64) -> Re
     Ok(total)
 }
 
+#[cfg(test)]
 fn cleanup_sendme_send_dirs(base_dir: &Path) {
     let Ok(entries) = fs::read_dir(base_dir) else {
         return;
@@ -5474,8 +5454,7 @@ fn cleanup_sendme_temp_artifacts(temp_base: &Path) {
             continue;
         };
         let managed = name.starts_with(".sendme-send-")
-            || name.starts_with("databeam_sendme_")
-            || name.starts_with("databeam_sendme_recv_");
+            || name.starts_with("databeam_sendme_");
         if !managed {
             continue;
         }
@@ -5489,6 +5468,31 @@ fn cleanup_sendme_temp_artifacts(temp_base: &Path) {
 }
 
 // ── Sendme Receive ─────────────────────────────────────────────────
+
+fn emit_export_progress(tx: &mpsc::Sender<TransferMsg>, done: u64, total: u64) {
+    let _ = tx.send(TransferMsg::Output(format!(
+        "[4/4] Writing... {} / {}",
+        format_size_unit(done),
+        format_size_unit(total.max(done).max(1))
+    )));
+    if total > 0 {
+        let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
+        let _ = tx.send(TransferMsg::Progress(progress));
+    }
+}
+
+fn send_storage_preflight_error(tx: &mpsc::Sender<TransferMsg>, storage: Option<&NativeStoragePreflightError>) -> bool {
+    let Some(storage) = storage else {
+        return false;
+    };
+    let msg = if storage.recommend_croc {
+        TransferMsg::SendmeRecommendCroc(storage.message.clone())
+    } else {
+        TransferMsg::Error(storage.message.clone())
+    };
+    let _ = tx.send(msg);
+    true
+}
 
 pub fn sendme_receive(
     opts: SendmeReceiveOptions,
@@ -5629,15 +5633,7 @@ fn spawn_sendme_receiver(
                 Ok(NativeSendmeEvent::ReceiveExportProgress { done, total }) => {
                     if done >= total || last_export_emit.elapsed() >= Duration::from_millis(90) {
                         last_export_emit = Instant::now();
-                        let _ = tx.send(TransferMsg::Output(format!(
-                            "[4/4] Writing... {} / {}",
-                            format_size_unit(done),
-                            format_size_unit(total.max(done).max(1))
-                        )));
-                        if total > 0 {
-                            let progress = (done as f32 / total as f32).clamp(0.0, 1.0);
-                            let _ = tx.send(TransferMsg::Progress(progress));
-                        }
+                        emit_export_progress(&tx, done, total);
                     }
                 }
                 Ok(NativeSendmeEvent::PreparationProgress(_))
@@ -5702,13 +5698,7 @@ fn spawn_sendme_receiver(
                 let _ = tx.send(TransferMsg::Completed);
             }
             Ok(Err(e)) => {
-                if let Some(storage) = e.downcast_ref::<NativeStoragePreflightError>() {
-                    let msg = if storage.recommend_croc {
-                        TransferMsg::SendmeRecommendCroc(storage.message.clone())
-                    } else {
-                        TransferMsg::Error(storage.message.clone())
-                    };
-                    let _ = tx.send(msg);
+                if send_storage_preflight_error(&tx, e.downcast_ref::<NativeStoragePreflightError>()) {
                     return;
                 }
                 let message = format!("{e:#}");
@@ -5801,16 +5791,7 @@ pub fn sendme_check_local(
                     ));
                 }
                 Ok(NativeSendmeEvent::ReceiveExportProgress { done, total }) => {
-                    let _ = tx.send(TransferMsg::Output(format!(
-                        "[4/4] Writing... {} / {}",
-                        format_size_unit(done),
-                        format_size_unit(total.max(done).max(1))
-                    )));
-                    if total > 0 {
-                        let _ = tx.send(TransferMsg::Progress(
-                            (done as f32 / total as f32).clamp(0.0, 1.0),
-                        ));
-                    }
+                    emit_export_progress(&tx, done, total);
                 }
                 Ok(NativeSendmeEvent::ReceiveCompleted) => {
                     let _ = tx.send(TransferMsg::Progress(1.0));
@@ -5847,13 +5828,7 @@ pub fn sendme_check_local(
                 let _ = tx.send(TransferMsg::Error("blobs-incomplete".to_string()));
             }
             Ok(Err(e)) => {
-                if let Some(storage) = e.downcast_ref::<NativeStoragePreflightError>() {
-                    let msg = if storage.recommend_croc {
-                        TransferMsg::SendmeRecommendCroc(storage.message.clone())
-                    } else {
-                        TransferMsg::Error(storage.message.clone())
-                    };
-                    let _ = tx.send(msg);
+                if send_storage_preflight_error(&tx, e.downcast_ref::<NativeStoragePreflightError>()) {
                     return;
                 }
                 let _ = tx.send(TransferMsg::Error(format!("{e}")));
@@ -6435,29 +6410,11 @@ mod tests {
                         list.push(relay.map(str::to_owned));
                         if list.len() == 1 {
                             // First relay parks in "waiting/looking for sender..." with no peer.
-                            #[cfg(windows)]
-                            let mut cmd = {
-                                let mut c = crate::backend::new_hidden_command("powershell");
-                                c.args([
-                                    "-NoProfile",
-                                    "-NonInteractive",
-                                    "-Command",
-                                    &format!(
-                                        "[Console]::Error.WriteLine('{wait_line}'); Start-Sleep -Seconds 10"
-                                    ),
-                                ]);
-                                c
-                            };
-                            #[cfg(not(windows))]
-                            let mut cmd = {
-                                let mut c = crate::backend::new_hidden_command("sh");
-                                c.args(["-c", &format!("echo '{wait_line}' >&2; sleep 10")]);
-                                c
-                            };
-                            cmd.stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::piped())
-                                .stderr(std::process::Stdio::piped());
-                            cmd
+                            shell_cmd(
+                                &format!("[Console]::Error.WriteLine('{wait_line}'); Start-Sleep -Seconds 10"),
+                                &format!("echo '{wait_line}' >&2; sleep 10"),
+                                false,
+                            )
                         } else {
                             // Second attempt finds the sender on the alternate relay.
                             fake_croc(&["authenticating code...", "Receiving (<-203.0.113.7)"], 0)
@@ -6582,22 +6539,11 @@ mod tests {
                 let count = count.clone();
                 Ok(move |_: Option<&str>, _: Option<&str>| {
                     count.fetch_add(1, Ordering::Relaxed);
-                    #[cfg(windows)]
-                    let mut cmd = {
-                        let mut c = crate::backend::new_hidden_command("powershell");
-                        c.args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::Error.WriteLine('waiting for sender...'); [Console]::Error.WriteLine('authenticating code...'); Start-Sleep -Milliseconds 300; exit 0"]);
-                        c
-                    };
-                    #[cfg(not(windows))]
-                    let mut cmd = {
-                        let mut c = crate::backend::new_hidden_command("sh");
-                        c.args(["-c", "echo 'waiting for sender...' >&2; echo 'authenticating code...' >&2; sleep 0.3; exit 0"]);
-                        c
-                    };
-                    cmd.stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped());
-                    cmd
+                    shell_cmd(
+                        "[Console]::Error.WriteLine('waiting for sender...'); [Console]::Error.WriteLine('authenticating code...'); Start-Sleep -Milliseconds 300; exit 0",
+                        "echo 'waiting for sender...' >&2; echo 'authenticating code...' >&2; sleep 0.3; exit 0",
+                        false,
+                    )
                 })
             },
             |endpoint| Some(endpoint.to_string()),
@@ -6663,35 +6609,43 @@ mod tests {
         assert_eq!(output.dns_relay(), None);
     }
 
-    fn fake_croc(lines: &[&str], exit_code: i32) -> std::process::Command {
+    fn shell_cmd(ps_script: &str, sh_script: &str, piped_stdin: bool) -> std::process::Command {
         #[cfg(windows)]
-        {
-            let script = lines
-                .iter()
-                .map(|line| format!("Write-Output '{}';", line.replace('\'', "''")))
-                .collect::<String>()
-                + &format!("exit {exit_code}");
+        let mut cmd = {
             let mut cmd = super::new_hidden_command("powershell.exe");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-            cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script]);
+            let _ = sh_script;
             cmd
-        }
+        };
         #[cfg(not(windows))]
-        {
-            let script = lines
-                .iter()
-                .map(|line| format!("printf '%s\\n' '{}';", line.replace('\'', "'\\''")))
-                .collect::<String>()
-                + &format!("exit {exit_code}");
+        let mut cmd = {
             let mut cmd = super::new_hidden_command("sh");
-            cmd.args(["-c", &script]);
-            cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
+            cmd.args(["-c", sh_script]);
+            let _ = ps_script;
             cmd
-        }
+        };
+        cmd.stdin(if piped_stdin {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        cmd
+    }
+
+    fn fake_croc(lines: &[&str], exit_code: i32) -> std::process::Command {
+        let ps = lines
+            .iter()
+            .map(|line| format!("Write-Output '{}';", line.replace('\'', "''")))
+            .collect::<String>()
+            + &format!("exit {exit_code}");
+        let sh = lines
+            .iter()
+            .map(|line| format!("printf '%s\\n' '{}';", line.replace('\'', "'\\''")))
+            .collect::<String>()
+            + &format!("exit {exit_code}");
+        shell_cmd(&ps, &sh, false)
     }
 
     #[test]
@@ -6712,23 +6666,11 @@ mod tests {
         let (rx, _handle) = super::spawn_prepared_croc_transfer_inner_with_mode(
             None, false, None, gate, None,
             |_, _| Ok(|_: Option<&str>, _: Option<&str>| {
-                #[cfg(windows)]
-                let mut command = {
-                    let mut command = super::new_hidden_command("powershell.exe");
-                    command.args(["-NoProfile", "-NonInteractive", "-Command",
-                        "[Console]::Error.WriteLine('DATABEAM_OFFER_V1 offer'); Start-Sleep -Milliseconds 250; exit 1"]);
-                    command
-                };
-                #[cfg(not(windows))]
-                let mut command = {
-                    let mut command = super::new_hidden_command("sh");
-                    command.args(["-c", "printf 'DATABEAM_OFFER_V1 offer\\n' >&2; sleep 0.25; exit 1"]);
-                    command
-                };
-                command.stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                command
+                shell_cmd(
+                    "[Console]::Error.WriteLine('DATABEAM_OFFER_V1 offer'); Start-Sleep -Milliseconds 250; exit 1",
+                    "printf 'DATABEAM_OFFER_V1 offer\\n' >&2; sleep 0.25; exit 1",
+                    true,
+                )
             }),
             |_| None,
             |_| Vec::new(),
@@ -6754,25 +6696,14 @@ mod tests {
         expected.push_str("  END\n\n\n");
         std::fs::write(&path, &expected).unwrap();
         let (rx, handle) = super::spawn_croc_transfer(None, false, move |_, _| {
-            #[cfg(windows)]
-            let mut cmd = {
-                let mut cmd = super::new_hidden_command("powershell.exe");
-                let script = format!(
-                    "[Console]::Error.WriteLine('Receiving text message (1.0 MiB)'); $payload=[IO.File]::ReadAllBytes('{}'); [Console]::OpenStandardOutput().Write($payload,0,$payload.Length); exit 0",
-                    path.to_string_lossy().replace('\'', "''")
-                );
-                cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-                cmd
-            };
+            let ps = format!(
+                "[Console]::Error.WriteLine('Receiving text message (1.0 MiB)'); $payload=[IO.File]::ReadAllBytes('{}'); [Console]::OpenStandardOutput().Write($payload,0,$payload.Length); exit 0",
+                path.to_string_lossy().replace('\'', "''")
+            );
+            #[cfg_attr(windows, allow(unused_mut))]
+            let mut cmd = shell_cmd(&ps, "printf 'Receiving text message (1.0 MiB)\\n' >&2; cat \"$1\"", false);
             #[cfg(not(windows))]
-            let mut cmd = {
-                let mut cmd = super::new_hidden_command("sh");
-                cmd.args(["-c", "printf 'Receiving text message (1.0 MiB)\\n' >&2; cat \"$1\"", "sh"])
-                    .arg(&path);
-                cmd
-            };
-            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
+            cmd.args(["sh"]).arg(&path);
             cmd
         }, |_| None);
         let mut received = None;
@@ -7471,8 +7402,7 @@ mod tests {
     #[ignore = "requires DATABEAM_CROC_TEST_BINARY and a configured Croc relay"]
     fn croc_real_overwrite_conflict_keeps_name_and_existing_file() {
         use super::*;
-        struct StopOnDrop(ProcessHandle);
-        impl Drop for StopOnDrop { fn drop(&mut self) { self.0.request_cancel(); } }
+        use super::CancelOnDrop;
         let binary = std::env::var("DATABEAM_CROC_TEST_BINARY").unwrap();
         let temp = tempfile::tempdir().unwrap();
         let name = "John's report copy.txt";
@@ -7486,12 +7416,12 @@ mod tests {
         let (receive_rx, receive_handle) = croc_receive(CrocReceiveOptions {
             code: code.clone(), output_dir: Some(output.clone()), ..Default::default()
         }, &binary);
-        let _receiver = StopOnDrop(receive_handle);
+        let _receiver = CancelOnDrop(receive_handle);
         let (_send_rx, send_handle) = croc_send(CrocSendOptions {
             paths: vec![source], custom_code: Some(code), text_mode: false, text_value: None,
             route_preference: CrocRoutePreference::Auto, ..Default::default()
         }, &binary);
-        let _sender = StopOnDrop(send_handle);
+        let _sender = CancelOnDrop(send_handle);
         let deadline = Instant::now() + Duration::from_secs(60);
         let error = loop {
             assert!(Instant::now() < deadline, "no real overwrite error");
@@ -7637,13 +7567,7 @@ mod tests {
         check_sendme_resume_after_receiver_stops(true, true);
     }
 
-    struct StopSendmeOnDrop(super::ProcessHandle);
-
-    impl Drop for StopSendmeOnDrop {
-        fn drop(&mut self) {
-            self.0.request_cancel();
-        }
-    }
+    use super::CancelOnDrop as StopSendmeOnDrop;
 
     #[test]
     fn sendme_broadcast_remains_available_after_two_completed_downloads() {

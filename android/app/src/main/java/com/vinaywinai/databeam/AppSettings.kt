@@ -322,18 +322,22 @@ object AppSettings {
     fun easySendMeCrocRelay(c:Context):String =
         relay(c).takeIf{it.isNotEmpty() && RelayDns.isLoopbackEndpoint(it)}.orEmpty()
 
+    private fun saveCustomRelays(store:JSONObject,list:List<SavedCustomCrocRelay>,activeId:String?,endpoint:String?) {
+        store.put("customCrocRelays",serializeSavedCustomRelays(list))
+        if(activeId!=null && endpoint!=null) {
+            store.put("activeCustomCrocRelayId",activeId)
+            store.put("relay",endpoint)
+        } else {
+            store.remove("activeCustomCrocRelayId")
+            store.put("relay","")
+        }
+    }
+
     @Synchronized fun selectCustomRelay(c:Context,relayId:String?) {
         updateStore(c,sync=true,"Could not save relay selection") { store ->
             val list=parseSavedCustomRelays(store)
             val chosen=relayId?.let{id->list.firstOrNull{it.id==id}}
-            store.put("customCrocRelays",serializeSavedCustomRelays(list))
-            if(chosen!=null) {
-                store.put("activeCustomCrocRelayId",chosen.id)
-                store.put("relay",chosen.endpoint)
-            } else {
-                store.remove("activeCustomCrocRelayId")
-                store.put("relay","")
-            }
+            saveCustomRelays(store,list,chosen?.id,chosen?.endpoint)
         }
     }
 
@@ -371,9 +375,7 @@ object AppSettings {
             val created=SavedCustomCrocRelay(id=newId,endpoint=endpoint,password=password)
             list.add(created)
             savedEntry=created
-            store.put("customCrocRelays",serializeSavedCustomRelays(list))
-            store.put("activeCustomCrocRelayId",newId)
-            store.put("relay",endpoint)
+            saveCustomRelays(store,list,newId,endpoint)
         }
         dupError?.let{return Result.failure(IllegalArgumentException(it))}
         return Result.success(savedEntry ?: error("Could not save custom relay"))
@@ -403,9 +405,7 @@ object AppSettings {
         updateStore(c,sync=false){store->
             val list=parseSavedCustomRelays(store)
             if(trimmed.isEmpty()) {
-                store.put("customCrocRelays",serializeSavedCustomRelays(list))
-                store.remove("activeCustomCrocRelayId")
-                store.put("relay","")
+                saveCustomRelays(store,list,null,null)
             } else {
                 val existing=list.firstOrNull{it.endpoint.equals(trimmed,ignoreCase=true)}
                 val targetId=existing?.id ?: "relay-${java.util.UUID.randomUUID().toString().replace("-","").take(12)}"
@@ -415,9 +415,7 @@ object AppSettings {
                     val idx=list.indexOfFirst{it.id==targetId}
                     list[idx]=existing.copy(endpoint=trimmed)
                 }
-                store.put("customCrocRelays",serializeSavedCustomRelays(list))
-                store.put("activeCustomCrocRelayId",targetId)
-                store.put("relay",trimmed)
+                saveCustomRelays(store,list,targetId,trimmed)
             }
         }
     }
@@ -431,21 +429,13 @@ object AppSettings {
             it.remove("autoThirtySecSends")
         }
     }
-    fun autoThirtySecReceives(c:Context):Int=optInt(readStore(c),"autoThirtySecReceives",0).coerceIn(0,3)
-    fun setAutoThirtySecReceives(c:Context,count:Int){
-        updateStore(c,sync=true){it.put("autoThirtySecReceives",count.coerceIn(0,3))}
-    }
-    fun autoThirtySecSends(c:Context):Int=optInt(readStore(c),"autoThirtySecSends",0).coerceIn(0,3)
-    fun setAutoThirtySecSends(c:Context,count:Int){
-        updateStore(c,sync=true){it.put("autoThirtySecSends",count.coerceIn(0,3))}
-    }
-    fun autoThirtySecRemaining(c:Context,action:String):Int=
-        if(action=="send") autoThirtySecSends(c) else autoThirtySecReceives(c)
+    private fun autoThirtySecKey(action:String)=if(action=="send")"autoThirtySecSends" else "autoThirtySecReceives"
+    fun autoThirtySecRemaining(c:Context,action:String):Int=optInt(readStore(c),autoThirtySecKey(action),0).coerceIn(0,3)
     fun setAutoThirtySecRemaining(c:Context,action:String,count:Int){
-        if(action=="send") setAutoThirtySecSends(c,count) else setAutoThirtySecReceives(c,count)
+        updateStore(c,sync=true){it.put(autoThirtySecKey(action),count.coerceIn(0,3))}
     }
     @Synchronized fun consumeAutoThirtySecSlot(c:Context,action:String):Boolean {
-        val key=if(action=="send") "autoThirtySecSends" else "autoThirtySecReceives"
+        val key=autoThirtySecKey(action)
         var consumed=false
         updateStore(c,sync=true){settings->
             val cur=optInt(settings,key,0).coerceIn(0,3)

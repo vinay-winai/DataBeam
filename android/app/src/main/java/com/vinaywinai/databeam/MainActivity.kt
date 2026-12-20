@@ -102,23 +102,19 @@ class MainActivity:ComponentActivity() {
             StorageSpace.customInternalFolderWarning(uri.toString(),StorageSpace.inspectDestination(this,uri.toString()).sameAsInternal)?.let{alert(it)}
         }.onFailure{alert(it.message ?: "Could not use this folder")}
     }
-    private val scanner=registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->
-        if(result.resultCode==RESULT_OK)result.data?.getStringExtra(QrScannerActivity.RESULT_CODE)?.let{raw->runCatching{
-            acceptScannedCode(raw)
-        }.onFailure{alert(it.message ?: "Could not read this QR")}}
-    }
-    private val crocHistoryScanner=registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->
-        if(result.resultCode==RESULT_OK)result.data?.getStringExtra(QrScannerActivity.RESULT_CODE)?.let{raw->runCatching{
-            crocHistoryInput?.setText(crocResumeCode(raw))
-        }.onFailure{alert(it.message ?: "Scan the sender’s Croc code")}}
-    }
+    private fun registerQrScanner(fallback:()->String,onCode:(String)->Unit)=
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->
+            if(result.resultCode==RESULT_OK)result.data?.getStringExtra(QrScannerActivity.RESULT_CODE)?.let{raw->
+                runCatching{onCode(raw)}.onFailure{alert(it.message ?: fallback())}
+            }
+        }
+    private val scanner=registerQrScanner({"Could not read this QR"}){acceptScannedCode(it)}
+    private val crocHistoryScanner=registerQrScanner({"Scan the sender’s Croc code"}){crocHistoryInput?.setText(crocResumeCode(it))}
     private var reconnectInput:EditText?=null
     private var reconnectTicketMode=false
-    private val reconnectScanner=registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->
-        if(result.resultCode==RESULT_OK)result.data?.getStringExtra(QrScannerActivity.RESULT_CODE)?.let{raw->runCatching{
-            val modeName=if(reconnectTicketMode)"Sendme" else "EasySendMe"
-            reconnectInput?.setText(QrSharing.reconnectValue(raw,modeName){NativeBridge.hash(it).isNotEmpty()})
-        }.onFailure{alert(it.message ?: if(reconnectTicketMode)"Scan the sender’s Sendme ticket" else "Scan the sender’s EasySendMe code")}}
+    private val reconnectScanner=registerQrScanner({if(reconnectTicketMode)"Scan the sender’s Sendme ticket" else "Scan the sender’s EasySendMe code"}){raw->
+        val modeName=if(reconnectTicketMode)"Sendme" else "EasySendMe"
+        reconnectInput?.setText(QrSharing.reconnectValue(raw,modeName){NativeBridge.hash(it).isNotEmpty()})
     }
     private lateinit var mode:Spinner
     private lateinit var code:EditText
@@ -465,7 +461,6 @@ class MainActivity:ComponentActivity() {
             val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(46),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
             parent.addView(this,params);setOnClickListener{runCatching(action).onFailure{alert(it.message ?: "Operation failed")}}
         }
-        fun input(parent:LinearLayout,hint:String)=EditText(this).apply{this.hint=hint;setTextColor(ink);setHintTextColor(Color.rgb(150,150,150));textSize=15f;setSingleLine();parent.addView(this,LinearLayout.LayoutParams(-1,dp(52)))}
         val header=row(layout).apply{gravity=Gravity.CENTER_VERTICAL}
         header.addView(ImageView(this).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(44),dp(48)).apply{marginEnd=dp(10)})
         pageTitle=label(header,"",26f).apply{setTypeface(typeface,android.graphics.Typeface.BOLD);layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
@@ -649,18 +644,14 @@ class MainActivity:ComponentActivity() {
         sendCodeHint=label(sendPanel,"",12f).apply{
             setTextColor(Color.rgb(255,205,110));visibility=View.GONE
         }
-        sendCode.addTextChangedListener(object:android.text.TextWatcher{
-            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
-            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){
-                if(!updatingSendCodeUi)clearSendSasToken()
-                handler.removeCallbacks(sendCodeSaveRunnable)
-                handler.postDelayed(sendCodeSaveRunnable,400)
-            }
-            override fun afterTextChanged(s:android.text.Editable?){
-                clearSendCode.visibility=if(sendCodeRow.visibility==View.VISIBLE && !s.isNullOrEmpty())View.VISIBLE else View.GONE
-                updateValidationAndPrimary()
-            }
-        })
+        sendCode.watchText(onChanged={
+            if(!updatingSendCodeUi)clearSendSasToken()
+            handler.removeCallbacks(sendCodeSaveRunnable)
+            handler.postDelayed(sendCodeSaveRunnable,400)
+        }){s->
+            clearSendCode.visibility=if(sendCodeRow.visibility==View.VISIBLE && !s.isNullOrEmpty())View.VISIBLE else View.GONE
+            updateValidationAndPrimary()
+        }
         sendCodeActions=row(sendPanel).apply{(layoutParams as LinearLayout.LayoutParams).topMargin=dp(6);(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(4)}
         sendRecent=button(sendCodeActions,"Recent codes"){showRecent("send",sendCode)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         broadcastChoice=CheckBox(this).apply{
@@ -670,26 +661,7 @@ class MainActivity:ComponentActivity() {
             setOnCheckedChangeListener{_,checked->if(!configurationLocked())AppSettings.setBroadcast(this@MainActivity,checked)}
             sendPanel.addView(this)
         }
-        verifySasSendChoice=CheckBox(this).apply{
-            text="Verify 2 code words before transfer (2FA)";setTextColor(ink)
-            buttonTintList=android.content.res.ColorStateList.valueOf(accent)
-            isChecked=AppSettings.verifySas(this@MainActivity,"send")
-            setOnCheckedChangeListener{_,checked->
-                if(!updatingVerifySasUi){
-                    if(configurationLocked() || TransferService.isBusy()){
-                        setVerifySasChecked(true,!checked,persist=false)
-                        return@setOnCheckedChangeListener
-                    }
-                    AppSettings.setVerifySas(this@MainActivity,"send",checked)
-                    if(!checked){
-                        clearSendSasToken()
-                        clearSavedSasToken("send")
-                        TransferCleanup.enqueue{TransferCleanup.clearSasTokens(applicationContext,"send")}
-                    }
-                }
-            }
-            sendPanel.addView(this)
-        }
+        verifySasSendChoice=sasCheckBox(sendPanel,isSend=true)
         sendRelayBadge=label(sendPanel,"",12f).apply{
             setTextColor(Color.LTGRAY);visibility=View.GONE
         }
@@ -701,38 +673,16 @@ class MainActivity:ComponentActivity() {
         receiveCodeHint=label(receivePanel,"",12f).apply{
             setTextColor(Color.rgb(255,205,110));visibility=View.GONE
         }
-        code.addTextChangedListener(object:android.text.TextWatcher{
-            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
-            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){}
-            override fun afterTextChanged(s:android.text.Editable?){
-                clearReceiveCode.visibility=if(s.isNullOrEmpty())View.GONE else View.VISIBLE
-                updateValidationAndPrimary()
-            }
-        })
+        code.watchText{s->
+            clearReceiveCode.visibility=if(s.isNullOrEmpty())View.GONE else View.VISIBLE
+            updateValidationAndPrimary()
+        }
         code.setText(if(savedInstanceState?.getString("modeName")==selectedMode())savedInstanceState.getString("code") else if(current.optString("action")=="receive" && current.optString("mode")==selectedMode() && current.optString("status")!="complete")receivedCodeText(current) else "")
         val receiveActions=row(receivePanel)
         button(receiveActions,"Paste"){val clipboard=getSystemService(CLIPBOARD_SERVICE) as ClipboardManager;code.setText(clipboard.primaryClip?.getItemAt(0)?.coerceToText(this));normalizeInput()}
         button(receiveActions,"Scan QR"){scan()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         receiveRecent=button(receivePanel,"Recent codes"){showRecent("receive",code)}
-        verifySasReceiveChoice=CheckBox(this).apply{
-            text="Verify 2 code words before transfer (2FA)";setTextColor(ink)
-            buttonTintList=android.content.res.ColorStateList.valueOf(accent)
-            isChecked=AppSettings.verifySas(this@MainActivity,"receive")
-            setOnCheckedChangeListener{_,checked->
-                if(!updatingVerifySasUi){
-                    if(configurationLocked() || TransferService.isBusy()){
-                        setVerifySasChecked(false,!checked,persist=false)
-                        return@setOnCheckedChangeListener
-                    }
-                    AppSettings.setVerifySas(this@MainActivity,"receive",checked)
-                    if(!checked){
-                        clearSavedSasToken("receive")
-                        TransferCleanup.enqueue{TransferCleanup.clearSasTokens(applicationContext,"receive")}
-                    }
-                }
-            }
-            receivePanel.addView(this)
-        }
+        verifySasReceiveChoice=sasCheckBox(receivePanel,isSend=false)
         saveLocation=label(receivePanel,"",12f).apply{setTextColor(accent)}
         updateSaveLocation()
         receiveRelayBadge=label(receivePanel,"",12f).apply{
@@ -1113,9 +1063,35 @@ class MainActivity:ComponentActivity() {
             }
         }
     }
-    private fun showSettings()=showSettings(null)
-
-    private fun showSettings(focusSection:String?){
+    private fun EditText.watchText(onChanged:(()->Unit)?=null,afterChanged:(android.text.Editable?)->Unit){
+        addTextChangedListener(object:android.text.TextWatcher{
+            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
+            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){onChanged?.invoke()}
+            override fun afterTextChanged(s:android.text.Editable?)=afterChanged(s)
+        })
+    }
+    private fun sasCheckBox(parent:LinearLayout,isSend:Boolean)=CheckBox(this).apply{
+        val key=if(isSend)"send" else "receive"
+        text="Verify 2 code words before transfer (2FA)";setTextColor(ink)
+        buttonTintList=android.content.res.ColorStateList.valueOf(accent)
+        isChecked=AppSettings.verifySas(this@MainActivity,key)
+        setOnCheckedChangeListener{_,checked->
+            if(!updatingVerifySasUi){
+                if(configurationLocked() || TransferService.isBusy()){
+                    setVerifySasChecked(isSend,!checked,persist=false)
+                    return@setOnCheckedChangeListener
+                }
+                AppSettings.setVerifySas(this@MainActivity,key,checked)
+                if(!checked){
+                    if(isSend)clearSendSasToken()
+                    clearSavedSasToken(key)
+                    TransferCleanup.enqueue{TransferCleanup.clearSasTokens(applicationContext,key)}
+                }
+            }
+        }
+        parent.addView(this)
+    }
+    private fun showSettings(focusSection:String?=null){
         settingsConfiguration.clear()
         settingsFolder=null;settingsFolderWarning=null;settingsBackground=null;batteryButton=null;notificationsButton=null
         settingsProfileSwitch=null;settingsProfileInfo=null
@@ -1888,23 +1864,17 @@ class MainActivity:ComponentActivity() {
         filesChoice.background=rounded(if(!textMode)accent else Color.rgb(28,28,28));filesChoice.setTextColor(if(!textMode)Color.BLACK else ink)
         textChoice.background=rounded(if(textMode)accent else Color.rgb(28,28,28));textChoice.setTextColor(if(textMode)Color.BLACK else ink)
         val activeCustomRelay=AppSettings.relay(this)
+        fun updateRelayBadge(badge:TextView,offButton:Button?,show:Boolean,endpoint:String){
+            badge.visibility=if(show)View.VISIBLE else View.GONE
+            badge.text=if(show)"Custom relay active: $endpoint" else ""
+            offButton?.visibility=if(show)View.VISIBLE else View.GONE
+            offButton?.isEnabled=!TransferService.isBusy()
+        }
         if(::sendRelayBadge.isInitialized){
-            val showSendRelay=selectedMode()=="Croc" && !browserSend && activeCustomRelay.isNotEmpty()
-            sendRelayBadge.visibility=if(showSendRelay)View.VISIBLE else View.GONE
-            sendRelayBadge.text=if(showSendRelay)"Custom relay active: $activeCustomRelay" else ""
-            if(::sendRelayOff.isInitialized){
-                sendRelayOff.visibility=if(showSendRelay)View.VISIBLE else View.GONE
-                sendRelayOff.isEnabled=!TransferService.isBusy()
-            }
+            updateRelayBadge(sendRelayBadge,if(::sendRelayOff.isInitialized)sendRelayOff else null,selectedMode()=="Croc" && !browserSend && activeCustomRelay.isNotEmpty(),activeCustomRelay)
         }
         if(::receiveRelayBadge.isInitialized){
-            val showRecvRelay=selectedMode()=="Croc" && activeCustomRelay.isNotEmpty()
-            receiveRelayBadge.visibility=if(showRecvRelay)View.VISIBLE else View.GONE
-            receiveRelayBadge.text=if(showRecvRelay)"Custom relay active: $activeCustomRelay" else ""
-            if(::receiveRelayOff.isInitialized){
-                receiveRelayOff.visibility=if(showRecvRelay)View.VISIBLE else View.GONE
-                receiveRelayOff.isEnabled=!TransferService.isBusy()
-            }
+            updateRelayBadge(receiveRelayBadge,if(::receiveRelayOff.isInitialized)receiveRelayOff else null,selectedMode()=="Croc" && activeCustomRelay.isNotEmpty(),activeCustomRelay)
         }
         updatePrimaryLabel()
     }
