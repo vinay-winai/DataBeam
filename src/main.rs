@@ -5711,7 +5711,7 @@ impl DataBeamApp {
         if peer_vpn {
             self.peer_vpn_detected = true;
         }
-        let wait_duration = self.begin_transfer_wait_budget(is_send, !is_auto);
+        let wait_duration = self.begin_transfer_wait_budget(is_send, !is_auto, peer_vpn);
         self.local_vpn_flag
             .store(self.vpn_detected, std::sync::atomic::Ordering::Relaxed);
         let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
@@ -7032,15 +7032,15 @@ impl DataBeamApp {
         &self,
         is_send: bool,
         user_initiated_pending: bool,
+        peer_vpn_hint: bool,
     ) -> (u64, bool) {
         let slow_path = !self.vpn_detected && (self.slow_link_check)();
         let mut secs = self
             .connection_delay_mode
             .wait_secs_for(self.vpn_detected, slow_path);
-        if self.connection_delay_mode != ConnectionDelayMode::SevenSec
-            && self.transfer_state == TransferState::Running
-            && self.peer_vpn_detected
-        {
+        let peer_vpn_active =
+            peer_vpn_hint || (self.transfer_state == TransferState::Running && self.peer_vpn_detected);
+        if self.connection_delay_mode != ConnectionDelayMode::SevenSec && peer_vpn_active {
             secs = secs.max(VPN_CONNECTION_TIMEOUT_SECS);
         }
         let escalated = self.connection_delay_mode != ConnectionDelayMode::ThirtySec
@@ -7057,9 +7057,11 @@ impl DataBeamApp {
         &mut self,
         is_send: bool,
         user_initiated: bool,
+        peer_vpn_hint: bool,
     ) -> std::time::Duration {
         let remaining = self.direction_thirty_sec_remaining(is_send);
-        let (secs, used_extension) = self.effective_wait_for_direction(is_send, user_initiated);
+        let (secs, used_extension) =
+            self.effective_wait_for_direction(is_send, user_initiated, peer_vpn_hint);
         if user_initiated
             && self.connection_delay_mode != ConnectionDelayMode::ThirtySec
             && remaining > 0
@@ -7089,6 +7091,7 @@ impl DataBeamApp {
         let (secs, _) = self.effective_wait_for_direction(
             is_send,
             self.transfer_state != TransferState::Running,
+            false,
         );
         if secs == TICKET_VERIFICATION_TIMEOUT.as_secs() {
             TICKET_VERIFICATION_TIMEOUT
@@ -8807,12 +8810,9 @@ impl DataBeamApp {
                         let review_entry = entry.id.clone();
                         self.refresh_vpn_status();
                         let verify_sas = self.croc_verify_sas_receive;
-                        let prev_peer_vpn = self.peer_vpn_detected;
                         let apply_peer_vpn = !entry.ready_to_save && parsed.peer_vpn;
-                        if apply_peer_vpn {
-                            self.peer_vpn_detected = true;
-                        }
-                        let (wait_secs, _) = self.effective_wait_for_direction(false, true);
+                        let (wait_secs, _) =
+                            self.effective_wait_for_direction(false, true, apply_peer_vpn);
                         let wait_duration = std::time::Duration::from_secs(wait_secs);
                         let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                         let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
@@ -8842,7 +8842,7 @@ impl DataBeamApp {
                                 if apply_peer_vpn {
                                     self.peer_vpn_detected = true;
                                 }
-                                self.begin_transfer_wait_budget(false, true);
+                                self.begin_transfer_wait_budget(false, true, apply_peer_vpn);
                                 self.view = AppView::Receive;
                                 self.receive_code = code.clone();
                                 self.transfer_code = Some(code);
@@ -8856,7 +8856,6 @@ impl DataBeamApp {
                                 self.invalidate_history_cache();
                             }
                             Err(error) => {
-                                self.peer_vpn_detected = prev_peer_vpn;
                                 self.show_toast(error.to_string(), ERROR);
                             }
                         }
@@ -16135,6 +16134,18 @@ mod parse_tests {
         let blob = super::parse_croc_receive_input("blobafake1234");
         assert!(!blob.peer_vpn);
         assert_eq!(blob.code, "blobafake1234");
+
+        // Pending peer-VPN hint (e.g. `?vpn=1` before state reaches Running) still initializes a 30s
+        // engine budget in Auto mode, while SevenSec overrides it and stale Completed cards do not.
+        let mut init_app = DataBeamApp::default();
+        init_app.connection_delay_mode = ConnectionDelayMode::Auto;
+        assert_eq!(init_app.init_transfer_session(false, false, false, true).0.as_secs(), 30);
+        assert_eq!(init_app.effective_wait_for_direction(false, true, true).0, 30);
+        init_app.transfer_state = TransferState::Completed;
+        assert!(init_app.peer_vpn_detected);
+        assert_eq!(init_app.connection_wait_duration().as_secs(), 7);
+        init_app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+        assert_eq!(init_app.init_transfer_session(false, false, false, true).0.as_secs(), 7);
     }
 
     #[test]
@@ -16168,8 +16179,8 @@ mod parse_tests {
         app.fail_transfer(TICKET_VERIFICATION_GUIDANCE.into());
         assert_eq!(app.receive_thirty_sec_transfers_remaining, 3);
         assert_eq!(app.send_thirty_sec_transfers_remaining, 0);
-        assert_eq!(app.effective_wait_for_direction(false, true).0, 30);
-        assert_eq!(app.effective_wait_for_direction(true, true).0, 7);
+        assert_eq!(app.effective_wait_for_direction(false, true, false).0, 30);
+        assert_eq!(app.effective_wait_for_direction(true, true, false).0, 7);
         assert_eq!(
             app.vpn_status_badge().as_deref(),
             Some("30s timeout active (3 transfers left)")
@@ -16186,7 +16197,7 @@ mod parse_tests {
         for expected_remaining_after in [2u8, 1u8, 0u8] {
             app.reset_transfer();
             app.transfer_is_send = Some(false);
-            let wait = app.begin_transfer_wait_budget(false, true);
+            let wait = app.begin_transfer_wait_budget(false, true, false);
             assert_eq!(wait.as_secs(), 30);
             assert!(app.active_transfer_extended_timeout);
             assert_eq!(app.receive_thirty_sec_transfers_remaining, expected_remaining_after);
@@ -16195,14 +16206,14 @@ mod parse_tests {
             app.reset_transfer();
             app.transfer_is_send = Some(false);
             app.active_transfer_extended_timeout = prev;
-            let retry_wait = app.begin_transfer_wait_budget(false, false);
+            let retry_wait = app.begin_transfer_wait_budget(false, false, false);
             assert_eq!(retry_wait.as_secs(), 30);
             assert_eq!(app.receive_thirty_sec_transfers_remaining, expected_remaining_after);
         }
         // 4th Receive reverts to 7s.
         app.reset_transfer();
         app.transfer_is_send = Some(false);
-        assert_eq!(app.begin_transfer_wait_budget(false, true).as_secs(), 7);
+        assert_eq!(app.begin_transfer_wait_budget(false, true, false).as_secs(), 7);
         assert!(!app.active_transfer_extended_timeout);
 
         // 3. Also works when user selected manual 7s mode AND for Send mid-transfer rejoin timeouts.
@@ -16212,8 +16223,8 @@ mod parse_tests {
         app.active_transfer_wait_secs = 7;
         app.fail_transfer("timed out after 7s waiting for peer to rejoin".into());
         assert_eq!(app.send_thirty_sec_transfers_remaining, 3);
-        assert_eq!(app.effective_wait_for_direction(true, true).0, 30);
-        assert_eq!(app.effective_wait_for_direction(false, true).0, 7);
+        assert_eq!(app.effective_wait_for_direction(true, true, false).0, 30);
+        assert_eq!(app.effective_wait_for_direction(false, true, false).0, 7);
 
         // 30s timeout itself never re-escalates, and changing delay mode clears counters.
         app.clear_thirty_sec_escalations();

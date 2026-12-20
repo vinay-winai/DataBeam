@@ -114,8 +114,9 @@ def main():
 
     def start_partial_receive(case_id, code1, fixture, label_prefix, throttle='6m'):
         sessions.append(case_id)
+        items = list(fixture) if isinstance(fixture, (list, tuple)) else [fixture]
         pc = spawn(
-            [CROC, '--yes', '--ignore-stdin', '--confirm', '--relay', relay, '--throttleUpload', throttle, 'send', '--no-local', '--', fixture],
+            [CROC, '--yes', '--ignore-stdin', '--confirm', '--relay', relay, '--throttleUpload', throttle, 'send', '--no-local', '--', *items],
             f'{label_prefix}-pc1',
             croc_env(code1),
             stdin=subprocess.PIPE,
@@ -197,7 +198,7 @@ def main():
         assert 'sas' in rej_state.get('message', '').lower() or '2fa' in rej_state.get('message', '').lower(), rej_state.get('message')
         assert not rej_state.get('published'), 'Rejected 2FA transfer unexpectedly published files'
         assert phone_rej.returncode == 0 and 'INSTRUMENTATION_CODE: 1' in rej_out
-        print('PASS 1/5 live crocSasDialog Reject aborted cleanly without saving files', flush=True)
+        print('PASS 1/6 live crocSasDialog Reject aborted cleanly without saving files', flush=True)
 
         # 2. Live crocSasDialog Confirm on Croc Receive.
         c2 = str(uuid.uuid4())
@@ -232,7 +233,7 @@ def main():
         assert 'INSTRUMENTATION_CODE: 0' in recv_out, recv_out[-1500:]
         assert f'download_hash_{small.name}={small_hash}' in recv_out, recv_out[-1500:]
         assert not recv_state.get('crocSasResumeToken'), 'Completed transfer kept crocSasResumeToken'
-        print('PASS 2/5 live crocSasDialog Confirm on Croc receive (matching words + SHA-256)', flush=True)
+        print('PASS 2/6 live crocSasDialog Confirm on Croc receive (matching words + SHA-256)', flush=True)
 
         # 3. Live crocSasDialog Confirm on Croc Send (Phone -> PC).
         c3 = str(uuid.uuid4())
@@ -271,7 +272,7 @@ def main():
         assert pc_send.returncode == 0
         got_file = next(send_dest.rglob('smoke-fixture.bin'))
         assert sha256_file(got_file) == small_hash, 'PC received file hash mismatch after 2FA'
-        print('PASS 3/5 live crocSasDialog Confirm on Croc send (matching words + SHA-256)', flush=True)
+        print('PASS 3/6 live crocSasDialog Confirm on Croc send (matching words + SHA-256)', flush=True)
 
         # Build distinct random payloads for Case 4 (auto-verify), Case 5a (uncheck), and Case 5b (reprompt).
         def make_random_file(name, mib):
@@ -316,7 +317,7 @@ def main():
         assert 'INSTRUMENTATION_RESULT: sas_count=0' in auto_out, auto_out[-2000:]
         assert f'download_hash_{large_auto.name}={auto_hash}' in auto_out, auto_out[-2000:]
         assert auto_state.get('firstPayloadDone', 0) >= 8 * 1024 * 1024, 'Auto-verified history resume started from zero'
-        print(f"PASS 4/5 showCrocResume auto-verified with 0 prompts from {auto_state.get('firstPayloadDone')} bytes", flush=True)
+        print(f"PASS 4/6 showCrocResume auto-verified with 0 prompts from {auto_state.get('firstPayloadDone')} bytes", flush=True)
 
         # 5a. Unchecking 2FA in showCrocResume dialog clears crocSasResumeToken from both state and encrypted history.
         c5a = str(uuid.uuid4())
@@ -359,7 +360,60 @@ def main():
         assert 'INSTRUMENTATION_RESULT: sas_count=1' in re_out, re_out[-2000:]
         assert f'download_hash_{large_reprompt.name}={reprompt_hash}' in re_out, re_out[-2000:]
         assert re_state.get('firstPayloadDone', 0) >= 8 * 1024 * 1024, 'Reprompted history resume started from zero'
-        print(f"PASS 5/5 showCrocResume uncheck cleared tokens & fresh peer cleanly reprompted (resumed at {re_state.get('firstPayloadDone')} bytes)", flush=True)
+        print(f"PASS 5/6 showCrocResume uncheck cleared tokens & fresh peer cleanly reprompted (resumed at {re_state.get('firstPayloadDone')} bytes)", flush=True)
+
+        # 6. History Resume (showCrocResume) with 2FA enabled + sender changes payload -> BOTH 2FA (sas_count=1) AND review popup (crocReviewDialog) appear.
+        c6 = str(uuid.uuid4())
+        rev_old = work / 'rev-old'
+        rev_new = work / 'rev-new'
+        rev_old.mkdir()
+        rev_new.mkdir()
+        rev_keep, rev_keep_hash = make_random_file('sas-rev-keep-48MiB.bin', 48)
+        rev_edit_old = rev_old / 'sas-rev-edit.bin'
+        rev_edit_new = rev_new / 'sas-rev-edit.bin'
+        rev_edit_old.write_bytes(os.urandom(128 * 1024))
+        rev_edit_new.write_bytes(os.urandom(128 * 1024))
+        rev_edit_new_hash = sha256_file(rev_edit_new)
+        rev_added = rev_new / 'sas-rev-added.bin'
+        rev_added.write_bytes(os.urandom(64 * 1024))
+        rev_added_hash = sha256_file(rev_added)
+        start_partial_receive(c6, 'sas-rev1-' + uuid.uuid4().hex[:6], [rev_edit_old, rev_keep], 'rev', throttle='6m')
+        code6_next = 'sas-rev2-' + uuid.uuid4().hex[:6]
+        pc_rev2 = spawn(
+            [CROC, '--yes', '--ignore-stdin', '--confirm', '--relay', relay, '--throttleUpload', '20m', 'send', '--no-local', '--', rev_keep, rev_edit_new, rev_added],
+            'rev-pc2',
+            croc_env(code6_next),
+            stdin=subprocess.PIPE,
+        )
+        phone_rev2 = run_sas_history(
+            dict(
+                id=c6,
+                code=code6_next,
+                setVerifyReceive=True,
+                requireSavedToken=True,
+                confirmSas=True,
+                sasDecision='confirm',
+                requireSasPrompt=True,
+                maxSasPrompts=1,
+                reviewDecision='apply',
+                streamState=True,
+            ),
+            'rev-phone2',
+        )
+        approve_pc_sas_matching_phone(pc_rev2, work / 'rev-pc2.log', work / 'rev-phone2.log', approve=True)
+        phone_rev2.wait(timeout=140)
+        pc_rev2.wait(timeout=20)
+        rev_out = (work / 'rev-phone2.log').read_text(encoding='utf-8', errors='replace')
+        rev_state = stream_state(rev_out)
+        states.append(rev_state)
+        assert 'INSTRUMENTATION_CODE: 0' in rev_out, rev_out[-2000:]
+        assert 'INSTRUMENTATION_RESULT: sas_count=1' in rev_out, rev_out[-2000:]
+        assert 'INSTRUMENTATION_STATUS: revision_review=' in rev_out, rev_out[-2000:]
+        assert f'download_hash_{rev_keep.name}={rev_keep_hash}' in rev_out, rev_out[-2000:]
+        assert f'download_hash_{rev_edit_new.name}={rev_edit_new_hash}' in rev_out, rev_out[-2000:]
+        assert f'download_hash_{rev_added.name}={rev_added_hash}' in rev_out, rev_out[-2000:]
+        assert rev_state.get('firstPayloadDone', 0) >= 8 * 1024 * 1024, 'Revised 2FA history resume started from zero'
+        print(f"PASS 6/6 showCrocResume + 2FA + changed payload triggered BOTH 2FA (sas_count=1) and review popup (resumed at {rev_state.get('firstPayloadDone')} bytes)", flush=True)
     finally:
         for p in reversed(procs):
             stop(p)

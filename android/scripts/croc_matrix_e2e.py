@@ -1,4 +1,10 @@
-"""Live PC <-> Android Croc matrix E2E test across route preferences, relays, and VPN states."""
+"""Live PC <-> Android Croc matrix E2E test across route preferences, relays, and VPN states.
+
+Prerequisite for `custom` relay mode: the phone's saved encrypted Settings -> Relays
+entry must already match `--custom-relay` and `DATABEAM_TEST_CUSTOM_RELAY_PASSWORD`
+(Android reads it via AppSettings.activeCustomRelayPassword; passwords are never sent
+on the `adb shell am instrument` command line).
+"""
 from __future__ import annotations
 
 import argparse
@@ -437,8 +443,13 @@ def run_case(
                 clear_state(ADB, RUNNER)
             except Exception:
                 pass
-        if not keep_artifacts:
-            cleanup_phone_case(case_id, state, delete_fixture=(direction == "send"))
+        # Always delete test payloads regardless of --keep-artifacts (per AGENTS.md).
+        # --keep-artifacts retains only pc.log / phone.log diagnostic logs.
+        cleanup_phone_case(case_id, state, delete_fixture=(direction == "send"))
+        if keep_artifacts:
+            fixture_path.unlink(missing_ok=True)
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        else:
             shutil.rmtree(case_dir, ignore_errors=True)
 
 
