@@ -26,9 +26,10 @@ use sendme_native::{
     cleanup_sendme_receive_artifacts_for_ticket as native_cleanup_sendme_receive_artifacts_for_ticket,
     AddrInfoOptions as NativeAddrInfoOptions, AppHandle as NativeSendmeAppHandle,
     EventEmitter as NativeSendmeEventEmitter, ReceiveOptions as NativeReceiveOptions,
-    RelayModeOption as NativeRelayModeOption, SendOptions as NativeSendOptions,
+    SendOptions as NativeSendOptions,
     StorageCheck as NativeStorageCheck, StoragePreflightError as NativeStoragePreflightError,
 };
+pub(crate) use sendme_native::RelayModeOption as NativeRelayModeOption;
 pub use sendme_native::ticket_to_hex_hash as native_ticket_to_hex_hash;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -2824,40 +2825,7 @@ fn croc_relay_for_code(code: &str) -> String {
 
 #[cfg(test)]
 fn croc_transfer_command(binary: &str, code: Option<&str>, relay: Option<&str>) -> Command {
-    croc_transfer_command_with_sas(binary, code, relay, false, None)
-}
-
-fn croc_transfer_command_with_sas(
-    binary: &str,
-    code: Option<&str>,
-    relay: Option<&str>,
-    confirm_sas: bool,
-    sas_resume_token: Option<&str>,
-) -> Command {
-    croc_transfer_command_with_options(binary, code, relay, confirm_sas, sas_resume_token, None, false, false)
-}
-
-fn croc_transfer_command_with_options(
-    binary: &str,
-    code: Option<&str>,
-    relay: Option<&str>,
-    confirm_sas: bool,
-    sas_resume_token: Option<&str>,
-    reconnect_timeout: Option<Duration>,
-    local_vpn: bool,
-    allow_peer_vpn_wait: bool,
-) -> Command {
-    croc_transfer_command_with_relay_password(
-        binary,
-        code,
-        relay,
-        None,
-        confirm_sas,
-        sas_resume_token,
-        reconnect_timeout,
-        local_vpn,
-        allow_peer_vpn_wait,
-    )
+    croc_transfer_command_with_relay_password(binary, code, relay, None, false, None, None, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3792,8 +3760,9 @@ fn spawn_croc_transfer_with_probe(
     resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
     probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    spawn_prepared_croc_transfer(
-        initial_code, announce_code, None, None, move |_, _| Ok(make_command), resolve_relay, probe_relays,
+    spawn_prepared_croc_transfer_inner_with_mode(
+        initial_code, announce_code, None, None, None, move |_, _| Ok(make_command), resolve_relay, probe_relays,
+        Duration::from_secs(6), None, false,
     )
 }
 
@@ -3814,116 +3783,7 @@ fn croc_gate_path_arg(path: &Path) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-fn spawn_prepared_croc_transfer<Build>(
-    initial_code: Option<String>, announce_code: bool,
-    configured_relay: Option<String>,
-    offer_gate: CrocOfferGate,
-    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
-    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
-    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
-where
-    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
-{
-    spawn_prepared_croc_transfer_with_wait(
-        initial_code,
-        announce_code,
-        configured_relay,
-        offer_gate,
-        prepare,
-        resolve_relay,
-        probe_relays,
-        Duration::from_secs(6),
-    )
-}
-
-fn spawn_prepared_croc_transfer_with_wait<Build>(
-    initial_code: Option<String>, announce_code: bool,
-    configured_relay: Option<String>,
-    offer_gate: CrocOfferGate,
-    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
-    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
-    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
-    alternate_relay_wait: Duration,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
-where
-    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
-{
-    spawn_prepared_croc_transfer_inner(
-        initial_code,
-        announce_code,
-        configured_relay,
-        offer_gate,
-        None,
-        prepare,
-        resolve_relay,
-        probe_relays,
-        alternate_relay_wait,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_prepared_croc_transfer_with_network_wait_mode<Build>(
-    initial_code: Option<String>, announce_code: bool,
-    configured_relay: Option<String>,
-    offer_gate: CrocOfferGate,
-    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
-    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
-    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
-    alternate_relay_wait: Duration,
-    network_watch: Option<CrocNetworkWatch>,
-    easy_sendme: bool,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
-where
-    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
-{
-    spawn_prepared_croc_transfer_inner_with_mode(
-        initial_code,
-        announce_code,
-        configured_relay,
-        offer_gate,
-        None,
-        prepare,
-        resolve_relay,
-        probe_relays,
-        alternate_relay_wait,
-        network_watch,
-        easy_sendme,
-    )
-}
-
 type CodePicker = Box<dyn FnOnce(&mpsc::Sender<TransferMsg>, &Arc<AtomicBool>) -> Option<String> + Send>;
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_prepared_croc_transfer_inner<Build>(
-    initial_code: Option<String>, announce_code: bool,
-    configured_relay: Option<String>,
-    offer_gate: CrocOfferGate,
-    pick_code: Option<CodePicker>,
-    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
-    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
-    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
-    alternate_relay_wait: Duration,
-    network_watch: Option<CrocNetworkWatch>,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
-where
-    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
-{
-    spawn_prepared_croc_transfer_inner_with_mode(
-        initial_code,
-        announce_code,
-        configured_relay,
-        offer_gate,
-        pick_code,
-        prepare,
-        resolve_relay,
-        probe_relays,
-        alternate_relay_wait,
-        network_watch,
-        false,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_prepared_croc_transfer_inner_with_mode<Build>(
@@ -3965,38 +3825,6 @@ where
         alternate_relay_wait,
         network_watch,
         easy_sendme,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_prepared_croc_transfer_with_early_refresh<Build>(
-    initial_code: Option<String>, announce_code: bool,
-    configured_relay: Option<String>,
-    offer_gate: CrocOfferGate,
-    pick_code: Option<CodePicker>,
-    prepare: impl FnOnce(&mpsc::Sender<TransferMsg>, &AtomicBool) -> std::io::Result<Build> + Send + 'static,
-    resolve_relay: impl Fn(&str) -> Option<String> + Send + 'static,
-    probe_relays: impl Fn(&Arc<AtomicBool>) -> Vec<String> + Send + 'static,
-    early_refresh_candidates: impl Fn(&str) -> Option<Vec<String>> + Send + 'static,
-    alternate_relay_wait: Duration,
-    network_watch: Option<CrocNetworkWatch>,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle)
-where
-    Build: Fn(Option<&str>, Option<&str>) -> Command + Send + 'static,
-{
-    spawn_prepared_croc_transfer_with_early_refresh_mode(
-        initial_code,
-        announce_code,
-        configured_relay,
-        offer_gate,
-        pick_code,
-        prepare,
-        resolve_relay,
-        probe_relays,
-        early_refresh_candidates,
-        alternate_relay_wait,
-        network_watch,
-        false,
     )
 }
 
@@ -4783,36 +4611,7 @@ pub fn croc_send(
     opts: CrocSendOptions,
     binary_path: &str,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    croc_send_with_duplicate_filter(opts, binary_path, false, None)
-}
-
-pub fn croc_send_with_duplicate_filter(
-    opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
-    relay: Option<String>,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    croc_send_with_mode(opts, binary_path, skip_duplicates, relay, false)
-}
-
-pub fn croc_send_with_mode(
-    opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
-    relay: Option<String>, browser_send: bool,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    croc_send_with_mode_and_wait(opts, binary_path, skip_duplicates, relay, browser_send, None)
-}
-
-pub fn croc_send_with_mode_and_wait(
-    opts: CrocSendOptions, binary_path: &str, skip_duplicates: bool,
-    relay: Option<String>, browser_send: bool, reconnect_timeout: Option<Duration>,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    croc_send_with_mode_and_network_wait(
-        opts,
-        binary_path,
-        skip_duplicates,
-        relay,
-        browser_send,
-        reconnect_timeout,
-        None,
-    )
+    croc_send_with_mode_and_network_wait(opts, binary_path, false, None, false, None, None)
 }
 
 fn croc_send_command(
@@ -4995,11 +4794,22 @@ fn without_duplicate_send_files(
     Ok(keep)
 }
 
+#[cfg(test)]
 pub fn croc_receive(
     opts: CrocReceiveOptions,
     binary_path: &str,
 ) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    spawn_croc_receive(opts, binary_path, None, None, None, None)
+    spawn_croc_receive_with_timeouts(
+        opts,
+        binary_path,
+        None,
+        None,
+        None,
+        None,
+        Duration::from_secs(6),
+        None,
+        None,
+    )
 }
 
 /// Returns the next candidate index and resolved endpoint that does not share
@@ -5047,32 +4857,6 @@ pub fn croc_alternate_relay_wait(easy_sendme: bool, wait_duration: Duration) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn croc_receive_working_with_timeouts(
-    opts: CrocReceiveOptions,
-    binary_path: &str,
-    offer: PathBuf,
-    replacement_code: bool,
-    review_changes: bool,
-    relay: Option<String>,
-    offer_gate: CrocOfferGate,
-    alternate_relay_wait: Duration,
-    reconnect_timeout: Option<Duration>,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    croc_receive_working_with_network_timeouts(
-        opts,
-        binary_path,
-        offer,
-        replacement_code,
-        review_changes,
-        relay,
-        offer_gate,
-        alternate_relay_wait,
-        reconnect_timeout,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn croc_receive_working_with_network_timeouts(
     opts: CrocReceiveOptions,
     binary_path: &str,
@@ -5101,45 +4885,6 @@ pub fn croc_receive_working_with_network_timeouts(
 /// EasySendMe exchanges its ticket as Croc text. Croc still opens a receive
 /// root for text, so keep a private directory alive until that child exits.
 /// The system temp root itself need not grant directory-read access on Windows.
-pub fn croc_receive_ticket(
-    code: String,
-    binary_path: &str,
-    relay: Option<String>,
-    confirm_sas: bool,
-) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
-    croc_receive_ticket_with_wait(code, binary_path, relay, confirm_sas, Duration::from_secs(6))
-}
-
-pub fn croc_receive_ticket_with_wait(
-    code: String,
-    binary_path: &str,
-    relay: Option<String>,
-    confirm_sas: bool,
-    alternate_relay_wait: Duration,
-) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
-    croc_receive_ticket_with_timeouts(code, binary_path, relay, confirm_sas, alternate_relay_wait, None)
-}
-
-pub fn croc_receive_ticket_with_timeouts(
-    code: String,
-    binary_path: &str,
-    relay: Option<String>,
-    confirm_sas: bool,
-    alternate_relay_wait: Duration,
-    reconnect_timeout: Option<Duration>,
-) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
-    croc_receive_ticket_with_vpn_timeouts(
-        code,
-        binary_path,
-        relay,
-        confirm_sas,
-        alternate_relay_wait,
-        reconnect_timeout,
-        false,
-        false,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn croc_receive_ticket_with_vpn_timeouts(
     code: String,
@@ -5181,47 +4926,6 @@ pub fn croc_receive_ticket_with_vpn_timeouts(
     ))
 }
 
-fn spawn_croc_receive(
-    opts: CrocReceiveOptions,
-    binary_path: &str,
-    ticket_directory: Option<tempfile::TempDir>,
-    managed: Option<(PathBuf, bool, bool)>,
-    configured_relay: Option<String>,
-    offer_gate: CrocOfferGate,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    spawn_croc_receive_with_wait(
-        opts,
-        binary_path,
-        ticket_directory,
-        managed,
-        configured_relay,
-        offer_gate,
-        Duration::from_secs(6),
-    )
-}
-
-fn spawn_croc_receive_with_wait(
-    opts: CrocReceiveOptions,
-    binary_path: &str,
-    ticket_directory: Option<tempfile::TempDir>,
-    managed: Option<(PathBuf, bool, bool)>,
-    configured_relay: Option<String>,
-    offer_gate: CrocOfferGate,
-    alternate_relay_wait: Duration,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    spawn_croc_receive_with_timeouts(
-        opts,
-        binary_path,
-        ticket_directory,
-        managed,
-        configured_relay,
-        offer_gate,
-        alternate_relay_wait,
-        None,
-        None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn spawn_croc_receive_with_timeouts(
     opts: CrocReceiveOptions,
@@ -5248,11 +4952,12 @@ fn spawn_croc_receive_with_timeouts(
     } else {
         opts.relay_password.clone()
     };
-    spawn_prepared_croc_transfer_with_network_wait_mode(
+    spawn_prepared_croc_transfer_inner_with_mode(
         Some(opts.code),
         false,
         effective_relay,
         offer_gate,
+        None,
         move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
             let mut cmd = croc_transfer_command_with_relay_password(
                 &binary,
@@ -5300,20 +5005,7 @@ fn spawn_croc_receive_with_timeouts(
 
 // ── Sendme Send ────────────────────────────────────────────────────
 
-pub fn sendme_send(
-    opts: SendmeSendOptions,
-    binary_path: &str,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    sendme_send_with_duplicate_filter(opts, binary_path, false)
-}
-
-pub fn sendme_send_with_duplicate_filter(
-    opts: SendmeSendOptions, _binary_path: &str, skip_duplicates: bool,
-) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
-    spawn_sendme_sender(opts, skip_duplicates, NativeRelayModeOption::Default)
-}
-
-fn spawn_sendme_sender(
+pub(crate) fn spawn_sendme_sender(
     opts: SendmeSendOptions,
     skip_duplicates: bool,
     relay_mode: NativeRelayModeOption,
@@ -5724,12 +5416,6 @@ fn spawn_sendme_sender(
 
     (rx, ProcessHandle { cancel, child_pid, receive_shutdown: None })
 }
-/// Create a deterministic staging directory with all items copied/linked into it for sendme
-fn get_dir_size(path: &Path, cancel: &AtomicBool) -> Result<u64, String> {
-    let mut budget = u64::MAX;
-    get_dir_size_capped(path, cancel, &mut budget)
-}
-
 fn get_dir_size_capped(path: &Path, cancel: &AtomicBool, budget: &mut u64) -> Result<u64, String> {
     let mut total = 0;
     if *budget == 0 {
@@ -6540,6 +6226,16 @@ impl ProcessHandle {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct CancelOnDrop(pub(crate) ProcessHandle);
+
+#[cfg(test)]
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.request_cancel();
+    }
+}
+
 /// Kill one process id best-effort (shared by cancel and instant-quit).
 /// On Unix, only send SIGTERM here; callers holding the owning `Child` handle
 /// escalate to `child.kill()` after 1 s so a reaped PID can never be reused
@@ -6725,9 +6421,10 @@ mod tests {
             let candidates = pool.receive_candidates(&code);
             let calls = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
             let observed = calls.clone();
-            let (rx, _) = super::spawn_prepared_croc_transfer_with_wait(
+            let (rx, _) = super::spawn_prepared_croc_transfer_inner_with_mode(
                 Some(code),
                 false,
+                None,
                 None,
                 None,
                 move |_, _| {
@@ -6770,6 +6467,8 @@ mod tests {
                 |endpoint| Some(format!("resolved-{endpoint}")),
                 |_| vec!["1.getcroc.com:9009".to_string()],
                 Duration::from_millis(80),
+                None,
+                false,
             );
             let mut saw_rotation_notice = false;
             let terminal = loop {
@@ -6873,9 +6572,10 @@ mod tests {
             .unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = calls.clone();
-        let (rx, _) = super::spawn_prepared_croc_transfer_with_wait(
+        let (rx, _) = super::spawn_prepared_croc_transfer_inner_with_mode(
             Some(code),
             false,
+            None,
             None,
             None,
             move |_, _| {
@@ -6903,6 +6603,8 @@ mod tests {
             |endpoint| Some(endpoint.to_string()),
             |_| vec!["1.getcroc.com:9009".to_string()],
             Duration::from_millis(80),
+            None,
+            false,
         );
         match croc_terminal_message(rx) {
             super::TransferMsg::Completed => {}
@@ -7007,8 +6709,8 @@ mod tests {
             gate_noticed_exit.store(child_exited.load(Ordering::Relaxed), Ordering::Relaxed);
             Ok(super::CrocOfferAction::Ready)
         }));
-        let (rx, _handle) = super::spawn_prepared_croc_transfer(
-            None, false, None, gate,
+        let (rx, _handle) = super::spawn_prepared_croc_transfer_inner_with_mode(
+            None, false, None, gate, None,
             |_, _| Ok(|_: Option<&str>, _: Option<&str>| {
                 #[cfg(windows)]
                 let mut command = {
@@ -7030,6 +6732,9 @@ mod tests {
             }),
             |_| None,
             |_| Vec::new(),
+            Duration::from_secs(6),
+            None,
+            false,
         );
         let timeout = Duration::from_secs(10);
         assert!(matches!(rx.recv_timeout(timeout), Ok(super::TransferMsg::Started)));
@@ -7245,10 +6950,11 @@ mod tests {
     #[test]
     fn configured_croc_relay_keeps_the_endpoint_and_code_on_failure() {
         let endpoint = "3.getcroc.com:9009";
-        let (rx, _) = super::spawn_prepared_croc_transfer(
+        let (rx, _) = super::spawn_prepared_croc_transfer_inner_with_mode(
             Some("original-code".into()),
             true,
             Some(endpoint.into()),
+            None,
             None,
             move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
                 assert_eq!(code, Some("original-code"));
@@ -7260,6 +6966,9 @@ mod tests {
             }),
             |_| panic!("must not replace the configured relay"),
             |_| panic!("must not probe the public pool for a configured relay"),
+            Duration::from_secs(6),
+            None,
+            false,
         );
         assert!(matches!(
             croc_terminal_message(rx),
@@ -7428,7 +7137,7 @@ mod tests {
         let refresh_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let refreshes = refresh_count.clone();
 
-        let (rx, _) = super::spawn_prepared_croc_transfer_with_early_refresh(
+        let (rx, _) = super::spawn_prepared_croc_transfer_with_early_refresh_mode(
             Some(code),
             false,
             None,
@@ -7456,6 +7165,7 @@ mod tests {
             },
             Duration::from_secs(6),
             None,
+            false,
         );
         let mut saw_notice = false;
         let completed;
@@ -7484,7 +7194,7 @@ mod tests {
         // Sender or custom relay failures must not invoke early public-pool refresh.
         let custom_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let custom_ref = custom_calls.clone();
-        let (rx2, _) = super::spawn_prepared_croc_transfer_with_early_refresh(
+        let (rx2, _) = super::spawn_prepared_croc_transfer_with_early_refresh_mode(
             Some("custom-code".to_string()),
             false,
             Some("my.relay:9009".to_string()),
@@ -7499,6 +7209,7 @@ mod tests {
             },
             Duration::from_secs(6),
             None,
+            false,
         );
         assert!(matches!(croc_terminal_message(rx2), super::TransferMsg::Error(e) if e.contains("room not found")));
         assert_eq!(custom_calls.load(Ordering::Relaxed), 0);
@@ -7618,12 +7329,7 @@ mod tests {
     fn croc_real_text_and_file_round_trip() {
         use super::{croc_receive, CrocReceiveOptions, CrocSendOptions, TransferMsg};
         use std::time::{Duration, Instant};
-        struct CancelOnDrop(super::ProcessHandle);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.request_cancel();
-            }
-        }
+        use super::CancelOnDrop;
         let binary = std::env::var("DATABEAM_CROC_TEST_BINARY").expect("explicit test binary");
         let require_direct = std::env::var_os("DATABEAM_CROC_TEST_REQUIRE_DIRECT").is_some();
         let temp = tempfile::tempdir().unwrap();
@@ -7813,22 +7519,19 @@ mod tests {
     fn eazysendme_real_ticket_and_payload_round_trip() {
         use super::*;
 
-        struct CancelOnDrop(ProcessHandle);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) { self.0.request_cancel(); }
-        }
+        use super::CancelOnDrop;
 
         let binary = std::env::var("DATABEAM_CROC_TEST_BINARY").expect("explicit test binary");
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("hybrid.bin");
         let bytes: Vec<u8> = (0..262144).map(|_| rand::random()).collect();
         fs::write(&source, &bytes).unwrap();
-        let (share_rx, share_handle) = sendme_send(SendmeSendOptions {
+        let (share_rx, share_handle) = spawn_sendme_sender(SendmeSendOptions {
             paths: vec![source],
             one_shot: true,
             blob_dir: Some(temp.path().join("sender-cache")),
             ..Default::default()
-        }, "");
+        }, false, NativeRelayModeOption::Default);
         let _share_guard = CancelOnDrop(share_handle);
         let mut prepared_bytes = None;
         let ticket = loop {
@@ -7856,7 +7559,9 @@ mod tests {
 
         // Exercise the same receiver-first Croc text handoff used by the GUI.
         let code = random_croc_code();
-        let (receive_rx, receive_handle) = croc_receive_ticket(code.clone(), &binary, None, false).unwrap();
+        let (receive_rx, receive_handle) = croc_receive_ticket_with_vpn_timeouts(
+            code.clone(), &binary, None, false, Duration::from_secs(6), None, false, false,
+        ).unwrap();
         let _receive_guard = CancelOnDrop(receive_handle);
         thread::sleep(Duration::from_secs(3));
         let (send_rx, send_handle) = croc_send(CrocSendOptions {
@@ -8421,7 +8126,7 @@ mod tests {
 
     #[test]
     fn croc_transfer_command_isolates_config_dir_from_user_home() {
-        let cmd = super::croc_transfer_command_with_sas("croc", Some("code-123"), None, false, None);
+        let cmd = super::croc_transfer_command("croc", Some("code-123"), None);
         let expected = super::croc_config_dir();
         let configured = cmd
             .get_envs()
@@ -8438,12 +8143,7 @@ mod tests {
     fn croc_real_transfer_ignores_seeded_user_croc_config() {
         use super::{CrocReceiveOptions, CrocSendOptions, TransferMsg};
         use std::time::{Duration, Instant};
-        struct CancelOnDrop(super::ProcessHandle);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.request_cancel();
-            }
-        }
+        use super::CancelOnDrop;
         let binary = std::env::var("DATABEAM_CROC_TEST_BINARY").expect("explicit test binary");
         let temp = tempfile::tempdir().unwrap();
         let fake_home = temp.path().join("home");
@@ -8504,7 +8204,7 @@ mod tests {
             Some(recv_opts.code.clone()),
             false,
             move |code, relay| {
-                let mut cmd = super::croc_transfer_command_with_sas(&recv_bin, code, relay, false, None);
+                let mut cmd = super::croc_transfer_command(&recv_bin, code, relay);
                 cmd.env("HOME", &recv_home)
                     .env("USERPROFILE", &recv_home)
                     .env("XDG_CONFIG_HOME", &recv_xdg);
@@ -8553,14 +8253,15 @@ mod tests {
             .unwrap();
         }
         let cache = directory.path().join("cache");
-        let (rx, handle) = super::sendme_send(
+        let (rx, handle) = super::spawn_sendme_sender(
             super::SendmeSendOptions {
                 paths: vec![source],
                 one_shot: true,
                 blob_dir: Some(cache.clone()),
                 ..Default::default()
             },
-            "",
+            false,
+            super::NativeRelayModeOption::Default,
         );
         assert!(matches!(
             rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(),
@@ -9746,9 +9447,10 @@ mod tests {
         assert!(rx.try_recv().is_err(), "control lines must not leak as output");
         assert!(super::croc_line_means_peer_joined("DATABEAM_PEER_VPN_V1 1"));
 
-        let cmd_on = super::croc_transfer_command_with_options(
+        let cmd_on = super::croc_transfer_command_with_relay_password(
             "croc",
             Some("1234-test-vpn"),
+            None,
             None,
             false,
             None,
@@ -9763,9 +9465,10 @@ mod tests {
         assert!(envs_on.iter().any(|(k, v)| k == "DATABEAM_LOCAL_VPN" && v.as_deref() == Some("1")));
         assert!(envs_on.iter().any(|(k, v)| k == "DATABEAM_ALLOW_PEER_VPN_WAIT" && v.as_deref() == Some("1")));
 
-        let cmd_off = super::croc_transfer_command_with_options(
+        let cmd_off = super::croc_transfer_command_with_relay_password(
             "croc",
             Some("1234-test-vpn"),
+            None,
             None,
             false,
             None,

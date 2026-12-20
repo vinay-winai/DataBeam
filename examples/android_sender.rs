@@ -5,14 +5,14 @@ mod croc_relays;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/backend.rs"]
 mod backend;
-use backend::{sendme_send, SendmeSendOptions, TransferMsg};
+use backend::{spawn_sendme_sender, NativeRelayModeOption, SendmeSendOptions, TransferMsg};
 use std::{path::PathBuf, time::Duration};
 
 fn main() {
     let args:Vec<_>=std::env::args().collect();
-    let (events,handle)=sendme_send(SendmeSendOptions{
+    let (events,handle)=spawn_sendme_sender(SendmeSendOptions{
         paths:vec![PathBuf::from(&args[2])],one_shot:true,blob_dir:Some(PathBuf::from(&args[3])),..Default::default()
-    },"");
+    },false,NativeRelayModeOption::Default);
     let result=loop {
         match events.recv_timeout(Duration::from_secs(150)) {
             Ok(TransferMsg::Code(ticket))=>println!("TICKET={ticket}"),

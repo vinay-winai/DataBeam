@@ -6,8 +6,6 @@ import android.content.pm.ServiceInfo
 import android.os.*
 import org.json.*
 import java.io.File
-import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -19,8 +17,6 @@ class TransferService : Service() {
         fun isBusy()=busy.get()
         internal fun setBusyForTests(active:Boolean){busy.set(active)}
         const val CHANNEL = "transfers"
-        private const val TICKET_VERIFICATION_TIMEOUT_MS=CrocResumeTimeout.TIMEOUT_MS
-        private const val CROC_RECONNECT_TIMEOUT_MS=CrocResumeTimeout.RECONNECT_TIMEOUT_MS
         private const val CROC_SAME_CODE_COOLDOWN_MS=1_500L
         private val SAS_TOKEN_HEX_REGEX=Regex("[0-9a-fA-F]{64}")
         @Volatile private var lastCrocRoomCode=""

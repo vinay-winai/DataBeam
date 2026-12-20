@@ -48,14 +48,17 @@ object RelayRecovery {
     private const val TRANSFER_POOL_DEADLINE_MAX_MS = 60_000L
     private const val TRANSFER_BATCH_MS = 11_500L // 8s DNS fallback + 3s connect + 0.5s margin
 
+    private fun probePoolDeadlineMs(relayCount: Int, batchMs: Long, minMs: Long, maxMs: Long): Long {
+        val batches = ((relayCount.coerceAtLeast(1) + MAX_PROBE_THREADS - 1) / MAX_PROBE_THREADS).toLong()
+        return (batches * batchMs).coerceIn(minMs, maxMs)
+    }
+
     /**
      * Worst-case wall time for [relayCount] transfer probes: [MAX_PROBE_THREADS] at a time,
      * each allowed the 8s DNS fallback plus its 3s connect window.
      */
-    internal fun transferPoolDeadlineMs(relayCount: Int): Long {
-        val batches = ((relayCount.coerceAtLeast(1) + MAX_PROBE_THREADS - 1) / MAX_PROBE_THREADS).toLong()
-        return (batches * TRANSFER_BATCH_MS).coerceIn(TRANSFER_POOL_DEADLINE_MIN_MS, TRANSFER_POOL_DEADLINE_MAX_MS)
-    }
+    internal fun transferPoolDeadlineMs(relayCount: Int): Long =
+        probePoolDeadlineMs(relayCount, TRANSFER_BATCH_MS, TRANSFER_POOL_DEADLINE_MIN_MS, TRANSFER_POOL_DEADLINE_MAX_MS)
 
     internal const val CHECK_CONNECT_TIMEOUT_MS = 5_000
     internal const val CHECK_STAGGER_MS = 80L
@@ -73,10 +76,8 @@ object RelayRecovery {
      * 8s DNS fallback, and its 5s connect window. Clamped at 60s (transfer-pool
      * parity) so an oversized manifest cannot hang the Settings page indefinitely.
      */
-    internal fun checkPoolDeadlineMs(relayCount: Int): Long {
-        val batches = ((relayCount.coerceAtLeast(1) + MAX_PROBE_THREADS - 1) / MAX_PROBE_THREADS).toLong()
-        return (batches * CHECK_BATCH_MS).coerceIn(CHECK_POOL_DEADLINE_MIN_MS, CHECK_POOL_DEADLINE_MAX_MS)
-    }
+    internal fun checkPoolDeadlineMs(relayCount: Int): Long =
+        probePoolDeadlineMs(relayCount, CHECK_BATCH_MS, CHECK_POOL_DEADLINE_MIN_MS, CHECK_POOL_DEADLINE_MAX_MS)
     private val DOH_TXT_URLS = listOf(
         "https://1.1.1.1/dns-query?name=relays.getcroc.com&type=TXT",
         "https://8.8.8.8/resolve?name=relays.getcroc.com&type=TXT",
@@ -205,11 +206,6 @@ object RelayRecovery {
                 }
             }.apply { isDaemon=true; name="DataBeam-wordlist"; start() }
         }
-    }
-    fun ensureInitialized(context:Context) {
-        if(words.isNotEmpty())return
-        ensureInitializedAsync(context)
-        pendingLoad?.await()
     }
     private fun awaitWordsLoaded() {
         if(words.isEmpty())pendingLoad?.await()
@@ -624,8 +620,6 @@ object RelayRecovery {
 
     internal fun modFromDigest(hash: ByteArray, modulo: Int): Int =
         hash.fold(0) { acc, b -> (acc * 256 + (b.toInt() and 0xFF)) % modulo }
-
-    internal fun sha256Mod(code: String, modulo: Int): Int = modFromDigest(sha256Digest(code), modulo)
 
     internal fun validateEndpoint(raw: String): String {
         val trimmed = raw.trim().lowercase()

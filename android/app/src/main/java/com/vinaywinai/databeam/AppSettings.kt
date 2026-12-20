@@ -474,9 +474,7 @@ object AppSettings {
         updateStore(c,sync=false){it.put("unwrapPayload",value).put("unwrapCroc",value).put("unwrapSendme",value)}
     }
     fun unwrapCroc(c:Context)=unwrapPayload(c)
-    fun setUnwrapCroc(c:Context,value:Boolean)=setUnwrapPayload(c,value)
     fun unwrapSendme(c:Context)=unwrapPayload(c)
-    fun setUnwrapSendme(c:Context,value:Boolean)=setUnwrapPayload(c,value)
     fun setSkipDuplicateFiles(c:Context,value:Boolean){updateStore(c,sync=false){it.put("skipDuplicateFiles",value)}}
     fun cleanupDays(c:Context)=optInt(readStore(c),"transferCleanupDays",7).takeIf{it==7 || it==30} ?: 0
     fun setCleanupDays(c:Context,days:Int){updateStore(c,sync=false){it.put("transferCleanupDays",days)}}

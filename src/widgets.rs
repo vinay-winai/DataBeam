@@ -219,22 +219,20 @@ pub fn status_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 
 // ── Progress Bar ───────────────────────────────────────────────────
 
-pub fn animated_progress_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
+fn paint_progress_track(ui: &mut egui::Ui) -> Option<(Rect, CornerRadius)> {
     let p = Palette::for_ui(ui);
     let desired_size = Vec2::new(ui.available_width(), 5.0);
     let (rect, _) = ui.allocate_exact_size(desired_size, Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
+    let rounding = CornerRadius::same(3);
+    ui.painter().rect_filled(rect, rounding, p.progress_track);
+    Some((rect, rounding))
+}
 
-    if ui.is_rect_visible(rect) {
-        let rounding = CornerRadius::same(3);
-
-        // Track
-        ui.painter().rect_filled(
-            rect,
-            rounding,
-            p.progress_track,
-        );
-
-        // Fill
+pub fn animated_progress_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
+    if let Some((rect, rounding)) = paint_progress_track(ui) {
         let fill_width = rect.width() * progress.clamp(0.0, 1.0);
         if fill_width > 0.5 {
             let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_width, rect.height()));
@@ -245,20 +243,7 @@ pub fn animated_progress_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
 
 /// An indeterminate/pulsing progress bar for when we don't know the progress
 pub fn pulsing_progress_bar(ui: &mut egui::Ui, time: f64, color: Color32) {
-    let p = Palette::for_ui(ui);
-    let desired_size = Vec2::new(ui.available_width(), 5.0);
-    let (rect, _) = ui.allocate_exact_size(desired_size, Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        let rounding = CornerRadius::same(3);
-
-        // Track
-        ui.painter().rect_filled(
-            rect,
-            rounding,
-            p.progress_track,
-        );
-
+    if let Some((rect, rounding)) = paint_progress_track(ui) {
         // Pulsing segment
         let cycle = (time * 0.8) % 1.0;
         let seg_width = rect.width() * 0.3;

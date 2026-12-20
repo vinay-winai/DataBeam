@@ -293,11 +293,6 @@ impl ConnectionDelayMode {
         }
     }
 
-    #[cfg(test)]
-    fn wait_secs(self, vpn_detected: bool) -> u64 {
-        self.wait_secs_for(vpn_detected, false)
-    }
-
     fn wait_secs_for(self, vpn_detected: bool, slow_path: bool) -> u64 {
         match self {
             Self::Auto => {
@@ -639,7 +634,6 @@ struct DataBeamApp {
     sendme_sender_payload_complete: bool,
     last_done_speed_sample: Option<(f64, u64)>,
     initialized_once: bool,
-    native_engines_expanded: bool,
     native_engines_always_expanded: bool,
     /// Persisted map of croc_code → sendme_ticket for local-blob retry.
     eazysendme_code_ticket_map: HashMap<String, EazyCacheEntry>,
@@ -742,10 +736,6 @@ struct VpnMonitor {
     started: bool,
 }
 
-fn empty_network_snapshot() -> vpn::NetworkSnapshot {
-    vpn::NetworkSnapshot::default()
-}
-
 fn probe_network_state(
     check_fn: fn() -> bool,
     snapshot_fn: fn() -> vpn::NetworkSnapshot,
@@ -789,19 +779,6 @@ fn record_network_probe_state(
 }
 
 impl VpnMonitor {
-    fn new(
-        local_vpn_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        check_fn: fn() -> bool,
-    ) -> Self {
-        Self::with_network_state(
-            local_vpn_flag,
-            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            std::sync::Arc::new(std::sync::Mutex::new(None)),
-            check_fn,
-            empty_network_snapshot,
-        )
-    }
-
     fn with_network_state(
         local_vpn_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
         network_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1029,7 +1006,7 @@ impl Default for DataBeamApp {
         #[cfg(not(test))]
         let vpn_check: fn() -> bool = vpn::is_vpn_active;
         #[cfg(test)]
-        let net_snapshot_check: fn() -> vpn::NetworkSnapshot = empty_network_snapshot;
+        let net_snapshot_check: fn() -> vpn::NetworkSnapshot = vpn::NetworkSnapshot::default;
         #[cfg(not(test))]
         let net_snapshot_check: fn() -> vpn::NetworkSnapshot = vpn::network_snapshot;
         let vpn_monitor = VpnMonitor::with_network_state(
@@ -1201,7 +1178,6 @@ impl Default for DataBeamApp {
             tool_detection_rx: None,
             croc_update_last_check_at: None,
             croc_update_startup_check_done: false,
-            native_engines_expanded: false,
             native_engines_always_expanded: false,
             eazysendme_code_ticket_map: HashMap::new(),
             cleanup_scan_rx: None,
@@ -1973,7 +1949,6 @@ impl DataBeamApp {
         }
         self.sync_custom_croc_relay_cache();
         self.native_engines_always_expanded = settings.native_engines_always_expanded;
-        self.native_engines_expanded = self.native_engines_always_expanded;
         self.eazysendme_custom_code = settings.eazysendme_custom_code;
         self.eazysendme_random_code = settings.eazysendme_random_code;
         self.transfer_cleanup_days = settings.transfer_cleanup_days;
@@ -2479,12 +2454,10 @@ impl DataBeamApp {
 
     fn build_croc_panel_data(
         &self,
-        accent: Color32,
         effective_progress: f32,
         done: u64,
         total: u64,
     ) -> CrocPanelData {
-        let _ = accent;
         // Silence does not identify a phase: Croc may be hashing existing files,
         // waiting for a peer, or doing disk/network work. Only hide stale rates.
         let progress_stale = self
@@ -2615,12 +2588,10 @@ impl DataBeamApp {
     /// exact native events, so no finalize heuristics are needed.
     fn build_sendme_panel_data(
         &self,
-        accent: Color32,
         effective_progress: f32,
         done: u64,
         total: u64,
     ) -> CrocPanelData {
-        let _ = accent;
         let verb = if self.view == AppView::Send {
             "Sending"
         } else {
@@ -2891,6 +2862,11 @@ impl DataBeamApp {
         self.picker_block_until = 0.0;
         self.picker_in_flight = false;
         self.picker_rx = None;
+        self.reset_sendme_stream_progress();
+        self.last_done_speed_sample = None;
+    }
+
+    fn reset_sendme_stream_progress(&mut self) {
         self.sendme_total_items = None;
         self.sendme_done_bytes_est = 0;
         self.sendme_item_progress.clear();
@@ -2899,7 +2875,6 @@ impl DataBeamApp {
         self.sendme_stream_last_done = None;
         self.sendme_stream_last_total = None;
         self.sendme_sender_payload_complete = false;
-        self.last_done_speed_sample = None;
     }
 
     fn mark_sendme_sender_waiting(&mut self) {
@@ -2913,14 +2888,7 @@ impl DataBeamApp {
         self.sendme_waiting_after_cycle = true;
         self.sendme_last_activity = None;
         self.sendme_active_transfers = 0;
-        self.sendme_total_items = None;
-        self.sendme_done_bytes_est = 0;
-        self.sendme_item_progress.clear();
-        self.sendme_item_totals.clear();
-        self.sendme_stream_done_base = 0;
-        self.sendme_stream_last_done = None;
-        self.sendme_stream_last_total = None;
-        self.sendme_sender_payload_complete = false;
+        self.reset_sendme_stream_progress();
         self.sendme_route = None;
     }
 
@@ -5038,13 +5006,14 @@ impl DataBeamApp {
                                                     easy_sendme: true,
                                                 };
                                                 let (croc_rx, croc_handle) =
-                                                    backend::croc_send_with_mode_and_wait(
+                                                    backend::croc_send_with_mode_and_network_wait(
                                                         opts,
                                                         &binary,
                                                         false,
                                                         self.easy_sendme_croc_relay(),
                                                         false,
                                                         Some(self.connection_wait_duration()),
+                                                        None,
                                                     );
                                                 self.eazysendme_croc_handle = Some(croc_handle);
                                                 self.eazysendme_croc_rx = Some(croc_rx);
@@ -5052,7 +5021,6 @@ impl DataBeamApp {
                                                 self.fail_transfer("Croc not found".to_string());
                                             }
                                         }
-                                        // self.transfer_code = Some(code); // Do NOT show the sendme ticket as the code
                                     } else if self.selected_tool == SelectedTool::EazySendme
                                         && !self.active_transfer_is_send()
                                     {
@@ -5959,12 +5927,15 @@ impl DataBeamApp {
                 };
                 self.record_send_draft(None, None);
                 self.begin_send_history(None, None, known_total.unwrap_or(0), is_auto);
-                let (rx, handle) = backend::sendme_send_with_duplicate_filter(opts, &binary, self.skip_duplicate_files);
+                let (rx, handle) = backend::spawn_sendme_sender(
+                    opts,
+                    self.skip_duplicate_files,
+                    backend::NativeRelayModeOption::Default,
+                );
                 self.transfer_rx = Some(rx);
                 self.transfer_handle = Some(handle);
             }
             SelectedTool::EazySendme => {
-                // Step 1: Start sendme_send to get a ticket
                 // Stop after confirmed delivery, keeping the ticket usable through interruptions.
                 self.sendme_one_shot = true;
                 self.eazysendme_confirm_sas = verify_sas;
@@ -5986,7 +5957,11 @@ impl DataBeamApp {
                 }
                 self.record_send_draft(None, code.clone());
                 self.begin_send_history(None, code, known_total.unwrap_or(0), is_auto);
-                let (rx, handle) = backend::sendme_send_with_duplicate_filter(opts, &binary, self.skip_duplicate_files);
+                let (rx, handle) = backend::spawn_sendme_sender(
+                    opts,
+                    self.skip_duplicate_files,
+                    backend::NativeRelayModeOption::Default,
+                );
                 self.transfer_rx = Some(rx);
                 self.transfer_handle = Some(handle);
             }
@@ -9296,33 +9271,44 @@ impl DataBeamApp {
                 ui.add_space(4.0);
                 self.render_sas_verify_checkbox(ui, true, !self.croc_browser_send);
                 if !self.croc_browser_send {
-                    if let Some(active_relay) = self.custom_croc_relay() {
-                        ui.add_space(4.0);
-                        let mut turn_off = false;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("Custom relay active: {active_relay}"))
-                                    .size(11.0)
-                                    .color(p.text_secondary),
-                            );
-                            if ui
-                                .add_enabled(
-                                    self.transfer_state != TransferState::Running,
-                                    egui::Button::new("Turn off custom relay"),
-                                )
-                                .on_hover_text("Use public relays from the next transfer on")
-                                .clicked()
-                            {
-                                turn_off = true;
-                            }
-                        });
-                        if turn_off {
-                            self.turn_off_custom_croc_relay();
-                        }
-                    }
+                    self.show_custom_relay_active_row(ui, 4.0, 0.0);
                 }
             });
         });
+    }
+
+    fn show_custom_relay_active_row(&mut self, ui: &mut egui::Ui, top_space: f32, bottom_space: f32) {
+        let Some(active_relay) = self.custom_croc_relay() else {
+            return;
+        };
+        let p = Palette::for_ui(ui);
+        if top_space > 0.0 {
+            ui.add_space(top_space);
+        }
+        let mut turn_off = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Custom relay active: {active_relay}"))
+                    .size(11.0)
+                    .color(p.text_secondary),
+            );
+            if ui
+                .add_enabled(
+                    self.transfer_state != TransferState::Running,
+                    egui::Button::new("Turn off custom relay"),
+                )
+                .on_hover_text("Use public relays from the next transfer on")
+                .clicked()
+            {
+                turn_off = true;
+            }
+        });
+        if turn_off {
+            self.turn_off_custom_croc_relay();
+        }
+        if bottom_space > 0.0 {
+            ui.add_space(bottom_space);
+        }
     }
 
     fn show_sendme_blob_dir_setup(&mut self, ui: &mut egui::Ui, locked: bool) {
@@ -9947,30 +9933,7 @@ impl DataBeamApp {
             }
 
             if self.selected_tool == SelectedTool::Croc {
-                if let Some(active_relay) = self.custom_croc_relay() {
-                    let mut turn_off = false;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!("Custom relay active: {active_relay}"))
-                                .size(11.0)
-                                .color(p.text_secondary),
-                        );
-                        if ui
-                            .add_enabled(
-                                self.transfer_state != TransferState::Running,
-                                egui::Button::new("Turn off custom relay"),
-                            )
-                            .on_hover_text("Use public relays from the next transfer on")
-                            .clicked()
-                        {
-                            turn_off = true;
-                        }
-                    });
-                    if turn_off {
-                        self.turn_off_custom_croc_relay();
-                    }
-                    ui.add_space(3.0);
-                }
+                self.show_custom_relay_active_row(ui, 0.0, 3.0);
             }
             ui.add_space(3.0);
             if self.selected_tool == SelectedTool::EazySendme {
@@ -10327,14 +10290,12 @@ impl DataBeamApp {
                         if panel_active {
                             let panel = if self.selected_tool == SelectedTool::Croc {
                                 self.build_croc_panel_data(
-                                    accent,
                                     effective_progress,
                                     done,
                                     total,
                                 )
                             } else {
                                 self.build_sendme_panel_data(
-                                    accent,
                                     effective_progress,
                                     done,
                                     total,
@@ -13058,7 +13019,7 @@ mod parse_tests {
         app.view = AppView::Receive;
         app.transfer_speed_bps = Some(100_000.0);
         app.sendme_total_items = Some(5);
-        let panel = app.build_sendme_panel_data(Color32::BLUE, 0.5, 500_000, 1_500_000);
+        let panel = app.build_sendme_panel_data(0.5, 500_000, 1_500_000);
         assert_eq!(panel.title, "Receiving\u{2026}");
         assert_eq!(panel.detail_left.as_deref(), Some("5 files"));
         assert_eq!(panel.rate_value, "97.7 KB/s");
@@ -13242,7 +13203,7 @@ mod parse_tests {
         assert_eq!(app.croc_file_progress, Some((1, 3)));
         tx.send(TransferMsg::CrocVerifying).unwrap();
         app.poll_transfer();
-        assert_eq!(app.build_croc_panel_data(Color32::WHITE, app.transfer_progress, 250, 400).title, "Verifying files…");
+        assert_eq!(app.build_croc_panel_data(app.transfer_progress, 250, 400).title, "Verifying files…");
         assert_eq!(app.transfer_done_bytes, Some(250));
         app.reset_transfer();
         assert!(!app.croc_has_overall_progress);
@@ -13319,12 +13280,12 @@ mod parse_tests {
         for view in [AppView::Send, AppView::Receive] {
             app.view = view;
             app.animation_time = 11.0;
-            let panel = app.build_croc_panel_data(Color32::BLUE, 0.75, 75, 100);
+            let panel = app.build_croc_panel_data(0.75, 75, 100);
             assert!(!panel.title.contains("waiting for progress"));
 
             app.animation_time = 20.0;
             for (progress, done) in [(0.75, 75), (1.0, 100)] {
-                let panel = app.build_croc_panel_data(Color32::BLUE, progress, done, 100);
+                let panel = app.build_croc_panel_data(progress, done, 100);
                 assert!(panel.title.contains("waiting for progress"));
                 assert!(!panel.title.contains("Finalizing"));
                 assert!(!panel.title.contains("verifying"));
@@ -13877,7 +13838,6 @@ mod parse_tests {
             assert_eq!(app.transfer_done_bytes, Some(750_000));
             assert_eq!(app.transfer_speed_bps, None);
             let panel = app.build_sendme_panel_data(
-                Color32::BLUE,
                 app.transfer_progress,
                 750_000,
                 1_000_000,

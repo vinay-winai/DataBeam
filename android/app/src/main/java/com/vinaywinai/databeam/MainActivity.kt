@@ -2329,7 +2329,6 @@ class MainActivity:ComponentActivity() {
         renderedHistorySignature=""
         selectTab("history")
     }
-    private fun showCrocHistory()=openTransferHistory("receive")
     private fun copyTextToClipboard(label:String,text:String){
         runCatching{
             (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label,text))

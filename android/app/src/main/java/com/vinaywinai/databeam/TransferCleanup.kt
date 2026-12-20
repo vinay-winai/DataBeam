@@ -650,8 +650,6 @@ object TransferCleanup {
         }finally{lock.unlock()}
     }
 
-    fun discardCrocReceive(c:Context,id:String)=discardReceive(c,id)
-
     fun clearCompleted(c:Context,action:String):Int {
         lock.lock()
         try {

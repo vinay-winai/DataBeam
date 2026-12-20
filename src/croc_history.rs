@@ -128,6 +128,7 @@ pub fn item_matches<T: HistoryItem>(
     status_ok && engine.matches(item.engine())
 }
 
+#[cfg(test)]
 pub fn filter_history<'a, T: HistoryItem>(
     items: &'a [T],
     status: HistoryStatusFilter,
@@ -1233,143 +1234,6 @@ pub fn start(
     unwrap_on_save: bool,
     relay: Option<String>,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
-    start_with_sas(history, destination, code, binary, previous, unwrap_on_save, relay, false)
-}
-
-fn effective_receive_sas_resume_token(confirm_sas: bool, token: &Option<String>) -> Option<String> {
-    if confirm_sas {
-        token.clone()
-    } else {
-        None
-    }
-}
-
-pub fn start_with_sas(
-    history: PathBuf,
-    destination: PathBuf,
-    code: String,
-    binary: &str,
-    previous: Option<ReceiveEntry>,
-    unwrap_on_save: bool,
-    relay: Option<String>,
-    confirm_sas: bool,
-) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
-    start_with_sas_and_wait(
-        history,
-        destination,
-        code,
-        binary,
-        previous,
-        unwrap_on_save,
-        relay,
-        confirm_sas,
-        std::time::Duration::from_secs(6),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn start_with_sas_and_wait(
-    history: PathBuf,
-    destination: PathBuf,
-    code: String,
-    binary: &str,
-    previous: Option<ReceiveEntry>,
-    unwrap_on_save: bool,
-    relay: Option<String>,
-    confirm_sas: bool,
-    alternate_relay_wait: std::time::Duration,
-) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
-    start_with_sas_and_timeouts(
-        history,
-        destination,
-        code,
-        binary,
-        previous,
-        unwrap_on_save,
-        relay,
-        confirm_sas,
-        alternate_relay_wait,
-        Duration::from_secs(30),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn start_with_sas_and_timeouts(
-    history: PathBuf,
-    destination: PathBuf,
-    code: String,
-    binary: &str,
-    previous: Option<ReceiveEntry>,
-    unwrap_on_save: bool,
-    relay: Option<String>,
-    confirm_sas: bool,
-    alternate_relay_wait: std::time::Duration,
-    connection_wait: std::time::Duration,
-) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
-    start_with_sas_and_vpn_timeouts(
-        history,
-        destination,
-        code,
-        binary,
-        previous,
-        unwrap_on_save,
-        relay,
-        confirm_sas,
-        alternate_relay_wait,
-        connection_wait,
-        false,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn start_with_sas_and_vpn_timeouts(
-    history: PathBuf,
-    destination: PathBuf,
-    code: String,
-    binary: &str,
-    previous: Option<ReceiveEntry>,
-    unwrap_on_save: bool,
-    relay: Option<String>,
-    confirm_sas: bool,
-    alternate_relay_wait: std::time::Duration,
-    connection_wait: std::time::Duration,
-    local_vpn: bool,
-    allow_peer_vpn_wait: bool,
-) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
-    start_with_sas_vpn_and_network_timeouts(
-        history,
-        destination,
-        code,
-        binary,
-        previous,
-        unwrap_on_save,
-        relay,
-        confirm_sas,
-        alternate_relay_wait,
-        connection_wait,
-        local_vpn,
-        allow_peer_vpn_wait,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn start_with_sas_vpn_and_network_timeouts(
-    history: PathBuf,
-    destination: PathBuf,
-    code: String,
-    binary: &str,
-    previous: Option<ReceiveEntry>,
-    unwrap_on_save: bool,
-    relay: Option<String>,
-    confirm_sas: bool,
-    alternate_relay_wait: std::time::Duration,
-    connection_wait: std::time::Duration,
-    local_vpn: bool,
-    allow_peer_vpn_wait: bool,
-    network_watch: Option<CrocNetworkWatch>,
-) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
     start_with_sas_vpn_network_and_relay_password(
         history,
         destination,
@@ -1379,13 +1243,21 @@ pub fn start_with_sas_vpn_and_network_timeouts(
         unwrap_on_save,
         relay,
         None,
-        confirm_sas,
-        alternate_relay_wait,
-        connection_wait,
-        local_vpn,
-        allow_peer_vpn_wait,
-        network_watch,
+        false,
+        Duration::from_secs(6),
+        Duration::from_secs(30),
+        false,
+        false,
+        None,
     )
+}
+
+fn effective_receive_sas_resume_token(confirm_sas: bool, token: &Option<String>) -> Option<String> {
+    if confirm_sas {
+        token.clone()
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1863,12 +1735,7 @@ mod tests {
             },
             &binary,
         );
-        struct CancelOnDrop(ProcessHandle);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.request_cancel();
-            }
-        }
+        use crate::backend::CancelOnDrop;
         let _sender = CancelOnDrop(sender);
         let (events, receiver) = start(
             history.clone(),
@@ -1949,12 +1816,7 @@ mod tests {
             },
             &binary,
         );
-        struct CancelOnDrop(ProcessHandle);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.request_cancel();
-            }
-        }
+        use crate::backend::CancelOnDrop;
         let _sender = CancelOnDrop(sender);
         let (events, receiver) = start(
             history.clone(),
@@ -2038,14 +1900,9 @@ mod tests {
                 }
             }
         });
-        struct CancelOnDrop(ProcessHandle);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.request_cancel();
-            }
-        }
+        use crate::backend::CancelOnDrop;
         let s1_guard = CancelOnDrop(s1);
-        let (r1_rx, r1) = start_with_sas(
+        let (r1_rx, r1) = start_with_sas_vpn_network_and_relay_password(
             history.clone(),
             destination.clone(),
             code1,
@@ -2053,7 +1910,13 @@ mod tests {
             None,
             true,
             None,
+            None,
             true,
+            Duration::from_secs(6),
+            Duration::from_secs(30),
+            false,
+            false,
+            None,
         )
         .unwrap();
         let r1_guard = CancelOnDrop(r1);
@@ -2109,7 +1972,7 @@ mod tests {
         });
         let _s2_guard = CancelOnDrop(s2);
         let entry_id = partial.id.clone();
-        let (r2_rx, r2) = start_with_sas(
+        let (r2_rx, r2) = start_with_sas_vpn_network_and_relay_password(
             history.clone(),
             destination.clone(),
             code2,
@@ -2117,7 +1980,13 @@ mod tests {
             Some(partial),
             true,
             None,
+            None,
             true,
+            Duration::from_secs(6),
+            Duration::from_secs(30),
+            false,
+            false,
+            None,
         )
         .unwrap();
         let _r2_guard = CancelOnDrop(r2);
@@ -2941,7 +2810,7 @@ mod tests {
             path
         };
 
-        let (rx, _handle) = start_with_sas(
+        let (rx, _handle) = start(
             history.clone(),
             dest.clone(),
             "test-word-code".into(),
@@ -2949,7 +2818,6 @@ mod tests {
             None,
             true,
             None,
-            false,
         )
         .unwrap();
 

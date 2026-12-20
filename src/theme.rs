@@ -269,6 +269,7 @@ pub fn apply_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
     apply_theme_mode_with_system_fallback(ctx, mode, cached_system_fallback());
 }
 
+#[cfg(test)]
 pub fn apply_theme(ctx: &egui::Context) {
     apply_theme_mode(ctx, ThemeMode::default());
 }
