@@ -18,6 +18,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -330,7 +331,13 @@ private fun MainActivity.showPairedSheet(
         setTextColor(ink)
         setTypeface(typeface, Typeface.BOLD)
     }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-    build(sheet, dialog)
+    val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    val scroll = ScrollView(this).apply {
+        isVerticalScrollBarEnabled = true
+        addView(content, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+    build(content, dialog)
+    sheet.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
     dialog.setContentView(sheet)
     dialog.setCancelable(cancelable)
     dialog.setCanceledOnTouchOutside(cancelable)
@@ -752,7 +759,8 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
                 background = rippleRounded(Color.rgb(28, 48, 34), radiusDp = 10, strokeColor = Color.rgb(87, 214, 36))
                 setTextColor(Color.rgb(150, 240, 118))
             }
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) }
+            minHeight = dp(42); minimumHeight = dp(42)
         }
         button(actions, if (pinned) "Unpin" else "Pin WAN", styled = false) {
             if (!PairingStore.setPeerPinned(this, pid, !pinned)) {
@@ -765,7 +773,8 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
                 background = rippleRounded(Color.rgb(24, 42, 66), radiusDp = 10, strokeColor = Color.rgb(11, 131, 230))
                 setTextColor(Color.rgb(142, 200, 255))
             }
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) }
+            minHeight = dp(42); minimumHeight = dp(42)
         }
         button(actions, "Unpair", styled = false) {
             PairingStore.removePeer(this, pid)
@@ -773,7 +782,8 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             syncPairingConfig(); showSettings("pairing")
         }.apply {
             applyTone(MainActivity.ButtonTone.DESTRUCTIVE, radiusDp = 10)
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            minHeight = dp(42); minimumHeight = dp(42)
         }
     }
     button(container, "Reset all pairings", styled = false) {
