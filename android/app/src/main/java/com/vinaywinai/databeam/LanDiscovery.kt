@@ -28,46 +28,57 @@ class LanDiscovery(private val context: Context) {
     private val instanceName = buildInstanceName()
 
     private var active = false
-    private var discovering = false
+    private var activeDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var activeRegListener: NsdManager.RegistrationListener? = null
     private var registeredName: String? = null
     private var lastAdSignature = ""
     private var resolving = false
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
 
-    private val discoveryListener = object : NsdManager.DiscoveryListener {
-        override fun onDiscoveryStarted(regType: String) {
-            discovering = true
-        }
+    private fun newDiscoveryListener(): NsdManager.DiscoveryListener =
+        object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
 
-        override fun onDiscoveryStopped(serviceType: String) {
-            discovering = false
-        }
-
-        override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-            discovering = false
-        }
-
-        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-            discovering = false
-        }
-
-        override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-            if (!active) return
-            if (serviceInfo.serviceName == instanceName || serviceInfo.serviceName == registeredName) return
-            synchronized(resolveQueue) {
-                if (resolveQueue.size < 32 && resolveQueue.none { it.serviceName == serviceInfo.serviceName }) {
-                    resolveQueue.addLast(serviceInfo)
+            override fun onDiscoveryStopped(serviceType: String) {
+                synchronized(this@LanDiscovery) {
+                    if (activeDiscoveryListener === this) {
+                        activeDiscoveryListener = null
+                    }
                 }
             }
-            drainResolveQueue()
-        }
 
-        override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-            if (serviceInfo.serviceName == instanceName) return
-            NativeBridge.pairingRemoveLanPeer(serviceInfo.serviceName)
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                synchronized(this@LanDiscovery) {
+                    if (activeDiscoveryListener === this) {
+                        activeDiscoveryListener = null
+                    }
+                }
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                synchronized(this@LanDiscovery) {
+                    if (activeDiscoveryListener === this) {
+                        activeDiscoveryListener = null
+                    }
+                }
+            }
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (!active) return
+                if (serviceInfo.serviceName == instanceName || serviceInfo.serviceName == registeredName) return
+                synchronized(resolveQueue) {
+                    if (resolveQueue.size < 32 && resolveQueue.none { it.serviceName == serviceInfo.serviceName }) {
+                        resolveQueue.addLast(serviceInfo)
+                    }
+                }
+                drainResolveQueue()
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                if (serviceInfo.serviceName == instanceName) return
+                NativeBridge.pairingRemoveLanPeer(serviceInfo.serviceName)
+            }
         }
-    }
 
     private fun newRegistrationListener(): NsdManager.RegistrationListener =
         object : NsdManager.RegistrationListener {
@@ -120,8 +131,13 @@ class LanDiscovery(private val context: Context) {
         }
         active = true
         acquireMulticastLock()
-        if (!discovering) {
-            runCatching { manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener) }
+        if (activeDiscoveryListener == null) {
+            val listener = newDiscoveryListener()
+            activeDiscoveryListener = listener
+            runCatching { manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener) }
+                .onFailure {
+                    if (activeDiscoveryListener === listener) activeDiscoveryListener = null
+                }
         }
         val shouldAdvertise = ad.optBoolean("shouldAdvertise")
         val port = ad.optInt("port")
@@ -162,9 +178,10 @@ class LanDiscovery(private val context: Context) {
     fun stop() {
         active = false
         nsd?.let { manager ->
-            if (discovering) {
-                runCatching { manager.stopServiceDiscovery(discoveryListener) }
-                discovering = false
+            val oldDisc = activeDiscoveryListener
+            activeDiscoveryListener = null
+            if (oldDisc != null) {
+                runCatching { manager.stopServiceDiscovery(oldDisc) }
             }
             unregisterIfNeeded(manager)
         }

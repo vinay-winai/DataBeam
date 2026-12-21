@@ -31,6 +31,7 @@ internal class PairingSessionState {
     var lastSnapshotMs = 0L
     var snapshot = JSONObject()
     var lastLanSignature = ""
+    val settingsPeerStatusViews = mutableListOf<Triple<String, TextView, View>>()
     var hostDialog: AlertDialog? = null
     var hostStatusView: TextView? = null
     var hostQrView: ImageView? = null
@@ -131,6 +132,7 @@ internal fun MainActivity.pollPairing() {
     if (sig != pairingState.lastLanSignature) {
         pairingState.lastLanSignature = sig
         refreshPairingSendBar()
+        refreshPairingSettingsPeerStatuses()
     }
     maybeDispatchPendingPairingOffer()
     renderNextIncomingOfferIfIdle()
@@ -625,6 +627,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     }
     val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
     val wanSlotIds = PairingStore.activeWanSlotIds(cfg.peers)
+    pairingState.settingsPeerStatusViews.clear()
     for (i in 0 until cfg.peers.length()) {
         val peer = cfg.peers.optJSONObject(i) ?: continue
         val pid = peer.optString("id")
@@ -648,11 +651,14 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             onWan -> Color.rgb(11, 131, 230)
             else -> Color.rgb(152, 162, 179)
         }
-        titleRow.addView(View(this).apply { background = statusDotDrawable(dotColor) }, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
-        titleRow.addView(TextView(this).apply {
+        val dotView = View(this).apply { background = statusDotDrawable(dotColor) }
+        titleRow.addView(dotView, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
+        val statusView = TextView(this).apply {
             text = "${peer.optString("name", "Device")} · ${if (onLan) "LAN" else if (onWan) "WAN slot" else "LAN / code"}"
             textSize = 14f; setTextColor(ink)
-        })
+        }
+        titleRow.addView(statusView)
+        pairingState.settingsPeerStatusViews.add(Triple(pid, statusView, dotView))
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; cardBox.addView(this) }
         button(actions, if (policy == "auto_accept") "Auto-accept" else "Ask", styled = false) {
             PairingStore.updatePeerPolicy(this, pid, if (policy == "auto_accept") "ask" else "auto_accept")
@@ -709,6 +715,30 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
         }
         .setNegativeButton("Cancel", null)
         .show()
+}
+
+internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
+    if (tab != "settings" || pairingState.settingsPeerStatusViews.isEmpty()) return
+    val cfg = PairingStore.load(this)
+    val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
+    val wanSlotIds = PairingStore.activeWanSlotIds(cfg.peers)
+    val names = mutableMapOf<String, String>()
+    for (i in 0 until cfg.peers.length()) {
+        val p = cfg.peers.optJSONObject(i) ?: continue
+        names[p.optString("id")] = p.optString("name", "Device")
+    }
+    for ((pid, textView, dotView) in pairingState.settingsPeerStatusViews) {
+        val peerName = names[pid] ?: continue
+        val onLan = (0 until lanPeers.length()).any { lanPeers.optJSONObject(it)?.optString("paired_peer_id") == pid }
+        val onWan = cfg.wanEnabled && pid in wanSlotIds
+        val dotColor = when {
+            onLan -> Color.rgb(87, 214, 36)
+            onWan -> Color.rgb(11, 131, 230)
+            else -> Color.rgb(152, 162, 179)
+        }
+        dotView.background = statusDotDrawable(dotColor)
+        textView.text = "$peerName · ${if (onLan) "LAN" else if (onWan) "WAN slot" else "LAN / code"}"
+    }
 }
 
 internal fun MainActivity.clearPairingDialogs() {
