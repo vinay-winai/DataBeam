@@ -67,28 +67,33 @@ echo "[4/5] Applying idempotent OCI iptables rules (50 KB cap ONLY on TCP 9010).
 apply_family_rules() {
   local ipt="$1"
   local mask="$2"
-  # Remove prior DataBeam rules by line number so normalized hashlimit syntax
-  # (e.g. 60/min vs 1/sec) never leaves duplicates across reruns.
+  # Remove only DataBeam-owned rules (tagged with comment or matching known legacy
+  # wildcard forms) so admin/source-specific rules on the same ports stay intact.
   local stale_lines
-  stale_lines="$(sudo "$ipt" -L INPUT -n --line-numbers | awk '/tcp dpts?:(9009:9010|9010|9109:9113)( |$)/{print $1}' | sort -rn)"
+  stale_lines="$(sudo "$ipt" -L INPUT -n --line-numbers | awk '
+    /\/\* databeam-croc \*\// { print $1; next }
+    / (0\.0\.0\.0\/0|::\/0) +(0\.0\.0\.0\/0|::\/0) +tcp dpt:9010 connbytes 51200 .*reject-with tcp-reset/ { print $1; next }
+    / (0\.0\.0\.0\/0|::\/0) +(0\.0\.0\.0\/0|::\/0) +tcp dpts:(9009:9010|9109:9113) ctstate NEW (#conn src\/(32|128) > (16|32)|limit: above (20\/min burst 30|60\/min burst 60|1\/sec burst 60) mode srcip)/ { print $1; next }
+    $2 == "ACCEPT" && / (0\.0\.0\.0\/0|::\/0) +(0\.0\.0\.0\/0|::\/0) +tcp dpts:(9009:9010|9109:9113)( |$)/ { print $1; next }
+  ' | sort -rn)"
   for num in $stale_lines; do
     sudo "$ipt" -D INPUT "$num"
   done
 
   # 50 KB cap on data port 9010 MUST sit at index 1 BEFORE OCI's RELATED,ESTABLISHED rule
   # so established data streams over 51,200 bytes terminate immediately with TCP RST.
-  sudo "$ipt" -I INPUT 1 -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -j REJECT --reject-with tcp-reset
+  sudo "$ipt" -I INPUT 1 -p tcp --dport 9010 -m connbytes --connbytes 51200: --connbytes-dir both --connbytes-mode bytes -m comment --comment databeam-croc -j REJECT --reject-with tcp-reset
 
   local reject_line
   reject_line="$(sudo "$ipt" -L INPUT -n --line-numbers | awk '/icmp(6)?-(host|adm)-prohibited/{print $1; exit}')"
   insert_before_reject() {
     if [ -n "${reject_line}" ]; then
       # shellcheck disable=SC2086
-      sudo "$ipt" -I INPUT "${reject_line}" $1
+      sudo "$ipt" -I INPUT "${reject_line}" $1 -m comment --comment databeam-croc
       reject_line=$((reject_line + 1))
     else
       # shellcheck disable=SC2086
-      sudo "$ipt" -A INPUT $1
+      sudo "$ipt" -A INPUT $1 -m comment --comment databeam-croc
     fi
   }
 
