@@ -33,6 +33,7 @@ object UiControlsRegression {
         fun screenshot(name:String)=runner.saveScreenshot(c.cacheDir,name)
         try {
             check(TransferService.state(c).optString("status") !in listOf("running","stopping")){"A user transfer is active"}
+            AppSettings.applySettingsProfile(c,SettingsProfile.CASUAL)
             AppSettings.setEngineEnabled(c,"Croc",true);AppSettings.setEngineEnabled(c,"Sendme",true)
             for(m in EngineOptions.all)AppSettings.setCode(c,m,"")
             fun document(name:String)=c.insertDownloadsTextFixture(name,"generated fixture",created=created)
@@ -150,7 +151,7 @@ object UiControlsRegression {
                 }
                 check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}==null){"Add custom relay should be hidden in Casual profile"}
                 (field("settingsProfileSwitch") as Switch).isChecked=true
-                check(header("Relays, collapsed")!!.performClick())
+                check(header("Relays, expanded")!=null){"Relays section should stay expanded after switching to Pro"}
                 check(find(settingsRoot()){it is RadioButton && it.text.toString()=="None (Auto public relays)"}!=null){"None relay radio missing"}
                 check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}!=null){"Add custom relay button missing"}
             }
@@ -224,7 +225,7 @@ object UiControlsRegression {
                 (field("settingsProfileInfo") as ImageButton).performClick()
             }
             runner.waitForIdleSync()
-            val profileMsg=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Switch to Pro only if you understand all the settings.")
+            val profileMsg=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("sets Custom Croc relay to None while keeping your saved custom relays.")
             check(profileMsg.isNotEmpty()){"Settings profile info message missing"}
             check(waitClickable("Close").performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
             runner.waitForIdleSync()
