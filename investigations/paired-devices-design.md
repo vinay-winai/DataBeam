@@ -60,7 +60,12 @@ How LAN and WAN work **without** a persistent global `iroh` node ID:
   - Only a peer holding the matching `pair_psk` can recognize the tag; authenticate the session inside `iroh` using an HMAC/AEAD handshake bound to both TLS exporters (or `pair_psk`) + ephemeral peer keys so a MITM or spoofed local mDNS record cannot hijack it.
 - **WAN (fundamental trade-off without a persistent server):**
   - Two devices on different networks cannot find a truly random ephemeral `EndpointId` without a shared rendezvous point.
-  - **Recommended approach (no global persistent `EndpointId`):** derive a **per-pair, time-rotating rendezvous `iroh` keypair** from `HKDF(pair_psk, "databeam-pair-wan-v1", time_bucket)` (e.g., daily/hourly UTC bucket, checking current + adjacent bucket across clock skew). Each paired relationship gets its own unlinkable rotating `EndpointId` — never a single global device ID shared across peers or across days!
+  - **Recommended approach (no global persistent `EndpointId`):** derive a **per-pair, time-rotating rendezvous `iroh` keypair** from `HKDF(pair_psk, "databeam-pair-wan-v1", time_bucket)` (daily UTC bucket). Each paired relationship gets its own unlinkable rotating `EndpointId` — never a single global device ID shared across peers or across days!
+  - **Resource & battery rules (app-open only):**
+    - **Cap active WAN-enabled paired devices at `10`** (users can still pair more than 10 devices — LAN uses **1** single ephemeral listener for unlimited paired devices).
+    - **Per-device `"Reachable over WAN"` toggle** (so users with many paired devices typically keep only 2–4 active on WAN).
+    - **Rollover overlap only near bucket boundary:** spin up the adjacent UTC bucket listener only within **±10 minutes** of the UTC day boundary (keeping steady-state at ≤ 10 endpoints, not 20).
+    - **No background WAN presence polling:** do not continuously ping all 10 peers to show "Online" dots; LAN shows live presence passively via mDNS/NSD, and WAN dials on tap (or on explicit refresh of the peer picker), falling back cleanly to code/QR if the peer is offline.
   - **Alternative fallback:** keep Pairing LAN-only (zero Pkarr/WAN relay exposure at all) and keep existing one-off Croc/EasySendMe/Sendme codes for WAN.
   - **Note on trade-off:** rotating rendezvous keys mean a small window of metadata visibility to the `iroh` relay for that specific pair during that time bucket (not across days, not linked across different friends), with no new server required.
 
