@@ -331,11 +331,11 @@ class MainActivity:ComponentActivity() {
             val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(46),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
             parent.addView(this,params)
         } else {
-            textSize=13.5f;minHeight=0;minimumHeight=0
+            textSize=13.5f;minHeight=dp(44);minimumHeight=dp(44)
             setTextColor(ink)
             background=rippleRounded(Color.rgb(30,35,45),radiusDp=10,strokeColor=Color.rgb(50,58,72))
             setPadding(dp(14),dp(10),dp(14),dp(10))
-            val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(-2,dp(44)).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(44)).apply{topMargin=dp(6)}
+            val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)}
             parent.addView(this,params)
         }
         setSafeClick(action=action)
@@ -406,6 +406,30 @@ class MainActivity:ComponentActivity() {
         }
         val rippleColor=if(contrastInk(color)==Color.BLACK)Color.argb(46,0,0,0) else Color.argb(54,255,255,255)
         return android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(rippleColor),content,mask)
+    }
+    private fun quickMenuIcon():android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
+        private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{
+            color=ink
+            style=android.graphics.Paint.Style.STROKE
+            strokeCap=android.graphics.Paint.Cap.ROUND
+        }
+        override fun getIntrinsicWidth()=dp(18)
+        override fun getIntrinsicHeight()=dp(18)
+        override fun setAlpha(alpha:Int) { paint.alpha=alpha; invalidateSelf() }
+        override fun setColorFilter(cf:android.graphics.ColorFilter?) { paint.colorFilter=cf; invalidateSelf() }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity()=android.graphics.PixelFormat.TRANSLUCENT
+        override fun draw(canvas:android.graphics.Canvas) {
+            val size=minOf(dp(18),bounds.width(),bounds.height()).toFloat()
+            if(size<=0f) return
+            val s=size/24f
+            val ox=bounds.left+(bounds.width()-size)/2f
+            val oy=bounds.top+(bounds.height()-size)/2f
+            paint.strokeWidth=2.1f*s
+            for(y in listOf(6.5f,12f,17.5f)){
+                canvas.drawLine(ox+3.5f*s,oy+y*s,ox+20.5f*s,oy+y*s,paint)
+            }
+        }
     }
     private fun quickBackArrowIcon():android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
         private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{
@@ -611,19 +635,24 @@ class MainActivity:ComponentActivity() {
             setOnClickListener{showSettings("background")}
         }
         quickActionsRow=row(layout).apply{
-            gravity=Gravity.CENTER_VERTICAL;weightSum=1f
+            gravity=Gravity.CENTER_VERTICAL
             layoutParams=LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(10);bottomMargin=dp(14)}
         }
         quickActions=Button(this).apply{
             stateListAnimator=null;elevation=0f;translationZ=0f
-            text="☰  Quick actions";isAllCaps=false;textSize=14f;minHeight=0;minimumHeight=0
+            text="Quick actions";isAllCaps=false;textSize=14f;minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
+            gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(14),0,dp(18),0)
+            compoundDrawablePadding=dp(10)
+            val menuIcon=quickMenuIcon().also{it.setBounds(0,0,dp(18),dp(18))}
+            setCompoundDrawables(menuIcon,null,null,null)
             setTextColor(ink);background=rippleRounded(Color.rgb(28,33,43),radiusDp=12,strokeColor=Color.rgb(48,56,70))
             setSafeClick{showQuickActions()}
-            quickActionsRow.addView(this,LinearLayout.LayoutParams(0,dp(48),0.6f))
+            quickActionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(44)))
         }
         val quickBackSpacer=LinearLayout(this).apply{
             orientation=LinearLayout.HORIZONTAL;gravity=Gravity.END or Gravity.CENTER_VERTICAL
-            quickActionsRow.addView(this,LinearLayout.LayoutParams(0,-2,0.4f))
+            quickActionsRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))
         }
         quickBack=Button(this).apply{
             text="";isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER

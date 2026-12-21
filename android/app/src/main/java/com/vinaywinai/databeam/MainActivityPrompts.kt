@@ -79,7 +79,7 @@ internal fun MainActivity.showQuickActions(){
     val panel=LinearLayout(this).apply{
         orientation=LinearLayout.VERTICAL
         setPadding(dp(20),dp(20),dp(20),dp(16))
-        setBackgroundColor(Color.rgb(19,19,19))
+        setBackgroundColor(Color.rgb(19,22,29))
     }
     val heading=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;panel.addView(this)}
     heading.addView(TextView(this).apply{text="Quick actions";textSize=20f;setTextColor(ink)},
