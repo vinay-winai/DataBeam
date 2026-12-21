@@ -104,6 +104,24 @@ internal fun MainActivity.showQuickActions(){
             }
         },LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)})
     }
+    label(panel,"Paired devices",12f).apply{
+        setTextColor(Color.LTGRAY)
+        setPadding(0,dp(14),0,0)
+    }
+    for((title,openAction) in listOf(
+        "Pair device" to { openPairHostDialog() },
+        "Enter pairing code" to { openPairJoinDialog() },
+    )){
+        panel.addView(Button(this).apply{
+            stateListAnimator=null;elevation=0f;translationZ=0f
+            text=title;isAllCaps=false;gravity=Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(14),0,dp(14),0);setTextColor(ink);background=rippleRounded(Color.rgb(34,40,51),radiusDp=10,strokeColor=Color.rgb(54,62,78))
+            setOnClickListener{
+                dialog.dismiss()
+                openAction()
+            }
+        },LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)})
+    }
     dialog.setContentView(ScrollView(this).apply{isFillViewport=true;addView(panel)})
     dialog.setCanceledOnTouchOutside(true)
     dialog.setOnDismissListener{quickPanel=null}

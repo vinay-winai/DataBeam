@@ -826,7 +826,16 @@ impl PairingManager {
             if !inner.lan_peers.contains_key(key) && inner.lan_peers.len() >= MAX_LAN_PEERS {
                 inner.prune_stale_lan_peers(now);
                 if inner.lan_peers.len() >= MAX_LAN_PEERS {
-                    return;
+                    if let Some(oldest_key) = inner
+                        .lan_peers
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_seen_secs)
+                        .map(|(k, _)| k.clone())
+                    {
+                        if let Some(evicted) = inner.lan_peers.remove(&oldest_key) {
+                            inner.remove_lookup_if_unused(evicted.endpoint_id);
+                        }
+                    }
                 }
             }
             let old_eid = inner.lan_peers.insert(

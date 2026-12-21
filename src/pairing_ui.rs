@@ -489,7 +489,7 @@ impl DataBeamApp {
         self.start_receive_inner(false, None, false);
     }
 
-    fn start_host_modal(&mut self, ctx: &egui::Context) {
+    pub(crate) fn start_host_modal(&mut self, ctx: &egui::Context) {
         if let Some(mgr) = self.pairing.manager.clone() {
             match mgr.start_pairing_host() {
                 Ok(session_id) => {
@@ -503,6 +503,14 @@ impl DataBeamApp {
                 Err(err) => self.show_toast(err, WARNING),
             }
         }
+    }
+
+    pub(crate) fn open_pairing_join_modal(&mut self) {
+        self.pairing.modal = Some(PairingModalState::JoinEntry {
+            code_input: String::new(),
+            error: None,
+            connecting: false,
+        });
     }
 
     // ── Settings UI ──────────────────────────────────────────────────

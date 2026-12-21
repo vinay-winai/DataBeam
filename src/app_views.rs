@@ -581,6 +581,18 @@ impl DataBeamApp {
                 self.view = AppView::Send;
             }
         });
+        ui.add_space(4.0);
+        ui.columns(2, |columns| {
+            let pair_size = Vec2::new(columns[0].available_width(), 34.0);
+            if columns[0].add(egui::Button::new("Pair device").min_size(pair_size).wrap()).clicked() {
+                let ctx = columns[0].ctx().clone();
+                self.start_host_modal(&ctx);
+            }
+            let join_size = Vec2::new(columns[1].available_width(), 34.0);
+            if columns[1].add(egui::Button::new("Enter pairing code").min_size(join_size).wrap()).clicked() {
+                self.open_pairing_join_modal();
+            }
+        });
     }
 
     pub(crate) fn show_croc_send_setup(&mut self, ui: &mut egui::Ui, send_locked: bool) {

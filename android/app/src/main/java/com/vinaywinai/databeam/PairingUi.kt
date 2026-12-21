@@ -46,6 +46,7 @@ internal class PairingSessionState {
     var pendingTargetId = ""
     var pendingTargetName = ""
     var pendingTargetAtMs = 0L
+    var pendingTargetPrevSessionId = ""
     var dispatchedOfferForValue = ""
 
     fun clearPendingTarget() {
@@ -53,6 +54,7 @@ internal class PairingSessionState {
         pendingTargetId = ""
         pendingTargetName = ""
         pendingTargetAtMs = 0L
+        pendingTargetPrevSessionId = ""
     }
 }
 
@@ -181,10 +183,14 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
         }
         "pairing_completed" -> {
             val peer = ev.optJSONObject("peer") ?: return
-            PairingStore.upsertPeer(this, peer)
             pairingState.hostDialog?.dismiss()
             pairingState.joinDialog?.dismiss()
             pairingState.joinConfirmDialog?.dismiss()
+            if (!PairingStore.upsertPeer(this, peer)) {
+                NativeBridge.pairingRevokePeer(peer.optString("id"))
+                alert("Could not save paired device because pairing storage could not be decrypted.")
+                return
+            }
             syncPairingConfig()
             Toast.makeText(this, "Paired with ${peer.optString("name")}", Toast.LENGTH_LONG).show()
             if (tab == "settings") showSettings("pairing")
@@ -275,7 +281,8 @@ internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean): Bo
     selectMode(engineLabel(engine))
     selectTab("receive")
     code.setText(secret)
-    val started = runCatching { launch("receive") }.onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
+    val ok = runCatching { launch("receive") }.onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
+    val started = ok && configurationLocked()
     if (started && auto) {
         Toast.makeText(this, "Auto-accepted ${ev.optString("summary")} from ${ev.optString("peer_name")}", Toast.LENGTH_LONG).show()
     }
@@ -366,7 +373,8 @@ private fun MainActivity.maybeDispatchPendingPairingOffer() {
     }
     val saved = TransferService.state(this)
     val status = saved.optString("status")
-    if (status in listOf("stopped", "interrupted", "complete", "error")) {
+    val sessionId = saved.optString("id")
+    if (status in listOf("stopped", "interrupted", "complete", "error") && sessionId != pairingState.pendingTargetPrevSessionId) {
         pairingState.clearPendingTarget()
         pairingState.dispatchedOfferForValue = ""
         return
@@ -438,6 +446,7 @@ private fun MainActivity.queueSendToDevice(kind: String, id: String, name: Strin
     pairingState.pendingTargetId = id
     pairingState.pendingTargetName = name
     pairingState.pendingTargetAtMs = SystemClock.elapsedRealtime()
+    pairingState.pendingTargetPrevSessionId = TransferService.state(this).optString("id")
     pairingState.dispatchedOfferForValue = ""
     val ok = runCatching { launch("send") }.onFailure { alert(it.message ?: "Could not start transfer") }.isSuccess
     if (!ok || !configurationLocked()) {
@@ -446,6 +455,10 @@ private fun MainActivity.queueSendToDevice(kind: String, id: String, name: Strin
 }
 
 internal fun MainActivity.openPairHostDialog() {
+    if (PairingStore.load(this).loadBlocked) {
+        alert("Pairing storage could not be decrypted. Open Settings -> Paired devices to recover.")
+        return
+    }
     initPairing()
     val (res, err) = nativeError({ NativeBridge.pairingStartHost() }, "Could not start pairing.")
     val sid = res?.optString("sessionId").orEmpty()
@@ -493,6 +506,10 @@ internal fun MainActivity.openPairHostDialog() {
 }
 
 internal fun MainActivity.openPairJoinDialog(prefill: String? = null) {
+    if (PairingStore.load(this).loadBlocked) {
+        alert("Pairing storage could not be decrypted. Open Settings -> Paired devices to recover.")
+        return
+    }
     initPairing()
     val body = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -541,6 +558,20 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     if (cfg.loadBlocked) {
         label(container, "Paired devices storage could not be decrypted. Existing file preserved.", size = 12f)
             .setTextColor(Color.rgb(255, 205, 110))
+        button(container, "Discard unreadable pairing data", styled = false) {
+            AlertDialog.Builder(this)
+                .setTitle("Discard unreadable pairing data?")
+                .setMessage("Deletes the unreadable encrypted pairing store so you can pair devices again.")
+                .setPositiveButton("Discard") { _, _ ->
+                    PairingStore.discardBlockedStore(this)
+                    runCatching { NativeBridge.pairingResetAll() }
+                    pairingState.initialized = false
+                    initPairing()
+                    showSettings("pairing")
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
         return
     }
     label(container, "Device name", size = 12f)

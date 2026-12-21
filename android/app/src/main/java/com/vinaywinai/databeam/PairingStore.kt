@@ -161,11 +161,11 @@ object PairingStore {
     }
 
     @Synchronized
-    fun upsertPeer(ctx: Context, peer: JSONObject) {
+    fun upsertPeer(ctx: Context, peer: JSONObject): Boolean {
         val id = peer.optString("id")
-        if (id.isEmpty()) return
+        if (id.isEmpty()) return false
         val (obj, blocked) = readState(ctx)
-        if (blocked) return
+        if (blocked) return false
         val old = obj.optJSONArray("peers") ?: JSONArray()
         val next = JSONArray()
         for (i in 0 until old.length()) {
@@ -174,7 +174,15 @@ object PairingStore {
         }
         next.put(peer)
         obj.put("peers", next)
-        writeRaw(ctx, obj)
+        return writeRaw(ctx, obj)
+    }
+
+    @Synchronized
+    fun discardBlockedStore(ctx: Context) {
+        cachedRaw = null
+        cachedJson = null
+        cachedBlocked = false
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(ENTRY).apply()
     }
 
     @Synchronized
