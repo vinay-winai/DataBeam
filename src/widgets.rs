@@ -85,6 +85,28 @@ pub fn accent_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Res
     accent_button_sized(ui, text, color, desired_size)
 }
 
+pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = Palette::for_ui(ui);
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.0).color(p.text_secondary))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(BUTTON_ROUNDING),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub fn destructive_button(ui: &mut egui::Ui, text: &str, small: bool) -> egui::Response {
+    let font_size = if small { 11.0 } else { 12.0 };
+    let radius = if small { CornerRadius::same(7) } else { BUTTON_ROUNDING };
+    let btn = egui::Button::new(RichText::new(text).size(font_size).color(Color32::from_rgb(255, 146, 154)))
+        .fill(Color32::from_rgb(48, 26, 30))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(112, 54, 62)))
+        .corner_radius(radius);
+    let btn = if small { btn.small() } else { btn };
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn accent_button_sized(
     ui: &mut egui::Ui,
     text: &str,

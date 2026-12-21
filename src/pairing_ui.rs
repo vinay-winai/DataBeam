@@ -186,19 +186,36 @@ fn free_space_ok_for_receive(dest: &Path, total_bytes: u64) -> bool {
     }
 }
 
+fn peer_name_counts(peers: &[crate::pairing::identity::PairedPeer]) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for peer in peers {
+        *counts.entry(peer.name.trim().to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn disambiguated_peer_name(name: &str, id: &str, counts: &std::collections::HashMap<String, usize>) -> String {
+    let key = name.trim().to_ascii_lowercase();
+    if counts.get(&key).copied().unwrap_or(0) > 1 && id.len() >= 4 {
+        format!("{name} ({})", &id[..4])
+    } else {
+        name.to_string()
+    }
+}
+
 fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &PairedDevicesStore, enabled: bool) -> Option<PendingOfferTarget> {
     let mut clicked = None;
     let mut shown = HashSet::new();
+    let counts = peer_name_counts(&store.peers);
     for lp in &snapshot.lan_peers {
-        if let Some(pid) = &lp.paired_peer_id {
-            shown.insert(pid.as_str());
-        }
-        let label = if lp.paired_peer_id.is_some() {
-            format!("{} (LAN)", lp.display_name)
-        } else {
-            format!("{} (Unpaired LAN)", lp.display_name)
+        let display = match &lp.paired_peer_id {
+            Some(pid) => {
+                shown.insert(pid.as_str());
+                format!("{} (LAN)", disambiguated_peer_name(&lp.display_name, pid, &counts))
+            }
+            None => format!("{} (Unpaired LAN)", lp.display_name),
         };
-        if ui.add_enabled(enabled, egui::Button::new(label).small()).clicked() {
+        if ui.add_enabled(enabled, egui::Button::new(display).small()).clicked() {
             clicked = Some(match &lp.paired_peer_id {
                 Some(pid) => PendingOfferTarget::PairedPeer { peer_id: pid.clone(), name: lp.display_name.clone() },
                 None => PendingOfferTarget::UnpairedLan { lan_key: lp.key.clone(), name: lp.display_name.clone() },
@@ -210,7 +227,8 @@ fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &Pa
             if shown.contains(peer.id.as_str()) {
                 continue;
             }
-            if ui.add_enabled(enabled, egui::Button::new(format!("{} (WAN)", peer.name)).small()).clicked() {
+            let display = disambiguated_peer_name(&peer.name, &peer.id, &counts);
+            if ui.add_enabled(enabled, egui::Button::new(format!("{display} (WAN)")).small()).clicked() {
                 clicked = Some(PendingOfferTarget::PairedPeer { peer_id: peer.id.clone(), name: peer.name.clone() });
             }
         }
@@ -589,17 +607,19 @@ impl DataBeamApp {
                 let mut revoke_id = None;
                 let mut peer_changed = false;
 
+                let name_counts = peer_name_counts(&self.pairing.store.peers);
                 for peer in &mut self.pairing.store.peers {
                     let on_lan = self.pairing.snapshot.as_ref().is_some_and(|s| {
                         s.lan_peers.iter().any(|lp| lp.paired_peer_id.as_deref() == Some(peer.id.as_str()))
                     });
                     let on_wan_slot = self.pairing.store.wan_enabled && wan_slot_ids.contains(&peer.id);
+                    let display_name = disambiguated_peer_name(&peer.name, &peer.id, &name_counts);
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             let dot = if on_lan { p.success_text } else if on_wan_slot { SENDME_COLOR } else { p.text_muted };
                             paint_status_dot(ui, dot);
-                            ui.strong(&peer.name);
-                            let lbl = if on_lan { "LAN" } else if on_wan_slot { "WAN slot" } else { "LAN / code" };
+                            ui.strong(display_name);
+                            let lbl = if on_lan { "LAN" } else if on_wan_slot { "Remote" } else { "Nearby" };
                             ui.label(RichText::new(lbl).size(10.5).color(p.text_muted));
                         });
                         ui.horizontal_wrapped(|ui| {
@@ -619,7 +639,7 @@ impl DataBeamApp {
                                     peer_changed = true;
                                 }
                             }
-                            if ui.small_button("Unpair").clicked() { revoke_id = Some(peer.id.clone()); }
+                            if widgets::destructive_button(ui, "Unpair", true).clicked() { revoke_id = Some(peer.id.clone()); }
                         });
                     });
                 }
@@ -757,8 +777,8 @@ impl DataBeamApp {
                     ui.label(RichText::new(confirm_code.as_str()).monospace().size(24.0).strong());
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Confirm pairing").clicked() { confirm_decision = Some((session_id.clone(), true)); }
-                        if ui.button("Decline").clicked() { confirm_decision = Some((session_id.clone(), false)); }
+                        if widgets::accent_button_sized(ui, "Confirm pairing", SENDME_COLOR, Vec2::new(148.0, 32.0)).clicked() { confirm_decision = Some((session_id.clone(), true)); }
+                        if widgets::ghost_button(ui, "Decline").clicked() { confirm_decision = Some((session_id.clone(), false)); }
                     });
                 }
                 PairingModalState::JoinEntry { code_input, error, connecting } => {
@@ -769,13 +789,14 @@ impl DataBeamApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!*connecting && !code_input.trim().is_empty(), egui::Button::new("Connect")).clicked() {
+                        let can_connect = !*connecting && !code_input.trim().is_empty();
+                        if ui.add_enabled_ui(can_connect, |ui| widgets::accent_button_sized(ui, "Connect", SENDME_COLOR, Vec2::new(108.0, 32.0))).inner.clicked() {
                             start_join = Some(code_input.trim().to_string());
                             *connecting = true;
                             *error = None;
                         }
                         if *connecting { ui.spinner(); }
-                        if ui.button("Cancel").clicked() { close_and_cancel = true; }
+                        if widgets::ghost_button(ui, "Cancel").clicked() { close_and_cancel = true; }
                     });
                 }
                 PairingModalState::JoinConfirm { peer_name, confirm_code } => {
@@ -785,7 +806,7 @@ impl DataBeamApp {
                     ui.add_space(4.0);
                     ui.label(RichText::new(confirm_code.as_str()).monospace().size(24.0).strong());
                     ui.add_space(8.0);
-                    if ui.button("Cancel").clicked() { close_and_cancel = true; }
+                    if widgets::ghost_button(ui, "Cancel").clicked() { close_and_cancel = true; }
                 }
             });
 
@@ -827,8 +848,8 @@ impl DataBeamApp {
                 ui.label("This deletes every paired device secret immediately and closes all pairing listeners.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Reset all").clicked() { confirm = true; }
-                    if ui.button("Cancel").clicked() { cancel = true; }
+                    if widgets::destructive_button(ui, "Reset all", false).clicked() { confirm = true; }
+                    if widgets::ghost_button(ui, "Cancel").clicked() { cancel = true; }
                 });
             });
         if confirm {
@@ -867,8 +888,8 @@ impl DataBeamApp {
                 ui.add_space(8.0);
                 let busy = self.transfer_state == TransferState::Running;
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Accept")).clicked() { accept = true; }
-                    if ui.button("Decline").clicked() { decline = true; }
+                    if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, "Accept", SENDME_COLOR, Vec2::new(112.0, 32.0))).inner.clicked() { accept = true; }
+                    if widgets::ghost_button(ui, "Decline").clicked() { decline = true; }
                 });
                 if busy {
                     ui.label(RichText::new("Finish or stop the active transfer before accepting.").size(10.5).color(p.text_muted));

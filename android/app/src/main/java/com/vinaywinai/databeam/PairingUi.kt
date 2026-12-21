@@ -1,16 +1,19 @@
 package com.vinaywinai.databeam
 
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.StatFs
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
@@ -32,7 +35,7 @@ internal class PairingSessionState {
     var snapshot = JSONObject()
     var lastLanSignature = ""
     val settingsPeerStatusViews = mutableListOf<Triple<String, TextView, View>>()
-    var hostDialog: AlertDialog? = null
+    var hostDialog: Dialog? = null
     var hostStatusView: TextView? = null
     var hostQrView: ImageView? = null
     var hostCopyButton: Button? = null
@@ -40,7 +43,7 @@ internal class PairingSessionState {
     var hostQrCode = ""
     var joinDialog: AlertDialog? = null
     var joinConfirmDialog: AlertDialog? = null
-    var incomingDialog: AlertDialog? = null
+    var incomingDialog: Dialog? = null
     var displayedIncomingOffer: JSONObject? = null
     val incomingQueue = ArrayDeque<JSONObject>()
     var pendingTargetKind = ""
@@ -291,41 +294,120 @@ internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean): Bo
     return started
 }
 
+private fun MainActivity.showPairedSheet(
+    title: String,
+    cancelable: Boolean = true,
+    onCancel: (() -> Unit)? = null,
+    build: (LinearLayout, Dialog) -> Unit,
+): Dialog {
+    val dialog = Dialog(this)
+    val sheet = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(10), dp(20), dp(20))
+        background = GradientDrawable().apply {
+            setColor(Color.rgb(24, 28, 36))
+            cornerRadii = floatArrayOf(
+                dp(20).toFloat(), dp(20).toFloat(),
+                dp(20).toFloat(), dp(20).toFloat(),
+                0f, 0f, 0f, 0f,
+            )
+            setStroke(dp(1), Color.rgb(54, 64, 82))
+        }
+    }
+    val handle = View(this).apply {
+        background = GradientDrawable().apply {
+            setColor(Color.rgb(74, 84, 102))
+            cornerRadius = dp(3).toFloat()
+        }
+    }
+    sheet.addView(handle, LinearLayout.LayoutParams(dp(38), dp(4)).apply {
+        gravity = Gravity.CENTER_HORIZONTAL
+        bottomMargin = dp(14)
+    })
+    sheet.addView(TextView(this).apply {
+        text = title
+        textSize = 18f
+        setTextColor(ink)
+        setTypeface(typeface, Typeface.BOLD)
+    }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+    build(sheet, dialog)
+    dialog.setContentView(sheet)
+    dialog.setCancelable(cancelable)
+    dialog.setCanceledOnTouchOutside(cancelable)
+    if (onCancel != null) dialog.setOnCancelListener { onCancel() }
+    dialog.window?.apply {
+        setBackgroundDrawableResource(android.R.color.transparent)
+        setGravity(Gravity.BOTTOM)
+        setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+    dialog.show()
+    return dialog
+}
+
+private fun peerNameCounts(peers: JSONArray): Map<String, Int> {
+    val counts = mutableMapOf<String, Int>()
+    for (i in 0 until peers.length()) {
+        val name = peers.optJSONObject(i)?.optString("name", "Device")?.trim()?.lowercase() ?: continue
+        counts[name] = (counts[name] ?: 0) + 1
+    }
+    return counts
+}
+
+private fun disambiguatedPeerName(name: String, id: String, counts: Map<String, Int>): String {
+    val key = name.trim().lowercase()
+    return if ((counts[key] ?: 0) > 1 && id.length >= 4) "$name (${id.take(4)})" else name
+}
+
 private fun MainActivity.renderNextIncomingOfferIfIdle() {
     if (isFinishing || isDestroyed || pairingState.incomingDialog?.isShowing == true) return
     val ev = pairingState.incomingQueue.firstOrNull() ?: return
     val paired = ev.optBoolean("paired")
     val sizeText = ev.optLong("total_bytes").takeIf { it > 0 }?.let { "\nSize: ${ProgressEvents.size(it)}" }.orEmpty()
-    val customRelayWarn = if (ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")) {
-        "\n\nWarning: Sender is using a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
-    } else ""
+    val customRelayWarn = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
     val badge = if (paired) "Paired" else "Unpaired LAN"
     pairingState.displayedIncomingOffer = ev
-    pairingState.incomingDialog = AlertDialog.Builder(this)
-        .setTitle(if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)")
-        .setMessage("From: ${ev.optString("peer_name")} ($badge)\nEngine: ${engineLabel(ev.optString("engine"))}\nPayload: ${ev.optString("summary")}$sizeText$customRelayWarn")
-        .setCancelable(false)
-        .setPositiveButton("Accept") { _, _ ->
+    val title = if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)"
+    val dialog = showPairedSheet(title, cancelable = false) { body, d ->
+        body.addView(TextView(this).apply {
+            text = "From: ${ev.optString("peer_name")} ($badge)\nEngine: ${engineLabel(ev.optString("engine"))}\nPayload: ${ev.optString("summary")}$sizeText"
+            textSize = 14f
+            setTextColor(Color.rgb(214, 220, 232))
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn) 10 else 16) })
+        if (customRelayWarn) {
+            body.addView(TextView(this).apply {
+                text = "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
+                textSize = 12.5f
+                setTextColor(Color.rgb(255, 205, 110))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = cardSurface(Color.rgb(48, 38, 22), radiusDp = 10)
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        body.addView(actions, LinearLayout.LayoutParams(-1, -2))
+        button(actions, "Decline") {
+            pairingState.incomingQueue.removeAll { it === ev }
+            d.dismiss()
+        }.apply {
+            applyTone(MainActivity.ButtonTone.GHOST)
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        }
+        button(actions, "Accept", emphasized = true) {
             if (acceptIncomingOffer(ev, auto = false)) {
                 pairingState.incomingQueue.removeAll { it === ev }
             }
+            d.dismiss()
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        }
+    }
+    pairingState.incomingDialog = dialog
+    dialog.setOnDismissListener {
+        if (pairingState.incomingDialog === dialog) {
             pairingState.incomingDialog = null
             pairingState.displayedIncomingOffer = null
         }
-        .setNegativeButton("Decline") { _, _ ->
-            pairingState.incomingQueue.removeAll { it === ev }
-            pairingState.incomingDialog = null
-            pairingState.displayedIncomingOffer = null
-        }
-        .create().also { d ->
-            d.setOnDismissListener {
-                if (pairingState.incomingDialog === d) {
-                    pairingState.incomingDialog = null
-                    pairingState.displayedIncomingOffer = null
-                }
-            }
-            d.show()
-        }
+    }
 }
 
 private fun MainActivity.currentOfferDraft(saved: JSONObject): JSONObject? {
@@ -470,41 +552,39 @@ internal fun MainActivity.openPairHostDialog() {
     }
     pairingState.hostSessionId = sid
     pairingState.hostQrCode = ""
-    val body = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        gravity = Gravity.CENTER_HORIZONTAL
-        setPadding(dp(20), dp(12), dp(20), dp(8))
-    }
-    val statusView = TextView(this).apply {
-        text = "Preparing one-time pairing QR…"
-        textSize = 13f
-        setTextColor(Color.LTGRAY)
-        body.addView(this)
-    }
-    val qrView = ImageView(this).apply {
-        adjustViewBounds = true
-        setPadding(dp(12), dp(12), dp(12), dp(12))
-        setBackgroundColor(Color.WHITE)
-        visibility = View.GONE
-        body.addView(this, LinearLayout.LayoutParams(dp(240), dp(240)).apply { topMargin = dp(10) })
-    }
-    val copyBtn = button(body, "Copy pairing code", styled = false) {
-        if (pairingState.hostQrCode.isNotEmpty()) {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("DataBeam pairing", pairingState.hostQrCode))
-            Toast.makeText(this, "Pairing code copied", Toast.LENGTH_SHORT).show()
-        }
-    }.apply { visibility = View.GONE }
-    pairingState.hostStatusView = statusView
-    pairingState.hostQrView = qrView
-    pairingState.hostCopyButton = copyBtn
     pairingState.hostDialog?.dismiss()
-    pairingState.hostDialog = AlertDialog.Builder(this)
-        .setTitle("Pair new device")
-        .setView(body)
-        .setNegativeButton("Cancel") { _, _ -> NativeBridge.pairingCancel() }
-        .setOnCancelListener { NativeBridge.pairingCancel() }
-        .show()
+    pairingState.hostDialog = showPairedSheet("Pair new device", onCancel = { NativeBridge.pairingCancel() }) { sheet, d ->
+        val statusView = TextView(this).apply {
+            text = "Preparing one-time pairing QR…"
+            textSize = 13.5f
+            setTextColor(Color.rgb(196, 204, 218))
+            sheet.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        }
+        val qrView = ImageView(this).apply {
+            adjustViewBounds = true
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setBackgroundColor(Color.WHITE)
+            visibility = View.GONE
+            sheet.addView(this, LinearLayout.LayoutParams(dp(250), dp(250)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(12)
+            })
+        }
+        val copyBtn = button(sheet, "Copy pairing code") {
+            if (pairingState.hostQrCode.isNotEmpty()) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("DataBeam pairing", pairingState.hostQrCode))
+                Toast.makeText(this, "Pairing code copied", Toast.LENGTH_SHORT).show()
+            }
+        }.apply { visibility = View.GONE }
+        button(sheet, "Cancel") {
+            NativeBridge.pairingCancel()
+            d.dismiss()
+        }.apply { applyTone(MainActivity.ButtonTone.GHOST) }
+        pairingState.hostStatusView = statusView
+        pairingState.hostQrView = qrView
+        pairingState.hostCopyButton = copyBtn
+    }
 }
 
 internal fun MainActivity.openPairJoinDialog(prefill: String? = null) {
@@ -628,23 +708,26 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
     val wanSlotIds = PairingStore.activeWanSlotIds(cfg.peers)
     pairingState.settingsPeerStatusViews.clear()
+    val nameCounts = peerNameCounts(cfg.peers)
     for (i in 0 until cfg.peers.length()) {
         val peer = cfg.peers.optJSONObject(i) ?: continue
         val pid = peer.optString("id")
+        val rawName = peer.optString("name", "Device")
+        val displayName = disambiguatedPeerName(rawName, pid, nameCounts)
         val policy = peer.optString("policy", "ask")
         val pinned = peer.optBoolean("pinned")
         val onLan = (0 until lanPeers.length()).any { lanPeers.optJSONObject(it)?.optString("paired_peer_id") == pid }
         val onWan = cfg.wanEnabled && pid in wanSlotIds
         val cardBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = cardSurface(Color.rgb(22, 26, 34), radiusDp = 10)
-            container.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = cardSurface(Color.rgb(22, 26, 34), radiusDp = 12)
+            container.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            cardBox.addView(this)
+            cardBox.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         }
         val dotColor = when {
             onLan -> Color.rgb(87, 214, 36)
@@ -654,8 +737,9 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         val dotView = View(this).apply { background = statusDotDrawable(dotColor) }
         titleRow.addView(dotView, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
         val statusView = TextView(this).apply {
-            text = "${peer.optString("name", "Device")} · ${if (onLan) "LAN" else if (onWan) "WAN slot" else "LAN / code"}"
+            text = "$displayName · ${if (onLan) "LAN" else if (onWan) "Remote" else "Nearby"}"
             textSize = 14f; setTextColor(ink)
+            setTypeface(typeface, Typeface.BOLD)
         }
         titleRow.addView(statusView)
         pairingState.settingsPeerStatusViews.add(Triple(pid, statusView, dotView))
@@ -663,19 +747,34 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         button(actions, if (policy == "auto_accept") "Auto-accept" else "Ask", styled = false) {
             PairingStore.updatePeerPolicy(this, pid, if (policy == "auto_accept") "ask" else "auto_accept")
             syncPairingConfig(); showSettings("pairing")
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) } }
+        }.apply {
+            if (policy == "auto_accept") {
+                background = rippleRounded(Color.rgb(28, 48, 34), radiusDp = 10, strokeColor = Color.rgb(87, 214, 36))
+                setTextColor(Color.rgb(150, 240, 118))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+        }
         button(actions, if (pinned) "Unpin" else "Pin WAN", styled = false) {
             if (!PairingStore.setPeerPinned(this, pid, !pinned)) {
                 Toast.makeText(this, "Maximum 10 pinned WAN devices reached.", Toast.LENGTH_LONG).show()
             } else {
                 syncPairingConfig(); showSettings("pairing")
             }
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) } }
+        }.apply {
+            if (pinned) {
+                background = rippleRounded(Color.rgb(24, 42, 66), radiusDp = 10, strokeColor = Color.rgb(11, 131, 230))
+                setTextColor(Color.rgb(142, 200, 255))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+        }
         button(actions, "Unpair", styled = false) {
             PairingStore.removePeer(this, pid)
             NativeBridge.pairingRevokePeer(pid)
             syncPairingConfig(); showSettings("pairing")
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+        }.apply {
+            applyTone(MainActivity.ButtonTone.DESTRUCTIVE, radiusDp = 10)
+            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+        }
     }
     button(container, "Reset all pairings", styled = false) {
         AlertDialog.Builder(this)
@@ -688,7 +787,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             }
             .setNegativeButton("Cancel", null)
             .show()
-    }
+    }.apply { applyTone(MainActivity.ButtonTone.DESTRUCTIVE, radiusDp = 10) }
 }
 
 internal fun MainActivity.openActiveOfferPeerPicker() {
@@ -699,22 +798,26 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
     }
     val items = buildOfferTargetItems(PairingStore.load(this))
     if (items.isEmpty()) {
-        AlertDialog.Builder(this)
-            .setTitle("Send to device")
-            .setMessage("No paired or nearby devices found. Pair a device in Settings -> Paired devices.")
-            .setPositiveButton("Pair now") { _, _ -> openPairHostDialog() }
-            .setNegativeButton("Close", null)
-            .show()
+        showPairedSheet("Send to device") { sheet, d ->
+            sheet.addView(TextView(this).apply {
+                text = "No paired or nearby devices found yet."
+                textSize = 14f
+                setTextColor(Color.rgb(196, 204, 218))
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+            button(sheet, "Pair now", emphasized = true) { d.dismiss(); openPairHostDialog() }
+            button(sheet, "Close") { d.dismiss() }.apply { applyTone(MainActivity.ButtonTone.GHOST) }
+        }
         return
     }
-    AlertDialog.Builder(this)
-        .setTitle("Send offer to device")
-        .setItems(items.map { it.third }.toTypedArray()) { _, idx ->
-            val (kind, id, label) = items[idx]
-            dispatchPairingOffer(kind, id, label, draft)
+    showPairedSheet("Send to device") { sheet, d ->
+        for ((kind, id, label) in items) {
+            button(sheet, label) {
+                d.dismiss()
+                dispatchPairingOffer(kind, id, label, draft)
+            }
         }
-        .setNegativeButton("Cancel", null)
-        .show()
+        button(sheet, "Cancel") { d.dismiss() }.apply { applyTone(MainActivity.ButtonTone.GHOST) }
+    }
 }
 
 internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
@@ -722,10 +825,12 @@ internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
     val cfg = PairingStore.load(this)
     val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
     val wanSlotIds = PairingStore.activeWanSlotIds(cfg.peers)
+    val nameCounts = peerNameCounts(cfg.peers)
     val names = mutableMapOf<String, String>()
     for (i in 0 until cfg.peers.length()) {
         val p = cfg.peers.optJSONObject(i) ?: continue
-        names[p.optString("id")] = p.optString("name", "Device")
+        val pid = p.optString("id")
+        names[pid] = disambiguatedPeerName(p.optString("name", "Device"), pid, nameCounts)
     }
     for ((pid, textView, dotView) in pairingState.settingsPeerStatusViews) {
         val peerName = names[pid] ?: continue
@@ -737,7 +842,7 @@ internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
             else -> Color.rgb(152, 162, 179)
         }
         dotView.background = statusDotDrawable(dotColor)
-        textView.text = "$peerName · ${if (onLan) "LAN" else if (onWan) "WAN slot" else "LAN / code"}"
+        textView.text = "$peerName · ${if (onLan) "LAN" else if (onWan) "Remote" else "Nearby"}"
     }
 }
 

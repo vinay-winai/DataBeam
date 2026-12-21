@@ -324,21 +324,30 @@ class MainActivity:ComponentActivity() {
         setPadding(dp(16),dp(12),dp(16),dp(14))
         parent.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
     }
+    internal enum class ButtonTone { PRIMARY, SECONDARY, GHOST, DESTRUCTIVE }
+    internal fun Button.applyTone(tone: ButtonTone, accentColor: Int = accent, radiusDp: Int = 12) {
+        val (fill, stroke, textColor, bold) = when (tone) {
+            ButtonTone.PRIMARY -> QuadStyle(accentColor, null, contrastInk(accentColor), true)
+            ButtonTone.SECONDARY -> QuadStyle(Color.rgb(36, 43, 56), Color.rgb(68, 80, 100), ink, false)
+            ButtonTone.GHOST -> QuadStyle(Color.TRANSPARENT, Color.rgb(54, 64, 82), Color.rgb(196, 204, 218), false)
+            ButtonTone.DESTRUCTIVE -> QuadStyle(Color.rgb(48, 26, 30), Color.rgb(112, 54, 62), Color.rgb(255, 146, 154), false)
+        }
+        setTextColor(textColor)
+        setTypeface(typeface, if (bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        background = rippleRounded(fill, radiusDp = radiusDp, strokeColor = stroke)
+    }
+    private data class QuadStyle(val fill: Int, val stroke: Int?, val textColor: Int, val bold: Boolean)
     internal fun button(parent:LinearLayout,text:String,emphasized:Boolean=false,styled:Boolean=true,action:()->Unit)=Button(this).apply{
         this.text=text;isAllCaps=false;stateListAnimator=null;elevation=0f;translationZ=0f
         if(styled){
             textSize=14f;minHeight=0;minimumHeight=0
-            val fill=if(emphasized)accent else Color.rgb(30,35,45)
-            val stroke=if(emphasized)null else Color.rgb(52,60,74)
-            setTextColor(if(emphasized)contrastInk(fill) else ink)
-            background=rippleRounded(fill,radiusDp=12,strokeColor=stroke)
+            applyTone(if(emphasized) ButtonTone.PRIMARY else ButtonTone.SECONDARY, radiusDp=12)
             setPadding(dp(14),0,dp(14),0)
             val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(46),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
             parent.addView(this,params)
         } else {
             textSize=13.5f;minHeight=dp(44);minimumHeight=dp(44)
-            setTextColor(ink)
-            background=rippleRounded(Color.rgb(30,35,45),radiusDp=10,strokeColor=Color.rgb(50,58,72))
+            applyTone(ButtonTone.SECONDARY, radiusDp=10)
             setPadding(dp(14),dp(10),dp(14),dp(10))
             val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)}
             parent.addView(this,params)
@@ -860,7 +869,7 @@ class MainActivity:ComponentActivity() {
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;visibility=View.GONE}
         button(sharing,"Show QR"){showQr()}
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
-        sendToPairedDevice=button(transfer,"Send to paired device",styled=false){openActiveOfferPeerPicker()}.apply{visibility=View.GONE}
+        sendToPairedDevice=button(transfer,"Send to device"){openActiveOfferPeerPicker()}.apply{visibility=View.GONE}
         pause=button(transfer,"Pause"){startService(Intent(this,TransferService::class.java).setAction(if(TransferService.state(this).optString("action")=="receive")"pause" else "stop"))}
         resumeButton=button(transfer,"Resume",true){showResume()}
         resend=button(transfer,"Resend",true){restoreSendPayload()}
