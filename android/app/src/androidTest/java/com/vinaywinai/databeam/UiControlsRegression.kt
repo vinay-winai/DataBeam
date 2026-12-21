@@ -148,6 +148,9 @@ object UiControlsRegression {
                 for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, expanded")){
                     check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected only Relays open: $description"}
                 }
+                check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}==null){"Add custom relay should be hidden in Casual profile"}
+                (field("settingsProfileSwitch") as Switch).isChecked=true
+                check(header("Relays, collapsed")!!.performClick())
                 check(find(settingsRoot()){it is RadioButton && it.text.toString()=="None (Auto public relays)"}!=null){"None relay radio missing"}
                 check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}!=null){"Add custom relay button missing"}
             }

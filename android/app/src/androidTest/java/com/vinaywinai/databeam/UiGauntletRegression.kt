@@ -111,8 +111,10 @@ object UiGauntletRegression {
             check(waitDialogButton("Cancel").performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
             runner.waitForIdleSync()
 
-            // 2. Settings -> Relays: + Add custom relay -> How to use -> password toggle -> validation errors -> Croc-only strip & mid-transfer disable.
+            // 2. Settings -> Relays (Pro profile): + Add custom relay -> How to use -> password toggle -> validation errors -> Croc-only strip & mid-transfer disable.
             main {
+                AppSettings.applySettingsProfile(c, SettingsProfile.PRO)
+                navigationButton(activity!!, "settings").performClick()
                 check(find(root()) { it.contentDescription == "Relays, collapsed" }!!.performClick())
             }
             runner.waitForIdleSync()

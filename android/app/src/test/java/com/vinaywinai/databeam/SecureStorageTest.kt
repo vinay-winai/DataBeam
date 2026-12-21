@@ -366,6 +366,20 @@ class SecureStorageTest {
         assertEquals("", AppSettings.relay(ctx))
         assertEquals(2, AppSettings.savedCustomRelays(ctx).size)
 
+        // Switching Pro -> Casual resets active custom relay to None while keeping saved relays & passwords.
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
+        AppSettings.selectCustomRelay(ctx, personal.id)
+        assertEquals("10.0.0.5:9109", AppSettings.relay(ctx))
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.CASUAL)
+        assertEquals("", AppSettings.relay(ctx))
+        assertNull(AppSettings.activeCustomRelayId(ctx))
+        val preserved = AppSettings.savedCustomRelays(ctx).first { it.id == personal.id }
+        assertEquals("10.0.0.5:9109", preserved.endpoint)
+        assertEquals("my-relay-secret", preserved.password)
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
+        assertEquals("", AppSettings.relay(ctx))
+        assertEquals(2, AppSettings.savedCustomRelays(ctx).size)
+
         // Known public and loopback relays allow blank password; loopback stays enabled for ESM tests.
         assertTrue(AppSettings.upsertCustomRelay(ctx, null, "croc.schollz.com:9009", "").isSuccess)
         val loopback = AppSettings.upsertCustomRelay(ctx, null, "127.0.0.1:19009", "").getOrThrow()

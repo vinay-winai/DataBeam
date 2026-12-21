@@ -48,7 +48,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     },LinearLayout.LayoutParams(0,-2,1f))
     settingsProfileInfo=infoButton(profileHeader,"About settings profile",44,38){
         AlertDialog.Builder(this@showSettings).setTitle("Settings profile")
-            .setMessage("Pro shows all engines and sets Croc routing to Prefer Direct. Switching back to Casual resets transfer defaults and deletes saved custom Croc relays.")
+            .setMessage("Pro shows all engines and sets Croc routing to Prefer Direct. Switching back to Casual resets transfer defaults and sets Custom Croc relay to None while keeping your saved custom relays.")
             .setPositiveButton("Close",null).show()
     }
     val profileRow=LinearLayout(this).apply{
@@ -86,6 +86,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 refreshEngines(selectedMode())
                 updateSaveLocation()
                 updateBackgroundStatus()
+                updatePanels()
                 showSettings()
             }.onFailure{
                 resettingDefaults=false
@@ -265,7 +266,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     updateBackgroundStatus()
 
     val relays=section("relays","Relays")
-    label(relays,"Custom Croc relays").apply{textSize=14f;setTypeface(typeface,android.graphics.Typeface.BOLD)}
+    val customRelaysHeader=label(relays,"Custom Croc relays").apply{textSize=14f;setTypeface(typeface,android.graphics.Typeface.BOLD)}
     val customRelaysContainer=LinearLayout(this).apply{
         orientation=LinearLayout.VERTICAL
         relays.addView(this,LinearLayout.LayoutParams(-1,-2))
@@ -387,10 +388,11 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             }.start()
         }
     }
-    renderCustomRelaysList={
+    renderCustomRelaysList=render@{
         settingsConfiguration.removeAll(dynamicRelaySettingsViews)
         dynamicRelaySettingsViews.clear()
         customRelaysContainer.removeAllViews()
+        if(!AppSettings.isProProfile(this)) return@render
         val saved=AppSettings.savedCustomRelays(this)
         val activeId=AppSettings.activeCustomRelayId(this)
         val locked=configurationLocked()
@@ -488,8 +490,13 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             v.alpha=if(locked).45f else 1f
         }
     }
+    val customRelaysNote=label(relays,"Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).").apply{textSize=12f}
+    if(!isPro){
+        customRelaysHeader.visibility=View.GONE
+        customRelaysContainer.visibility=View.GONE
+        customRelaysNote.visibility=View.GONE
+    }
     renderCustomRelaysList()
-    label(relays,"Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).").textSize=12f
     val results=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
     val check=button(relays,"Check Croc public relays",styled=false){}
     check.setOnClickListener{

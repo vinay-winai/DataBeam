@@ -178,7 +178,9 @@ object AppSettings {
             when(profile){
                 SettingsProfile.CASUAL->{
                     settings.put("settingsProfile",SettingsProfile.CASUAL.name)
-                    for(key in transferDefaultKeys)settings.remove(key)
+                    for(key in transferDefaultKeys) {
+                        if(key != "customCrocRelays") settings.remove(key)
+                    }
                 }
                 SettingsProfile.PRO->{
                     settings.put("settingsProfile",SettingsProfile.PRO.name)
