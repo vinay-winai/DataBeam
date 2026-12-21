@@ -1288,10 +1288,7 @@ impl PairingManager {
         }
         let mgr = Arc::clone(self);
         self.rt().spawn(async move {
-            let res = tokio::select! {
-                _ = &mut cancel_rx => Err("Pairing cancelled.".to_string()),
-                r = run_pairing_join(&decoded, &my_name, wan_enabled, &mgr) => r,
-            };
+            let res = run_pairing_join(&decoded, &my_name, wan_enabled, &mgr, &mut cancel_rx).await;
             let wake = {
                 let mut inner = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.join_session.as_ref().is_some_and(|(id, _)| *id == my_id) {
@@ -1784,28 +1781,34 @@ async fn handle_pair_host(
         confirm_code,
     });
 
-    let accepted = tokio::time::timeout(PAIR_CONFIRM_WAIT, confirm_rx)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(false);
+    let (accepted, peer_closed_early) = tokio::select! {
+        res = tokio::time::timeout(PAIR_CONFIRM_WAIT, confirm_rx) => {
+            (res.ok().and_then(|r| r.ok()).unwrap_or(false), false)
+        }
+        _ = conn.closed() => (false, true),
+    };
 
-    let dec_bytes = serde_json::to_vec(&PairingDecision {
-        v: PROTOCOL_VERSION,
-        accepted,
-        proof_hmac: pair_decision_proof(&psk, &token, &tls_exporter, accepted),
-    })
-    .map_err(|e| e.to_string())?;
-    let write_ok = write_bounded_frame(&mut send, &dec_bytes).await.is_ok();
-    let _ = send.finish();
-    let joiner_confirmed = if accepted && write_ok {
-        matches!(
-            tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await,
-            Ok(ConnectionError::ApplicationClosed(frame)) if frame.reason.as_ref() == b"paired"
-        )
+    let (write_ok, joiner_confirmed) = if peer_closed_early {
+        (false, false)
     } else {
-        let _ = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
-        false
+        let dec_bytes = serde_json::to_vec(&PairingDecision {
+            v: PROTOCOL_VERSION,
+            accepted,
+            proof_hmac: pair_decision_proof(&psk, &token, &tls_exporter, accepted),
+        })
+        .map_err(|e| e.to_string())?;
+        let write_ok = write_bounded_frame(&mut send, &dec_bytes).await.is_ok();
+        let _ = send.finish();
+        let joiner_confirmed = if accepted && write_ok {
+            matches!(
+                tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await,
+                Ok(ConnectionError::ApplicationClosed(frame)) if frame.reason.as_ref() == b"paired"
+            )
+        } else {
+            let _ = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, conn.closed()).await;
+            false
+        };
+        (write_ok, joiner_confirmed)
     };
 
     if accepted && write_ok && joiner_confirmed {
@@ -1826,7 +1829,9 @@ async fn handle_pair_host(
         });
         manager.finish_host_session(session_id, None);
     } else {
-        let reason = if !accepted {
+        let reason = if peer_closed_early {
+            "Other device cancelled pairing."
+        } else if !accepted {
             "Pairing declined or timed out."
         } else {
             "Other device disconnected before confirming pairing."
@@ -1841,6 +1846,7 @@ async fn run_pairing_join(
     my_name: &str,
     local_wan_enabled: bool,
     mgr: &Arc<PairingManager>,
+    cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<PairedPeer, String> {
     let target_id = EndpointId::from_bytes(&decoded.pairing_endpoint_id)
         .map_err(|_| "Invalid pairing endpoint ID.".to_string())?;
@@ -1853,10 +1859,12 @@ async fn run_pairing_join(
         .map_err(|e| format!("Could not start pairing client: {e}"))?;
 
     let res = async {
-        let conn = tokio::time::timeout(Duration::from_secs(15), ep.connect(target_id, PAIR_ALPN))
-            .await
-            .map_err(|_| "Timed out connecting to the other device.".to_string())?
-            .map_err(|e| format!("Could not connect to the other device: {e}"))?;
+        let conn = tokio::select! {
+            _ = &mut *cancel_rx => return Err("Pairing cancelled.".to_string()),
+            r = tokio::time::timeout(Duration::from_secs(15), ep.connect(target_id, PAIR_ALPN)) => r
+                .map_err(|_| "Timed out connecting to the other device.".to_string())?
+                .map_err(|e| format!("Could not connect to the other device: {e}"))?,
+        };
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("Pairing stream error: {e}"))?;
         let tls_exporter = export_pair_tls_secret(&conn)?;
         let req_bytes = serde_json::to_vec(&PairingRequest {
@@ -1884,9 +1892,14 @@ async fn run_pairing_join(
             confirm_code: pair_confirm_code(&decoded.pair_psk, &decoded.token, &tls_exporter),
         });
 
-        let dec_raw = read_bounded_frame_with_timeout(&mut recv, 4096, PAIR_JOIN_CONFIRM_WAIT)
-            .await
-            .map_err(|_| "Timed out waiting for confirmation on the other device.".to_string())?;
+        let dec_raw = tokio::select! {
+            _ = &mut *cancel_rx => {
+                conn.close(0u32.into(), b"cancelled");
+                return Err("Pairing cancelled.".to_string());
+            }
+            r = read_bounded_frame_with_timeout(&mut recv, 4096, PAIR_JOIN_CONFIRM_WAIT) => r
+                .map_err(|_| "Timed out waiting for confirmation on the other device.".to_string())?,
+        };
         let dec: PairingDecision =
             serde_json::from_slice(&dec_raw).map_err(|_| "Malformed pairing decision.".to_string())?;
         if !verify_hex_mac(

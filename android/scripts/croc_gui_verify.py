@@ -95,7 +95,7 @@ def scroll_up() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expect-vpn", choices=("none", "local", "peer", "both"), default="none")
-    parser.add_argument("--expect-custom-relay", default="129.225.84.238:9109")
+    parser.add_argument("--expect-custom-relay", default=os.environ.get("DATABEAM_TEST_CUSTOM_RELAY", ""))
     parser.add_argument("--screenshot-dir", type=Path)
     parser.add_argument("--check-settings", action="store_true")
     args = parser.parse_args()

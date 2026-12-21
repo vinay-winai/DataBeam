@@ -302,7 +302,7 @@ class RelayRecoveryTest {
         assertTrue(RelayRecovery.isKnownPublicRelay("1.getcroc.com:9009", merged))
         assertTrue(RelayRecovery.isKnownPublicRelay("croc.schollz.com", merged))
         assertTrue(RelayRecovery.isKnownPublicRelay("129.225.84.238:9009", merged))
-        assertFalse(RelayRecovery.isKnownPublicRelay("129.225.84.238:9109", merged))
+        assertFalse(RelayRecovery.isKnownPublicRelay("129.225.84.238:9999", merged))
 
         assertEquals("192.168.1.50:9009", RelayRecovery.validateCustomRelayEndpoint(" 192.168.1.50:9009 ").getOrThrow())
         assertEquals("127.0.0.1:19009", RelayRecovery.validateCustomRelayEndpoint("127.0.0.1:19009").getOrThrow())

@@ -4729,17 +4729,17 @@ fn saved_custom_croc_relay_management_password_rules_and_isolation() {
 
     // Non-public, non-loopback custom relay requires password before saving or transferring.
     app.open_custom_croc_relay_editor(None);
-    app.croc_relay_draft_endpoint = "129.225.84.238:9109".to_string();
+    app.croc_relay_draft_endpoint = "10.0.0.5:9109".to_string();
     app.croc_relay_draft_password.clear();
     assert!(app.save_custom_croc_relay_draft().is_err());
 
     app.croc_relay_draft_password = "vault-password".to_string();
     app.save_custom_croc_relay_draft().unwrap();
     assert_eq!(app.croc_saved_relays.len(), 1);
-    assert_eq!(app.custom_croc_relay().as_deref(), Some("129.225.84.238:9109"));
+    assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.5:9109"));
     assert_eq!(
         app.active_custom_croc_relay_and_password().unwrap(),
-        Some(("129.225.84.238:9109".to_string(), Some("vault-password".to_string())))
+        Some(("10.0.0.5:9109".to_string(), Some("vault-password".to_string())))
     );
 
     // EasySendMe omits user non-loopback custom relays.

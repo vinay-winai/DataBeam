@@ -483,7 +483,7 @@ def main() -> int:
     parser.add_argument("--directions", default="send,receive")
     parser.add_argument("--mib", type=int, default=2)
     parser.add_argument("--auto-large-mib", type=int, default=0, help="Optional extra AUTO run at >=128 MiB to test Tailcat threshold")
-    parser.add_argument("--custom-relay", default="129.225.84.238:9109")
+    parser.add_argument("--custom-relay", default=os.environ.get("DATABEAM_TEST_CUSTOM_RELAY", ""))
     parser.add_argument("--public-relay", default="1.getcroc.com:9009")
     parser.add_argument("--timeout", type=int, default=150)
     parser.add_argument("--keep-artifacts", action="store_true")

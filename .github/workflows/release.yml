@@ -294,6 +294,14 @@ jobs:
             exit 1
           fi
 
+          # Declare macOS Local Network privacy usage & Bonjour service for Paired Devices LAN discovery.
+          plist_path="${app_path}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "${plist_path}" >/dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string Find and send files directly to your paired DataBeam devices on the local network." "${plist_path}"
+          /usr/libexec/PlistBuddy -c "Delete :NSBonjourServices" "${plist_path}" >/dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "${plist_path}"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _databeam._udp" "${plist_path}"
+
           # 1) Create the aarch64 DMG first (smaller size for Apple Silicon natively)
           codesign --force --deep --sign - "${app_path}"
           codesign --verify --deep --strict --verbose=2 "${app_path}"

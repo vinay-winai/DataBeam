@@ -353,11 +353,11 @@ class SecureStorageTest {
 
         // Personal non-public relay requires password before saving or transferring.
         assertTrue(AppSettings.activeCustomRelayConfig(ctx).isFailure)
-        assertTrue(AppSettings.upsertCustomRelay(ctx, null, "129.225.84.238:9109", "").isFailure)
+        assertTrue(AppSettings.upsertCustomRelay(ctx, null, "10.0.0.5:9109", "").isFailure)
 
-        val personal = AppSettings.upsertCustomRelay(ctx, null, "129.225.84.238:9109", "my-relay-secret").getOrThrow()
-        assertEquals("129.225.84.238:9109", AppSettings.relay(ctx))
-        assertEquals("129.225.84.238:9109" to "my-relay-secret", AppSettings.activeCustomRelayConfig(ctx).getOrThrow())
+        val personal = AppSettings.upsertCustomRelay(ctx, null, "10.0.0.5:9109", "my-relay-secret").getOrThrow()
+        assertEquals("10.0.0.5:9109", AppSettings.relay(ctx))
+        assertEquals("10.0.0.5:9109" to "my-relay-secret", AppSettings.activeCustomRelayConfig(ctx).getOrThrow())
         // EasySendMe omits user non-loopback custom relays.
         assertEquals("", AppSettings.easySendMeCrocRelay(ctx))
 
