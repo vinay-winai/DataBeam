@@ -10,17 +10,19 @@ use serde::{Deserialize, Serialize};
 pub enum ThemeMode {
     Light,
     Dark,
+    Original,
     #[default]
     System,
 }
 
 impl ThemeMode {
-    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+    pub const ALL: [Self; 4] = [Self::System, Self::Light, Self::Dark, Self::Original];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Light => "Light",
             Self::Dark => "Dark",
+            Self::Original => "Original (black)",
             Self::System => "Follow system",
         }
     }
@@ -30,7 +32,7 @@ impl From<ThemeMode> for ThemePreference {
     fn from(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self::Light,
-            ThemeMode::Dark => Self::Dark,
+            ThemeMode::Dark | ThemeMode::Original => Self::Dark,
             ThemeMode::System => Self::System,
         }
     }
@@ -96,6 +98,30 @@ impl Palette {
         drag_overlay_text: Color32::from_rgba_premultiplied(239, 178, 112, 220),
     };
 
+    pub const ORIGINAL: Self = Self {
+        dark: true,
+        bg_window: Color32::from_rgb(8, 8, 8),
+        bg_panel: Color32::from_rgb(12, 12, 12),
+        bg_card: Color32::from_rgb(18, 18, 18),
+        bg_card_hover: Color32::from_rgb(28, 28, 28),
+        bg_input: Color32::from_rgb(14, 14, 14),
+        bg_button_muted: Color32::from_rgb(190, 190, 190),
+        bg_clear_btn: Color32::from_rgb(180, 115, 115),
+        // Linear-premultiplied alpha equivalents so egui renders translucent fills without additive washout.
+        progress_track: Color32::from_rgba_premultiplied(105, 105, 105, 36),
+        text_primary: Color32::from_rgb(245, 245, 245),
+        text_secondary: Color32::from_rgb(220, 220, 220),
+        text_muted: Color32::from_rgb(165, 165, 165),
+        border_subtle: Color32::from_rgb(66, 66, 66),
+        success_text: SUCCESS,
+        warning_text: WARNING,
+        error_text: ERROR,
+        notification_orange: NOTIFICATION_ORANGE,
+        drag_overlay_fill: Color32::from_rgba_premultiplied(86, 44, 0, 24),
+        drag_overlay_stroke: Color32::from_rgba_premultiplied(175, 94, 0, 110),
+        drag_overlay_text: Color32::from_rgba_premultiplied(239, 178, 112, 220),
+    };
+
     pub const LIGHT: Self = Self {
         dark: false,
         bg_window: Color32::from_rgb(243, 245, 249),
@@ -119,20 +145,28 @@ impl Palette {
         drag_overlay_text: Color32::from_rgb(168, 52, 24),
     };
 
-    pub const fn for_theme(dark: bool) -> Self {
-        if dark {
-            Self::DARK
-        } else {
+    pub fn for_visuals(visuals: &Visuals) -> Self {
+        if !visuals.dark_mode {
             Self::LIGHT
+        } else if visuals.panel_fill == Self::ORIGINAL.bg_window {
+            Self::ORIGINAL
+        } else {
+            Self::DARK
         }
     }
 
     pub fn for_ui(ui: &egui::Ui) -> Self {
-        Self::for_theme(ui.visuals().dark_mode)
+        Self::for_visuals(ui.visuals())
     }
 
     pub fn for_ctx(ctx: &egui::Context) -> Self {
-        Self::for_theme(matches!(ctx.theme(), Theme::Dark))
+        if !matches!(ctx.theme(), Theme::Dark) {
+            Self::LIGHT
+        } else if ctx.style().visuals.panel_fill == Self::ORIGINAL.bg_window {
+            Self::ORIGINAL
+        } else {
+            Self::DARK
+        }
     }
 }
 
@@ -156,9 +190,9 @@ pub fn contrast_text_color(bg: Color32) -> Color32 {
 }
 
 // ── Spacing & Sizing ───────────────────────────────────────────────
-pub const CARD_ROUNDING: CornerRadius = CornerRadius::same(12);
-pub const BUTTON_ROUNDING: CornerRadius = CornerRadius::same(9);
-pub const INPUT_ROUNDING: CornerRadius = CornerRadius::same(8);
+pub const CARD_ROUNDING: CornerRadius = CornerRadius::same(10);
+pub const BUTTON_ROUNDING: CornerRadius = CornerRadius::same(8);
+pub const INPUT_ROUNDING: CornerRadius = CornerRadius::same(6);
 pub const PILL_ROUNDING: CornerRadius = CornerRadius::same(20);
 
 pub const SPACING: Vec2 = Vec2::new(10.0, 8.0);
@@ -170,8 +204,8 @@ pub fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn build_style(dark: bool) -> Style {
-    let p = Palette::for_theme(dark);
+pub fn build_style_for(p: Palette) -> Style {
+    let dark = p.dark;
     let mut style = Style::default();
     let mut visuals = if dark {
         Visuals::dark()
@@ -274,14 +308,23 @@ pub fn apply_theme_mode_with_system_fallback(
     mode: ThemeMode,
     system_fallback: Option<Theme>,
 ) {
-    ctx.set_style_of(Theme::Light, build_style(false));
-    ctx.set_style_of(Theme::Dark, build_style(true));
+    let dark_palette = if mode == ThemeMode::Original {
+        Palette::ORIGINAL
+    } else {
+        Palette::DARK
+    };
+    ctx.set_style_of(Theme::Light, build_style_for(Palette::LIGHT));
+    ctx.set_style_of(Theme::Dark, build_style_for(dark_palette));
     ctx.options_mut(|opt| {
         opt.fallback_theme = system_fallback.unwrap_or(Theme::Light);
         opt.theme_preference = mode.into();
     });
-    let active_dark = matches!(ctx.theme(), Theme::Dark);
-    ctx.set_style(build_style(active_dark));
+    let active_palette = if matches!(ctx.theme(), Theme::Dark) {
+        dark_palette
+    } else {
+        Palette::LIGHT
+    };
+    ctx.set_style(build_style_for(active_palette));
 }
 
 pub fn apply_theme_mode(ctx: &egui::Context, mode: ThemeMode) {
@@ -799,10 +842,15 @@ mod tests {
 
     #[test]
     fn selection_and_text_styles_keep_readable_contrast_in_both_themes() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Original] {
             let ctx = egui::Context::default();
             apply_theme_mode(&ctx, mode);
             let p = Palette::for_ctx(&ctx);
+            if mode == ThemeMode::Original {
+                assert_eq!(p.bg_window, Palette::ORIGINAL.bg_window);
+            } else if mode == ThemeMode::Dark {
+                assert_eq!(p.bg_window, Palette::DARK.bg_window);
+            }
             let sel = ctx.style().visuals.selection;
             let lin = egui::Rgba::from(sel.bg_fill);
             assert!(lin.r() <= lin.a() + 1e-3 && lin.g() <= lin.a() + 1e-3 && lin.b() <= lin.a() + 1e-3);

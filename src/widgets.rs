@@ -91,7 +91,6 @@ pub fn accent_button_sized(
     color: Color32,
     size: Vec2,
 ) -> egui::Response {
-    let p = Palette::for_ui(ui);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -108,27 +107,19 @@ pub fn accent_button_sized(
         } else {
             color
         };
-        let border = if pressed {
-            darken(color, 34)
-        } else if hovered {
-            lighten(color, 44)
-        } else if p.dark {
-            lighten(color, 20)
-        } else {
-            darken(color, 20)
-        };
         let draw_rect = if pressed && enabled {
             rect.translate(egui::vec2(0.0, 1.0))
         } else {
             rect
         };
-        ui.painter().rect_filled(draw_rect, BUTTON_ROUNDING, bg);
-        ui.painter().rect_stroke(
-            draw_rect,
-            BUTTON_ROUNDING,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
+        // Avoid layering an inside stroke over a solid filled curve: egui's
+        // double anti-aliasing makes small rounded buttons look jagged.
+        let radius = if rect.height() <= 26.0 {
+            CornerRadius::same(7)
+        } else {
+            BUTTON_ROUNDING
+        };
+        ui.painter().rect_filled(draw_rect, radius, bg);
         let text_color = contrast_text_color(bg);
         ui.painter().text(
             draw_rect.center(),
@@ -575,13 +566,7 @@ pub fn code_display_with_copy(
                             } else {
                                 copy_bg
                             };
-                            ui.painter().rect_filled(rect, BUTTON_ROUNDING, bg);
-                            ui.painter().rect_stroke(
-                                rect,
-                                BUTTON_ROUNDING,
-                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 45)),
-                                StrokeKind::Inside,
-                            );
+                            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
                             ui.painter().text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
@@ -682,7 +667,7 @@ mod tests {
 
     #[test]
     fn code_display_uses_accent_card_and_black_text_in_both_themes() {
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Original] {
             let ctx = egui::Context::default();
             apply_theme_mode(&ctx, mode);
             let mut rect_fills = Vec::new();
