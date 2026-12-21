@@ -203,7 +203,7 @@ class MainActivity:ComponentActivity() {
     private val restartedNames=mutableMapOf<Uri,String>()
     private val handler=Handler(Looper.getMainLooper())
     internal var previous=""
-    private val ticker=object:Runnable {override fun run(){render();pollPairing();handler.postDelayed(this,500)}}
+    private val ticker=object:Runnable {override fun run(){try{render();runCatching{pollPairing()}}finally{handler.postDelayed(this,500)}}}
     // Debounced send-code persistence (A12): typing used to encrypt+write the
     // whole settings store per keystroke on the main thread.
     private var sendCodeDirty=false

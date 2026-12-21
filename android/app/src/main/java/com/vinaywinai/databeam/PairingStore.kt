@@ -17,6 +17,7 @@ object PairingStore {
     private const val ENTRY = "__enc_pairing_v1"
     private const val AAD = "databeam:paired-devices:v1"
     const val MAX_WAN_SLOTS = 10
+    const val EVERYONE_ON_LAN_TTL_SECS = 900L
 
     enum class DiscoveryMode(val wire: String, val label: String) {
         OFF("off", "Off"),
@@ -32,14 +33,24 @@ object PairingStore {
     data class Config(
         val deviceName: String,
         val discoveryMode: DiscoveryMode,
+        val everyoneUntilSecs: Long,
         val wanEnabled: Boolean,
         val peers: JSONArray,
+        val loadBlocked: Boolean = false,
     )
+
+    // In-memory cache keyed by the exact ciphertext stored in SharedPreferences,
+    // so 500 ms UI ticks never repeatedly call Keystore AES-256-GCM decrypt.
+    private var cachedRaw: String? = null
+    private var cachedJson: JSONObject? = null
+    private var cachedBlocked = false
 
     private fun defaultDeviceName(): String {
         val raw = Build.MODEL?.trim().orEmpty()
         return sanitizeText(if (raw.isEmpty()) "Android" else raw, 48)
     }
+
+    private fun nowSecs(): Long = System.currentTimeMillis() / 1000L
 
     fun sanitizeText(raw: String, maxChars: Int): String {
         val out = StringBuilder(minOf(raw.length, maxChars))
@@ -67,51 +78,84 @@ object PairingStore {
     }
 
     @Synchronized
-    private fun readRaw(ctx: Context): JSONObject {
-        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val raw = prefs.getString(ENTRY, null)
-        if (raw.isNullOrBlank()) return JSONObject()
-        return runCatching { JSONObject(SecureStorage.decryptString(ctx, AAD, raw)) }
-            .getOrDefault(JSONObject())
+    private fun readState(ctx: Context): Pair<JSONObject, Boolean> {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(ENTRY, null)
+        if (raw.isNullOrBlank()) {
+            cachedRaw = null
+            cachedJson = null
+            cachedBlocked = false
+            return JSONObject() to false
+        }
+        if (raw == cachedRaw) {
+            return (cachedJson?.let { JSONObject(it.toString()) } ?: JSONObject()) to cachedBlocked
+        }
+        val parsed = runCatching { JSONObject(SecureStorage.decryptString(ctx, AAD, raw)) }.getOrNull()
+        cachedRaw = raw
+        if (parsed == null) {
+            cachedJson = null
+            cachedBlocked = true
+            return JSONObject() to true
+        }
+        cachedJson = parsed
+        cachedBlocked = false
+        return JSONObject(parsed.toString()) to false
     }
 
     @Synchronized
-    private fun writeRaw(ctx: Context, obj: JSONObject) {
-        val encrypted = SecureStorage.encryptString(ctx, AAD, obj.toString())
+    private fun writeRaw(ctx: Context, obj: JSONObject): Boolean {
+        val (_, blocked) = readState(ctx)
+        if (blocked) return false
+        val serialized = obj.toString()
+        val encrypted = SecureStorage.encryptString(ctx, AAD, serialized)
+        cachedRaw = encrypted
+        cachedJson = JSONObject(serialized)
+        cachedBlocked = false
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(ENTRY, encrypted)
-            .commit()
+            .apply()
+        return true
     }
 
     @Synchronized
     fun load(ctx: Context): Config {
-        val obj = readRaw(ctx)
+        val (obj, blocked) = readState(ctx)
         val name = sanitizeText(obj.optString("deviceName"), 48).ifEmpty { defaultDeviceName() }
-        val mode = DiscoveryMode.fromWire(obj.optString("discoveryMode", DiscoveryMode.PAIRED_ONLY.wire))
+        var mode = DiscoveryMode.fromWire(obj.optString("discoveryMode", DiscoveryMode.PAIRED_ONLY.wire))
+        var until = obj.optLong("everyoneUntilSecs", 0L)
+        if (mode == DiscoveryMode.EVERYONE_ON_LAN && until <= nowSecs()) {
+            mode = DiscoveryMode.PAIRED_ONLY
+            until = 0L
+        }
         val wan = if (obj.has("wanEnabled")) obj.optBoolean("wanEnabled", true) else true
         val peers = obj.optJSONArray("peers") ?: JSONArray()
-        return Config(name, mode, wan, peers)
+        return Config(name, mode, until, wan, peers, blocked)
     }
 
     @Synchronized
     fun saveDeviceName(ctx: Context, name: String) {
-        val obj = readRaw(ctx)
-        val clean = sanitizeText(name, 48).ifEmpty { defaultDeviceName() }
-        obj.put("deviceName", clean)
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return
+        obj.put("deviceName", sanitizeText(name, 48).ifEmpty { defaultDeviceName() })
         writeRaw(ctx, obj)
     }
 
     @Synchronized
     fun saveDiscoveryMode(ctx: Context, mode: DiscoveryMode) {
-        val obj = readRaw(ctx)
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return
         obj.put("discoveryMode", mode.wire)
+        obj.put(
+            "everyoneUntilSecs",
+            if (mode == DiscoveryMode.EVERYONE_ON_LAN) nowSecs() + EVERYONE_ON_LAN_TTL_SECS else 0L,
+        )
         writeRaw(ctx, obj)
     }
 
     @Synchronized
     fun saveWanEnabled(ctx: Context, enabled: Boolean) {
-        val obj = readRaw(ctx)
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return
         obj.put("wanEnabled", enabled)
         writeRaw(ctx, obj)
     }
@@ -120,7 +164,8 @@ object PairingStore {
     fun upsertPeer(ctx: Context, peer: JSONObject) {
         val id = peer.optString("id")
         if (id.isEmpty()) return
-        val obj = readRaw(ctx)
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return
         val old = obj.optJSONArray("peers") ?: JSONArray()
         val next = JSONArray()
         for (i in 0 until old.length()) {
@@ -139,7 +184,8 @@ object PairingStore {
 
     @Synchronized
     fun setPeerPinned(ctx: Context, peerId: String, pinned: Boolean): Boolean {
-        val obj = readRaw(ctx)
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return false
         val arr = obj.optJSONArray("peers") ?: JSONArray()
         if (pinned) {
             var count = 0
@@ -154,8 +200,7 @@ object PairingStore {
             if (p.optString("id") == peerId) {
                 p.put("pinned", pinned)
                 obj.put("peers", arr)
-                writeRaw(ctx, obj)
-                return true
+                return writeRaw(ctx, obj)
             }
         }
         return false
@@ -177,7 +222,8 @@ object PairingStore {
 
     @Synchronized
     fun removePeer(ctx: Context, peerId: String) {
-        val obj = readRaw(ctx)
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return
         val old = obj.optJSONArray("peers") ?: JSONArray()
         val next = JSONArray()
         for (i in 0 until old.length()) {
@@ -190,13 +236,15 @@ object PairingStore {
 
     @Synchronized
     fun resetAll(ctx: Context) {
-        val obj = readRaw(ctx)
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return
         obj.put("peers", JSONArray())
         writeRaw(ctx, obj)
     }
 
     private fun mutatePeer(ctx: Context, peerId: String, block: (JSONObject) -> Unit) {
-        val obj = readRaw(ctx)
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return
         val arr = obj.optJSONArray("peers") ?: return
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
@@ -214,6 +262,7 @@ object PairingStore {
         return JSONObject()
             .put("deviceName", cfg.deviceName)
             .put("discoveryMode", cfg.discoveryMode.wire)
+            .put("everyoneUntilSecs", if (cfg.everyoneUntilSecs > 0L) cfg.everyoneUntilSecs else JSONObject.NULL)
             .put("wanEnabled", cfg.wanEnabled)
             .put("peers", cfg.peers)
             .toString()

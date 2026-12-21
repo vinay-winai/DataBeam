@@ -4,50 +4,51 @@
 //! (`t0`..`t2`), and mode (`m=p` or `m=e`). The device display name (`n`) is ONLY
 //! broadcast when discovery mode is `EveryoneOnLan` — never in `PairedOnly` mode.
 
-use crate::pairing::identity::{unix_now_secs, DiscoveryMode};
+use crate::pairing::identity::{hex_encode, unix_now_secs, DiscoveryMode};
 use crate::pairing::protocol::SERVICE_TYPE_LOCAL;
 use crate::pairing::transport::{LanAdvertisedInfo, PairingManager};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+enum MdnsCmd {
+    Wake,
+    Stop,
+}
+
 pub struct LanMdnsService {
-    stop_tx: std::sync::mpsc::Sender<()>,
-    wake_tx: std::sync::mpsc::Sender<()>,
+    cmd_tx: mpsc::Sender<MdnsCmd>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl LanMdnsService {
     pub fn start(manager: Arc<PairingManager>) -> Option<Self> {
         let daemon = ServiceDaemon::new().ok()?;
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
-        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
-        let instance_id = crate::pairing::identity::hex_encode(&rand::random::<[u8; 4]>());
-
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let wake_tx = cmd_tx.clone();
+        manager.set_mdns_wake_callback(Arc::new(move || {
+            let _ = wake_tx.send(MdnsCmd::Wake);
+        }));
+        let instance_id = hex_encode(&rand::random::<[u8; 4]>());
         let handle = thread::Builder::new()
             .name("databeam-pairing-mdns".to_string())
-            .spawn(move || {
-                run_mdns_loop(daemon, manager, instance_id, stop_rx, wake_rx);
-            })
+            .spawn(move || run_mdns_loop(daemon, manager, instance_id, cmd_rx))
             .ok()?;
-        Some(Self {
-            stop_tx,
-            wake_tx,
-            handle: Some(handle),
-        })
+        Some(Self { cmd_tx, handle: Some(handle) })
     }
 
     pub fn notify_config_changed(&self) {
-        let _ = self.wake_tx.send(());
+        let _ = self.cmd_tx.send(MdnsCmd::Wake);
     }
 }
 
 impl Drop for LanMdnsService {
     fn drop(&mut self) {
-        let _ = self.stop_tx.send(());
+        let _ = self.cmd_tx.send(MdnsCmd::Stop);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -58,24 +59,34 @@ fn run_mdns_loop(
     daemon: ServiceDaemon,
     manager: Arc<PairingManager>,
     instance_id: String,
-    stop_rx: std::sync::mpsc::Receiver<()>,
-    wake_rx: std::sync::mpsc::Receiver<()>,
+    cmd_rx: mpsc::Receiver<MdnsCmd>,
 ) {
     let mut browse_rx = None;
     let mut registered_fullname: Option<String> = None;
     let mut last_signature = String::new();
     let mut last_reconcile = Instant::now() - Duration::from_secs(60);
+    let mut waiting_for_bind = false;
     let own_prefix = format!("{instance_id}.");
 
     loop {
-        if stop_rx.try_recv().is_ok() {
-            break;
-        }
-        let woke = wake_rx.try_recv().is_ok();
-        if woke || last_reconcile.elapsed() >= Duration::from_secs(30) {
+        let wait = if browse_rx.is_some() {
+            Duration::from_millis(200)
+        } else if waiting_for_bind {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(5)
+        };
+        let woke = match cmd_rx.recv_timeout(wait) {
+            Ok(MdnsCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(MdnsCmd::Wake) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+        };
+        let reconcile_every = if waiting_for_bind { Duration::from_secs(1) } else { Duration::from_secs(30) };
+        if woke || last_reconcile.elapsed() >= reconcile_every {
             last_reconcile = Instant::now();
-            let now = unix_now_secs();
-            let ad = manager.lan_advertised_info(now);
+            let ad = manager.lan_advertised_info(unix_now_secs());
+            let mode_active = manager.snapshot().discovery_mode != DiscoveryMode::Off;
+            waiting_for_bind = mode_active && ad.is_none();
             let should_browse = ad.as_ref().is_some_and(|info| info.mode != DiscoveryMode::Off);
             if should_browse && browse_rx.is_none() {
                 browse_rx = daemon.browse(SERVICE_TYPE_LOCAL).ok();
@@ -84,18 +95,11 @@ fn run_mdns_loop(
                 browse_rx = None;
                 manager.clear_lan_peers();
             }
-
-            let desired = ad.and_then(|info| {
-                if info.mode == DiscoveryMode::Off || info.port == 0 {
-                    return None;
-                }
-                // Stay completely silent on LAN when PairedOnly and no peers exist.
-                if info.mode == DiscoveryMode::PairedOnly && info.tag_entries.is_empty() {
-                    return None;
-                }
-                Some(info)
+            let desired = ad.filter(|info| {
+                info.mode != DiscoveryMode::Off
+                    && info.port > 0
+                    && !(info.mode == DiscoveryMode::PairedOnly && info.tag_entries.is_empty())
             });
-
             match desired {
                 Some(info) => {
                     let sig = advert_signature(&info);
@@ -120,7 +124,6 @@ fn run_mdns_loop(
                 }
             }
         }
-
         if let Some(rx) = browse_rx.as_ref() {
             while let Ok(event) = rx.try_recv() {
                 match event {
@@ -129,34 +132,29 @@ fn run_mdns_loop(
                         if fullname.starts_with(&own_prefix) {
                             continue;
                         }
-                        let mut props = HashMap::new();
-                        for prop in resolved.get_properties().iter() {
-                            props.insert(prop.key().to_string(), prop.val_str().to_string());
-                        }
-                        let port = resolved.get_port();
+                        let props: HashMap<String, String> = resolved
+                            .get_properties()
+                            .iter()
+                            .map(|p| (p.key().to_string(), p.val_str().to_string()))
+                            .collect();
                         let ips: Vec<IpAddr> = resolved
                             .get_addresses()
                             .iter()
-                            .map(|scoped| scoped.to_ip_addr())
+                            .map(|s| s.to_ip_addr())
                             .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
                             .collect();
-                        if !ips.is_empty() && port > 0 {
-                            manager.update_lan_peer_from_txt(fullname, &ips, port, &props);
+                        if !ips.is_empty() && resolved.get_port() > 0 {
+                            manager.update_lan_peer_from_txt(fullname, &ips, resolved.get_port(), &props);
                         }
                     }
-                    ServiceEvent::ServiceRemoved(_, fullname) => {
-                        if !fullname.starts_with(&own_prefix) {
-                            manager.remove_lan_peer(&fullname);
-                        }
+                    ServiceEvent::ServiceRemoved(_, fullname) if !fullname.starts_with(&own_prefix) => {
+                        manager.remove_lan_peer(&fullname);
                     }
                     _ => {}
                 }
             }
         }
-
-        thread::sleep(Duration::from_millis(200));
     }
-
     if let Some(prev) = registered_fullname.take() {
         let _ = daemon.unregister(&prev);
     }
@@ -176,41 +174,30 @@ fn advert_signature(info: &LanAdvertisedInfo) -> String {
     for (k, v) in &info.tag_entries {
         parts.push(format!("{k}={v}"));
     }
-    let mut ips: Vec<String> = info.lan_ips.iter().map(|ip| ip.to_string()).collect();
+    let mut ips: Vec<String> = info.lan_ips.iter().map(ToString::to_string).collect();
     ips.sort();
     parts.extend(ips);
     parts.join("|")
 }
 
 fn build_service_info(instance_id: &str, info: &LanAdvertisedInfo) -> Option<ServiceInfo> {
-    let mut props: Vec<(String, String)> = Vec::new();
-    props.push(("v".into(), "1".into()));
-    props.push((
-        "m".into(),
-        match info.mode {
-            DiscoveryMode::EveryoneOnLan => "e".into(),
-            _ => "p".into(),
-        },
-    ));
-    props.push(("e".into(), info.endpoint_id_hex.clone()));
-    for (k, v) in &info.tag_entries {
-        props.push((k.clone(), v.clone()));
-    }
-    // Never advertise display name in PairedOnly mode.
+    let mut props = vec![
+        ("v".to_string(), "1".to_string()),
+        ("m".to_string(), if info.mode == DiscoveryMode::EveryoneOnLan { "e" } else { "p" }.into()),
+        ("e".to_string(), info.endpoint_id_hex.clone()),
+    ];
+    props.extend(info.tag_entries.iter().cloned());
     if info.mode == DiscoveryMode::EveryoneOnLan {
-        if let Some(name) = info.display_name.as_deref() {
-            if !name.is_empty() {
-                props.push(("n".into(), name.chars().take(48).collect()));
-            }
+        if let Some(name) = info.display_name.as_deref().filter(|n| !n.is_empty()) {
+            props.push(("n".into(), name.chars().take(48).collect()));
         }
     }
-    let host_name = format!("db-{instance_id}.local.");
-    let ips_str: Vec<String> = info.lan_ips.iter().map(|ip| ip.to_string()).collect();
+    let ips_str: Vec<String> = info.lan_ips.iter().map(ToString::to_string).collect();
     let prop_refs: Vec<(&str, &str)> = props.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     ServiceInfo::new(
         SERVICE_TYPE_LOCAL,
         instance_id,
-        &host_name,
+        &format!("db-{instance_id}.local."),
         ips_str.as_slice(),
         info.port,
         prop_refs.as_slice(),

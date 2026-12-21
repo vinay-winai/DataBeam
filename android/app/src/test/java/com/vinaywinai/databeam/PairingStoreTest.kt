@@ -85,4 +85,23 @@ class PairingStoreTest {
         }
         assertFalse("11th pin should fail", PairingStore.setPeerPinned(ctx, "p10", true))
     }
+
+    @Test fun expiredEveryoneModeRevertsAndCorruptStorePreservesExistingBlob() {
+        val ctx = env.newContext(reuseSingleDir = true)
+        PairingStore.saveDiscoveryMode(ctx, PairingStore.DiscoveryMode.EVERYONE_ON_LAN)
+        assertEquals(PairingStore.DiscoveryMode.EVERYONE_ON_LAN, PairingStore.load(ctx).discoveryMode)
+
+        val prefs = ctx.getSharedPreferences("databeam_pairing", android.content.Context.MODE_PRIVATE)
+        val expiredPayload = JSONObject().put("discoveryMode", "everyone_on_lan").put("everyoneUntilSecs", 1L).toString()
+        prefs.edit().putString("__enc_pairing_v1", SecureStorage.encryptString(ctx, "databeam:paired-devices:v1", expiredPayload)).commit()
+        val reverted = PairingStore.load(ctx)
+        assertEquals(PairingStore.DiscoveryMode.PAIRED_ONLY, reverted.discoveryMode)
+        assertEquals(0L, reverted.everyoneUntilSecs)
+
+        val bad = "{\"v\":1,\"corrupt\":true}"
+        prefs.edit().putString("__enc_pairing_v1", bad).commit()
+        assertTrue(PairingStore.load(ctx).loadBlocked)
+        PairingStore.saveDeviceName(ctx, "ShouldNotOverwrite")
+        assertEquals(bad, prefs.getString("__enc_pairing_v1", null))
+    }
 }

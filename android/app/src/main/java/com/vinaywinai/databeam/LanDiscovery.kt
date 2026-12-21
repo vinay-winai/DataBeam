@@ -14,9 +14,8 @@ import java.util.ArrayDeque
 /**
  * Android LAN discovery and advertisement using [NsdManager] (zero Location permissions).
  *
- * Only runs while the app is in the foreground and discovery mode is not `Off`.
- * Broadcasts a fresh random instance ID, ephemeral session `EndpointId`, and 5-minute
- * rotating HMAC tags — never a persistent device ID or display name in `Paired only` mode.
+ * Uses a fresh [NsdManager.RegistrationListener] per registration so rotating TXT tags
+ * never trip AOSP's "listener already in use" contract before `onServiceUnregistered`.
  */
 class LanDiscovery(private val context: Context) {
     companion object {
@@ -30,27 +29,11 @@ class LanDiscovery(private val context: Context) {
 
     private var active = false
     private var discovering = false
+    private var activeRegListener: NsdManager.RegistrationListener? = null
     private var registeredName: String? = null
     private var lastAdSignature = ""
     private var resolving = false
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
-
-    private val registrationListener = object : NsdManager.RegistrationListener {
-        override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-            registeredName = serviceInfo.serviceName
-        }
-
-        override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-            registeredName = null
-            lastAdSignature = ""
-        }
-
-        override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
-            registeredName = null
-        }
-
-        override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-    }
 
     private val discoveryListener = object : NsdManager.DiscoveryListener {
         override fun onDiscoveryStarted(regType: String) {
@@ -86,6 +69,46 @@ class LanDiscovery(private val context: Context) {
         }
     }
 
+    private fun newRegistrationListener(): NsdManager.RegistrationListener =
+        object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                synchronized(this@LanDiscovery) {
+                    if (activeRegListener === this) {
+                        registeredName = serviceInfo.serviceName
+                    }
+                }
+            }
+
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                synchronized(this@LanDiscovery) {
+                    if (activeRegListener === this) {
+                        activeRegListener = null
+                        registeredName = null
+                        lastAdSignature = ""
+                    }
+                }
+            }
+
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
+                synchronized(this@LanDiscovery) {
+                    if (activeRegListener === this) {
+                        activeRegListener = null
+                        registeredName = null
+                    }
+                }
+            }
+
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                synchronized(this@LanDiscovery) {
+                    if (activeRegListener === this) {
+                        activeRegListener = null
+                        registeredName = null
+                        lastAdSignature = ""
+                    }
+                }
+            }
+        }
+
     @Synchronized
     fun startOrRefresh() {
         val manager = nsd ?: return
@@ -107,29 +130,38 @@ class LanDiscovery(private val context: Context) {
             unregisterIfNeeded(manager)
             return
         }
-        val sig = "$port|${txt}"
-        if (sig == lastAdSignature && registeredName != null) return
+        val sortedKeys = buildList {
+            val it = txt.keys()
+            while (it.hasNext()) add(it.next())
+            sort()
+        }
+        val sig = "$port|" + sortedKeys.joinToString("&") { "$it=${txt.optString(it)}" }
+        if (sig == lastAdSignature && activeRegListener != null) return
         unregisterIfNeeded(manager)
         val info = NsdServiceInfo().apply {
             serviceName = instanceName
             serviceType = SERVICE_TYPE
             this.port = port
-            val keys = txt.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
+            for (k in sortedKeys) {
                 setAttribute(k, txt.optString(k))
             }
         }
+        val listener = newRegistrationListener()
+        activeRegListener = listener
         lastAdSignature = sig
-        runCatching { manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, registrationListener) }
-            .onFailure { lastAdSignature = "" }
+        runCatching { manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onFailure {
+                if (activeRegListener === listener) {
+                    activeRegListener = null
+                    lastAdSignature = ""
+                }
+            }
     }
 
     @Synchronized
     fun stop() {
         active = false
-        val manager = nsd
-        if (manager != null) {
+        nsd?.let { manager ->
             if (discovering) {
                 runCatching { manager.stopServiceDiscovery(discoveryListener) }
                 discovering = false
@@ -143,10 +175,12 @@ class LanDiscovery(private val context: Context) {
     }
 
     private fun unregisterIfNeeded(manager: NsdManager) {
-        if (registeredName != null || lastAdSignature.isNotEmpty()) {
-            runCatching { manager.unregisterService(registrationListener) }
-            registeredName = null
-            lastAdSignature = ""
+        val old = activeRegListener
+        activeRegListener = null
+        registeredName = null
+        lastAdSignature = ""
+        if (old != null) {
+            runCatching { manager.unregisterService(old) }
         }
     }
 
@@ -196,9 +230,7 @@ class LanDiscovery(private val context: Context) {
         if (ips.length() == 0) return
         val txt = JSONObject()
         for ((k, v) in serviceInfo.attributes) {
-            if (v != null) {
-                txt.put(k, String(v, StandardCharsets.UTF_8))
-            }
+            if (v != null) txt.put(k, String(v, StandardCharsets.UTF_8))
         }
         NativeBridge.pairingUpdateLanPeer(name, ips.toString(), port, txt.toString())
     }

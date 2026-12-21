@@ -30,6 +30,8 @@ fn manager_slot() -> &'static Mutex<Option<Arc<PairingManager>>> {
 struct PairingConfigInput {
     device_name: String,
     discovery_mode: String,
+    #[serde(default)]
+    everyone_until_secs: Option<u64>,
     #[serde(default = "default_true")]
     wan_enabled: bool,
     #[serde(default)]
@@ -40,89 +42,70 @@ fn default_true() -> bool {
     true
 }
 
+fn get_manager() -> Option<Arc<PairingManager>> {
+    manager_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn current_manager() -> Result<Arc<PairingManager>, String> {
+    get_manager().ok_or_else(|| "Pairing service not initialized.".to_string())
+}
+
 pub fn configure(json_input: &str) -> Result<Value, String> {
     let cfg: PairingConfigInput =
         serde_json::from_str(json_input).map_err(|e| format!("Invalid pairing config: {e}"))?;
     let mode = DiscoveryMode::from_wire(&cfg.discovery_mode);
     let mut slot = manager_slot().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = slot.as_ref() {
-        existing.configure(cfg.device_name, mode, cfg.wan_enabled, cfg.peers);
+        existing.configure(cfg.device_name, mode, cfg.everyone_until_secs, cfg.wan_enabled, cfg.peers);
         return Ok(json!({"ok": true}));
     }
-    let mgr = PairingManager::new(cfg.device_name, mode, cfg.wan_enabled, cfg.peers)?;
-    *slot = Some(mgr);
+    *slot = Some(PairingManager::new(
+        cfg.device_name,
+        mode,
+        cfg.everyone_until_secs,
+        cfg.wan_enabled,
+        cfg.peers,
+    )?);
     Ok(json!({"ok": true}))
 }
 
-fn current_manager() -> Result<Arc<PairingManager>, String> {
-    manager_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .ok_or_else(|| "Pairing service not initialized.".to_string())
-}
-
 pub fn poll_events() -> Value {
-    let mgr = manager_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let Some(mgr) = mgr else {
-        return json!([]);
-    };
-    serde_json::to_value(mgr.drain_events()).unwrap_or_else(|_| json!([]))
+    get_manager()
+        .and_then(|mgr| serde_json::to_value(mgr.drain_events()).ok())
+        .unwrap_or_else(|| json!([]))
 }
 
 pub fn snapshot() -> Value {
-    let mgr = manager_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let Some(mgr) = mgr else {
-        return json!({
-            "discovery_mode": "off",
-            "everyone_remaining_secs": 0,
-            "wan_enabled": false,
-            "lan_ready": false,
-            "lan_port": 0,
-            "active_wan_peer_ids": [],
-            "active_wan_endpoint_count": 0,
-            "lan_peers": [],
-        });
-    };
-    serde_json::to_value(mgr.snapshot()).unwrap_or_else(|_| json!({}))
+    get_manager()
+        .and_then(|mgr| serde_json::to_value(mgr.snapshot()).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "discovery_mode": "off",
+                "everyone_remaining_secs": 0,
+                "wan_enabled": false,
+                "lan_ready": false,
+                "lan_port": 0,
+                "active_wan_peer_ids": [],
+                "active_wan_endpoint_count": 0,
+                "lan_peers": [],
+            })
+        })
 }
 
 pub fn lan_advertised_info() -> Value {
-    let mgr = manager_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let Some(mgr) = mgr else {
-        return json!(null);
-    };
-    let Some(info) = mgr.lan_advertised_info(identity::unix_now_secs()) else {
+    let Some(info) = get_manager().and_then(|m| m.lan_advertised_info(identity::unix_now_secs())) else {
         return json!(null);
     };
     let mut txt = serde_json::Map::new();
     txt.insert("v".into(), json!("1"));
-    txt.insert(
-        "m".into(),
-        json!(if info.mode == DiscoveryMode::EveryoneOnLan {
-            "e"
-        } else {
-            "p"
-        }),
-    );
+    txt.insert("m".into(), json!(if info.mode == DiscoveryMode::EveryoneOnLan { "e" } else { "p" }));
     txt.insert("e".into(), json!(info.endpoint_id_hex));
     for (k, v) in info.tag_entries {
         txt.insert(k, json!(v));
     }
     if info.mode == DiscoveryMode::EveryoneOnLan {
-        if let Some(name) = info.display_name {
-            if !name.is_empty() {
-                txt.insert("n".into(), json!(name));
-            }
+        if let Some(name) = info.display_name.filter(|n| !n.is_empty()) {
+            txt.insert("n".into(), json!(name));
         }
     }
     let should_advertise = info.mode == DiscoveryMode::EveryoneOnLan
@@ -136,43 +119,43 @@ pub fn lan_advertised_info() -> Value {
 }
 
 pub fn update_lan_peer(key: &str, ips_json: &str, port: u16, txt_json: &str) {
-    let Ok(mgr) = current_manager() else {
-        return;
-    };
-    let Ok(ip_strs) = serde_json::from_str::<Vec<String>>(ips_json) else {
+    let (Ok(mgr), Ok(ip_strs), Ok(txt)) = (
+        current_manager(),
+        serde_json::from_str::<Vec<String>>(ips_json),
+        serde_json::from_str::<HashMap<String, String>>(txt_json),
+    ) else {
         return;
     };
     let ips: Vec<IpAddr> = ip_strs.iter().filter_map(|s| s.parse().ok()).collect();
-    let Ok(txt) = serde_json::from_str::<HashMap<String, String>>(txt_json) else {
-        return;
-    };
     mgr.update_lan_peer_from_txt(key, &ips, port, &txt);
 }
 
 pub fn remove_lan_peer(key: &str) {
-    if let Ok(mgr) = current_manager() {
+    if let Some(mgr) = get_manager() {
         mgr.remove_lan_peer(key);
     }
 }
 
 pub fn clear_lan_peers() {
-    if let Ok(mgr) = current_manager() {
+    if let Some(mgr) = get_manager() {
         mgr.clear_lan_peers();
     }
 }
 
 pub fn start_pairing_host() -> Result<Value, String> {
-    let sid = current_manager()?.start_pairing_host()?;
-    Ok(json!({"sessionId": sid}))
+    Ok(json!({"sessionId": current_manager()?.start_pairing_host()?}))
 }
 
 pub fn respond_pairing_confirm(session_id: &str, approved: bool) -> Result<Value, String> {
+    if session_id.is_empty() {
+        return Err("Missing pairing session ID.".into());
+    }
     current_manager()?.respond_pairing_confirm(session_id, approved);
     Ok(json!({"ok": true}))
 }
 
 pub fn cancel_pairing() {
-    if let Ok(mgr) = current_manager() {
+    if let Some(mgr) = get_manager() {
         mgr.cancel_pairing();
     }
 }
@@ -183,6 +166,9 @@ pub fn join_pairing(qr_raw: &str) -> Result<Value, String> {
 }
 
 pub fn revoke_peer(peer_id: &str) -> Result<Value, String> {
+    if peer_id.is_empty() {
+        return Err("Missing peer ID.".into());
+    }
     current_manager()?.revoke_peer(peer_id);
     Ok(json!({"ok": true}))
 }

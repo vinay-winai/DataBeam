@@ -695,6 +695,15 @@ fn jni_json_result(env: JNIEnv, res: Result<Value, String>) -> jstring {
     into_jstring(env, val.to_string())
 }
 
+fn read_jstring(env: &mut JNIEnv, value: &JString, label: &str) -> Result<String, String> {
+    if value.is_null() {
+        return Err(format!("Missing {label}."));
+    }
+    env.get_string(value)
+        .map(String::from)
+        .map_err(|_| format!("Could not read {label}."))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingConfigure(
     mut env: JNIEnv,
@@ -702,9 +711,10 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingConfigur
     config_json: JString,
 ) -> jstring {
     ensure_tracing_initialized();
-    let input = env.get_string(&config_json).map(String::from).unwrap_or_default();
-    let res = std::panic::catch_unwind(|| pairing::configure(&input))
-        .unwrap_or_else(|_| Err("Pairing configure panic".into()));
+    let res = read_jstring(&mut env, &config_json, "pairing config").and_then(|input| {
+        std::panic::catch_unwind(|| pairing::configure(&input))
+            .unwrap_or_else(|_| Err("Pairing configure panic".into()))
+    });
     jni_json_result(env, res)
 }
 
@@ -747,9 +757,13 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingUpdateLa
     port: jni::sys::jint,
     txt_json: JString,
 ) {
-    let k = env.get_string(&key).map(String::from).unwrap_or_default();
-    let ips = env.get_string(&ips_json).map(String::from).unwrap_or_default();
-    let txt = env.get_string(&txt_json).map(String::from).unwrap_or_default();
+    let (Ok(k), Ok(ips), Ok(txt)) = (
+        read_jstring(&mut env, &key, "peer key"),
+        read_jstring(&mut env, &ips_json, "IP list"),
+        read_jstring(&mut env, &txt_json, "TXT map"),
+    ) else {
+        return;
+    };
     if port > 0 && port <= u16::MAX as i32 {
         let _ = std::panic::catch_unwind(|| pairing::update_lan_peer(&k, &ips, port as u16, &txt));
     }
@@ -761,7 +775,9 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingRemoveLa
     _: JClass,
     key: JString,
 ) {
-    let k = env.get_string(&key).map(String::from).unwrap_or_default();
+    let Ok(k) = read_jstring(&mut env, &key, "peer key") else {
+        return;
+    };
     let _ = std::panic::catch_unwind(|| pairing::remove_lan_peer(&k));
 }
 
@@ -790,9 +806,10 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingRespondC
     session_id: JString,
     approved: jboolean,
 ) -> jstring {
-    let sid = env.get_string(&session_id).map(String::from).unwrap_or_default();
-    let res = std::panic::catch_unwind(|| pairing::respond_pairing_confirm(&sid, approved != 0))
-        .unwrap_or_else(|_| Err("Pairing confirm panic".into()));
+    let res = read_jstring(&mut env, &session_id, "session ID").and_then(|sid| {
+        std::panic::catch_unwind(|| pairing::respond_pairing_confirm(&sid, approved != 0))
+            .unwrap_or_else(|_| Err("Pairing confirm panic".into()))
+    });
     jni_json_result(env, res)
 }
 
@@ -810,9 +827,10 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingJoin(
     _: JClass,
     qr_raw: JString,
 ) -> jstring {
-    let raw = env.get_string(&qr_raw).map(String::from).unwrap_or_default();
-    let res = std::panic::catch_unwind(|| pairing::join_pairing(&raw))
-        .unwrap_or_else(|_| Err("Pairing join panic".into()));
+    let res = read_jstring(&mut env, &qr_raw, "pairing code").and_then(|raw| {
+        std::panic::catch_unwind(|| pairing::join_pairing(&raw))
+            .unwrap_or_else(|_| Err("Pairing join panic".into()))
+    });
     jni_json_result(env, res)
 }
 
@@ -822,9 +840,10 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingRevokePe
     _: JClass,
     peer_id: JString,
 ) -> jstring {
-    let pid = env.get_string(&peer_id).map(String::from).unwrap_or_default();
-    let res = std::panic::catch_unwind(|| pairing::revoke_peer(&pid))
-        .unwrap_or_else(|_| Err("Pairing revoke panic".into()));
+    let res = read_jstring(&mut env, &peer_id, "peer ID").and_then(|pid| {
+        std::panic::catch_unwind(|| pairing::revoke_peer(&pid))
+            .unwrap_or_else(|_| Err("Pairing revoke panic".into()))
+    });
     jni_json_result(env, res)
 }
 
@@ -846,11 +865,13 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingSendOffe
     target_id: JString,
     draft_json: JString,
 ) -> jstring {
-    let tk = env.get_string(&target_kind).map(String::from).unwrap_or_default();
-    let tid = env.get_string(&target_id).map(String::from).unwrap_or_default();
-    let draft = env.get_string(&draft_json).map(String::from).unwrap_or_default();
-    let res = std::panic::catch_unwind(|| pairing::send_offer(&tk, &tid, &draft))
-        .unwrap_or_else(|_| Err("Pairing send offer panic".into()));
+    let res = (|| {
+        let tk = read_jstring(&mut env, &target_kind, "target kind")?;
+        let tid = read_jstring(&mut env, &target_id, "target ID")?;
+        let draft = read_jstring(&mut env, &draft_json, "offer draft")?;
+        std::panic::catch_unwind(|| pairing::send_offer(&tk, &tid, &draft))
+            .unwrap_or_else(|_| Err("Pairing send offer panic".into()))
+    })();
     jni_json_result(env, res)
 }
 
