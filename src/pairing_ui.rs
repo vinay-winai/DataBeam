@@ -11,8 +11,7 @@ use crate::pairing::identity::{
     unix_now_secs, DiscoveryMode, PairedDevicesStore, PeerPolicy, MAX_WAN_LISTENER_SLOTS,
 };
 use crate::pairing::protocol::{
-    matches_replacement_offer, sanitize_display_text, OfferEngine, EVERYONE_ON_LAN_TTL_SECS,
-    MAX_NAME_CHARS,
+    sanitize_display_text, OfferEngine, EVERYONE_ON_LAN_TTL_SECS, MAX_NAME_CHARS,
 };
 use crate::pairing::transport::{OfferDraft, PairingEvent, PairingManager, PairingSnapshot};
 use crate::*;
@@ -35,10 +34,8 @@ pub(crate) struct IncomingOfferPrompt {
     pub(crate) secret_value: String,
     pub(crate) summary: String,
     pub(crate) total_bytes: u64,
-    pub(crate) content_hash: Option<String>,
     pub(crate) peer_vpn: bool,
     pub(crate) uses_custom_relay: bool,
-    pub(crate) matched_partial_resume: bool,
 }
 
 #[derive(Clone)]
@@ -47,19 +44,6 @@ pub(crate) enum PairingModalState {
     HostConfirm { session_id: String, peer_name: String, confirm_code: String },
     JoinEntry { code_input: String, error: Option<String>, connecting: bool },
     JoinConfirm { peer_name: String, confirm_code: String },
-}
-
-#[derive(Clone)]
-struct LastSentOfferMeta {
-    offer_id: String,
-    peer_id: String,
-    content_hash: Option<String>,
-}
-
-#[derive(Clone)]
-struct LastIncomingPartialMeta {
-    peer_id: String,
-    content_hash: Option<String>,
 }
 
 #[derive(Clone)]
@@ -81,8 +65,6 @@ pub(crate) struct PairingUiState {
     pub(crate) incoming_queue: VecDeque<IncomingOfferPrompt>,
     pub(crate) pending_offer_target: Option<PendingOfferTarget>,
     pub(crate) dispatched_offer_for_code: Option<String>,
-    last_sent_offer: Option<LastSentOfferMeta>,
-    last_incoming_meta: Option<LastIncomingPartialMeta>,
     pub(crate) status_note: Option<String>,
 }
 
@@ -339,12 +321,6 @@ impl DataBeamApp {
             }
             PairingEvent::PeerRevoked { peer_id } => {
                 self.pairing.incoming_queue.retain(|p| p.peer_id.as_deref() != Some(peer_id.as_str()));
-                if self.pairing.last_incoming_meta.as_ref().is_some_and(|m| m.peer_id == peer_id) {
-                    self.pairing.last_incoming_meta = None;
-                }
-                if self.pairing.last_sent_offer.as_ref().is_some_and(|m| m.peer_id == peer_id) {
-                    self.pairing.last_sent_offer = None;
-                }
                 self.refresh_pairing_snapshot();
             }
             PairingEvent::WanPeerPromoted { peer_id, last_wan_used_secs } => {
@@ -392,30 +368,33 @@ impl DataBeamApp {
             }
             PairingEvent::Error { message } => self.pairing.status_note = Some(message),
             PairingEvent::IncomingOffer {
-                peer_id, peer_name, paired, auto_accept, engine, secret_value,
-                summary, total_bytes, content_hash, peer_vpn, uses_custom_relay, ..
+                offer_id, peer_id, peer_name, paired, auto_accept, engine, secret_value,
+                summary, total_bytes, peer_vpn, uses_custom_relay, ..
             } => {
-                let matched_partial_resume = match (&peer_id, &self.pairing.last_incoming_meta) {
-                    (Some(pid), Some(prev)) => matches_replacement_offer(&prev.peer_id, prev.content_hash.as_deref(), pid, content_hash.as_deref()),
-                    _ => false,
-                };
                 let prompt = IncomingOfferPrompt {
                     peer_id, peer_name, paired, engine, secret_value, summary,
-                    total_bytes, content_hash, peer_vpn, uses_custom_relay, matched_partial_resume,
+                    total_bytes, peer_vpn, uses_custom_relay,
                 };
                 let can_auto = auto_accept
                     && paired
                     && self.transfer_state != TransferState::Running
                     && !(engine == OfferEngine::Croc && uses_custom_relay);
+                let mut did_auto = false;
                 if can_auto {
                     let dest = self.effective_native_receive_folder().unwrap_or_else(|| PathBuf::from("."));
                     if free_space_ok_for_receive(&dest, total_bytes) {
-                        self.accept_incoming_offer(prompt, true);
-                        return;
+                        self.accept_incoming_offer(prompt.clone(), true);
+                        did_auto = self.transfer_state == TransferState::Running;
+                    } else {
+                        self.show_toast("Auto-accept skipped: insufficient free disk space.".into(), WARNING);
                     }
-                    self.show_toast("Auto-accept skipped: insufficient free disk space.".into(), WARNING);
                 }
-                if self.pairing.incoming_queue.len() < 8 {
+                if auto_accept {
+                    if let Some(mgr) = &self.pairing.manager {
+                        mgr.resolve_auto_accept(&offer_id, did_auto);
+                    }
+                }
+                if !did_auto && self.pairing.incoming_queue.len() < 8 {
                     self.pairing.incoming_queue.push_back(prompt);
                 }
             }
@@ -479,26 +458,13 @@ impl DataBeamApp {
         self.dispatch_offer_to_target(target, draft);
     }
 
-    fn dispatch_offer_to_target(&mut self, target: PendingOfferTarget, mut draft: OfferDraft) {
+    fn dispatch_offer_to_target(&mut self, target: PendingOfferTarget, draft: OfferDraft) {
         let Some(mgr) = self.pairing.manager.clone() else {
             self.show_toast("Paired devices service is not running.".into(), WARNING);
             return;
         };
         let (res, name) = match target {
-            PendingOfferTarget::PairedPeer { peer_id, name } => {
-                if let Some(prev) = &self.pairing.last_sent_offer {
-                    if prev.peer_id == peer_id && prev.content_hash.is_some() && prev.content_hash == draft.content_hash {
-                        draft.replaces_offer_id = Some(prev.offer_id.clone());
-                    }
-                }
-                let offer_id = draft.offer_id.clone();
-                let hash = draft.content_hash.clone();
-                let r = mgr.send_offer_to_peer(peer_id.clone(), draft);
-                if r.is_ok() {
-                    self.pairing.last_sent_offer = Some(LastSentOfferMeta { offer_id, peer_id, content_hash: hash });
-                }
-                (r, name)
-            }
+            PendingOfferTarget::PairedPeer { peer_id, name } => (mgr.send_offer_to_peer(peer_id, draft), name),
             PendingOfferTarget::UnpairedLan { lan_key, name } => (mgr.send_offer_to_lan_peer(lan_key, draft), name),
         };
         match res {
@@ -511,9 +477,6 @@ impl DataBeamApp {
         if self.transfer_state == TransferState::Running {
             self.show_toast("Finish or stop the active transfer first.".into(), WARNING);
             return;
-        }
-        if let Some(pid) = prompt.peer_id.clone() {
-            self.pairing.last_incoming_meta = Some(LastIncomingPartialMeta { peer_id: pid, content_hash: prompt.content_hash.clone() });
         }
         self.switch_tool(engine_to_selected_tool(prompt.engine));
         self.reset_transfer();
@@ -889,9 +852,6 @@ impl DataBeamApp {
                 ui.label(format!("Payload: {}", prompt.summary));
                 if prompt.total_bytes > 0 {
                     ui.label(format!("Size: {}", backend::format_size_unit(prompt.total_bytes)));
-                }
-                if prompt.matched_partial_resume {
-                    ui.label(RichText::new("Matches an earlier transfer from this paired device (content hash verified).").size(11.0).color(p.success_text));
                 }
                 if prompt.engine == OfferEngine::Croc && prompt.uses_custom_relay {
                     ui.label(RichText::new("Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting.").size(11.0).color(p.warning_text));

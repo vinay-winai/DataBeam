@@ -142,6 +142,18 @@ pub fn clear_lan_peers() {
     }
 }
 
+pub fn set_listeners_paused(paused: bool) {
+    if let Some(mgr) = get_manager() {
+        mgr.set_listeners_paused(paused);
+    }
+}
+
+pub fn resolve_auto_accept(offer_id: &str, accepted: bool) {
+    if let Some(mgr) = get_manager() {
+        mgr.resolve_auto_accept(offer_id, accepted);
+    }
+}
+
 pub fn start_pairing_host() -> Result<Value, String> {
     Ok(json!({"sessionId": current_manager()?.start_pairing_host()?}))
 }

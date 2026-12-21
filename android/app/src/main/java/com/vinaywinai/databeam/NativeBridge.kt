@@ -19,6 +19,8 @@ object NativeBridge {
     @JvmStatic external fun pairingUpdateLanPeer(key: String, ipsJson: String, port: Int, txtJson: String)
     @JvmStatic external fun pairingRemoveLanPeer(key: String)
     @JvmStatic external fun pairingClearLanPeers()
+    @JvmStatic external fun pairingSetPaused(paused: Boolean)
+    @JvmStatic external fun pairingResolveAutoAccept(offerId: String, accepted: Boolean)
     @JvmStatic external fun pairingStartHost(): String
     @JvmStatic external fun pairingRespondConfirm(sessionId: String, approved: Boolean): String
     @JvmStatic external fun pairingCancel()

@@ -44,6 +44,7 @@ const LAN_PEER_TTL_SECS: u64 = 1_800;
 const PAIR_CONFIRM_WAIT: Duration = Duration::from_secs(60);
 const PAIR_JOIN_CONFIRM_WAIT: Duration = Duration::from_secs(65);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const AUTO_ACCEPT_ACK_WAIT: Duration = Duration::from_secs(2);
 
 type WakeCb = Arc<dyn Fn() + Send + Sync>;
 
@@ -231,7 +232,9 @@ struct PairingInner {
     mdns_wake_cb: Option<WakeCb>,
     reconcile_in_flight: bool,
     reconcile_dirty: bool,
+    paused: bool,
     stopped: bool,
+    pending_auto_acks: HashMap<String, oneshot::Sender<bool>>,
 }
 
 impl PairingInner {
@@ -491,7 +494,9 @@ impl PairingManager {
                 mdns_wake_cb: None,
                 reconcile_in_flight: false,
                 reconcile_dirty: false,
+                paused: false,
                 stopped: false,
+                pending_auto_acks: HashMap::new(),
             }),
             maint_started: Mutex::new(false),
         });
@@ -507,6 +512,47 @@ impl PairingManager {
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub fn set_mdns_wake_callback(&self, cb: WakeCb) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).mdns_wake_cb = Some(cb);
+    }
+
+    /// Confirms whether the UI actually auto-accepted an incoming offer so the sender ACK is truthful.
+    pub fn resolve_auto_accept(&self, offer_id: &str, accepted: bool) {
+        let tx = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_auto_acks
+            .remove(offer_id);
+        if let Some(tx) = tx {
+            let _ = tx.send(accepted);
+        }
+    }
+
+    /// Pauses/resumes idle LAN + WAN `iroh` listeners without cancelling an active QR pairing session.
+    pub fn set_listeners_paused(self: &Arc<Self>, paused: bool) {
+        let drop_routers = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.paused == paused {
+                return;
+            }
+            inner.paused = paused;
+            if paused {
+                inner.lan_peers.clear();
+                let mut all: Vec<Router> = inner.wan_listeners.drain(..).map(|w| w.router).collect();
+                if let Some(r) = inner.lan_router.take() {
+                    all.push(r);
+                }
+                inner.lan_endpoint_id = None;
+                inner.lan_port = 0;
+                all
+            } else {
+                Vec::new()
+            }
+        };
+        if paused {
+            spawn_shutdown_routers(self.rt(), drop_routers, CLOSE_DRAIN_TIMEOUT);
+        } else {
+            self.trigger_reconcile();
+        }
     }
 
     fn emit(&self, ev: PairingEvent) {
@@ -707,7 +753,7 @@ impl PairingManager {
         let (ad, wake) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let (mode, wake) = inner.effective_mode(now_secs);
-            if mode == DiscoveryMode::Off {
+            if mode == DiscoveryMode::Off || inner.paused {
                 (None, wake)
             } else {
                 let info = inner.lan_endpoint_id.filter(|_| inner.lan_port > 0).map(|eid| LanAdvertisedInfo {
@@ -828,6 +874,9 @@ impl PairingManager {
         let routers = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.stopped = true;
+            for (_, tx) in inner.pending_auto_acks.drain() {
+                let _ = tx.send(false);
+            }
             let mut all: Vec<Router> = inner.wan_listeners.drain(..).map(|w| w.router).collect();
             if let Some(r) = inner.lan_router.take() {
                 all.push(r);
@@ -875,9 +924,10 @@ impl PairingManager {
                     let now = unix_now_secs();
                     let (mode, wake) = inner.effective_mode(now);
                     inner.prune_stale_lan_peers(now);
-                    let active = mode != DiscoveryMode::Off
-                        || inner.lan_router.is_some()
-                        || !inner.wan_listeners.is_empty();
+                    let active = !inner.paused
+                        && (mode != DiscoveryMode::Off
+                            || inner.lan_router.is_some()
+                            || !inner.wan_listeners.is_empty());
                     (active, wake)
                 };
                 call_wake(wake);
@@ -928,17 +978,17 @@ impl PairingManager {
 
     async fn reconcile_once(self: &Arc<Self>) {
         let now = unix_now_secs();
-        let (mode, wan_enabled, need_lan, lan_lookup, desired_wan, to_drop, wake) = {
+        let (mode, paused, wan_enabled, need_lan, lan_lookup, desired_wan, to_drop, wake) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let (mode, wake) = inner.effective_mode(now);
-            if mode == DiscoveryMode::Off {
+            if mode == DiscoveryMode::Off || inner.paused {
                 let mut drop: Vec<Router> = inner.wan_listeners.drain(..).map(|w| w.router).collect();
                 if let Some(r) = inner.lan_router.take() {
                     drop.push(r);
                 }
                 inner.lan_endpoint_id = None;
                 inner.lan_port = 0;
-                (mode, false, false, inner.lan_lookup.clone(), Vec::new(), drop, wake)
+                (mode, inner.paused, false, false, inner.lan_lookup.clone(), Vec::new(), drop, wake)
             } else {
                 let need_lan = inner.lan_router.is_none();
                 let mut desired = Vec::new();
@@ -970,12 +1020,12 @@ impl PairingManager {
                     .into_iter()
                     .filter(|(p, b)| !existing.contains(&(p.id.clone(), *b)))
                     .collect();
-                (mode, inner.wan_enabled, need_lan, inner.lan_lookup.clone(), missing, drop, wake)
+                (mode, false, inner.wan_enabled, need_lan, inner.lan_lookup.clone(), missing, drop, wake)
             }
         };
         call_wake(wake);
         spawn_shutdown_routers(self.rt(), to_drop, CLOSE_DRAIN_TIMEOUT);
-        if mode == DiscoveryMode::Off {
+        if mode == DiscoveryMode::Off || paused {
             return;
         }
 
@@ -988,7 +1038,7 @@ impl PairingManager {
                     let router = Router::builder(ep).accept(OFFER_ALPN, handler).spawn();
                     let (stale, mdns_wake) = {
                         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if inner.stopped || inner.discovery_mode == DiscoveryMode::Off || inner.lan_router.is_some() {
+                        if inner.stopped || inner.paused || inner.discovery_mode == DiscoveryMode::Off || inner.lan_router.is_some() {
                             (Some(router), None)
                         } else {
                             inner.lan_endpoint_id = Some(eid);
@@ -1018,6 +1068,7 @@ impl PairingManager {
                 let wanted = {
                     let inner = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
                     !inner.stopped
+                        && !inner.paused
                         && inner.discovery_mode != DiscoveryMode::Off
                         && inner.wan_enabled
                         && inner.peers.iter().any(|p| p.id == peer.id)
@@ -1041,6 +1092,7 @@ impl PairingManager {
                         let stale = {
                             let mut inner = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
                             let valid = !inner.stopped
+                                && !inner.paused
                                 && inner.discovery_mode != DiscoveryMode::Off
                                 && inner.wan_enabled
                                 && inner.peers.iter().any(|p| p.id == peer.id)
@@ -1555,21 +1607,49 @@ async fn handle_incoming_offer(
                 (auto, offer.counter, wake)
             };
             call_wake(wake);
-            let reason = if auto_accept { "auto_accepted" } else { "queued" };
-            let mac = sign_offer_ack(&peer.pair_psk, &tls_exporter, &offer.nonce, true, reason);
+            let offer_id = offer.offer_id.clone();
+            let offer_nonce = offer.nonce.clone();
+            let auto_rx = if auto_accept {
+                let (tx, rx) = oneshot::channel();
+                let wake = {
+                    let mut inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.pending_auto_acks.insert(offer_id.clone(), tx);
+                    let w1 = inner.push_event(PairingEvent::PeerRxCounterUpdated {
+                        peer_id: peer.id.clone(),
+                        last_rx_counter: counter_val,
+                    });
+                    let w2 = inner.push_event(make_incoming_offer(offer, Some(peer.id), peer.name, true, true));
+                    w1.or(w2)
+                };
+                call_wake(wake);
+                Some(rx)
+            } else {
+                let wake = {
+                    let mut inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let w1 = inner.push_event(PairingEvent::PeerRxCounterUpdated {
+                        peer_id: peer.id.clone(),
+                        last_rx_counter: counter_val,
+                    });
+                    let w2 = inner.push_event(make_incoming_offer(offer, Some(peer.id), peer.name, true, false));
+                    w1.or(w2)
+                };
+                call_wake(wake);
+                None
+            };
+            let actually_auto = match auto_rx {
+                Some(rx) => match tokio::time::timeout(AUTO_ACCEPT_ACK_WAIT, rx).await {
+                    Ok(Ok(accepted)) => accepted,
+                    _ => {
+                        manager.inner.lock().unwrap_or_else(|e| e.into_inner()).pending_auto_acks.remove(&offer_id);
+                        false
+                    }
+                },
+                None => false,
+            };
+            let reason = if actually_auto { "auto_accepted" } else { "queued" };
+            let mac = sign_offer_ack(&peer.pair_psk, &tls_exporter, &offer_nonce, true, reason);
             let _ = write_ack(&mut send, true, reason, Some(mac)).await;
             let _ = send.finish();
-
-            let wake = {
-                let mut inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let w1 = inner.push_event(PairingEvent::PeerRxCounterUpdated {
-                    peer_id: peer.id.clone(),
-                    last_rx_counter: counter_val,
-                });
-                let w2 = inner.push_event(make_incoming_offer(offer, Some(peer.id), peer.name, true, auto_accept));
-                w1.or(w2)
-            };
-            call_wake(wake);
             Ok(())
         }
         WireControlEnvelope::Unpaired { mut offer } => {
@@ -2027,12 +2107,55 @@ mod tests {
             let w = send_paired_offer_lan(None, &[0x99u8; 32], rx_addr.id, &addrs, &offer).await;
             assert!(w.is_err() || !w.unwrap().accepted);
 
-            let ok = send_paired_offer_lan(None, &psk, rx_addr.id, &addrs, &offer).await.unwrap();
+            let send_mgr = Arc::clone(&rx_mgr);
+            let send_offer = offer.clone();
+            let send_addrs = addrs.clone();
+            let ok_task = tokio::spawn(async move {
+                send_paired_offer_lan(None, &psk, rx_addr.id, &send_addrs, &send_offer).await
+            });
+            wait_for(|| {
+                rx_mgr.drain_events().into_iter().find_map(|ev| match ev {
+                    PairingEvent::IncomingOffer { offer_id, paired: true, auto_accept: true, summary, .. }
+                        if summary == "hello.txt" => Some(offer_id),
+                    _ => None,
+                })
+            }).await;
+            rx_mgr.resolve_auto_accept("off1", true);
+            let ok = ok_task.await.unwrap().unwrap();
             assert!(ok.accepted && ok.reason == "auto_accepted");
-            assert!(rx_mgr.drain_events().iter().any(|ev| matches!(
-                ev, PairingEvent::IncomingOffer { paired: true, auto_accept: true, summary, .. } if summary == "hello.txt"
-            )));
             assert!(send_paired_offer_lan(None, &psk, rx_addr.id, &addrs, &offer).await.is_err());
+
+            // Pause/resume tears down idle LAN listener and rebinds with a new ephemeral EndpointId.
+            let old_id = rx_addr.id;
+            send_mgr.set_listeners_paused(true);
+            wait_for(|| send_mgr.lan_endpoint_addr().is_none().then_some(())).await;
+            send_mgr.set_listeners_paused(false);
+            let rx_addr = wait_for(|| send_mgr.lan_endpoint_addr()).await;
+            assert_ne!(rx_addr.id, old_id);
+            let addrs: Vec<SocketAddr> = rx_addr
+                .addrs
+                .iter()
+                .filter_map(|a| match a { TransportAddr::Ip(s) => Some(*s), _ => None })
+                .collect();
+
+            // Declined auto-accept reports truthful "queued" ACK (never misleading "auto_accepted").
+            let q_offer = build_offer_payload(
+                "off_q".into(), "Device A", OfferEngine::Sendme, false, "blobabcdefghijk".into(),
+                "busy.txt", 42, 1, Some("b".repeat(64)), None, false, false, unix_now_millis() + 5,
+            );
+            let q_addrs = addrs.clone();
+            let q_task = tokio::spawn(async move {
+                send_paired_offer_lan(None, &psk, rx_addr.id, &q_addrs, &q_offer).await
+            });
+            wait_for(|| {
+                rx_mgr.drain_events().into_iter().find_map(|ev| match ev {
+                    PairingEvent::IncomingOffer { offer_id, summary, .. } if summary == "busy.txt" => Some(offer_id),
+                    _ => None,
+                })
+            }).await;
+            rx_mgr.resolve_auto_accept("off_q", false);
+            let q_ack = q_task.await.unwrap().unwrap();
+            assert!(q_ack.accepted && q_ack.reason == "queued");
 
             rx_mgr.revoke_peer("peer-a-on-b");
             let o2 = build_offer_payload(

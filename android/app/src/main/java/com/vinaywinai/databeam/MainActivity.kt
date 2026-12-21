@@ -86,7 +86,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var headerUpdateBadge:TextView
     private var vpnCallbackRegistered=false
     private var lastKnownVpnActive:Boolean?=null
-    private var scannedPeerVpnCode=""
+    internal var scannedPeerVpnCode=""
     private var lastScanLaunchAtMs=0L
     private val vpnNetworkCallback=object:ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network:Network) { NetworkStatus.clearSlowPath(); runOnUiThread { if(!isDestroyed) updateVpnBadges() } }
@@ -1918,12 +1918,20 @@ class MainActivity:ComponentActivity() {
             vpnCallbackRegistered=runCatching{cm.registerDefaultNetworkCallback(vpnNetworkCallback)}.isSuccess
         }
         updateVpnBadges()
-        if(pairingState.initialized && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF){
-            pairingState.lanDiscovery?.startOrRefresh()
+        if(pairingState.initialized && !PairingStore.load(this).loadBlocked){
+            runCatching{NativeBridge.pairingSetPaused(false)}
+            if(PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF){
+                pairingState.lanDiscovery?.startOrRefresh()
+            }
         }
     }
     override fun onStop(){
-        pairingState.lanDiscovery?.stop()
+        if(!isChangingConfigurations){
+            pairingState.lanDiscovery?.stop()
+            if(pairingState.initialized){
+                runCatching{NativeBridge.pairingSetPaused(true)}
+            }
+        }
         if(vpnCallbackRegistered){
             runCatching{getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(vpnNetworkCallback)}
             vpnCallbackRegistered=false
@@ -1949,5 +1957,5 @@ class MainActivity:ComponentActivity() {
         }
     }
     override fun onPause(){flushPendingSendCodeSave();handler.removeCallbacks(ticker);super.onPause()}
-    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);clearPairingDialogs();pairingState.lanDiscovery?.stop();qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
+    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);clearPairingDialogs();if(!isChangingConfigurations){pairingState.lanDiscovery?.stop();if(pairingState.initialized){runCatching{NativeBridge.pairingSetPaused(true);NativeBridge.pairingCancel()}}};qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
 }

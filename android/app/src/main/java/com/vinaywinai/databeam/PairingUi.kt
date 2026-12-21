@@ -47,11 +47,6 @@ internal class PairingSessionState {
     var pendingTargetName = ""
     var pendingTargetAtMs = 0L
     var dispatchedOfferForValue = ""
-    var lastSentPeerId = ""
-    var lastSentOfferId = ""
-    var lastSentHash = ""
-    var lastIncomingPeerId = ""
-    var lastIncomingHash = ""
 
     fun clearPendingTarget() {
         pendingTargetKind = ""
@@ -69,6 +64,8 @@ private fun nativeError(rawCall: () -> String, fallback: String): Pair<JSONObjec
 
 internal fun MainActivity.initPairing() {
     if (pairingState.initialized) return
+    val cfg = PairingStore.load(this)
+    if (cfg.loadBlocked) return
     pairingState.initialized = true
     runCatching { NativeBridge.pairingConfigure(PairingStore.toNativeConfigJson(this)) }
     if (pairingState.lanDiscovery == null) {
@@ -77,6 +74,7 @@ internal fun MainActivity.initPairing() {
 }
 
 internal fun MainActivity.syncPairingConfig() {
+    if (PairingStore.load(this).loadBlocked) return
     initPairing()
     runCatching { NativeBridge.pairingConfigure(PairingStore.toNativeConfigJson(this)) }
     pairingState.lanDiscovery?.startOrRefresh()
@@ -204,10 +202,6 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
                 pairingState.incomingDialog = null
                 pairingState.displayedIncomingOffer = null
             }
-            if (pairingState.lastIncomingPeerId == pid) {
-                pairingState.lastIncomingPeerId = ""
-                pairingState.lastIncomingHash = ""
-            }
             refreshPairingSnapshot(force = true)
             refreshPairingSendBar()
         }
@@ -244,7 +238,11 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             val totalBytes = ev.optLong("total_bytes")
             val canAuto = paired && autoAccept && !customRelay && !TransferService.isBusy() &&
                 !configurationLocked() && hasEnoughFreeSpace(totalBytes)
-            if (canAuto && acceptIncomingOffer(ev, auto = true)) return
+            val didAuto = canAuto && acceptIncomingOffer(ev, auto = true)
+            if (autoAccept) {
+                runCatching { NativeBridge.pairingResolveAutoAccept(ev.optString("offer_id"), didAuto) }
+            }
+            if (didAuto) return
             if (paired && autoAccept && !hasEnoughFreeSpace(totalBytes)) {
                 Toast.makeText(this, "Auto-accept skipped: not enough free space.", Toast.LENGTH_LONG).show()
             }
@@ -271,14 +269,12 @@ internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean): Bo
         Toast.makeText(this, "Finish or pause the active transfer first.", Toast.LENGTH_LONG).show()
         return false
     }
-    val peerId = ev.optString("peer_id")
-    if (peerId.isNotEmpty()) {
-        pairingState.lastIncomingPeerId = peerId
-        pairingState.lastIncomingHash = ev.optString("content_hash")
-    }
-    selectMode(engineLabel(ev.optString("engine")))
+    val engine = ev.optString("engine")
+    val secret = ev.optString("secret_value")
+    scannedPeerVpnCode = if (engine == "croc" && ev.optBoolean("peer_vpn")) secret else ""
+    selectMode(engineLabel(engine))
     selectTab("receive")
-    code.setText(ev.optString("secret_value"))
+    code.setText(secret)
     val started = runCatching { launch("receive") }.onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
     if (started && auto) {
         Toast.makeText(this, "Auto-accepted ${ev.optString("summary")} from ${ev.optString("peer_name")}", Toast.LENGTH_LONG).show()
@@ -294,18 +290,11 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
     val customRelayWarn = if (ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")) {
         "\n\nWarning: Sender is using a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
     } else ""
-    val incomingHash = ev.optString("content_hash")
-    val matchesPartial = paired &&
-        pairingState.lastIncomingPeerId.isNotEmpty() &&
-        pairingState.lastIncomingPeerId == ev.optString("peer_id") &&
-        incomingHash.length == 64 &&
-        incomingHash.equals(pairingState.lastIncomingHash, ignoreCase = true)
-    val matchNote = if (matchesPartial) "\n\nMatches an earlier transfer from this paired device." else ""
     val badge = if (paired) "Paired" else "Unpaired LAN"
     pairingState.displayedIncomingOffer = ev
     pairingState.incomingDialog = AlertDialog.Builder(this)
         .setTitle(if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)")
-        .setMessage("From: ${ev.optString("peer_name")} ($badge)\nEngine: ${engineLabel(ev.optString("engine"))}\nPayload: ${ev.optString("summary")}$sizeText$matchNote$customRelayWarn")
+        .setMessage("From: ${ev.optString("peer_name")} ($badge)\nEngine: ${engineLabel(ev.optString("engine"))}\nPayload: ${ev.optString("summary")}$sizeText$customRelayWarn")
         .setCancelable(false)
         .setPositiveButton("Accept") { _, _ ->
             if (acceptIncomingOffer(ev, auto = false)) {
@@ -396,19 +385,10 @@ private fun MainActivity.maybeDispatchPendingPairingOffer() {
 }
 
 private fun MainActivity.dispatchPairingOffer(kind: String, id: String, name: String, draft: JSONObject) {
-    val hash = draft.optString("content_hash")
-    if (kind == "paired" && pairingState.lastSentPeerId == id && hash.isNotEmpty() && hash == pairingState.lastSentHash) {
-        draft.put("replaces_offer_id", pairingState.lastSentOfferId)
-    }
     val (res, err) = nativeError({ NativeBridge.pairingSendOffer(kind, id, draft.toString()) }, "Could not send offer to $name.")
     if (res == null || err != null) {
         Toast.makeText(this, err ?: "Could not send offer to $name.", Toast.LENGTH_LONG).show()
         return
-    }
-    if (kind == "paired") {
-        pairingState.lastSentPeerId = id
-        pairingState.lastSentOfferId = draft.optString("offer_id")
-        pairingState.lastSentHash = hash
     }
     Toast.makeText(this, "Sending offer to $name…", Toast.LENGTH_SHORT).show()
 }

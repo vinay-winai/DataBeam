@@ -790,6 +790,28 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingClearLan
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingSetPaused(
+    _: JNIEnv,
+    _: JClass,
+    paused: jboolean,
+) {
+    let _ = std::panic::catch_unwind(|| pairing::set_listeners_paused(paused != 0));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingResolveAutoAccept(
+    mut env: JNIEnv,
+    _: JClass,
+    offer_id: JString,
+    accepted: jboolean,
+) {
+    let Ok(oid) = read_jstring(&mut env, &offer_id, "offer ID") else {
+        return;
+    };
+    let _ = std::panic::catch_unwind(|| pairing::resolve_auto_accept(&oid, accepted != 0));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_pairingStartHost(
     env: JNIEnv,
     _: JClass,
