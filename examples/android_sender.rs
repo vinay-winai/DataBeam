@@ -3,7 +3,7 @@
 #[path = "../src/croc_relays.rs"]
 mod croc_relays;
 #[allow(dead_code, unused_imports)]
-#[path = "../src/backend.rs"]
+#[path = "../src/backend/mod.rs"]
 mod backend;
 use backend::{spawn_sendme_sender, NativeRelayModeOption, SendmeSendOptions, TransferMsg};
 use std::{path::PathBuf, time::Duration};

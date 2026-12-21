@@ -1,0 +1,2227 @@
+use crate::*;
+use eframe::egui;
+use egui::{Color32, RichText, Vec2};
+use std::path::PathBuf;
+use std::time::Instant;
+
+impl DataBeamApp {
+    pub(crate) fn show_top_bar(&mut self, ctx: &egui::Context) {
+        // ── Top Bar ─────────────────────────────────────────
+        let p = Palette::for_ctx(ctx);
+        let narrow = ctx.available_rect().width() < WINDOW_MIN_W;
+        let vpn_height = match (self.vpn_status_badge().is_some(), narrow) {
+            (true, true) => 46.0,
+            (true, false) => 26.0,
+            (false, _) => 0.0,
+        };
+        let min_height = if narrow { 70.0 } else { 42.0 } + vpn_height;
+        egui::TopBottomPanel::top("top_bar")
+            .min_height(min_height)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.bg_panel)
+                    .inner_margin(egui::Margin::symmetric(12, 7)),
+            )
+            .show(ctx, |ui| {
+                let (engine_color, engine_name) = match self.selected_tool {
+                    SelectedTool::Croc => (CROC_COLOR, "🐊 croc"),
+                    SelectedTool::Sendme => (SENDME_COLOR, "📡 sendme"),
+                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "⚡ easysendme"),
+                };
+                let mut tools_on_second_row = true;
+                ui.horizontal_wrapped(|ui| {
+                    let accent = engine_color;
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().button_padding.x = 7.0;
+                    ui.label(RichText::new("⚡").size(18.0).color(accent));
+
+                    ui.scope(|ui| {
+                        let mut style = (*ui.style()).as_ref().clone();
+                        style.visuals.widgets.active.bg_fill = accent;
+                        style.visuals.widgets.active.fg_stroke =
+                            egui::Stroke::new(1.0_f32, Color32::BLACK);
+                        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent);
+                        style.visuals.selection.bg_fill = accent;
+                        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::BLACK);
+                        ui.set_style(style);
+
+                        let transfer_running = self.transfer_state == TransferState::Running;
+                        let mut home_button_height = ui.spacing().interact_size.y;
+                        for (label, view) in &[
+                            ("🏠 Home", AppView::Home),
+                            ("📤 Send", AppView::Send),
+                            ("📥 Receive", AppView::Receive),
+                        ] {
+                            let active = self.view == *view;
+                            let return_to_active = (self.view == AppView::History
+                                && self.history_return_view == *view)
+                                || (self.view == AppView::Settings
+                                    && self.settings_return_view == *view);
+                            let enabled = !transfer_running || active || return_to_active;
+                            let c = if active {
+                                Color32::BLACK
+                            } else if !enabled {
+                                p.text_muted
+                            } else {
+                                p.text_secondary
+                            };
+                            let btn = ui.add_enabled(
+                                enabled,
+                                egui::SelectableLabel::new(
+                                    active,
+                                    RichText::new(*label).size(12.0).color(c),
+                                ),
+                            );
+                            if *view == AppView::Home {
+                                home_button_height = btn.rect.height();
+                            }
+                            if btn.clicked() && self.view != *view && enabled {
+                                self.view = *view;
+                                if !transfer_running {
+                                    self.croc_browser_send = false;
+                                    // Clear receive/transfer state when switching tabs, but keep selected Send items.
+                                    self.receive_code.clear();
+                                    self.reset_transfer();
+                                }
+                            }
+                        }
+
+                        if history_button(ui, home_button_height, self.view == AppView::History).clicked() {
+                            if self.view != AppView::History {
+                                self.history_return_view = match self.view {
+                                    AppView::Settings => self.settings_return_view,
+                                    other => other,
+                                };
+                                if self.view == AppView::Send {
+                                    self.history_tab = croc_history::HistoryDirection::Send;
+                                } else if self.view == AppView::Receive {
+                                    self.history_tab = croc_history::HistoryDirection::Receive;
+                                }
+                                self.invalidate_history_cache();
+                                self.view = AppView::History;
+                            } else {
+                                self.view = match self.history_return_view {
+                                    AppView::History | AppView::Settings => AppView::Home,
+                                    other => other,
+                                };
+                            }
+                        }
+
+                        let unread_news = self.troubleshoot_news.has_unread();
+                        let troubleshoot_button = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().button_padding.y = 0.0;
+                                ui.add(
+                                    egui::Button::new(
+                                        RichText::new("?").size(18.0).color(p.text_secondary),
+                                    )
+                                    .min_size(egui::vec2(28.0, home_button_height)),
+                                )
+                            })
+                            .inner;
+                        if unread_news {
+                            notification_dot(ui, &troubleshoot_button);
+                        }
+                        if troubleshoot_button
+                            .on_hover_text(if unread_news {
+                                "New troubleshooting guide or release news"
+                            } else {
+                                "Open troubleshooting guide and release news"
+                            })
+                            .clicked()
+                            && self.ensure_online_for_action()
+                        {
+                            match open::that(troubleshoot::GUIDE_URL) {
+                                Ok(()) => {
+                                    if self.troubleshoot_news.mark_read() {
+                                        self.mark_settings_dirty();
+                                    }
+                                }
+                                Err(error) => self.show_toast(
+                                    format!("Could not open troubleshooting guide: {error}"), ERROR,
+                                ),
+                            }
+                        }
+                    });
+
+                    let tools_width = status_badge_width(ui, engine_name)
+                        + ui.spacing().item_spacing.x
+                        + 26.0;
+                    if ui.available_size_before_wrap().x >= tools_width {
+                        self.show_header_tools(ui, engine_name, engine_color);
+                        tools_on_second_row = false;
+                    }
+                });
+                if tools_on_second_row {
+                    ui.horizontal(|ui| {
+                        self.show_header_tools(ui, engine_name, engine_color);
+                    });
+                }
+                if let Some(badge) = self.vpn_status_badge() {
+                    ui.add_space(2.0);
+                    status_badge(ui, &badge, WARNING);
+                }
+            });
+    }
+
+    pub(crate) fn show_header_tools(&mut self, ui: &mut egui::Ui, engine: &str, color: Color32) {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().button_padding.x = 7.0;
+        let settings_width = 26.0;
+        let gap = ui.spacing().item_spacing.x;
+        let space = ui.available_size_before_wrap().x - status_badge_width(ui, engine)
+            - settings_width - 2.0 * gap;
+        if space > 0.0 {
+            ui.add_space(space);
+        }
+        status_badge(ui, engine, color);
+        let p = Palette::for_ui(ui);
+        let settings_active = self.view == AppView::Settings;
+        if ui
+            .add_sized(
+                egui::vec2(settings_width, 22.0),
+                egui::Button::new(RichText::new("⚙").size(14.0).color(if settings_active { color } else { p.text_secondary }))
+                    .frame(false),
+            )
+            .on_hover_text("Settings")
+            .clicked()
+        {
+            if !settings_active {
+                self.settings_return_view = match self.view {
+                    AppView::History => self.history_return_view,
+                    other => other,
+                };
+                self.view = AppView::Settings;
+            } else {
+                self.view = match self.settings_return_view {
+                    AppView::Settings | AppView::History => AppView::Home,
+                    other => other,
+                };
+            }
+        }
+    }
+
+    pub(crate) fn croc_history_path() -> Option<PathBuf> {
+        Some(Self::settings_file_path()?.parent()?.join("croc-receives"))
+    }
+
+    pub(crate) fn send_history_path() -> Option<PathBuf> {
+        Some(Self::croc_history_path()?.join("send"))
+    }
+
+    pub(crate) fn format_history_metadata(
+        timestamp: Option<u64>,
+        elapsed_ms: Option<u64>,
+        route: Option<CrocRoute>,
+    ) -> String {
+        let mut info = Vec::new();
+        if let Some(date) = timestamp
+            .and_then(|value| i64::try_from(value).ok())
+            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        {
+            info.push(date.with_timezone(&chrono::Local).format("%d %b %Y %H:%M").to_string());
+        }
+        if let Some(ms) = elapsed_ms {
+            let seconds = ms / 1000;
+            info.push(format!(
+                "Elapsed {}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            ));
+        }
+        if let Some(route) = route {
+            info.push(
+                match route {
+                    CrocRoute::Direct => "Direct",
+                    CrocRoute::Derp => "DERP relay",
+                    CrocRoute::Relay => "Relay",
+                }
+                .to_owned(),
+            );
+        }
+        info.join(" · ")
+    }
+
+    pub(crate) fn show_engine_info_modal(&mut self, ctx: &egui::Context) {
+        if !self.engine_info_open {
+            return;
+        }
+        let mut open = true;
+        let p = Palette::for_ctx(ctx);
+        let screen = ctx.screen_rect();
+        let modal_width = (screen.width() - 32.0).clamp(260.0, 380.0);
+        let scroll_height = (screen.height() - 140.0).clamp(160.0, 360.0);
+        egui::Window::new("About transfer engines")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(modal_width)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.engine_info_tab, EngineInfoTab::Pros, "Pros");
+                    ui.selectable_value(&mut self.engine_info_tab, EngineInfoTab::Cons, "Cons");
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(self.engine_info_tab)
+                    .max_height(scroll_height)
+                    .show(ui, |ui| {
+                    for section in ENGINE_INFO_SECTIONS {
+                        ui.strong(section.name);
+                        let items = match self.engine_info_tab {
+                            EngineInfoTab::Pros => section.pros,
+                            EngineInfoTab::Cons => section.cons,
+                        };
+                        for item in items {
+                            ui.label(
+                                RichText::new(format!("- {item}"))
+                                    .size(12.0)
+                                    .color(p.text_secondary),
+                            );
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        self.engine_info_open = false;
+                    }
+                });
+            });
+        if !open {
+            self.engine_info_open = false;
+        }
+    }
+
+    pub(crate) fn render_croc_sas_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.croc_sas_prompt.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut decision = None;
+        egui::Window::new("Verify 2FA code words")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                let p = Palette::for_ui(ui);
+                ui.label("Compare these two words with the other person over a trusted call or in person:");
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(p.bg_panel)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{}   {}", prompt.words[0], prompt.words[1]))
+                                    .monospace()
+                                    .strong()
+                                    .size(18.0)
+                                    .color(p.text_primary),
+                            );
+                        });
+                    });
+                if prompt.session.chars().count() >= 12 {
+                    let prefix: String = prompt.session.chars().take(12).collect();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Session: {prefix}…"))
+                            .monospace()
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Only continue if both devices show the exact same two words in the same order.")
+                        .size(11.0)
+                        .color(p.text_secondary),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Words match — Continue").clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button("Do not match — Reject").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        if let Some(approved) = decision.or_else(|| (!open).then_some(false)) {
+            self.respond_croc_sas_prompt(approved);
+            if !approved {
+                if self.transfer_rx.is_some() || self.eazysendme_croc_rx.is_some() {
+                    self.sas_reject_deadline =
+                        Some(Instant::now() + std::time::Duration::from_secs(2));
+                } else {
+                    self.fail_transfer("SAS verification refused".to_string());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn render_croc_partial_prompt(&mut self, ctx: &egui::Context) {
+        if self.croc_sas_prompt.is_some() {
+            return;
+        }
+        let Some(prompt) = self.croc_partial_prompt.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new("Continue previous transfer?")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&prompt.summary).strong());
+                ui.add_space(4.0);
+                let detail = if prompt.ready_to_save {
+                    format!(
+                        "A completed download ({}) matching these file hashes is waiting in receive history.",
+                        backend::format_size_unit(prompt.total_bytes),
+                    )
+                } else {
+                    format!(
+                        "An incomplete Croc receive matching these file hashes is in history ({} of {} saved).",
+                        backend::format_size_unit(prompt.saved_bytes),
+                        backend::format_size_unit(prompt.total_bytes),
+                    )
+                };
+                ui.label(detail);
+                if prompt.created_at_epoch_secs > 0 {
+                    let p = Palette::for_ui(ui);
+                    let meta = Self::format_history_metadata(
+                        Some(prompt.created_at_epoch_secs),
+                        None,
+                        None,
+                    );
+                    if !meta.is_empty() {
+                        ui.label(RichText::new(format!("Saved {meta}")).size(11.5).color(p.text_muted));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(if prompt.ready_to_save {
+                            "Save previous"
+                        } else {
+                            "Continue previous"
+                        })
+                        .clicked()
+                    {
+                        action = Some(backend::CrocPartialDecision::ContinuePrevious);
+                    }
+                    if ui.button("Start new").clicked() {
+                        action = Some(backend::CrocPartialDecision::StartNew);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(backend::CrocPartialDecision::Cancel);
+                    }
+                });
+            });
+        if let Some(decision) = action.or_else(|| (!open).then_some(backend::CrocPartialDecision::Cancel)) {
+            self.respond_croc_partial_prompt(decision);
+            if decision == backend::CrocPartialDecision::Cancel {
+                self.cancel_transfer();
+            }
+        }
+    }
+
+
+    pub(crate) fn show_home(&mut self, ui: &mut egui::Ui) {
+        let p = Palette::for_ui(ui);
+        ui.vertical_centered(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("DataBeam")
+                    .size(28.0)
+                    .color(p.text_primary)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new("Drag & drop files to start")
+                    .size(11.0)
+                    .color(p.text_muted)
+                    .italics(),
+            );
+            ui.add_space(16.0);
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("🔧").size(15.0));
+            let heading = ui.label(RichText::new("Engine").size(14.0).color(p.text_primary).strong());
+            let height = heading.rect.height();
+            let button = egui::Button::new(RichText::new("i").size(12.0).strong())
+                .small()
+                .frame(false)
+                .min_size(Vec2::splat(height));
+            let info = ui.add(button).on_hover_text("About transfer engines");
+            if info.clicked() {
+                self.engine_info_open = !self.engine_info_open;
+            }
+            let stroke = ui.style().interact(&info).fg_stroke;
+            ui.painter().circle_stroke(info.rect.center(), (height - stroke.width) * 0.5, stroke);
+        });
+        ui.add_space(4.0);
+
+        let croc_status = self
+            .tool_statuses
+            .iter()
+            .find(|s| s.tool == Tool::Croc)
+            .cloned();
+        let sendme_status = self
+            .tool_statuses
+            .iter()
+            .find(|s| s.tool == Tool::Sendme)
+            .cloned();
+
+        let locked = self.transfer_state == TransferState::Running;
+        ui.add_enabled_ui(!locked, |ui| {
+            if let Some(croc) = &croc_status {
+                if tool_card(
+                    ui, "Croc", "Fast relay · Low disk · Text & web", croc.available,
+                    croc.version.as_deref(), CROC_COLOR, self.selected_tool == SelectedTool::Croc,
+                ).clicked() && croc.available {
+                    self.switch_tool(SelectedTool::Croc);
+                }
+            }
+            ui.add_space(6.0);
+            if let Some(sendme) = &sendme_status {
+                let selected = matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme);
+                let summary = if self.selected_tool == SelectedTool::EazySendme {
+                    "Short code + Sendme transfer"
+                } else {
+                    "Best direct & roaming · Broadcast"
+                };
+                if tool_card(
+                    ui, "Sendme", summary, sendme.available,
+                    sendme.version.as_deref(), SENDME_COLOR, selected,
+                ).clicked() && sendme.available && !selected {
+                    let croc_available = croc_status.as_ref().is_some_and(|status| status.available);
+                    self.switch_tool(if croc_available { SelectedTool::EazySendme } else { SelectedTool::Sendme });
+                }
+                if selected {
+                    self.show_sendme_modes(ui, locked);
+                }
+            }
+        });
+
+        // Live croc self-update status (first check on open, then every 6h).
+        // The Croc engine card above re-reads `tool_statuses` each frame, so
+        // the version there refreshes automatically after an update.
+        if let Some(line) = self.croc_update_status_line() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(line).size(11.0).color(p.text_muted).italics());
+        }
+
+        ui.add_space(12.0);
+        section_header(ui, "🚀", "Quick Actions");
+        ui.add_space(4.0);
+
+        ui.columns(2, |columns| {
+            for (column, (label, view)) in columns.iter_mut().zip([
+                ("Send", AppView::Send),
+                ("Receive", AppView::Receive),
+            ]) {
+                let size = Vec2::new(column.available_width(), 38.0);
+                if accent_button_sized(column, label, ACCENT_BLUE, size).clicked() {
+                    self.view = view;
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        let croc_available = croc_status.is_some_and(|status| status.available);
+        let sendme_available = sendme_status.is_some_and(|status| status.available);
+        let shortcut = |ui: &mut egui::Ui, label: &str, available: bool| {
+            let size = Vec2::new(ui.available_width(), 34.0);
+            ui.add_enabled(!locked && available, egui::Button::new(label).min_size(size).wrap())
+        };
+        ui.columns(2, |columns| {
+            let croc = &mut columns[0];
+            for (label, text_mode) in [("Croc files", false), ("Croc text", true)] {
+                if shortcut(croc, label, croc_available).clicked() {
+                    if self.selected_tool != SelectedTool::Croc || self.croc_browser_send || self.croc_text_mode != text_mode {
+                        self.clear_send_sas_resume_token();
+                    }
+                    self.switch_tool(SelectedTool::Croc);
+                    self.croc_browser_send = false;
+                    self.croc_text_mode = text_mode;
+                    self.view = AppView::Send;
+                }
+            }
+            if shortcut(croc, "Send to browser", croc_available).clicked() {
+                self.clear_send_sas_resume_token();
+                self.switch_tool(SelectedTool::Croc);
+                self.reset_transfer();
+                self.croc_text_mode = false;
+                self.croc_browser_send = true;
+                self.view = AppView::Send;
+            }
+
+            let sendme = &mut columns[1];
+            if shortcut(sendme, "EasySendMe", croc_available && sendme_available)
+                .on_hover_text("Send files with a short code")
+                .clicked()
+            {
+                self.switch_tool(SelectedTool::EazySendme);
+                self.reset_transfer();
+                self.view = AppView::Send;
+            }
+            if shortcut(sendme, "Sendme Broadcast", sendme_available).clicked() {
+                self.switch_tool(SelectedTool::Sendme);
+                self.sendme_one_shot = false;
+                self.mark_settings_dirty();
+                self.view = AppView::Send;
+            }
+        });
+    }
+
+    pub(crate) fn show_croc_send_setup(&mut self, ui: &mut egui::Ui, send_locked: bool) {
+        let p = Palette::for_ui(ui);
+        let accent = self.engine_color();
+        card_frame(ui, |ui| {
+            ui.label(
+                RichText::new("1) Choose payload")
+                    .color(p.text_primary)
+                    .strong()
+                    .size(12.0),
+            );
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!send_locked, |ui| {
+                ui.horizontal(|ui| {
+                    let file_mode = !self.croc_text_mode;
+                    let file_color = if file_mode {
+                        accent
+                    } else {
+                        p.bg_button_muted
+                    };
+                    if accent_button_sized(ui, "Files/Folders", file_color, Vec2::new(110.0, 24.0))
+                        .clicked()
+                    {
+                        if self.croc_text_mode {
+                            self.clear_send_sas_resume_token();
+                        }
+                        self.croc_text_mode = false;
+                    }
+                    let text_color = if self.croc_text_mode {
+                        accent
+                    } else {
+                        p.bg_button_muted
+                    };
+                    if accent_button_sized(ui, "Text", text_color, Vec2::new(64.0, 24.0)).clicked()
+                    {
+                        if self.send_items.is_empty() {
+                            if !self.croc_text_mode {
+                                self.clear_send_sas_resume_token();
+                            }
+                            self.croc_text_mode = true;
+                        } else {
+                            self.show_toast(
+                                "Clear files/folders first to switch to text mode".to_string(),
+                                WARNING,
+                            );
+                        }
+                    }
+                });
+                if self.croc_text_mode {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Text to send").color(p.text_secondary).size(11.0));
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if !self.croc_text_value.is_empty()
+                                && ui.small_button("×").on_hover_text("Clear text").clicked()
+                            {
+                                self.croc_text_value.clear();
+                                self.clear_send_sas_resume_token();
+                            }
+                            if ui.add(
+                                egui::TextEdit::multiline(&mut self.croc_text_value)
+                                    .id(egui::Id::new("croc_text_payload_input"))
+                                    .desired_rows(3)
+                                    .desired_width(ui.available_width())
+                                    .hint_text("Enter text payload"),
+                            ).changed() {
+                                self.clear_send_sas_resume_token();
+                            }
+                        });
+                    });
+                } else {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Add files/folders in the item list below.")
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        card_frame(ui, |ui| {
+            ui.label(
+                RichText::new("2) Choose code mode")
+                    .color(p.text_primary)
+                    .strong()
+                    .size(12.0),
+            );
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!send_locked, |ui| {
+                if self.croc_browser_send {
+                    ui.label(RichText::new("Browser link (fastest relay)").strong().size(11.5).color(p.text_primary));
+                    ui.label(
+                        RichText::new("Custom codes are disabled in Send to browser so the link uses your fastest relay reliably.")
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                } else {
+                    let prev_custom = self.croc_use_custom_code;
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.croc_use_custom_code, false, "Random code");
+                        ui.radio_value(&mut self.croc_use_custom_code, true, "Custom code");
+                    });
+                    if self.croc_use_custom_code != prev_custom {
+                        self.clear_send_sas_resume_token();
+                    }
+
+                    if self.croc_use_custom_code
+                        && !prev_custom
+                        && self.croc_custom_code.trim().is_empty()
+                    {
+                        if let Some(latest) = self.croc_recent_codes.first() {
+                            self.croc_custom_code = latest.clone();
+                        }
+                    }
+
+                    if self.croc_use_custom_code {
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Custom code")
+                                    .color(p.text_secondary)
+                                    .size(11.0),
+                            );
+                            if ui.add(
+                                egui::TextEdit::singleline(&mut self.croc_custom_code)
+                                    .id(egui::Id::new("croc_custom_code_input"))
+                                    .desired_width(220.0)
+                                    .hint_text("At least 7 characters"),
+                            ).changed() {
+                                self.clear_send_sas_resume_token();
+                            }
+                            if !self.croc_custom_code.is_empty()
+                                && ui.small_button("×").on_hover_text("Clear code").clicked()
+                            {
+                                self.croc_custom_code.clear();
+                                self.clear_send_sas_resume_token();
+                            }
+                        });
+                        let custom_len = self.croc_custom_code.trim().chars().count();
+                        if custom_len > 0 && custom_len <= 6 {
+                            ui.label(
+                                RichText::new("Custom code must be at least 7 characters.")
+                                    .size(10.0)
+                                    .color(p.warning_text),
+                            );
+                        }
+
+                        match show_recent_codes_ui(
+                            ui,
+                            egui::Id::new("croc_send_recent"),
+                            "Select recent",
+                            &self.croc_recent_codes,
+                            true,
+                        ) {
+                            Some(RecentCodeAction::Pick(code)) => {
+                                if self.croc_custom_code != code {
+                                    self.clear_send_sas_resume_token();
+                                    self.croc_custom_code = code;
+                                }
+                            }
+                            Some(RecentCodeAction::Clear) => {
+                                self.croc_recent_codes.clear();
+                                self.mark_settings_dirty();
+                            }
+                            None => {}
+                        }
+
+                        ui.label(
+                            RichText::new("At least 7 characters; cannot end with esm.")
+                                .size(10.0)
+                                .color(p.text_muted),
+                        );
+                    }
+                }
+                ui.add_space(4.0);
+                self.render_sas_verify_checkbox(ui, true, !self.croc_browser_send);
+                if !self.croc_browser_send {
+                    self.show_custom_relay_active_row(ui, 6.0, 2.0);
+                }
+            });
+        });
+    }
+
+    pub(crate) fn show_custom_relay_active_row(&mut self, ui: &mut egui::Ui, top_space: f32, bottom_space: f32) {
+        let Some(active_relay) = self.custom_croc_relay() else {
+            return;
+        };
+        let p = Palette::for_ui(ui);
+        let accent = self.engine_color();
+        let can_turn_off = self.transfer_state != TransferState::Running;
+        if top_space > 0.0 {
+            ui.add_space(top_space);
+        }
+        let mut turn_off = false;
+        egui::Frame::NONE
+            .fill(p.bg_card_hover)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.2, accent);
+                    ui.label(
+                        RichText::new("Custom relay")
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(active_relay)
+                            .size(11.5)
+                            .monospace()
+                            .color(p.text_primary),
+                    );
+                    ui.spacing_mut().button_padding = egui::vec2(9.0, 3.0);
+                    let hover = if can_turn_off {
+                        "Use public relays from the next transfer on"
+                    } else {
+                        "Finish the current transfer to change relays"
+                    };
+                    if ui
+                        .add_enabled(
+                            can_turn_off,
+                            egui::Button::new(RichText::new("Turn off custom relay").size(11.0)),
+                        )
+                        .on_hover_text(hover)
+                        .on_disabled_hover_text(hover)
+                        .clicked()
+                    {
+                        turn_off = true;
+                    }
+                });
+            });
+        if turn_off {
+            self.turn_off_custom_croc_relay();
+        }
+        if bottom_space > 0.0 {
+            ui.add_space(bottom_space);
+        }
+    }
+
+    pub(crate) fn show_sendme_blob_dir_setup(&mut self, ui: &mut egui::Ui, locked: bool) {
+        let p = Palette::for_ui(ui);
+        card_frame(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Blob Cache")
+                        .color(p.text_primary)
+                        .strong()
+                        .size(13.0),
+                );
+                ui.label(
+                    RichText::new(truncate_middle(&self.sendme_blob_dir_summary(), 46))
+                        .color(p.text_muted)
+                        .size(11.0),
+                );
+            });
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!locked, |ui| {
+                let mut changed = false;
+                changed |= ui
+                    .radio_value(
+                        &mut self.sendme_blob_dir_mode,
+                        SendmeBlobDirMode::DownloadDir,
+                        "Use same folder as downloads (1x space)",
+                    )
+                    .changed();
+                changed |= ui
+                    .radio_value(
+                        &mut self.sendme_blob_dir_mode,
+                        SendmeBlobDirMode::SystemTemp,
+                        "Use OS temp folder",
+                    )
+                    .changed();
+                changed |= ui
+                    .radio_value(
+                        &mut self.sendme_blob_dir_mode,
+                        SendmeBlobDirMode::Custom,
+                        "Use custom folder",
+                    )
+                    .changed();
+
+                if self.sendme_blob_dir_mode == SendmeBlobDirMode::Custom {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let custom_text = self
+                            .sendme_blob_custom_dir
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Choose a folder".to_string());
+                        ui.label(
+                            RichText::new(truncate_middle(&custom_text, 40))
+                                .color(p.text_muted)
+                                .size(10.5),
+                        );
+                        if accent_button_sized(
+                            ui,
+                            "📂",
+                            self.engine_color(),
+                            Vec2::new(32.0, 22.0),
+                        )
+                        .clicked()
+                        {
+                            self.launch_picker(ui.ctx(), PickerRequest::SendmeBlobFolder);
+                        }
+                        if self.sendme_blob_custom_dir.is_some()
+                            && accent_button_sized(
+                                ui,
+                                "×",
+                                p.bg_clear_btn,
+                                Vec2::new(24.0, 22.0),
+                            )
+                            .clicked()
+                        {
+                            self.sendme_blob_custom_dir = None;
+                            self.sendme_blob_dir_mode = SendmeBlobDirMode::default();
+                            changed = true;
+                        }
+                    });
+                }
+
+                if changed {
+                    self.mark_settings_dirty();
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Used for Sendme/EasySendMe staging. Receives using the downloads folder move files in place (~1x space) and fall back to OS temp if unsupported; sends use OS temp unless a Custom folder is chosen.",
+                )
+                .color(p.text_muted)
+                .size(10.0),
+            );
+        });
+    }
+
+    pub(crate) fn show_send(&mut self, ui: &mut egui::Ui) {
+        let p = Palette::for_ui(ui);
+        if let Some(draft) = self.reopened_send.as_ref() {
+            let mut restore = false;
+            let mut clear = false;
+            card_frame(ui, |ui| {
+                ui.label(RichText::new("Sharing interrupted").strong());
+                ui.label("DataBeam closed before the send finished.");
+                if draft.text.is_some() {
+                    ui.label("Text message");
+                }
+                for path in &draft.paths {
+                    ui.label(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
+                }
+                ui.horizontal(|ui| {
+                    restore = ui.button("Resend").clicked();
+                    clear = ui.button("Clear transfer card").clicked();
+                });
+            });
+            if let Some(draft) = restore.then(|| draft.clone()) {
+                let allow_lan_croc = self.allows_offline_lan_croc(draft.tool, draft.browser);
+                if self.ensure_online_for_transfer(allow_lan_croc) && self.restore_send_draft(draft) {
+                    self.start_send_inner(false, true);
+                }
+            }
+            if clear {
+                self.clear_send_draft();
+            }
+            ui.add_space(8.0);
+        }
+        self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
+        if self.selected_tool == SelectedTool::Croc && self.croc_browser_send {
+            card_frame(ui, |ui| {
+                ui.label(RichText::new("Share with a browser").strong().color(p.text_primary));
+                ui.label(
+                    RichText::new("Choose files or text below, start sending, then share the browser link or let the receiver scan the QR code.")
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
+            });
+            ui.add_space(8.0);
+        }
+        section_header(ui, "📤", "Send");
+        ui.add_space(4.0);
+        let send_locked = self.transfer_state == TransferState::Running;
+        let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
+        let croc_text_conflict = croc_text_mode && !self.send_items.is_empty();
+
+        if self.selected_tool == SelectedTool::Croc {
+            self.show_croc_send_setup(ui, send_locked);
+            ui.add_space(6.0);
+        }
+
+        if self.selected_tool == SelectedTool::EazySendme {
+            card_frame(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("EasySendMe code").color(p.text_primary).strong());
+                });
+                ui.add_space(4.0);
+                ui.add_enabled_ui(!send_locked, |ui| {
+                    let previous = self.eazysendme_random_code;
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.eazysendme_random_code, true, "Random code");
+                        ui.radio_value(&mut self.eazysendme_random_code, false, "Custom code");
+                    });
+                    self.render_sas_verify_checkbox(ui, true, true);
+                    if previous != self.eazysendme_random_code {
+                        if !self.eazysendme_random_code
+                            && self.eazysendme_custom_code.trim().is_empty()
+                        {
+                            if let Some(latest) = self.eazysendme_recent_codes.first() {
+                                self.eazysendme_custom_code =
+                                    strip_easy_sendme_wire_suffix(latest).to_owned();
+                            }
+                        }
+                        self.mark_settings_dirty();
+                    }
+                    if self.eazysendme_random_code {
+                        ui.label(RichText::new("A three-word code with an -esm suffix is generated when you send.").size(11.0).color(p.text_muted));
+                        if let Some(RecentCodeAction::Pick(code)) = show_recent_codes_ui(
+                            ui,
+                            egui::Id::new("eazy_recent_codes"),
+                            "Recent codes",
+                            &self.eazysendme_recent_codes,
+                            false,
+                        ) {
+                            self.eazysendme_random_code = false;
+                            self.eazysendme_custom_code =
+                                strip_easy_sendme_wire_suffix(&code).to_owned();
+                            self.mark_settings_dirty();
+                        }
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Custom code")
+                                .color(p.text_secondary)
+                                .size(11.0),
+                        );
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.eazysendme_custom_code)
+                                    .id(egui::Id::new("eazysendme_custom_code_input"))
+                                    .desired_width(176.0).hint_text("At least 7 characters"));
+                                egui::Frame::new().fill(EAZYSENDME_COLOR).corner_radius(3.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+                                        ui.label(RichText::new("-esm").monospace().color(Color32::BLACK));
+                                    });
+                            });
+                        });
+                        if !self.eazysendme_custom_code.is_empty()
+                            && ui.small_button("×").on_hover_text("Clear code").clicked()
+                        {
+                            self.eazysendme_custom_code.clear();
+                        }
+                    });
+                    let custom_trimmed = self.eazysendme_custom_code.trim();
+                    if !custom_trimmed.is_empty()
+                        && easy_sendme_code(&new_easy_sendme_code(custom_trimmed)).is_none()
+                    {
+                        ui.label(
+                            RichText::new("Custom code must be at least 7 characters with no spaces or URLs.")
+                                .size(10.0)
+                                .color(p.warning_text),
+                        );
+                    }
+
+                    match show_recent_codes_ui(
+                        ui,
+                        egui::Id::new("eazy_recent_codes"),
+                        "Recent codes",
+                        &self.eazysendme_recent_codes,
+                        true,
+                    ) {
+                        Some(RecentCodeAction::Pick(code)) => {
+                            self.eazysendme_custom_code =
+                                strip_easy_sendme_wire_suffix(&code).to_owned();
+                        }
+                        Some(RecentCodeAction::Clear) => {
+                            self.eazysendme_recent_codes.clear();
+                            self.mark_settings_dirty();
+                        }
+                        None => {}
+                    }
+                    ui.label(
+                        RichText::new("At least 7 characters with no spaces or URLs.")
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        // ── File list ──
+        card_frame(ui, |ui| {
+            if croc_text_conflict {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Text mode enabled: clear files/folders to send only text.")
+                        .size(13.0).strong().color(p.warning_text));
+                });
+                ui.add_space(4.0);
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Items")
+                        .color(p.text_primary)
+                        .strong()
+                        .size(13.0),
+                );
+                if !self.send_items.is_empty() {
+                    let n = self.send_items.len();
+                    let total = self.total_size();
+                    let total_text = if self.total_size_complete() {
+                        format_file_size(total)
+                    } else if total > 0 {
+                        format!("{} (estimating…)", format_file_size(total))
+                    } else {
+                        "estimating…".to_string()
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} item{} — {}",
+                            n,
+                            if n == 1 { "" } else { "s" },
+                            total_text
+                        ))
+                        .color(p.text_muted)
+                        .size(11.0),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let accent = self.engine_color();
+                    let picker_ready =
+                        !self.picker_in_flight && self.animation_time >= self.picker_block_until;
+                    let mut picker_used_this_frame = false;
+                    // Add buttons specific to folders/files
+                    if !send_locked
+                        && !croc_text_mode
+                        && picker_ready
+                        && !picker_used_this_frame
+                        && accent_button_sized(ui, "+ Folder", accent, Vec2::new(70.0, 22.0))
+                            .clicked()
+                    {
+                        self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
+                        picker_used_this_frame = true;
+                    }
+                    if !send_locked
+                        && !croc_text_mode
+                        && picker_ready
+                        && !picker_used_this_frame
+                        && accent_button_sized(ui, "+ File", accent, Vec2::new(60.0, 22.0))
+                            .clicked()
+                    {
+                        self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
+                    }
+                    match self.send_items.is_empty() {
+                        true => {} // No clear button if empty
+                        false => {
+                            if !send_locked
+                                && accent_button_sized(
+                                    ui,
+                                    "Clear All",
+                                    p.bg_clear_btn,
+                                    Vec2::new(70.0, 22.0),
+                                )
+                                .clicked()
+                            {
+                                self.clear_all_send_payload();
+                            }
+                            ui.add_space(8.0);
+                        }
+                    }
+                });
+            });
+
+            if self.send_items.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("📁").size(32.0).color(p.text_muted));
+                    let message = if croc_text_mode {
+                        RichText::new("Text mode enabled: file/folder selection is disabled")
+                            .color(p.warning_text).strong()
+                    } else {
+                        RichText::new("Drag & drop files here").color(p.text_muted)
+                    };
+                    ui.label(message.size(14.0));
+                    ui.add_space(20.0);
+                });
+            } else {
+                ui.add_space(4.0);
+                let mut to_remove = Vec::new();
+                egui::ScrollArea::vertical()
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for (i, item) in self.send_items.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let icon = if item.is_dir { "📂" } else { "📄" };
+                                ui.label(RichText::new(icon).size(14.0));
+                                let name = item
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| item.path.to_string_lossy().to_string());
+                                let display_name = truncate_middle(&name, 52);
+                                ui.label(
+                                    RichText::new(display_name).color(p.text_primary).size(13.0),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if !send_locked && ui.small_button("×").clicked() {
+                                            to_remove.push(i);
+                                        }
+                                        let size_label = if let Some(size) = item.size {
+                                            format_file_size(size)
+                                        } else if item.is_dir {
+                                            "…".to_string()
+                                        } else {
+                                            "0 B".to_string()
+                                        };
+                                        ui.label(
+                                            RichText::new(size_label).color(p.text_muted).size(11.0),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+                    });
+                for idx in to_remove.into_iter().rev() {
+                    if self.transfer_state != TransferState::Idle {
+                        self.reset_transfer();
+                    }
+                    self.send_items.remove(idx);
+                    self.clear_send_sas_resume_token();
+                }
+            }
+        });
+        // Removing the old bottom buttons block entirely
+
+        if self.selected_tool == SelectedTool::Sendme {
+            ui.add_space(4.0);
+            ui.add_enabled_ui(!send_locked, |ui| {
+                if toggle_button_sized(
+                    ui, if self.sendme_one_shot { "📡 Broadcast" } else { "📡 Broadcast On" },
+                    !self.sendme_one_shot,
+                    SENDME_COLOR, Vec2::new(130.0, 32.0),
+                ).clicked() {
+                    self.sendme_one_shot = !self.sendme_one_shot;
+                    self.mark_settings_dirty();
+                }
+                if !self.sendme_one_shot {
+                    ui.label(
+                        RichText::new(
+                            "Broadcast enabled: sender stays online and shows active transfers.",
+                        )
+                        .size(10.0)
+                        .color(p.text_muted),
+                    );
+                }
+            });
+        } else if self.selected_tool == SelectedTool::EazySendme {
+            self.eazysendme_auto_retry_checkbox(ui, send_locked);
+        }
+
+        ui.add_space(8.0);
+
+        // ── Transfer action ──
+        match &self.transfer_state {
+            TransferState::Idle => {
+                let (color, label) = match self.selected_tool {
+                    SelectedTool::Croc => (
+                        CROC_COLOR,
+                        if croc_text_mode {
+                            "🐊 Send Text".to_string()
+                        } else {
+                            format!(
+                                "🐊 Send{}",
+                                if self.send_items.len() > 1 {
+                                    format!(" {} items", self.send_items.len())
+                                } else {
+                                    String::new()
+                                }
+                            )
+                        },
+                    ),
+                    SelectedTool::Sendme => (
+                        SENDME_COLOR,
+                        format!(
+                            "📡 Send{}",
+                            if self.send_items.len() > 1 {
+                                format!(" {} items", self.send_items.len())
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    ),
+                    SelectedTool::EazySendme => (
+                        EAZYSENDME_COLOR,
+                        format!(
+                            "⚡ EasySendMe{}",
+                            if self.send_items.len() > 1 {
+                                format!(" {} items", self.send_items.len())
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    ),
+                };
+                if croc_text_conflict {
+                    ui.label(
+                        RichText::new("Clear files/folders or disable text mode before sending.")
+                            .size(10.5)
+                            .color(p.error_text),
+                    );
+                }
+                let enabled = if self.selected_tool == SelectedTool::EazySendme {
+                    self.eazysendme_random_code
+                        || self.eazysendme_custom_code.trim().is_empty()
+                        || self.eazysendme_custom_code.trim().chars().count() >= 7
+                } else {
+                    true
+                };
+
+                ui.add_enabled_ui(enabled, |ui| {
+                    if accent_button(ui, &label, color).clicked() {
+                        self.start_send(false);
+                    }
+                });
+                if !enabled && self.selected_tool == SelectedTool::EazySendme {
+                    ui.label(
+                        RichText::new("Code too short (min 7 chars)")
+                            .color(p.error_text)
+                            .size(10.0),
+                    );
+                }
+            }
+            TransferState::Running => {
+                self.show_transfer_status(ui);
+            }
+            TransferState::Completed => {
+                self.show_transfer_status(ui);
+                ui.add_space(8.0);
+                let accent = self.engine_color();
+                if accent_button_sized(ui, "🆕 New Transfer", accent, Vec2::new(130.0, 32.0))
+                    .clicked()
+                {
+                    self.reset_transfer();
+                }
+            }
+            TransferState::Failed(_) => {
+                self.show_transfer_status(ui);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let accent = self.engine_color();
+                    if accent_button_sized(ui, "🔄 Retry", accent, Vec2::new(100.0, 32.0)).clicked()
+                    {
+                        self.retry_send(false);
+                    }
+                    if accent_button_sized(ui, "🆕 New", accent, Vec2::new(100.0, 32.0)).clicked()
+                    {
+                        self.clear_send_sas_resume_token();
+                        self.reset_transfer();
+                        self.send_items.clear();
+                    }
+                });
+            }
+        }
+    }
+
+    pub(crate) fn show_sendme_modes(&mut self, ui: &mut egui::Ui, locked: bool) {
+        if !matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
+            return;
+        }
+        let p = Palette::for_ui(ui);
+        let croc_available = self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available);
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (mode, label, color, available) in [
+                    (SelectedTool::EazySendme, "EasySendMe", EAZYSENDME_COLOR, croc_available),
+                    (SelectedTool::Sendme, "Ticket", SENDME_COLOR, true),
+                ] {
+                    let selected = self.selected_tool == mode;
+                    let button = egui::Button::new(RichText::new(label).color(p.text_primary))
+                        .min_size(Vec2::new(88.0, 28.0))
+                        .selected(selected)
+                        .fill(if selected { p.bg_card_hover } else { p.bg_card })
+                        .stroke(egui::Stroke::new(1.0_f32, if selected { color } else { p.border_subtle }))
+                        .corner_radius(BUTTON_ROUNDING);
+                    if ui.add_enabled(available, button).clicked() {
+                        self.switch_tool(mode);
+                    }
+                }
+            });
+        });
+    }
+
+    pub(crate) fn eazysendme_auto_retry_checkbox(&mut self, ui: &mut egui::Ui, locked: bool) {
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!locked, |ui| {
+            if ui
+                .checkbox(
+                    &mut self.eazysendme_auto_retry,
+                    RichText::new("Auto-retry on failure").size(12.0),
+                )
+                .on_hover_text("Automatically retries connection failures up to 3 times (resets to enabled on launch).")
+                .changed()
+            {
+                self.mark_settings_dirty();
+            }
+        });
+    }
+
+    pub(crate) fn show_receive(&mut self, ui: &mut egui::Ui) {
+        let p = Palette::for_ui(ui);
+        section_header(ui, "📥", "Receive");
+        self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
+        ui.add_space(4.0);
+
+        // ── Code input ──
+        card_frame(ui, |ui| {
+            let (label, hint) = match self.selected_tool {
+                SelectedTool::Croc | SelectedTool::EazySendme => {
+                    ("Code Phrase", "e.g. 1234-ocean-monkey")
+                }
+                SelectedTool::Sendme => ("Ticket", "paste ticket here"),
+            };
+            ui.label(RichText::new(label).color(p.text_primary).strong().size(13.0));
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let running = self.transfer_state == TransferState::Running || self.transfer_state == TransferState::Completed;
+                    if !self.receive_code.is_empty()
+                        && ui.add_enabled(!running, egui::Button::new("×").small()).on_hover_text("Clear code").clicked()
+                    {
+                        self.receive_code.clear();
+                    }
+                    ui.add_enabled(
+                        !running,
+                        egui::TextEdit::singleline(&mut self.receive_code)
+                            .id(egui::Id::new("receive_code_input"))
+                            .hint_text(hint)
+                            .desired_width(ui.available_width())
+                            .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
+                    );
+                });
+            });
+
+            // Recent codes kept separate for Croc vs EazySendme receivers
+            let receive_recent = match self.selected_tool {
+                SelectedTool::Croc => Some(("croc_receive_recent", &mut self.croc_receive_recent_codes)),
+                SelectedTool::EazySendme => Some(("eazysendme_receive_recent", &mut self.eazysendme_receive_recent_codes)),
+                SelectedTool::Sendme => None,
+            };
+            if let Some((recent_id, recent_list)) = receive_recent {
+                let receive_running = self.transfer_state == TransferState::Running;
+                match ui
+                    .add_enabled_ui(!receive_running, |ui| {
+                        show_recent_codes_ui(
+                            ui,
+                            egui::Id::new(recent_id),
+                            "Recent codes",
+                            recent_list,
+                            true,
+                        )
+                    })
+                    .inner
+                {
+                    Some(RecentCodeAction::Pick(code)) => self.receive_code = code,
+                    Some(RecentCodeAction::Clear) => {
+                        recent_list.clear();
+                        self.mark_settings_dirty();
+                    }
+                    None => {}
+                }
+            }
+
+            if self.selected_tool == SelectedTool::Croc {
+                self.show_custom_relay_active_row(ui, 6.0, 4.0);
+            }
+            ui.add_space(3.0);
+            if self.selected_tool == SelectedTool::EazySendme {
+                let code_key = self.easy_receive_code().to_owned();
+                let (icon, msg, color) = if !code_key.is_empty() {
+                    let active_ticket = self.eazysendme_ticket.clone();
+                    let active_code = self.transfer_code.as_deref().unwrap_or("").trim();
+                    let is_active = code_key == active_code;
+
+                    let ticket_to_check = if is_active && active_ticket.is_some() {
+                        active_ticket
+                    } else {
+                        self.eazysendme_code_ticket_map.get(&code_key).map(|e| e.ticket.clone())
+                    };
+
+                    if let Some(tick) = ticket_to_check {
+                        let blob_dir = self.effective_sendme_blob_dir();
+                        let disk_size = match &self.cached_blob_dir_size {
+                            Some((cached_tick, cached_dir, cached_size, loaded_at))
+                                if cached_tick == &tick
+                                    && cached_dir == &blob_dir
+                                    && loaded_at.elapsed() < std::time::Duration::from_secs(2) =>
+                            {
+                                *cached_size
+                            }
+                            _ => {
+                                let size = crate::backend::get_sendme_blob_directory_size(
+                                    &tick,
+                                    blob_dir.as_deref(),
+                                );
+                                self.cached_blob_dir_size =
+                                    Some((tick, blob_dir, size, Instant::now()));
+                                size
+                            }
+                        };
+                        if disk_size > 0 {
+                            (
+                                true,
+                                "Saved download found. Receive will continue with the saved ticket.",
+                                p.success_text,
+                            )
+                        } else {
+                            (
+                                false,
+                                "Receive will try the saved ticket.",
+                                p.text_muted,
+                            )
+                        }
+                    } else {
+                        (false, "No local cache for this code", p.text_muted)
+                    }
+                } else {
+                    (false, "No code entered", p.text_muted)
+                };
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    let center = rect.center();
+                    if icon {
+                        ui.painter().circle_filled(center, 3.0, color);
+                    } else {
+                        ui.painter()
+                            .circle_stroke(center, 3.0, egui::Stroke::new(1.0_f32, color));
+                    }
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(msg).color(color).size(10.0));
+                });
+            } else if self.selected_tool == SelectedTool::Croc {
+                ui.label(RichText::new("Resume interrupted downloads from Transfer history (or re-enter the code to resume matching partial files).")
+                    .color(p.text_muted).size(10.0));
+            } else {
+                ui.label(
+                    RichText::new("Interrupted downloads can be resumed by running Receive again.")
+                        .color(p.text_muted)
+                        .size(10.0),
+                );
+            }
+            if matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme) {
+                let locked = self.transfer_state == TransferState::Running;
+                ui.add_space(3.0);
+                self.render_sas_verify_checkbox(ui, false, !locked);
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // ── Output dir ──
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Save to")
+                        .color(p.text_primary)
+                        .strong()
+                        .size(13.0),
+                );
+                let draft = self.native_receive_draft.as_ref().filter(|entry| match self.selected_tool {
+                    SelectedTool::Sendme => entry.ticket.as_deref() == Some(self.receive_code.trim()),
+                    SelectedTool::EazySendme => entry.code.as_deref() == Some(self.easy_receive_code()),
+                    SelectedTool::Croc => false,
+                });
+                let has_draft = draft.is_some();
+                let folder = draft.map(|entry| entry.destination.clone())
+                    .or_else(|| self.receive_output_dir.clone())
+                    .or_else(|| (self.selected_tool != SelectedTool::Croc).then(Self::cached_download_dir).flatten());
+                let dir_text = folder.as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Current directory".into());
+                ui.label(
+                    RichText::new(truncate_middle(&dir_text, 46))
+                        .color(p.text_muted)
+                        .size(11.0),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(dir) = folder.or_else(|| self.effective_receive_folder()) {
+                        if accent_button_sized(ui, "↗", self.engine_color(), Vec2::new(24.0, 22.0))
+                            .clicked()
+                        {
+                            let _ = open::that(&dir);
+                        }
+                    }
+                    let receive_running = self.transfer_state == TransferState::Running;
+                    if ui
+                        .add_enabled_ui(!receive_running, |ui| {
+                            accent_button_sized(ui, "📂", self.engine_color(), Vec2::new(32.0, 22.0))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.launch_picker(ui.ctx(), PickerRequest::ReceiveFolder);
+                    }
+                    if (has_draft || self.receive_output_dir.is_some())
+                        && ui
+                            .add_enabled_ui(!receive_running, |ui| {
+                                accent_button_sized(
+                                    ui,
+                                    "×",
+                                    p.bg_clear_btn,
+                                    Vec2::new(24.0, 22.0),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                    {
+                        self.native_receive_draft = None;
+                        self.receive_output_dir = None;
+                        self.mark_settings_dirty();
+                    }
+                });
+            });
+        });
+        if self.selected_tool == SelectedTool::Croc && self.croc_received_text.is_some() {
+            ui.add_space(6.0);
+            let copied = self.croc_text_copied_until.is_some_and(|until| self.animation_time < until);
+            let actions = received_text_card(ui, self.croc_received_text.as_deref().unwrap(),
+                copied, true, 260.0, "croc_text_inline");
+            if actions.copied {
+                self.croc_text_copied_until = Some(self.animation_time + 2.0);
+                self.show_toast("Text copied".to_string(), SUCCESS);
+            }
+            if actions.expand { self.croc_text_popup_open = true; }
+        }
+
+        if self.selected_tool == SelectedTool::EazySendme {
+            let receive_locked = !matches!(
+                self.transfer_state,
+                TransferState::Idle | TransferState::Failed(_) | TransferState::Completed
+            );
+            self.eazysendme_auto_retry_checkbox(ui, receive_locked);
+        }
+
+        ui.add_space(8.0);
+
+        match &self.transfer_state {
+            TransferState::Idle => {
+                let (color, label) = match self.selected_tool {
+                    SelectedTool::Croc => (CROC_COLOR, "🐊 Receive"),
+                    SelectedTool::Sendme => (SENDME_COLOR, "📡 Receive"),
+                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "⚡ Receive"),
+                };
+                if accent_button(ui, label, color).clicked() {
+                    self.start_receive(false);
+                }
+            }
+            TransferState::Running => {
+                self.show_transfer_status(ui);
+            }
+            TransferState::Completed => {
+                self.show_transfer_status(ui);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if accent_button_sized(
+                        ui,
+                        "🆕 New Transfer",
+                        self.engine_color(),
+                        Vec2::new(130.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        self.reset_transfer();
+                        self.receive_code.clear();
+                    }
+                    if let Some(dir) = self.native_receive_entry.as_ref()
+                        .filter(|entry| entry.complete).map(|entry| entry.location().to_path_buf())
+                        .or_else(|| self.effective_receive_folder()) {
+                        if accent_button_sized(
+                            ui,
+                            "📂 Open Folder",
+                            self.engine_color(),
+                            Vec2::new(100.0, 32.0),
+                        )
+                        .clicked()
+                        {
+                            let _ = open::that(&dir);
+                        }
+                    }
+                });
+            }
+            TransferState::Failed(_) => {
+                self.show_transfer_status(ui);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if accent_button_sized(ui, "🆕 New", self.engine_color(), Vec2::new(100.0, 32.0))
+                        .clicked()
+                    {
+                        self.reset_transfer();
+                        self.receive_code.clear();
+                    }
+                    if self.selected_tool != SelectedTool::Croc {
+                        let fresh_ticket = matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_));
+                        let (label, width) = if fresh_ticket { ("Get fresh ticket", 130.0) } else { ("🔄 Retry", 100.0) };
+                        if accent_button_sized(ui, label, self.engine_color(), Vec2::new(width, 32.0)).clicked() {
+                            self.retry_receive(false);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    pub(crate) fn show_transfer_status(&mut self, ui: &mut egui::Ui) {
+        let mut wants_show_qr = false;
+        let mut wants_sendme = false;
+        let mut wants_croc = false;
+
+        let p = Palette::for_ui(ui);
+        card_frame(ui, |ui| {
+            match &self.transfer_state {
+                TransferState::Idle => {}
+                TransferState::Running => {
+                    let accent = self.engine_color();
+                    let sendme_serve_mode = self.selected_tool == SelectedTool::Sendme
+                        && self.view == AppView::Send
+                        && !self.sendme_one_shot;
+                    let effective_progress = self.effective_progress();
+                    let total = self.transfer_total_bytes.unwrap_or(0);
+                    let mut done = self.transfer_done_bytes.unwrap_or(0);
+                    if self.selected_tool == SelectedTool::Croc
+                        && self.croc_file_progress.is_some()
+                        && total > 0
+                        && self.transfer_done_bytes.is_none()
+                    {
+                        done = ((effective_progress as f64) * total as f64) as u64;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let phase = (self.animation_time * 3.0) as usize % 4;
+                        ui.label(
+                            RichText::new(["◐", "◓", "◑", "◒"][phase])
+                                .color(accent)
+                                .monospace(),
+                        );
+
+                        let status_text = match self.transfer_phase {
+                            _ if self.ticket_verification_deadline.is_some() => "Checking if ticket is valid…",
+                            TransferPhase::Preparing => if self.croc_status_detail.is_empty() { "Preparing…" } else { self.croc_status_detail },
+                            TransferPhase::WaitingForReceiver => {
+                                if sendme_serve_mode {
+                                    "Broadcast mode: waiting for receivers…"
+                                } else {
+                                    "Waiting for receiver…"
+                                }
+                            }
+                            TransferPhase::Transferring => {
+                                if self.view == AppView::Receive {
+                                    if effective_progress >= 0.999 {
+                                        "Building and verifying content…"
+                                    } else {
+                                        "Downloading…"
+                                    }
+                                } else {
+                                    if sendme_serve_mode {
+                                        "Broadcast mode active…"
+                                    } else {
+                                        "Uploading on sender…"
+                                    }
+                                }
+                            }
+                            TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
+                            TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
+                        };
+                        ui.label(RichText::new(status_text).color(accent).strong().size(13.0));
+
+                        if let Some(start) = self.transfer_start_time {
+                            let e = self.animation_time - start;
+                            ui.label(
+                                RichText::new(format_mm_ss(e))
+                                    .color(p.text_muted)
+                                    .size(11.0),
+                            );
+                        }
+                        Self::render_transfer_route_labels(
+                            ui,
+                            p,
+                            self.sendme_route,
+                            self.selected_tool,
+                            self.croc_route,
+                            false,
+                        );
+                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                            status_badge(ui, &peer_badge, WARNING);
+                        }
+                    });
+                    if matches!(
+                        self.transfer_phase,
+                        TransferPhase::Preparing | TransferPhase::WaitingForReceiver
+                    ) {
+                        if let Some(notice) = &self.croc_custom_relay_notice {
+                            ui.label(RichText::new(notice).color(p.text_secondary).size(11.0));
+                        }
+                    }
+                    if self.ticket_verification_deadline.is_some() && !self.ticket_verification_status.is_empty() {
+                        ui.label(RichText::new(self.ticket_verification_status).color(p.text_secondary).size(12.0));
+                    }
+                    ui.add_space(4.0);
+
+                    let preparation_panel = self.build_preparation_panel_data();
+                    if let Some(panel) = &preparation_panel {
+                        croc_progress_panel(ui, panel, accent);
+                    }
+                    if !sendme_serve_mode && preparation_panel.is_none() {
+                        let panel_active = self.transfer_phase == TransferPhase::Transferring
+                            && matches!(
+                                self.selected_tool,
+                                SelectedTool::Croc | SelectedTool::Sendme | SelectedTool::EazySendme
+                            );
+                        if panel_active {
+                            let panel = if self.selected_tool == SelectedTool::Croc {
+                                self.build_croc_panel_data(
+                                    effective_progress,
+                                    done,
+                                    total,
+                                )
+                            } else {
+                                self.build_sendme_panel_data(
+                                    effective_progress,
+                                    done,
+                                    total,
+                                )
+                            };
+                            croc_progress_panel(ui, &panel, accent);
+                        } else if self.transfer_phase == TransferPhase::Transferring {
+                            animated_progress_bar(ui, effective_progress, accent);
+                        } else {
+                            pulsing_progress_bar(ui, self.animation_time, accent);
+                        }
+                        let pct_text = format!("{:>5.1}%", effective_progress * 100.0);
+                        if !panel_active {
+                            ui.horizontal_wrapped(|ui| match self.transfer_phase {
+                            TransferPhase::Preparing
+                            | TransferPhase::EazySharingTicket
+                            | TransferPhase::EazyWaitingForPeer
+                            | TransferPhase::WaitingForReceiver => {
+                                let label = match self.transfer_phase {
+                                    TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
+                                    TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
+                                    TransferPhase::WaitingForReceiver => "Waiting for receiver…",
+                                    _ if !self.croc_status_detail.is_empty() => self.croc_status_detail,
+                                    _ => "Preparing…",
+                                };
+                                ui.label(RichText::new(label).size(10.0).color(p.text_secondary));
+                                if total > 0 {
+                                    ui.label(
+                                        RichText::new(format!("Total: {:>9}", format_file_size(total)))
+                                            .size(10.0)
+                                            .color(p.text_muted)
+                                            .monospace(),
+                                    );
+                                }
+                            }
+                            TransferPhase::Transferring => {
+                                let is_send_view = self.view == AppView::Send;
+                                let progress_label = if is_send_view {
+                                    format!("Upload progress (sender): {}", pct_text)
+                                } else {
+                                    format!("Download progress: {}", pct_text)
+                                };
+                                ui.label(
+                                    RichText::new(progress_label)
+                                        .size(10.0)
+                                        .color(p.text_secondary)
+                                        .monospace(),
+                                );
+                                Self::render_transfer_data_and_speed(
+                                    ui,
+                                    p,
+                                    is_send_view,
+                                    done,
+                                    total,
+                                    self.transfer_speed_bps,
+                                    false,
+                                );
+                                let files_progress = match self.selected_tool {
+                                    SelectedTool::Croc => self.croc_file_progress,
+                                    SelectedTool::Sendme => self.sendme_total_items.map(|total_files| {
+                                        let done_files = ((effective_progress * total_files as f32).round() as u64).min(total_files);
+                                        (done_files, total_files)
+                                    }),
+                                    SelectedTool::EazySendme => None,
+                                };
+                                if let Some((done_files, total_files)) = files_progress {
+                                    ui.label(
+                                        RichText::new(format!("Files: {done_files}/{total_files}"))
+                                            .size(10.0)
+                                            .color(p.text_muted),
+                                    );
+                                }
+                            }
+                        });
+                        }
+                    } else if sendme_serve_mode {
+                        let active = self.sendme_active_transfers;
+                        let transfer_word = if active == 1 { "transfer" } else { "transfers" };
+                        let status_line = match self.transfer_phase {
+                            TransferPhase::Preparing => "Preparing broadcast session...",
+                            TransferPhase::Transferring if active > 0 => "Broadcast mode active",
+                            _ => "Broadcast mode waiting for receivers...",
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(status_line).size(10.0).color(p.text_secondary));
+                            ui.label(
+                                RichText::new(format!("{} {} in progress", active, transfer_word))
+                                    .size(10.0)
+                                    .color(p.text_muted),
+                            );
+                            if total > 0 {
+                                ui.label(
+                                    RichText::new(format!("Payload: {}", format_file_size(total)))
+                                        .size(10.0)
+                                        .color(p.text_muted),
+                                );
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    // Cancel removed – use Top Bar Stop button for consistency.
+                }
+                TransferState::Completed => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("✅").size(14.0));
+                        ui.label(RichText::new("Complete").color(p.success_text).strong().size(13.0));
+                        if let Some(e) = self.transfer_elapsed_secs() {
+                            ui.label(
+                                RichText::new(format_mm_ss(e))
+                                    .color(p.text_muted)
+                                    .size(11.0),
+                            );
+                        }
+                    });
+                    let done = self.transfer_done_bytes.unwrap_or(0);
+                    let total = self.transfer_total_bytes.unwrap_or(0);
+                    let is_send_view = self.view == AppView::Send;
+                    // Show the whole-transfer average (bytes / elapsed) like
+                    // getcroc's Rate; the last live sample is a wire burst and
+                    // wildly overstates real throughput.
+                    let speed = self
+                        .average_transfer_speed_bps()
+                        .or(self.transfer_speed_bps);
+                    ui.horizontal_wrapped(|ui| {
+                        Self::render_transfer_data_and_speed(
+                            ui,
+                            p,
+                            is_send_view,
+                            done,
+                            total,
+                            speed,
+                            true,
+                        );
+                        // Elapsed wall time next to the speed, same value as
+                        // the header above (payload start if known, else send
+                        // start, through completion).
+                        if let Some(e) = self.transfer_elapsed_secs() {
+                            ui.label(
+                                RichText::new(format!("Elapsed: {}", format_mm_ss(e)))
+                                .size(10.0)
+                                .color(p.text_muted)
+                                .monospace(),
+                            );
+                        }
+                        Self::render_transfer_route_labels(
+                            ui,
+                            p,
+                            self.sendme_route,
+                            self.selected_tool,
+                            self.croc_route,
+                            true,
+                        );
+                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                            status_badge(ui, &peer_badge, WARNING);
+                        }
+                    });
+                }
+                TransferState::Failed(e) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("❌").size(14.0));
+                        ui.label(RichText::new(e).color(p.error_text).size(12.0));
+                        // NOTE: failure-path elapsed is shown here for consistency;
+                        // the original request was the Elapsed label in the
+                        // Completed body row next to Avg speed.
+                        if let Some(e) = self.transfer_elapsed_secs() {
+                            ui.label(
+                                RichText::new(format_mm_ss(e))
+                                    .color(p.text_muted)
+                                    .size(11.0),
+                            );
+                        }
+                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                            status_badge(ui, &peer_badge, WARNING);
+                        }
+                    });
+                }
+            }
+
+            if let Some(message) = &self.croc_relay_notice {
+                ui.add_space(6.0);
+                ui.label(RichText::new(message).color(p.warning_text).size(12.0));
+                if self.croc_suggest_sendme && ui.button("Use Sendme instead").clicked() { wants_sendme = true; }
+            }
+            if self.sendme_suggest_croc
+                && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
+                && ui.button("Use Croc instead").clicked()
+            {
+                wants_croc = true;
+            }
+            // Code/ticket — only a sender shares a code. Receiving already knows it, so the
+            // card (and its QR button) stays hidden for every engine while receiving, and a
+            // Croc sender only shows it once past the Preparing phase.
+            let show_code = self.transfer_code.is_some()
+                && self.view != AppView::Receive
+                && !(self.selected_tool == SelectedTool::Croc
+                    && self.view == AppView::Send
+                    && self.transfer_phase == TransferPhase::Preparing);
+            if show_code {
+                if let Some(code) = &self.transfer_code.clone() {
+                    ui.add_space(6.0);
+                    let (label, color) = match self.selected_tool {
+                        SelectedTool::Croc => ("Share this code:", CROC_COLOR),
+                        SelectedTool::Sendme => ("Share this ticket:", SENDME_COLOR),
+                        SelectedTool::EazySendme => ("EasySendMe code:", EAZYSENDME_COLOR),
+                    };
+                    let browser_send = self.selected_tool == SelectedTool::Croc
+                        && self.croc_browser_send
+                        && self.active_transfer_is_send();
+                    let browser_link = browser_send.then(|| {
+                        qr_payload_for_transfer(
+                            self.selected_tool,
+                            true,
+                            code,
+                            self.vpn_detected,
+                        )
+                    });
+                    let (display_label, display_value) = if let Some(link) = &browser_link {
+                        ("Share this link:", link.as_str())
+                    } else {
+                        (label, code.as_str())
+                    };
+                    if widgets::code_display_with_copy(
+                        ui,
+                        display_label,
+                        display_value,
+                        color,
+                        self.selected_tool == SelectedTool::EazySendme && self.view == AppView::Send,
+                        !browser_send,
+                    ) {
+                        self.show_toast("Code copied".to_string(), SUCCESS);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if accent_button_sized(ui, "🔳 Show QR", color, Vec2::new(100.0, 24.0))
+                            .clicked()
+                        {
+                            wants_show_qr = true;
+                        }
+                        if let Some(link) = &browser_link {
+                            self.copy_browser_link_button(ui, link, color);
+                        }
+                    });
+                }
+            }
+
+            // Logs (collapsed)
+            if !self.transfer_log.is_empty() {
+                ui.add_space(6.0);
+                if accent_button_sized(
+                    ui,
+                    "📋 Copy Log",
+                    self.engine_color(),
+                    Vec2::new(90.0, 22.0),
+                )
+                .clicked()
+                {
+                    let joined = self.transfer_log.join("\n");
+                    self.copy_with_toast(ui.ctx(), joined, "Log copied");
+                }
+                let stick_bottom = self.transfer_state == TransferState::Running;
+                egui::CollapsingHeader::new(RichText::new("Log").color(p.text_muted).size(10.0))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        log_area(ui, &self.transfer_log, 120.0, stick_bottom);
+                    });
+            }
+        });
+
+        // Handle button actions (deferred because we can't borrow &mut self inside card_frame closure)
+        let fallback = if wants_sendme {
+            Some((
+                SelectedTool::Sendme,
+                "Sendme selected. Sender: share a new ticket. Receiver: paste the sender's ticket.",
+            ))
+        } else if wants_croc {
+            Some((
+                SelectedTool::Croc,
+                "Croc selected. Ask the sender to share a Croc code instead.",
+            ))
+        } else {
+            None
+        };
+        if let Some((target, toast)) = fallback {
+            let keep_items = if self.view == AppView::Send
+                && !(self.selected_tool == SelectedTool::Croc && self.croc_text_mode)
+            {
+                std::mem::take(&mut self.send_items)
+            } else {
+                Vec::new()
+            };
+            self.reset_transfer();
+            self.switch_tool(target);
+            if !keep_items.is_empty() {
+                self.send_items = keep_items;
+                if target == SelectedTool::Croc {
+                    self.croc_text_mode = false;
+                }
+            }
+            if self.view == AppView::Receive {
+                self.receive_code.clear();
+            }
+            self.show_toast(toast.into(), WARNING);
+        }
+        if wants_show_qr {
+            self.croc_qr_popup_open = true;
+        }
+    }
+
+    pub(crate) fn settings_enum_combo<T: Copy + PartialEq + 'static>(
+        ui: &mut egui::Ui,
+        label: &str,
+        variants: &[T],
+        value: &mut T,
+        variant_label: fn(T) -> &'static str,
+        hover: &str,
+    ) -> bool {
+        let previous = *value;
+        egui::ComboBox::from_label(label)
+            .selected_text(variant_label(previous))
+            .show_ui(ui, |ui| {
+                for &item in variants {
+                    ui.selectable_value(value, item, variant_label(item));
+                }
+            })
+            .response
+            .on_hover_text(hover);
+        previous != *value
+    }
+
+    pub(crate) fn settings_checkbox(
+        ui: &mut egui::Ui,
+        value: &mut bool,
+        label: &str,
+        hover: &str,
+    ) -> bool {
+        ui.checkbox(value, label).on_hover_text(hover).changed()
+    }
+
+    pub(crate) fn render_transfer_route_labels(
+        ui: &mut egui::Ui,
+        p: Palette,
+        sendme_route: Option<SendmeRoute>,
+        tool: SelectedTool,
+        croc_route: Option<CrocRoute>,
+        completed: bool,
+    ) {
+        let size = if completed { 10.0 } else { 11.0 };
+        let styled = |text: String| {
+            let rich = RichText::new(text).color(p.text_muted).size(size);
+            if completed { rich.monospace() } else { rich }
+        };
+        if let Some(route) = sendme_route {
+            ui.label(styled(format!("Transfer mode: {}", route.label())));
+        }
+        if tool == SelectedTool::Croc {
+            if let Some(route) = croc_route {
+                ui.label(styled(route.label().to_string()));
+            }
+        }
+    }
+
+    pub(crate) fn render_transfer_data_and_speed(
+        ui: &mut egui::Ui,
+        p: Palette,
+        is_send: bool,
+        done: u64,
+        total: u64,
+        speed: Option<f64>,
+        completed: bool,
+    ) {
+        if total > 0 {
+            let data_label = if is_send { "Uploaded (sender)" } else { "Downloaded" };
+            ui.label(
+                RichText::new(format!(
+                    "{data_label}: {:>9} / {:>9}",
+                    format_file_size(done),
+                    format_file_size(total)
+                ))
+                .size(10.0)
+                .color(p.text_muted)
+                .monospace(),
+            );
+            if completed {
+                let progress_label = if is_send { "Upload progress (sender)" } else { "Download progress" };
+                ui.label(
+                    RichText::new(format!(
+                        "{progress_label}: {:>5.1}%",
+                        (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                    ))
+                    .size(10.0)
+                    .color(p.text_secondary)
+                    .monospace(),
+                );
+            }
+        }
+        if let Some(speed) = speed {
+            let speed_label = match (completed, is_send) {
+                (true, true) => "Avg upload speed",
+                (true, false) => "Avg download speed",
+                (false, true) => "Upload speed",
+                (false, false) => "Download speed",
+            };
+            ui.label(
+                RichText::new(format!("{speed_label}: {:>9}/s", format_file_size(speed as u64)))
+                    .size(10.0)
+                    .color(p.text_muted)
+                    .monospace(),
+            );
+        }
+    }
+}

@@ -1,0 +1,5200 @@
+use super::{
+    extract_croc_received_text, format_eta_compact,
+    normalize_sendme_ticket, parse_croc_bar_frame, parse_croc_file_counter_progress,
+    parse_croc_total_size_hint, parse_go_duration, parse_payload_progress,
+    parse_sendme_imported_size_hint, parse_sendme_item_index, parse_sendme_total_files_hint,
+    parse_stage_progress, AppView, DataBeamApp, SavedCustomCrocRelay, SelectedTool,
+    TransferMsg, TransferPhase, TransferState,
+};
+use eframe::egui::Color32;
+use sendme_native::core::receive::{TICKET_VERIFICATION_GUIDANCE, TICKET_VERIFICATION_TIMEOUT};
+use std::{sync::mpsc, time::Instant};
+
+#[test]
+fn desktop_header_keeps_history_engine_and_settings_visible_when_narrow() {
+    for width in [super::WINDOW_MIN_W, 340.0] {
+        for vpn_on in [false, true] {
+            let mut app = DataBeamApp::default();
+            app.selected_tool = SelectedTool::EazySendme;
+            app.vpn_detected = vpn_on;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 200.0));
+            let output = run_themed_ui(screen.size(), Vec::new(), |context| app.show_top_bar(context)).1;
+            let mut labels = Vec::new();
+            let mut paths = 0;
+            for shape in &output.shapes {
+                collect_test_labels_inner(&shape.shape, &mut labels, Some(&mut paths));
+            }
+            assert!(paths >= 3, "the history icon should have a drawn outline and hands");
+            let bounds = |name: &str| labels.iter().find(|(text, _)| text.ends_with(name))
+                .unwrap_or_else(|| panic!("missing {name} at width {width} (vpn={vpn_on}), header labels: {labels:?}")).1;
+            let engine = bounds("easysendme");
+            let settings = bounds("⚙");
+            assert!(screen.contains_rect(engine) && screen.contains_rect(settings));
+            for name in ["Home", "Send", "Receive", "?"] {
+                let control = bounds(name);
+                assert!(!engine.intersects(control) && !settings.intersects(control));
+            }
+            assert!(!engine.intersects(settings));
+            if vpn_on {
+                let vpn = bounds("VPN detected · 30s wait");
+                assert!(
+                    screen.contains_rect(vpn),
+                    "out of bounds at {width}: vpn={vpn:?}"
+                );
+                assert!(!vpn.intersects(engine) && !vpn.intersects(settings));
+                for name in ["Home", "Send", "Receive", "?"] {
+                    let control = bounds(name);
+                    assert!(!vpn.intersects(control));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn connection_delay_mode_defaults_to_auto_and_drives_timeout_and_badge() {
+    use super::ConnectionDelayMode;
+    let settings: super::UserSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(settings.connection_delay_mode, ConnectionDelayMode::Auto);
+
+    let mut app = DataBeamApp::default();
+    assert_eq!(app.connection_delay_mode, ConnectionDelayMode::Auto);
+    assert_eq!(app.connection_wait_duration().as_secs(), 7);
+    assert_eq!(app.vpn_status_badge(), None);
+
+    app.vpn_detected = true;
+    assert_eq!(app.connection_wait_duration().as_secs(), 30);
+    assert_eq!(app.vpn_status_badge().as_deref(), Some("VPN detected · 30s wait"));
+
+    app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+    assert_eq!(app.connection_wait_duration().as_secs(), 7);
+    assert_eq!(app.vpn_status_badge().as_deref(), Some("VPN detected · 7s wait"));
+
+    app.vpn_detected = false;
+    assert_eq!(app.connection_wait_duration().as_secs(), 7);
+    assert_eq!(app.vpn_status_badge(), None);
+
+    app.connection_delay_mode = ConnectionDelayMode::Auto;
+    app.slow_link_check = || true;
+    assert_eq!(app.connection_wait_duration().as_secs(), 30);
+    assert_eq!(app.vpn_status_badge(), None);
+
+    app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+    assert_eq!(app.connection_wait_duration().as_secs(), 7);
+
+    app.connection_delay_mode = ConnectionDelayMode::Auto;
+    app.slow_link_check = || false;
+    app.transfer_state = super::TransferState::Running;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.transfer_rx = Some(rx);
+    app.ticket_verification_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(7));
+    let _ = tx.send(super::TransferMsg::SendmeTicketStatus(super::backend::SENDME_METADATA_STATUS));
+    app.poll_transfer();
+    let expanded = app
+        .ticket_verification_deadline
+        .unwrap()
+        .saturating_duration_since(std::time::Instant::now());
+    assert!(expanded >= std::time::Duration::from_secs(28), "expanded={expanded:?}");
+
+    app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+    app.ticket_verification_status = "";
+    app.ticket_verification_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(7));
+    let _ = tx.send(super::TransferMsg::SendmeTicketStatus(super::backend::SENDME_METADATA_STATUS));
+    app.poll_transfer();
+    let capped = app
+        .ticket_verification_deadline
+        .unwrap()
+        .saturating_duration_since(std::time::Instant::now());
+    assert!(capped <= std::time::Duration::from_secs(8), "capped={capped:?}");
+
+    app.vpn_detected = false;
+    app.connection_delay_mode = ConnectionDelayMode::ThirtySec;
+    assert_eq!(app.connection_wait_duration().as_secs(), 30);
+    assert_eq!(app.vpn_status_badge(), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let _guard = SettingsFileGuard::set(&path);
+    app.persist_user_settings();
+    let mut reloaded = DataBeamApp::default();
+    reloaded.load_user_settings();
+    assert_eq!(reloaded.connection_delay_mode, ConnectionDelayMode::ThirtySec);
+}
+
+#[test]
+fn easy_sendme_handoff_uses_the_full_wire_code() {
+    let code = super::new_easy_sendme_code(" orchard-stone-cedar ");
+    assert_eq!(code, "orchard-stone-cedar-esm");
+    assert_eq!(super::easy_sendme_code(&code), Some(code.as_str()));
+    assert_eq!(super::new_easy_sendme_code(&code), code);
+    assert_eq!(super::easy_sendme_code("orchard-stone-cedaresm"), None);
+    assert_eq!(super::easy_sendme_code("a b c-esm"), None);
+}
+
+#[test]
+fn stalled_native_resume_stops_without_auto_retry() {
+    for tool in [SelectedTool::Sendme, SelectedTool::EazySendme] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = tool;
+        app.view = AppView::Receive;
+        app.transfer_state = TransferState::Running;
+        app.eazysendme_auto_retry = true;
+        let start = Instant::now();
+        let deadline = start + TICKET_VERIFICATION_TIMEOUT;
+        app.ticket_verification_deadline = Some(deadline);
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        app.expire_ticket_verification(start);
+        assert_eq!(app.transfer_state, TransferState::Running);
+        app.expire_ticket_verification(deadline);
+        assert_eq!(app.transfer_state, TransferState::Failed(TICKET_VERIFICATION_GUIDANCE.into()));
+        assert!(app.eazy_next_retry_time.is_none());
+        assert!(tx.send(TransferMsg::Started).is_err());
+    }
+}
+
+#[test]
+fn desktop_qr_has_four_white_modules_and_integer_blocks() {
+    let image = super::desktop_qr_image("desktop-qr-test", 5).unwrap();
+    let width = image.size[0];
+    for y in 0..width {
+        for x in 0..width {
+            if x < 20 || y < 20 || x >= width - 20 || y >= width - 20 { assert_eq!(image.pixels[y * width + x], Color32::WHITE); }
+            assert_eq!(image.pixels[y * width + x], image.pixels[(y / 5 * 5) * width + (x / 5 * 5)]);
+        }
+    }
+    // Standard finder: black outer ring, white inner ring, black centre.
+    for (module, expected) in [(4, Color32::BLACK), (5, Color32::WHITE), (7, Color32::BLACK)] {
+        assert_eq!(image.pixels[(module * 5) * width + module * 5], expected);
+    }
+}
+
+#[test]
+fn croc_browser_qr_payload_prepends_getcroc_url_only_for_browser_send() {
+    let pool = crate::croc_relays::current_pool();
+    let expected_amber = format!(
+        "https://getcroc.com/?code=1234-amber-river-cloud&relay={}",
+        super::encode_uri_query_component(pool.primary_relay("1234-amber-river-cloud"))
+    );
+    assert_eq!(
+        super::qr_payload_for_transfer(SelectedTool::Croc, true, "1234-amber-river-cloud", false),
+        expected_amber
+    );
+    assert_eq!(
+        super::qr_payload_for_transfer(SelectedTool::Croc, true, "goodboy", false),
+        "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009"
+    );
+    assert_eq!(
+        super::qr_payload_for_transfer(SelectedTool::Croc, true, "goodboy", true),
+        "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009&vpn=1"
+    );
+    let expected_custom = format!(
+        "https://getcroc.com/?code=custom%2B123&relay={}",
+        super::encode_uri_query_component(pool.primary_relay("custom+123"))
+    );
+    assert_eq!(
+        super::qr_payload_for_transfer(SelectedTool::Croc, true, "custom+123", false),
+        expected_custom
+    );
+    assert_eq!(
+        super::qr_payload_for_transfer(SelectedTool::Croc, false, "1234-amber-river-cloud", true),
+        "1234-amber-river-cloud"
+    );
+    assert_eq!(
+        super::qr_payload_for_transfer(SelectedTool::EazySendme, true, "1234-amber-river-cloud-esm", true),
+        "1234-amber-river-cloud-esm"
+    );
+    assert_eq!(
+        super::qr_payload_for_transfer(SelectedTool::Sendme, true, "blobticket123", true),
+        "blobticket123"
+    );
+    assert!(super::desktop_qr_image(&expected_amber, 5).is_ok());
+    assert_eq!(
+        super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=pq").as_deref(),
+        Some("Croc transfer feature pake=pq is not yet supported.")
+    );
+    assert_eq!(super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=auto"), None);
+    assert_eq!(super::unsupported_croc_link_feature("amber-river-cloud"), None);
+}
+
+#[test]
+#[ignore = "writes exact desktop QR image fixtures into DATABEAM_QR_FIXTURE_DIR"]
+fn desktop_qr_interop_fixtures() {
+    let folder = std::path::PathBuf::from(std::env::var("DATABEAM_QR_FIXTURE_DIR").unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    let ticket = std::env::var("DATABEAM_QR_TICKET_FILE").ok()
+        .map(|path| std::fs::read_to_string(path).unwrap().trim().to_owned())
+        .unwrap_or_else(|| "blob".to_string() + &"a".repeat(220));
+    for (name, value) in [("croc", "desktop-croc-code".to_string()), ("easysendme", "desktop-easy-code".to_string()), ("sendme", ticket)] {
+        let raster = super::desktop_qr_image(&value, 6).unwrap();
+        let mut png = image::RgbImage::new(raster.size[0] as u32, raster.size[1] as u32);
+        for (i, pixel) in raster.pixels.iter().enumerate() { png.put_pixel((i % raster.size[0]) as u32, (i / raster.size[0]) as u32, image::Rgb([pixel.r(), pixel.g(), pixel.b()])); }
+        png.save(folder.join(format!("{name}.png"))).unwrap();
+        std::fs::write(folder.join(format!("{name}.txt")), value).unwrap();
+    }
+}
+
+#[test]
+fn relay_checks_do_not_block_and_recover_when_a_worker_disconnects() {
+    let mut app=DataBeamApp::default();
+    let (croc_tx,croc_rx)=mpsc::channel();
+    let (sendme_tx,sendme_rx)=mpsc::channel();
+    app.croc_relay_check_rx=Some(croc_rx);app.sendme_relay_check_rx=Some(sendme_rx);
+    app.poll_relay_checks();
+    assert!(app.croc_relay_check_rx.is_some() && app.sendme_relay_check_rx.is_some());
+    drop(croc_tx);
+    sendme_tx.send(Ok(vec!["https://relay.example/".into()])).unwrap();
+    app.poll_relay_checks();
+    assert!(app.croc_relay_check_rx.is_none());assert!(app.croc_relay_check_error.is_some());
+    assert!(app.sendme_relay_check_rx.is_none());
+    assert_eq!(app.sendme_relay_result,Some(Ok(vec!["https://relay.example/".into()])));
+}
+
+#[test]
+#[ignore="requires public relay network access"]
+fn desktop_live_public_relay_checks() {
+    let croc=super::backend::check_public_croc_relays().recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let public_count = croc.iter().filter(|r| !r.is_esm).count();
+    assert_eq!(public_count, super::backend::public_croc_relays().len());
+    assert!(public_count >= 5);
+    for result in croc {println!("{} esm={} reachable={}",result.endpoint,result.is_esm,result.reachable);}
+    let sendme=super::backend::check_public_sendme_relay().recv_timeout(std::time::Duration::from_secs(24)).unwrap().unwrap();
+    assert!(!sendme.is_empty());println!("Sendme Iroh relay connected: {}",sendme.join(", "));
+}
+
+#[test]
+fn croc_relay_replacement_updates_input_and_clears_stale_share_code() {
+    let temp = tempfile::tempdir().unwrap();
+    let _settings = SettingsFileGuard::set(&temp.path().join("settings.json"));
+    for tool in [SelectedTool::Croc, SelectedTool::EazySendme] {
+        let mut app = DataBeamApp::default(); app.selected_tool = tool;
+        app.eazysendme_random_code = false;
+        app.transfer_code = Some("old-code".into()); app.croc_qr_popup_open = true;
+        app.handle_croc_relay_status("Earlier code temporarily failing".into(), Some("new-working-code".into()), false);
+        assert!(app.transfer_code.is_none()); assert!(!app.croc_qr_popup_open);
+        if tool == SelectedTool::Croc { assert_eq!(app.croc_custom_code, "new-working-code"); }
+        else { assert_eq!(app.eazysendme_custom_code, "new-working-code"); }
+        assert!(app.croc_recent_codes.is_empty());
+        assert!(app.eazysendme_recent_codes.is_empty());
+    }
+}
+
+#[test]
+fn croc_all_relays_down_does_not_loop_easysendme_auto_retry() {
+    let mut app = DataBeamApp::default(); app.selected_tool = SelectedTool::EazySendme;
+    app.eazysendme_auto_retry = true;
+    app.handle_croc_relay_status("Use Sendme instead".into(), None, true);
+    app.fail_transfer("Croc public relays could not be reached. Use Sendme instead.".into());
+    assert!(app.croc_suggest_sendme); assert!(app.eazy_next_retry_time.is_none());
+    assert!(matches!(app.transfer_state, TransferState::Failed(_)));
+}
+
+#[test]
+fn completed_transfer_clears_payload_and_code_fields() {
+    let _lock = super::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let _settings = SettingsFileGuard::set(&dir.path().join("settings.json"));
+    let mut sender = DataBeamApp::default();
+    sender.selected_tool = SelectedTool::Croc;
+    sender.view = AppView::Send;
+    sender.send_items.push(crate::SendItem { path: std::path::PathBuf::from("file.bin"), is_dir: false, size: Some(128) });
+    sender.croc_text_value = "hello".to_string();
+    sender.croc_custom_code = "custom-secret".to_string();
+    sender.eazysendme_custom_code = "easy-secret".to_string();
+    sender.croc_verify_sas_send = true;
+    sender.transfer_state = TransferState::Running;
+    sender.transfer_code = Some("custom-secret".to_string());
+    let (tx, rx) = mpsc::channel();
+    sender.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Completed).unwrap();
+    sender.poll_transfer();
+    assert_eq!(sender.transfer_state, TransferState::Completed);
+    assert!(sender.send_items.is_empty());
+    assert!(sender.croc_text_value.is_empty());
+    assert!(sender.croc_custom_code.is_empty());
+    assert!(sender.eazysendme_custom_code.is_empty());
+    assert!(!sender.croc_verify_sas_send);
+    assert_eq!(sender.transfer_code.as_deref(), Some("custom-secret"));
+
+    let mut receiver = DataBeamApp::default();
+    receiver.selected_tool = SelectedTool::EazySendme;
+    receiver.view = AppView::Receive;
+    receiver.receive_code = "ramp-wand-scuba-esm".to_string();
+    receiver.eazysendme_ticket = Some("blobtestticket".to_string());
+    receiver.transfer_state = TransferState::Running;
+    receiver.transfer_phase = TransferPhase::Transferring;
+    let (tx, rx) = mpsc::channel();
+    receiver.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Completed).unwrap();
+    receiver.poll_transfer();
+    assert_eq!(receiver.transfer_state, TransferState::Completed);
+    assert!(receiver.receive_code.is_empty());
+
+    let mut croc_receiver = DataBeamApp::default();
+    croc_receiver.selected_tool = SelectedTool::Croc;
+    croc_receiver.view = AppView::Receive;
+    croc_receiver.receive_code = "wimp-even-poker".to_string();
+    croc_receiver.croc_verify_sas_receive = true;
+    croc_receiver.transfer_state = TransferState::Running;
+    let (tx, rx) = mpsc::channel();
+    croc_receiver.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Completed).unwrap();
+    croc_receiver.poll_transfer();
+    assert_eq!(croc_receiver.transfer_state, TransferState::Completed);
+    assert!(croc_receiver.receive_code.is_empty());
+    assert!(!croc_receiver.croc_verify_sas_receive);
+
+    let mut failed = DataBeamApp::default();
+    failed.view = AppView::Receive;
+    failed.receive_code = "keep-on-fail".to_string();
+    failed.croc_verify_sas_receive = true;
+    failed.fail_transfer("network lost".to_string());
+    assert_eq!(failed.receive_code, "keep-on-fail");
+    assert!(failed.croc_verify_sas_receive);
+}
+
+#[test]
+fn croc_conflict_card_includes_the_affected_item() {
+    for name in ["folder/John's report.txt", "folder/file exists.txt"] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Receive;
+        app.fail_transfer(format!("conflict-detected: {name}"));
+        let TransferState::Failed(message) = &app.transfer_state else { panic!("expected failure card") };
+        assert!(message.contains(&format!("Affected item: {name}")));
+        assert!(message.contains("Rename that item and try a new transfer."));
+    }
+}
+
+#[test]
+fn startup_defaults_to_easysendme_and_croc_routing_defaults_to_relay_keep_lan() {
+    use super::{default_startup_tool, CrocRoutePreference, Tool, ToolStatus};
+    let app = DataBeamApp::default();
+    assert_eq!(app.selected_tool, SelectedTool::EazySendme);
+    assert_eq!(app.croc_route_preference, CrocRoutePreference::PreferRelayKeepLan);
+    let status = |tool, available| ToolStatus { tool, available, path: None, version: None };
+    assert_eq!(default_startup_tool(&[status(Tool::Sendme, true), status(Tool::Croc, true)]), SelectedTool::EazySendme);
+    assert_eq!(default_startup_tool(&[status(Tool::Sendme, true), status(Tool::Croc, false)]), SelectedTool::Sendme);
+    assert_eq!(default_startup_tool(&[status(Tool::Sendme, false), status(Tool::Croc, true)]), SelectedTool::Croc);
+}
+
+#[test]
+fn recent_code_history_stores_only_custom_codes() {
+    let _lock = super::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let random_croc = super::backend::random_croc_code();
+    let random_easy = format!("{}-esm", super::backend::random_croc_code());
+    std::fs::write(
+        &settings_path,
+        serde_json::json!({
+            "croc_recent_codes": [random_croc.clone(), "custom-croc-pass"],
+            "eazysendme_recent_codes": [random_easy.clone(), "custom-easy-esm"],
+            "croc_receive_recent_codes": [crate::backend::random_croc_code(), "doggydog", "legacy-easy-esm"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _settings = SettingsFileGuard::set(&settings_path);
+
+    let mut app = DataBeamApp::default();
+    app.load_user_settings();
+    assert_eq!(app.croc_recent_codes, vec!["custom-croc-pass"]);
+    assert_eq!(app.eazysendme_recent_codes, vec!["custom-easy-esm"]);
+    assert_eq!(app.croc_receive_recent_codes, vec!["doggydog"]);
+    assert_eq!(app.eazysendme_receive_recent_codes, vec!["legacy-easy-esm"]);
+
+    // EasySendMe random send codes emitted via TransferMsg::Code must not be recorded.
+    let mut easy_sender = DataBeamApp::default();
+    easy_sender.selected_tool = SelectedTool::EazySendme;
+    easy_sender.view = AppView::Send;
+    easy_sender.eazysendme_random_code = true;
+    let (tx, rx) = mpsc::channel();
+    easy_sender.eazysendme_croc_rx = Some(rx);
+    tx.send(TransferMsg::Code(random_easy)).unwrap();
+    drop(tx);
+    easy_sender.poll_transfer();
+    assert!(easy_sender.eazysendme_recent_codes.is_empty());
+
+    // EasySendMe custom send codes ARE recorded.
+    let mut custom_sender = DataBeamApp::default();
+    custom_sender.selected_tool = SelectedTool::EazySendme;
+    custom_sender.view = AppView::Send;
+    custom_sender.eazysendme_random_code = false;
+    let (tx, rx) = mpsc::channel();
+    custom_sender.eazysendme_croc_rx = Some(rx);
+    tx.send(TransferMsg::Code("team-share-esm".to_string())).unwrap();
+    drop(tx);
+    custom_sender.poll_transfer();
+    assert_eq!(custom_sender.eazysendme_recent_codes, vec!["team-share-esm"]);
+
+    // Receive code recording skips EFF random codes and tracks Croc vs EazySendme separately.
+    assert!(!DataBeamApp::record_recent_custom_code(&mut app.croc_receive_recent_codes, &random_croc));
+    assert!(DataBeamApp::record_recent_custom_code(&mut app.croc_receive_recent_codes, "crazydog"));
+    assert!(DataBeamApp::record_recent_custom_code(&mut app.eazysendme_receive_recent_codes, "team-rx-esm"));
+    assert_eq!(app.croc_receive_recent_codes, vec!["crazydog", "doggydog"]);
+    assert_eq!(app.eazysendme_receive_recent_codes, vec!["team-rx-esm", "legacy-easy-esm"]);
+}
+
+#[test]
+fn croc_route_preference_defaults_to_relay_keep_lan_and_survives_settings_round_trip() {
+    let mut settings: super::UserSettings = serde_json::from_str("{}").unwrap();
+    use super::CrocRoutePreference;
+    assert_eq!(settings.croc_route_preference, CrocRoutePreference::PreferRelayKeepLan);
+    for mode in CrocRoutePreference::ALL {
+        settings.croc_route_preference = mode;
+        let actual: super::UserSettings = serde_json::from_value(
+            serde_json::to_value(&settings).unwrap(),
+        ).unwrap();
+        assert_eq!(actual.croc_route_preference, mode);
+    }
+    let legacy_alias: super::UserSettings = serde_json::from_value(serde_json::json!({
+        "croc_route_preference": "prefer_relay",
+    }))
+    .unwrap();
+    assert_eq!(legacy_alias.croc_route_preference, CrocRoutePreference::AlwaysRelay);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let _guard = SettingsFileGuard::set(&path);
+    std::fs::write(&path, r#"{"always_unwrap_croc":true,"always_unwrap_sendme":false}"#).unwrap();
+    let mut app = DataBeamApp::default();
+    app.load_user_settings();
+    assert!(app.always_unwrap);
+
+    // B7: once a settings file has migrated to the encrypted envelope,
+    // later plaintext overwrites are rejected by secure_storage, so
+    // each remaining legacy scenario needs a fresh directory (no marker).
+    drop(_guard);
+    let dir2 = tempfile::tempdir().unwrap();
+    let path2 = dir2.path().join("settings.json");
+    let _guard2 = SettingsFileGuard::set(&path2);
+    std::fs::write(&path2, r#"{}"#).unwrap();
+    let mut fresh = DataBeamApp::default();
+    assert!(fresh.always_unwrap);
+    fresh.load_user_settings();
+    assert!(fresh.always_unwrap);
+
+    drop(_guard2);
+    let dir3 = tempfile::tempdir().unwrap();
+    let path3 = dir3.path().join("settings.json");
+    let _guard3 = SettingsFileGuard::set(&path3);
+    std::fs::write(&path3, r#"{"always_unwrap_croc":false,"always_unwrap_sendme":false}"#).unwrap();
+    let mut legacy_off = DataBeamApp::default();
+    legacy_off.load_user_settings();
+    assert!(!legacy_off.always_unwrap);
+}
+
+#[test]
+fn transfer_cleanup_defaults_to_one_week_and_preserves_saved_intervals() {
+    let missing: super::UserSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(missing.transfer_cleanup_days, 7);
+    assert_eq!(super::DataBeamApp::default().transfer_cleanup_days, 7);
+
+    for days in [0, 7, 30] {
+        let settings: super::UserSettings = serde_json::from_value(serde_json::json!({
+            "transfer_cleanup_days": days,
+        }))
+        .unwrap();
+        assert_eq!(settings.transfer_cleanup_days, days);
+    }
+    assert!(missing.transfer_history_cap);
+    assert!(super::DataBeamApp::default().transfer_history_cap);
+    let disabled: super::UserSettings = serde_json::from_value(serde_json::json!({
+        "transfer_history_cap": false,
+    }))
+    .unwrap();
+    assert!(!disabled.transfer_history_cap);
+}
+
+#[test]
+fn old_settings_support_troubleshoot_news_and_preserve_it_when_saved() {
+    let mut settings: super::UserSettings = serde_json::from_str("{}").unwrap();
+    assert!(!settings.troubleshoot_news.has_unread());
+    settings.troubleshoot_news = serde_json::from_value(serde_json::json!({
+        "seen_revision": "read guide", "latest_revision": "updated guide"
+    })).unwrap();
+    let restored: super::UserSettings = serde_json::from_str(
+        &serde_json::to_string(&settings).unwrap(),
+    ).unwrap();
+    assert!(restored.troubleshoot_news.has_unread());
+}
+
+#[test]
+fn app_update_blocks_new_transfers_until_restart() {
+    let mut app = DataBeamApp::default();
+    app.app_updater.installing = true;
+    app.start_send(false);
+    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert!(app.transfer_handle.is_none());
+    assert!(app.toast_msg.as_ref().unwrap().0.contains("updating"));
+    let ctx = eframe::egui::Context::default();
+    app.start_croc_update_check(&ctx);
+    app.start_croc_update_apply(&ctx, "unused-croc".into(), None);
+    app.start_croc_legacy_migration(&ctx, "unused-croc");
+    assert_eq!(app.croc_update_phase, super::CrocUpdatePhase::Idle);
+    assert!(app.croc_update_check_rx.is_none());
+    assert!(app.croc_update_apply_rx.is_none());
+    assert!(app.croc_legacy_migration_rx.is_none());
+    app.toast_msg = None;
+    app.start_receive(false);
+    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert!(app.transfer_handle.is_none());
+    assert!(app.toast_msg.as_ref().unwrap().0.contains("updating"));
+}
+
+#[test]
+fn stage_progress_parses_bracket_with_spinner() {
+    let line = "[1/4]⠁ Connecting ... [00:00:00]";
+    let p = parse_stage_progress(line).expect("stage progress");
+    assert!((p - 0.25).abs() < f32::EPSILON);
+}
+
+#[test]
+fn croc_dns_failure_restores_guidance_and_keeps_details() {
+    for error in [
+        "could not connect to 1.getcroc.com:9009: dial tcp: lookup 1.getcroc.com: i/o timeout",
+        "dial tcp: lookup 1.getcroc.com: no such host",
+        "temporary failure in name resolution",
+    ] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Started).unwrap();
+        tx.send(TransferMsg::Error(error.to_string())).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.transfer_state, TransferState::Failed(
+            "Couldn't reach the relay: DNS lookup failed. Check your DNS or VPN connection and retry (details in the log below).".to_string()
+        ));
+        assert!(app.transfer_log.iter().any(|line| line == error));
+    }
+}
+
+#[test]
+fn croc_relay_joined_shows_custom_relay_notice_by_direction() {
+    use super::CrocRoute;
+    for (view, send, expected) in [
+        (
+            AppView::Send,
+            true,
+            "Sending via custom relay relay.example.com:9009 — make sure the receiver selected the same custom relay (and password).",
+        ),
+        (
+            AppView::Receive,
+            false,
+            "Waiting via custom relay relay.example.com:9009 — make sure the sender selected the same custom relay (and password).",
+        ),
+    ] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = view;
+        app.croc_custom_relay = "relay.example.com:9009".to_string();
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Started).unwrap();
+        tx.send(TransferMsg::CrocRelayJoined(
+            "relay.example.com:9009".to_string(),
+            true,
+        ))
+        .unwrap();
+        app.poll_transfer();
+        assert_eq!(app.croc_custom_relay_notice.as_deref(), Some(expected), "send={send}");
+        assert!(app.transfer_log.iter().any(|line| line == expected));
+    }
+    // Without a custom relay the joined event names the public relay the
+    // code derived (no peer-setup hint: both sides derive it themselves).
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Started).unwrap();
+    tx.send(TransferMsg::CrocRelayJoined(
+        "1.getcroc.com:9009".to_string(),
+        false,
+    ))
+    .unwrap();
+    app.poll_transfer();
+    assert_eq!(
+        app.croc_custom_relay_notice.as_deref(),
+        Some("Sending via public relay 1.getcroc.com:9009")
+    );
+    // Route reset (relay rotation) clears the notice even though
+    // croc_route is already None in this app.
+    tx.send(TransferMsg::CrocRoute(None)).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.croc_custom_relay_notice, None);
+    // Rejoin, then a direct/local route makes the notice stale: it clears.
+    tx.send(TransferMsg::CrocRelayJoined(
+        "1.getcroc.com:9009".to_string(),
+        false,
+    ))
+    .unwrap();
+    tx.send(TransferMsg::CrocRoute(Some(CrocRoute::Direct)))
+        .unwrap();
+    app.poll_transfer();
+    assert_eq!(app.croc_custom_relay_notice, None);
+}
+
+#[test]
+fn turn_off_custom_relay_clears_saved_selection_and_legacy_relay() {
+    // Saved-relay selection.
+    let mut app = DataBeamApp::default();
+    app.croc_saved_relays.push(SavedCustomCrocRelay {
+        id: "relay-1".to_string(),
+        endpoint: "relay.example.com:9009".to_string(),
+        password: "secret".to_string(),
+    });
+    app.croc_active_relay_id = Some("relay-1".to_string());
+    app.sync_custom_croc_relay_cache();
+    assert!(app.custom_croc_relay().is_some());
+    app.turn_off_custom_croc_relay();
+    assert_eq!(app.croc_active_relay_id, None);
+    assert_eq!(app.custom_croc_relay(), None);
+    // The saved entry itself is kept; only the selection is off.
+    assert_eq!(app.croc_saved_relays.len(), 1);
+
+    // Legacy free-text relay (no saved relays).
+    let mut app = DataBeamApp::default();
+    app.croc_custom_relay = "relay.example.com:9009".to_string();
+    assert!(app.custom_croc_relay().is_some());
+    app.turn_off_custom_croc_relay();
+    assert_eq!(app.custom_croc_relay(), None);
+}
+
+#[test]
+fn croc_old_dns_warning_does_not_mask_terminal_error() {
+    for error in [
+        "decompress data: flate: corrupt input before offset 6",
+        "dial tcp 142.132.189.179:9009: i/o timeout",
+        "relay closed",
+    ] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Started).unwrap();
+        tx.send(TransferMsg::Output(
+            "Relay DNS lookup failed; retrying croc once.".to_string()
+        )).unwrap();
+        tx.send(TransferMsg::Error(error.to_string())).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.transfer_state, TransferState::Failed(error.to_string()));
+    }
+}
+
+#[test]
+fn croc_cryptic_failures_explain_clear_reason_and_keep_raw_log() {
+    for (raw, expected) in [
+        ("could not secure channel", "secure channel"),
+        ("EOF", "EOF"),
+        ("room not found", "not found on the relay"),
+        ("room is full", "already using"),
+        ("peer error: refusing files", "stopped by the other device"),
+    ] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Started).unwrap();
+        tx.send(TransferMsg::Output("connecting...".to_string())).unwrap();
+        tx.send(TransferMsg::Output("authenticating code...".to_string())).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.croc_status_detail, "Sender found; verifying shared code…");
+        let (tx2, rx2) = mpsc::channel();
+        app.transfer_rx = Some(rx2);
+        tx2.send(TransferMsg::Error(raw.to_string())).unwrap();
+        app.poll_transfer();
+        match &app.transfer_state {
+            TransferState::Failed(msg) => assert!(msg.contains(expected), "unexpected message for {raw}: {msg}"),
+            other => panic!("expected Failed for {raw}, got {other:?}"),
+        }
+        assert!(app.transfer_log.iter().any(|line| line == raw));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn non_windows_never_schedules_automatic_croc_updates() {
+    let mut app = DataBeamApp::default();
+    app.tool_statuses = vec![crate::backend::ToolStatus {
+        tool: crate::backend::Tool::Croc,
+        available: true,
+        path: Some("unused-croc".to_string()),
+        version: None,
+    }];
+    let ctx = eframe::egui::Context::default();
+    for startup_done in [false, true] {
+        app.croc_update_startup_check_done = startup_done;
+        app.croc_update_last_check_at = Some(0.0);
+        app.animation_time = DataBeamApp::CROC_UPDATE_INTERVAL_SECS + 1.0;
+        app.maybe_trigger_croc_update_check(&ctx);
+        assert_eq!(app.croc_update_phase, super::CrocUpdatePhase::Idle);
+        assert!(app.croc_update_check_rx.is_none());
+        assert_eq!(app.croc_update_startup_check_done, startup_done);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn non_windows_settings_allow_tray_without_creating_native_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"minimize_to_tray":true,"tray_debug_log":true}"#).unwrap();
+    let _guard = SettingsFileGuard::set(&path);
+    let mut app = DataBeamApp::default();
+    assert!(!app.minimize_to_tray);
+    app.load_user_settings();
+    assert!(app.minimize_to_tray);
+    assert!(!app.tray_debug_log);
+    assert!(app.tray_state.is_none());
+    assert!(app.tray_action_rx.is_none());
+}
+
+#[test]
+fn non_windows_macos_close_waits_for_minimization_before_dock_restore() {
+    let _guard = crate::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = DataBeamApp::default();
+    let ctx = egui::Context::default();
+    app.transfer_state = super::TransferState::Running;
+    app.transfer_progress = 0.5;
+    for _ in 0..3 {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            app.hide_to_tray(ctx);
+            // A second egui pass, or Cocoa's animation, can leave the
+            // native window unminimized before our command takes effect.
+            app.sync_native_minimized_state(ctx, Some(false));
+            app.sync_native_minimized_state(ctx, Some(false));
+        });
+        assert!(app.window_in_tray, "pending close must not be treated as a Dock restore");
+        assert!(app.macos_hide_pending);
+        assert!(!app.macos_tray_is_hidden(), "visible window must still be drawn during minimization");
+        assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+            .any(|command| matches!(command, egui::ViewportCommand::Minimized(false))));
+        app.sync_native_minimized_state(&ctx, Some(true));
+        assert!(app.window_in_tray);
+        assert!(!app.macos_hide_pending);
+        assert!(app.macos_tray_is_hidden());
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            app.sync_native_minimized_state(ctx, Some(false));
+        });
+        assert!(!app.window_in_tray);
+        assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+            .any(|command| matches!(command, egui::ViewportCommand::Minimized(false))));
+        assert_eq!(app.transfer_state, super::TransferState::Running);
+        assert_eq!(app.transfer_progress, 0.5);
+    }
+}
+
+#[test]
+fn non_windows_macos_explicit_tray_show_can_cancel_a_pending_close() {
+    let _guard = crate::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = DataBeamApp::default();
+    let ctx = egui::Context::default();
+    app.hide_to_tray(&ctx);
+    app.sync_native_minimized_state(&ctx, Some(false));
+    assert!(app.macos_hide_pending);
+    app.apply_tray_action(&ctx, crate::tray::TrayAction::Show);
+    assert!(!app.window_in_tray);
+    assert!(!app.macos_hide_pending);
+    app.sync_native_minimized_state(&ctx, Some(false));
+    assert!(!app.window_in_tray);
+}
+
+#[test]
+fn non_windows_macos_dock_restore_clears_stale_minimized_cache_and_keeps_transfer() {
+    let _guard = crate::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut app = DataBeamApp::default();
+    let ctx = egui::Context::default();
+    app.transfer_state = super::TransferState::Running;
+    app.transfer_progress = 0.5;
+    app.sync_native_minimized_state(&ctx, Some(true));
+    assert!(app.window_in_tray);
+    let mut input = egui::RawInput::default();
+    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+    let output = ctx.run(input, |ctx| {
+        // Cocoa has restored the window while egui still says minimized.
+        assert_eq!(ctx.input(|i| i.viewport().minimized), Some(true));
+        app.sync_native_minimized_state(ctx, Some(false));
+    });
+    assert!(!app.window_in_tray);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+        .any(|command| matches!(command, egui::ViewportCommand::Minimized(false))));
+    assert_eq!(app.transfer_state, super::TransferState::Running);
+    assert_eq!(app.transfer_progress, 0.5);
+    app.sync_native_minimized_state(&ctx, None);
+    assert!(!app.window_in_tray);
+}
+
+#[test]
+fn up_to_date_check_leaves_confirmation_log() {
+    use super::{CrocUpdateCheck, CrocUpdateCheckResult, CrocUpdatePhase};
+
+    // Regression: UpToDate used to go Idle silently, so a finished
+    // check was indistinguishable from a no-op.
+    let mut app = DataBeamApp::default();
+    let (tx, rx) = mpsc::channel();
+    app.croc_update_check_rx = Some(rx);
+    app.croc_update_phase = CrocUpdatePhase::Checking;
+    tx.send(CrocUpdateCheckResult {
+        check: Ok(CrocUpdateCheck::UpToDate {
+            version: "v11.5.2".to_string(),
+            raw: "croc v11.5.2 is up to date.".to_string(),
+        }),
+        binary: "croc".to_string(),
+    })
+    .expect("send check result");
+    app.poll_croc_update(&eframe::egui::Context::default());
+    assert_eq!(app.croc_update_phase, CrocUpdatePhase::Idle);
+    assert!(app.transfer_log.iter().any(|l| l.contains("up to date")
+        && l.contains("v11.5.2")));
+}
+
+#[test]
+fn croc_random_send_has_share_code_and_completes_from_a_fresh_state() {
+    use crate::backend::TransferMsg;
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    for (custom, code) in [
+        (false, "lip-swab-jab"),
+        (true, "custom-secret"),
+        (false, "july-wake-flint"),
+    ] {
+        app.reset_transfer();
+        app.croc_use_custom_code = custom;
+        if custom {
+            app.transfer_code = Some(code.to_string());
+        }
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Started).unwrap();
+        tx.send(TransferMsg::Code(code.to_string())).unwrap();
+        tx.send(TransferMsg::Output(format!(
+            "croc --relay 142.132.189.179:9009 {code} (code copied to clipboard)"
+        )))
+        .unwrap();
+        app.poll_transfer();
+        // These are the conditions that make Copy Code and Show QR visible.
+        assert_eq!(app.transfer_code.as_deref(), Some(code));
+        assert_eq!(app.transfer_phase, TransferPhase::WaitingForReceiver);
+        tx.send(TransferMsg::Completed).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.transfer_state, TransferState::Completed);
+        assert_eq!(app.transfer_code.as_deref(), Some(code));
+    }
+}
+
+#[test]
+fn payload_progress_parses_mib_ratio() {        let line = "Downloading ... 8.98 MiB/19.02 MiB 35.34 MiB/s";
+    let (done, total) = parse_payload_progress(line).expect("payload progress");
+    assert!(done > 0);
+    assert!(total > done);
+}
+
+#[test]
+fn payload_progress_parses_spaced_ratio() {
+    let line = "progress 11 MB / 22 MB speed 5 MB/s";
+    let (done, total) = parse_payload_progress(line).expect("payload progress");
+    assert_eq!(done * 2, total);
+}
+
+#[test]
+fn payload_progress_parses_mixed_units() {
+    let line = "Downloading ... [##>-----] 57.0 MB/6.3 GB 10.08 MiB/s";
+    let (done, total) = parse_payload_progress(line).expect("payload progress");
+    assert!(done > 50 * 1024 * 1024);
+    assert!(total > 6_000_000_000);
+    assert!(total > done);
+}
+
+#[test]
+fn croc_file_counter_progress_parses() {
+    let line = "f_99.bin  100% |████████████████████| (16/16 kB, 1.5 MB/s) 300/300";
+    let (done, total) = parse_croc_file_counter_progress(line).expect("counter progress");
+    assert_eq!(done, 300);
+    assert_eq!(total, 300);
+}
+
+#[test]
+fn croc_file_counter_progress_parses_small_totals() {
+    let line = "tiny.bin 100% |████████████████████| (6/6 kB, 1.0 MB/s) 3/3";
+    let (done, total) = parse_croc_file_counter_progress(line).expect("counter progress");
+    assert_eq!(done, 3);
+    assert_eq!(total, 3);
+}
+
+#[test]
+fn croc_file_counter_progress_ignores_stage_ratio() {
+    let line = "[1/4] Getting sizes... [00:00:00]";
+    assert!(parse_croc_file_counter_progress(line).is_none());
+}
+
+#[test]
+fn croc_total_size_hint_parses() {
+    // croc's session header uses base-1024 units: 6.4 GB -> 6.4 * 1024^3
+    let line = "Sending 57865 files (6.4 GB)";
+    let total = parse_croc_total_size_hint(line).expect("croc total");
+    assert!(total > 6_800_000_000u64, "unexpected total: {total}");
+    assert!(total < 6_900_000_000u64, "unexpected total: {total}");
+}
+
+#[test]
+fn croc_total_size_hint_uses_binary_units() {
+    // Real capture: payload of 62,974,560 bytes printed as "60.1 MB".
+    let line = "Receiving 4 files (60.1 MB)";
+    let total = parse_croc_total_size_hint(line).expect("croc total");
+    assert_eq!(total, 63_019_417);
+}
+
+#[test]
+fn croc_total_size_hint_ignores_per_file_lines() {
+    let line = "sending databeam_QWIXer/readme.txt (6.0 KB)";
+    assert!(parse_croc_total_size_hint(line).is_none());
+}
+
+#[test]
+fn croc_bar_frame_parses_mid_transfer() {
+    let line =
+        "\rscan641.pdf  56% |███████             | (56.2/600.7 MB, 4.46 MB/s) [1m3s:2m3s]";
+    let frame = parse_croc_bar_frame(line).expect("frame");
+    assert_eq!(frame.file_name, "scan641.pdf");
+    assert_eq!(frame.done_bytes, 56_200_000);
+    assert_eq!(frame.total_bytes, 600_700_000);
+    assert_eq!(frame.speed_bps, Some(4_460_000.0));
+    assert_eq!(frame.eta_secs, Some(123.0));
+}
+
+#[test]
+fn croc_bar_frame_parses_single_digit_percent() {
+    let line = "\rtiny.bin   9% |█                   | (16/16 kB, 1.5 MB/s) [0s:0s]";
+    let frame = parse_croc_bar_frame(line).expect("frame");
+    assert_eq!(frame.file_name, "tiny.bin");
+    assert_eq!(frame.done_bytes, 16_000);
+    assert_eq!(frame.total_bytes, 16_000);
+    assert_eq!(frame.speed_bps, Some(1_500_000.0));
+    assert_eq!(frame.eta_secs, Some(0.0));
+}
+
+#[test]
+fn croc_bar_frame_final_frame_has_no_brackets() {
+    let line = "\rf.bin 100% |████████████████████| (1500/1500 B, 1.0 MB/s)";
+    let frame = parse_croc_bar_frame(line).expect("frame");
+    assert_eq!(frame.done_bytes, 1500);
+    assert_eq!(frame.total_bytes, 1500);
+    assert_eq!(frame.speed_bps, Some(1_000_000.0));
+    assert_eq!(frame.eta_secs, None);
+}
+
+#[test]
+fn croc_bar_frame_parses_mixed_suffixes() {
+    let line =
+        "\rbig.iso  42% |████████            | (210 MB/5 GB, 12.5 MB/s) [4m10s:5m50s]";
+    let frame = parse_croc_bar_frame(line).expect("frame");
+    assert_eq!(frame.done_bytes, 210_000_000);
+    assert_eq!(frame.total_bytes, 5_000_000_000);
+    assert_eq!(frame.speed_bps, Some(12_500_000.0));
+    assert_eq!(frame.eta_secs, Some(350.0));
+}
+
+#[test]
+fn croc_bar_frame_without_speed_is_ok() {
+    let line = "\rf.bin  10% |██                  | (60.07/600.7 MB)";
+    let frame = parse_croc_bar_frame(line).expect("frame");
+    assert_eq!(frame.done_bytes, 60_070_000);
+    assert_eq!(frame.total_bytes, 600_700_000);
+    assert_eq!(frame.speed_bps, None);
+    assert_eq!(frame.eta_secs, None);
+}
+
+#[test]
+fn croc_bar_frame_rejects_non_frames() {
+    assert!(parse_croc_bar_frame("").is_none());
+    assert!(parse_croc_bar_frame("[1/4] Getting sizes... [00:00:00]").is_none());
+    assert!(parse_croc_bar_frame("Sending 2 files (6.4 GB)").is_none());
+    assert!(
+        parse_croc_bar_frame("n abc r 123/0 i 474 # hash [] 6.7 KiB/6.7 KiB").is_none(),
+        "sendme lines must not match"
+    );
+    assert!(parse_croc_bar_frame("50% off sale |buy now| today").is_none());
+}
+
+#[test]
+fn go_duration_parses_variants() {
+    assert_eq!(parse_go_duration("45s"), Some(45.0));
+    assert_eq!(parse_go_duration("2m3s"), Some(123.0));
+    assert_eq!(parse_go_duration("1h4m5s"), Some(3845.0));
+    assert_eq!(parse_go_duration("1m30.5s"), Some(90.5));
+    assert_eq!(parse_go_duration("0s"), Some(0.0));
+    assert_eq!(parse_go_duration(""), None);
+    assert_eq!(parse_go_duration("00:00:00"), None);
+    assert_eq!(parse_go_duration("abc"), None);
+}
+
+#[test]
+fn eta_formatting_compacts() {
+    assert_eq!(format_eta_compact(45.0), "45s");
+    assert_eq!(format_eta_compact(123.0), "2m 3s");
+    assert_eq!(format_eta_compact(3723.0), "1h 2m");
+    assert_eq!(format_eta_compact(0.0), "--");
+    assert_eq!(format_eta_compact(-1.0), "--");
+}
+
+#[test]
+fn sendme_panel_shows_eta_and_files() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Receive;
+    app.transfer_speed_bps = Some(100_000.0);
+    app.sendme_total_items = Some(5);
+    let panel = app.build_sendme_panel_data(0.5, 500_000, 1_500_000);
+    assert_eq!(panel.title, "Receiving\u{2026}");
+    assert_eq!(panel.detail_left.as_deref(), Some("5 files"));
+    assert_eq!(panel.rate_value, "97.7 KB/s");
+    assert_eq!(panel.eta_value, "10s");
+}
+
+#[test]
+fn average_speed_uses_payload_window() {
+    let mut app = DataBeamApp::default();
+    app.transfer_payload_start_time = Some(10.0);
+    app.transfer_end_time = Some(130.0);
+    app.transfer_done_bytes = Some(600_700_000);
+    let avg = app.average_transfer_speed_bps().expect("avg speed");
+    assert!((avg - 600_700_000.0 / 120.0).abs() < 1.0);
+
+    // Falls back to the session start when no payload timestamp exists.
+    let mut app = DataBeamApp::default();
+    app.transfer_start_time = Some(0.0);
+    app.transfer_end_time = Some(10.0);
+    app.transfer_done_bytes = Some(1000);
+    assert!((app.average_transfer_speed_bps().unwrap() - 100.0).abs() < 1e-6);
+
+    assert!(DataBeamApp::default().average_transfer_speed_bps().is_none());
+}
+
+#[test]
+fn croc_frames_accumulate_across_files() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    // Real total: 2 x 1536 B = 3072 B, printed base-1024 as "3.0 kB".
+    app.update_transfer_metrics_from_log("Receiving 2 files (3.0 kB)");
+    assert_eq!(app.transfer_total_bytes, Some(3072));
+
+    app.animation_time = 1.0;
+    app.update_transfer_metrics_from_log(
+        "\ra.bin  50% |██████████          | (768/1536 B, 1.0 MB/s) [0s:2s]",
+    );
+    assert_eq!(app.croc_completed_bytes, 0);
+    assert_eq!(app.transfer_done_bytes, Some(768));
+    assert!((app.transfer_progress - 0.25).abs() < 1e-4);
+
+    app.animation_time = 2.0;
+    app.update_transfer_metrics_from_log(
+        "\ra.bin 100% |████████████████████| (1536/1536 B, 1.0 MB/s)",
+    );
+
+    app.animation_time = 3.0;
+    app.update_transfer_metrics_from_log(
+        "\rb.bin   5% |█                   | (75/1536 B, 900 kB/s) [0s:2s]",
+    );
+    assert_eq!(app.croc_completed_bytes, 1536);
+    assert_eq!(app.transfer_done_bytes, Some(1611));
+    let expected = 1611.0f32 / 3072.0;
+    assert!((app.transfer_progress - expected).abs() < 1e-4);
+}
+
+#[test]
+fn croc_bar_frame_parses_trailing_file_counter() {
+    let line = "\ra.txt 100% |████████████████████| (30/30 kB, 11 MB/s) 1/4";
+    let frame = parse_croc_bar_frame(line).expect("frame");
+    assert_eq!(frame.file_index, Some(1));
+    assert_eq!(frame.file_count, Some(4));
+    assert_eq!(frame.eta_secs, None);
+    assert_eq!(frame.done_bytes, 30_000);
+    assert_eq!(frame.total_bytes, 30_000);
+}
+
+#[test]
+fn croc_frames_fold_duplicate_filenames() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.transfer_total_bytes = Some(90_000);
+
+    app.animation_time = 1.0;
+    app.update_transfer_metrics_from_log(
+        "\rdup.txt   0% |                    | ( 0 B/15 kB) [0s:0s]",
+    );
+    app.animation_time = 2.0;
+    app.update_transfer_metrics_from_log(
+        "\rdup.txt 100% |████████████████████| (15/15 kB, 5.7 MB/s) 1/2",
+    );
+    assert_eq!(app.croc_completed_bytes, 0);
+    assert_eq!(app.croc_file_progress, Some((1, 2)));
+
+    // Second file with the SAME name: its blank 0% frame must trigger the fold.
+    app.animation_time = 3.0;
+    app.update_transfer_metrics_from_log(
+        "\rdup.txt   0% |                    | ( 0 B/15 kB) [0s:0s]",
+    );
+    assert_eq!(app.croc_completed_bytes, 15_000);
+
+    app.animation_time = 4.0;
+    app.update_transfer_metrics_from_log(
+        "\rdup.txt 100% |████████████████████| (15/15 kB, 5.7 MB/s) 2/2",
+    );
+    assert_eq!(app.croc_completed_bytes, 15_000);
+    assert_eq!(app.transfer_done_bytes, Some(30_000));
+    assert_eq!(app.croc_file_progress, Some((2, 2)));
+}
+
+#[test]
+fn croc_preparation_keeps_code_hidden_and_payload_metrics_empty_until_ready() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Started).unwrap();
+    tx.send(TransferMsg::Output(
+        "croc supa677 (code copied to clipboard)".into(),
+    ))
+    .unwrap();
+    tx.send(TransferMsg::Output(
+        "Hashing X:\\Games\\large.bin  75% |██████  | (750/1000 MB, 100 MB/s) [7s:2s]".into(),
+    ))
+    .unwrap();
+    tx.send(TransferMsg::PreparationProgress(crate::backend::PreparationProgress {
+        done: 750_000_000, total: 4_000_000_000, speed_bps: 25_000_000.0,
+    })).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.transfer_phase, TransferPhase::Preparing);
+    assert_eq!(app.transfer_code, None);
+    assert_eq!(app.transfer_progress, 0.0);
+    assert_eq!(app.transfer_done_bytes, None);
+    assert_eq!(app.transfer_payload_start_time, None);
+    let panel = app.build_preparation_panel_data().unwrap();
+    assert!(panel.title.starts_with("Preparing files"));
+    assert_eq!(panel.progress, 0.1875);
+    assert_eq!(panel.eta_value, "2m 10s");
+    assert!(panel.transferred_label.ends_with("3.7 GB"));
+    assert_eq!(
+        panel.detail_left.as_deref(),
+        Some("Hashing files")
+    );
+
+    tx.send(TransferMsg::Code("supa677".into())).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.transfer_code.as_deref(), Some("supa677"));
+    assert_eq!(app.transfer_phase, TransferPhase::WaitingForReceiver);
+    assert!(app.build_preparation_panel_data().is_none());
+    assert_eq!(app.transfer_payload_start_time, None);
+    app.animation_time = 20.0;
+    tx.send(TransferMsg::Output("Sending (->203.0.113.1:9009)".into()))
+        .unwrap();
+    tx.send(TransferMsg::Output(
+        "large.bin  10% |██      | (100/1000 MB, 10 MB/s) [10s:1m30s]".into(),
+    ))
+    .unwrap();
+    app.poll_transfer();
+    assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+    assert_eq!(app.transfer_progress, 0.025);
+    assert_eq!(app.transfer_done_bytes, Some(100_000_000));
+    assert_eq!(app.croc_completed_bytes, 0);
+    app.reset_transfer();
+    assert!(app.preparation_progress.is_none());
+}
+
+#[test]
+fn croc_overall_telemetry_supersedes_legacy_file_bars() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.transfer_state = TransferState::Running;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::CrocProgress(crate::backend::CrocProgress {
+        done: 250, total: 400, speed_bps: 50.0, files_done: 1, files_total: 3,
+    })).unwrap();
+    tx.send(TransferMsg::Output("second.bin  10% |█ | (30/300 B, 1 B/s) [0s:1s]".into())).unwrap();
+    tx.send(TransferMsg::Output(" 2/3".into())).unwrap();
+    tx.send(TransferMsg::Progress(0.99)).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.transfer_done_bytes, Some(250));
+    assert_eq!(app.transfer_total_bytes, Some(400));
+    assert_eq!(app.transfer_progress, 0.625);
+    assert_eq!(app.croc_file_progress, Some((1, 3)));
+    tx.send(TransferMsg::CrocVerifying).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.build_croc_panel_data(app.transfer_progress, 250, 400).title, "Verifying files…");
+    assert_eq!(app.transfer_done_bytes, Some(250));
+    app.reset_transfer();
+    assert!(!app.croc_has_overall_progress);
+}
+
+#[test]
+fn croc_rate_and_eta_use_engine_window_without_cli_average() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::CrocRate(100_000.0)).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.panel_rate_eta(100_000, 1_000_000, false).1, "9s");
+    tx.send(TransferMsg::CrocRate(10_000.0)).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.panel_rate_eta(100_000, 1_000_000, false).1, "1m 30s");
+    app.update_transfer_metrics_from_log("big.bin  10% |██   | (100/1000 kB, 100 kB/s) [1s:9s]");
+    assert_eq!(app.transfer_speed_bps, Some(10_000.0));
+    tx.send(TransferMsg::CrocRate(0.0)).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.panel_rate_eta(100_000, 1_000_000, false), ("0 B/s".into(), "--".into()));
+    app.transfer_speed_bps = Some(25_600.0);
+    app.transfer_rate_updated_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+    assert_eq!(app.panel_rate_eta(100_000, 1_000_000, false), ("25.0 KB/s".into(), "35s".into()));
+    app.transfer_speed_bps = Some(100_000.0);
+    app.transfer_rate_updated_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(7));
+    assert_eq!(app.panel_rate_eta(100_000, 1_000_000, false), ("0 B/s".into(), "--".into()));
+    // Structured Sendme receive progress transitions directly from Preparing and keeps slow rates.
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Receive;
+    app.transfer_phase = TransferPhase::Preparing;
+    app.transfer_speed_bps = None;
+    let (rx_tx, rx_rx) = mpsc::channel();
+    app.transfer_rx = Some(rx_rx);
+    rx_tx.send(TransferMsg::SendmeReceiveProgress {
+        done: 256_000,
+        total: 100_000_000,
+        speed_bps: 25_600.0,
+    }).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+    assert_eq!(app.transfer_done_bytes, Some(256_000));
+    assert_eq!(app.transfer_speed_bps, Some(25_600.0));
+}
+
+#[test]
+fn native_windowed_rate_is_not_overwritten_by_byte_counter_jumps() {
+    for tool in [SelectedTool::Sendme, SelectedTool::EazySendme] {
+        for view in [AppView::Send, AppView::Receive] {
+            let mut app = DataBeamApp::default();
+            app.selected_tool = tool;
+            app.view = view;
+            app.transfer_speed_bps = Some(50_000.0);
+            app.last_done_speed_sample = Some((1.0, 0));
+            app.animation_time = 1.5;
+            app.transfer_done_bytes = Some(1_000_000_000);
+            app.update_derived_speed_from_done_bytes();
+            assert_eq!(app.transfer_speed_bps, Some(50_000.0));
+            assert_eq!(app.panel_rate_eta(950_000, 1_000_000, false).1, "1s");
+        }
+    }
+}
+
+#[test]
+fn croc_panel_silence_does_not_claim_finalization_or_verification() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_bar_file = Some("big.bin".to_string());
+    app.croc_last_frame_at = Some(10.0);
+
+    for view in [AppView::Send, AppView::Receive] {
+        app.view = view;
+        app.animation_time = 11.0;
+        let panel = app.build_croc_panel_data(0.75, 75, 100);
+        assert!(!panel.title.contains("waiting for progress"));
+
+        app.animation_time = 20.0;
+        for (progress, done) in [(0.75, 75), (1.0, 100)] {
+            let panel = app.build_croc_panel_data(progress, done, 100);
+            assert!(panel.title.contains("waiting for progress"));
+            assert!(!panel.title.contains("Finalizing"));
+            assert!(!panel.title.contains("verifying"));
+            assert_eq!(panel.progress, progress);
+            assert_eq!(panel.eta_value, "--");
+            assert_eq!(panel.rate_value, "--");
+        }
+    }
+}
+
+#[test]
+fn croc_hashing_and_file_inventory_do_not_advance_payload_progress() {
+    for view in [AppView::Send, AppView::Receive] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = view;
+        app.transfer_state = TransferState::Running;
+        app.update_transfer_metrics_from_log(
+            "Hashing X:\\Games\\large.bin  75% |██████  | (750/1000 MB, 100 MB/s) [7s:2s]",
+        );
+        assert_eq!(app.transfer_phase, TransferPhase::Preparing);
+        assert_eq!(app.preparing_progress, 0.0);
+        assert_eq!(app.transfer_done_bytes, None);
+        assert_eq!(app.transfer_payload_start_time, None);
+
+        app.transfer_phase = TransferPhase::Transferring;
+        app.transfer_total_bytes = Some(26_800_000_000);
+        app.transfer_done_bytes = Some(20_100_000_000);
+        app.transfer_progress = 0.75;
+        app.croc_bar_file = Some("payload.bin".into());
+        app.croc_bar_done = 100_000;
+        app.croc_completed_bytes = 20_099_900_000;
+        for line in [
+            "Sending 688 files (26.8 GB)",
+            "Sending 689 files (26.8 GB)",
+            "Sending 690 files (26.8 GB)",
+            "Sending 691 files and 15 folders (26.8 GB)",
+            "Hashing X:\\Games\\large.bin 100% |████████| (1000/1000 MB, 100 MB/s)",
+        ] {
+            app.update_transfer_metrics_from_log(line);
+            assert_eq!(app.transfer_done_bytes, Some(20_100_000_000));
+            assert_eq!(app.transfer_progress, 0.75);
+            assert_eq!(app.croc_bar_file.as_deref(), Some("payload.bin"));
+            assert_eq!(app.croc_completed_bytes, 20_099_900_000);
+        }
+        app.update_transfer_metrics_from_log(
+            "payload.bin 100% |████████| (200/200 kB, 10 MB/s)",
+        );
+        assert_eq!(app.transfer_done_bytes, Some(20_100_100_000));
+    }
+}
+
+#[test]
+fn sendme_imported_size_hint_parses() {
+    let line = "imported directory /tmp/sample, 6.4 GiB, hash abcdef";
+    let total = parse_sendme_imported_size_hint(line).expect("sendme imported size");
+    assert!(total > 6 * 1024 * 1024 * 1024);
+}
+
+#[test]
+fn sendme_total_files_hint_parses() {
+    let line = "importing 500 files [00:00:00]";
+    let total = parse_sendme_total_files_hint(line).expect("total files");
+    assert_eq!(total, 500);
+}
+
+#[test]
+fn sendme_item_index_parses() {
+    let line = "n abc r 123/0 i 474 # hash [] 6.7 KiB/6.7 KiB";
+    let idx = parse_sendme_item_index(line).expect("item index");
+    assert_eq!(idx, 475);
+}
+
+#[test]
+fn croc_waiting_ignores_per_file_progress_lines() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.transfer_total_bytes = Some((6.4_f64 * 1024.0 * 1024.0 * 1024.0) as u64);
+
+    app.update_transfer_metrics_from_log("file_download.py 2628/57865");
+
+    assert_eq!(app.transfer_phase, TransferPhase::WaitingForReceiver);
+    assert!(app.transfer_done_bytes.is_none());
+    assert!(app.transfer_progress <= f32::EPSILON);
+}
+
+#[test]
+fn croc_switches_to_transferring_on_peer_line_then_uses_file_counter_progress() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+
+    app.update_transfer_metrics_from_log("Sending 57865 files (6.4 GB)");
+    assert_eq!(app.transfer_phase, TransferPhase::WaitingForReceiver);
+    let total = app
+        .transfer_total_bytes
+        .expect("total bytes from summary line");
+    assert_eq!(total, 6_871_947_673);
+
+    app.update_transfer_metrics_from_log("Sending (->192.168.1.60:56052)");
+    assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+
+    // Before any progressbar frame arrives, the file-counter model drives
+    // overall progress.
+    app.update_transfer_metrics_from_log("file_download.py 2628/57865");
+
+    let p = app.effective_progress();
+    assert!(p > 0.04 && p < 0.05, "unexpected overall progress: {p}");
+    let done = app.transfer_done_bytes.expect("derived done bytes");
+    assert!(done > 200 * 1024 * 1024, "unexpected done bytes: {done}");
+}
+
+#[test]
+fn croc_frame_progress_supersedes_file_counter_model() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.croc_file_progress = Some((2628, 57865));
+    app.transfer_total_bytes = Some(6_400_000_000);
+
+    app.animation_time = 1.0;
+    app.update_transfer_metrics_from_log(
+        "\rfile_download.py  56% |███████             | (3.4/6.1 GB, 44.6 MB/s) [1m3s:1m13s]",
+    );
+
+    assert_eq!(app.croc_bar_done, 3_400_000_000);
+    assert_eq!(app.transfer_speed_bps, Some(44_600_000.0));
+    let p = app.effective_progress();
+    let expected = 3_400_000_000f32 / 6_400_000_000.0;
+    assert!((p - expected).abs() < 1e-4, "unexpected progress: {p}");
+}
+
+#[test]
+fn sendme_waiting_ignores_zero_payload_lines_on_sender() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.transfer_total_bytes = Some((6.4_f64 * 1024.0 * 1024.0 * 1024.0) as u64);
+
+    app.update_transfer_metrics_from_log("Downloading ... [----] 0 B/6.4 GB 0 B/s");
+
+    assert_eq!(app.transfer_phase, TransferPhase::WaitingForReceiver);
+    assert!(app.transfer_done_bytes.is_none());
+    assert!(app.transfer_progress <= f32::EPSILON);
+}
+
+#[test]
+fn sendme_waiting_switches_to_transferring_when_payload_bytes_appear() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.transfer_total_bytes = Some((6.4_f64 * 1024.0 * 1024.0 * 1024.0) as u64);
+
+    app.update_transfer_metrics_from_log(
+        "Downloading ... [##>------] 168.6 MB/6.4 GB 10.0 MB/s",
+    );
+
+    assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+    let done = app.transfer_done_bytes.expect("done bytes");
+    assert!(done > 150 * 1024 * 1024);
+}
+
+#[test]
+fn sendme_waiting_switches_to_transferring_on_downloading_stage_zero_bytes() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.transfer_total_bytes = Some((6.4_f64 * 1024.0 * 1024.0 * 1024.0) as u64);
+
+    app.update_transfer_metrics_from_log(
+        "[3/4] Downloading ... [------------------------] 0 B/6.4 GB 0 B/s",
+    );
+
+    assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+    assert_eq!(app.transfer_done_bytes.unwrap_or(0), 0);
+}
+
+#[test]
+fn sendme_receive_ignores_non_downloading_payload_lines() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.transfer_total_bytes = Some((6.8_f64 * 1024.0 * 1024.0 * 1024.0) as u64);
+
+    app.update_transfer_metrics_from_log(
+        "n 99549f9de3 r 31724666896/0 i 0 # f706408fbb [] 15.66 KiB/15.66 KiB",
+    );
+
+    assert!(app.transfer_done_bytes.is_none());
+    assert!(app.transfer_progress <= f32::EPSILON);
+}
+
+#[test]
+fn sendme_receive_progress_is_monotonic() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.transfer_total_bytes = Some((6.85_f64 * 1024.0 * 1024.0 * 1024.0) as u64);
+
+    app.update_transfer_metrics_from_log(
+        "Downloading ... [00:05:49] [###########>--] 5.73 GiB/6.85 GiB 20.08 MiB/s",
+    );
+    let first_done = app.transfer_done_bytes.expect("first done");
+
+    app.update_transfer_metrics_from_log(
+        "Downloading ... [00:05:50] [##########>---] 4.60 GiB/6.85 GiB 12.00 MiB/s",
+    );
+    let second_done = app.transfer_done_bytes.expect("second done");
+
+    assert!(second_done >= first_done);
+}
+
+#[test]
+fn croc_text_marker_without_colon_parses() {
+    let line = "received text hello from croc";
+    let text = extract_croc_received_text(line).expect("text parsed");
+    assert_eq!(text, "hello from croc");
+}
+
+#[test]
+fn croc_complete_received_text_keeps_whitespace_and_uses_inline_view() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Receive;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    let text = format!("\n  \"start\"\r\n\n{}\nerror: file --overwrite\n\n", "x".repeat(20_000));
+    tx.send(TransferMsg::ReceivedText(text.clone())).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.croc_received_text.as_deref(), Some(text.as_str()));
+    assert!(!app.croc_text_popup_open, "received text should not force a popup");
+    assert!(!app.transfer_log.iter().any(|line| line.contains("--overwrite")));
+}
+
+#[test]
+fn sendme_route_updates_follow_the_payload_and_reset_between_transfers() {
+    use super::SendmeRoute;
+
+    for tool in [SelectedTool::Sendme, SelectedTool::EazySendme] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = tool;
+        app.view = AppView::Receive;
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+
+        // Croc's ticket handoff must never determine Sendme's data path.
+        tx.send(TransferMsg::Output("Receiving (<-203.0.113.1:9009)".into())).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.sendme_route, None);
+
+        for route in [Some(SendmeRoute::Relay), Some(SendmeRoute::Direct), None] {
+            tx.send(TransferMsg::SendmeRoute(route)).unwrap();
+            app.poll_transfer();
+            assert_eq!(app.sendme_route, route);
+        }
+        assert!(app.transfer_log.iter().any(|line| line == "Transfer mode: Relay"));
+        assert!(app.transfer_log.iter().any(|line| line == "Transfer mode: Direct"));
+
+        tx.send(TransferMsg::SendmeRoute(Some(SendmeRoute::Direct))).unwrap();
+        app.poll_transfer();
+        app.reset_transfer();
+        assert_eq!(app.sendme_route, None);
+    }
+}
+
+#[test]
+fn sendme_sender_route_persists_to_completed_state_and_history_and_clears_on_waiting() {
+    use super::{CrocRoute, SendmeRoute};
+
+    for tool in [SelectedTool::Sendme, SelectedTool::EazySendme] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = tool;
+        app.view = AppView::Send;
+        app.transfer_state = TransferState::Running;
+        app.transfer_phase = TransferPhase::WaitingForReceiver;
+        app.sendme_one_shot = true;
+        app.transfer_total_bytes = Some(1024);
+        app.active_send_entry = Some(crate::croc_history::SendEntry {
+            id: "send-route-test".into(),
+            mode: match tool {
+                SelectedTool::EazySendme => crate::croc_history::TransferEngine::EasySendMe,
+                _ => crate::croc_history::TransferEngine::Sendme,
+            },
+            title: "payload.bin".into(),
+            total: 1024,
+            ..Default::default()
+        });
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+
+        tx.send(TransferMsg::SendmeRoute(Some(SendmeRoute::Direct))).unwrap();
+        tx.send(TransferMsg::SenderTransferActivity).unwrap();
+        tx.send(TransferMsg::SendmeSenderProgress {
+            done: 1024,
+            total: 1024,
+            speed_bps: 1024.0,
+        })
+        .unwrap();
+        tx.send(TransferMsg::PeerDisconnected).unwrap();
+        app.poll_transfer();
+
+        assert_eq!(app.transfer_state, TransferState::Completed);
+        assert_eq!(app.sendme_route, Some(SendmeRoute::Direct));
+        assert_eq!(
+            app.active_send_entry.as_ref().and_then(|e| e.route),
+            Some(CrocRoute::Direct)
+        );
+        assert!(app.transfer_log.iter().any(|line| line == "Transfer mode: Direct"));
+
+        // In Broadcast (!one_shot), returning to WaitingForReceiver clears the previous cycle's route.
+        app.selected_tool = SelectedTool::Sendme;
+        app.transfer_state = TransferState::Running;
+        app.sendme_one_shot = false;
+        app.sendme_had_transfer = true;
+        app.sendme_route = Some(SendmeRoute::Relay);
+        let (btx, brx) = mpsc::channel();
+        app.transfer_rx = Some(brx);
+        btx.send(TransferMsg::WaitingForReceiver).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.sendme_route, None);
+    }
+}
+
+#[test]
+fn croc_route_events_override_the_initial_direction_and_follow_upgrades() {
+    use super::CrocRoute;
+
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Receive;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Output("Receiving (<-203.0.113.1)".into())).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.croc_route, Some(CrocRoute::Relay));
+    for route in [Some(CrocRoute::Derp), Some(CrocRoute::Direct), Some(CrocRoute::Relay), None] {
+        tx.send(TransferMsg::CrocRoute(route)).unwrap();
+        app.poll_transfer();
+        assert_eq!(app.croc_route, route);
+    }
+    assert!(DataBeamApp::format_history_metadata(None, None, Some(CrocRoute::Derp)).contains("DERP relay"));
+    assert!(DataBeamApp::format_history_metadata(None, None, Some(CrocRoute::Relay)).contains("Relay"));
+}
+
+#[test]
+fn croc_text_from_output_sequence_parses() {
+    // A real message may itself look like the app's route annotation.
+    for payload in ["hello popup", "Route: via public relay"] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Receive;
+        assert!(!app.update_croc_received_text_from_output("Connecting ..."));
+        assert!(!app.update_croc_received_text_from_output("Receiving 'text'"));
+        assert!(app.update_croc_received_text_from_output(payload));
+        assert_eq!(app.croc_received_text.as_deref(), Some(payload));
+    }
+}
+
+#[test]
+fn croc_received_text_ignores_app_route_log() {
+    for direction in [
+        "Receiving (<-203.0.113.1:9009)",
+        "Receiving (192.168.1.2:9009<-192.168.1.3:9009)",
+    ] {
+        for header_first in [true, false] {
+            let mut app = DataBeamApp::default();
+            app.selected_tool = SelectedTool::Croc;
+            app.view = AppView::Receive;
+            let (tx, rx) = mpsc::channel();
+            app.transfer_rx = Some(rx);
+            tx.send(TransferMsg::Started).unwrap();
+            let header = "Receiving text message (11 B)";
+            let lines = if header_first {
+                [header, direction]
+            } else {
+                [direction, header]
+            };
+            for line in lines {
+                tx.send(TransferMsg::Output(line.to_string())).unwrap();
+                app.poll_transfer();
+                assert_eq!(app.croc_received_text, None);
+                assert!(!app.croc_text_popup_open);
+            }
+            assert!(app.transfer_log.iter().any(|line| line.starts_with("Route: ")));
+            tx.send(TransferMsg::Output(";ljwpiojpej".to_string())).unwrap();
+            tx.send(TransferMsg::Completed).unwrap();
+            app.poll_transfer();
+            assert_eq!(app.croc_received_text.as_deref(), Some(";ljwpiojpej"));
+            assert!(app.croc_text_popup_open);
+            assert_eq!(app.transfer_state, TransferState::Completed);
+        }
+    }
+}
+
+#[test]
+fn normalize_sendme_ticket_parses_raw_and_command() {
+    let raw = "blobabc123def456ghi789jkl";
+    assert_eq!(
+        normalize_sendme_ticket(raw).as_deref(),
+        Some("blobabc123def456ghi789jkl")
+    );
+
+    let command = "sendme receive blobabc123def456ghi789jkl";
+    assert_eq!(
+        normalize_sendme_ticket(command).as_deref(),
+        Some("blobabc123def456ghi789jkl")
+    );
+}
+
+#[test]
+fn sendme_waiting_switches_to_transferring_on_n_line_output() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.transfer_code = Some("blobxyz".to_string());
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    // This test simulates output from a command, but doesn't actually run one.
+    // The `cmd.current_dir` change is for actual command execution, not this test setup.
+    // Therefore, no change is needed here.
+    tx.send(TransferMsg::Output(
+        "n 99549f9de3 r 31724666896/0 i 0 # f706408fbb".to_string(),
+    ))
+    .expect("send output");
+    drop(tx);
+
+    app.poll_transfer();
+
+    assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+}
+
+#[test]
+fn sendme_preparation_is_separate_from_payload_progress() {
+    use crate::backend::PreparationProgress;
+    for tool in [SelectedTool::Sendme, SelectedTool::EazySendme] {
+        for one_shot in [true, false] {
+            let mut app = DataBeamApp::default();
+            app.selected_tool = tool;
+            app.view = AppView::Send;
+            app.sendme_one_shot = one_shot;
+            app.animation_time = 5.0;
+            let (tx, rx) = mpsc::channel();
+            app.transfer_rx = Some(rx);
+            tx.send(TransferMsg::Started).unwrap();
+            tx.send(TransferMsg::PreparationProgress(PreparationProgress {
+                done: 500,
+                total: 1000,
+                speed_bps: 100.0,
+            }))
+            .unwrap();
+            app.poll_transfer();
+            let panel = app.build_preparation_panel_data().unwrap();
+            assert_eq!(panel.progress, 0.5);
+            assert_eq!(panel.eta_value, "5s");
+            assert_eq!(app.transfer_progress, 0.0);
+            assert_eq!(app.transfer_done_bytes, None);
+            assert_eq!(app.transfer_speed_bps, None);
+            assert_eq!(app.transfer_payload_start_time, None);
+
+            tx.send(TransferMsg::PreparationProgress(PreparationProgress {
+                done: 1000,
+                total: 1000,
+                speed_bps: 100.0,
+            }))
+            .unwrap();
+            app.poll_transfer();
+            assert_eq!(app.build_preparation_panel_data().unwrap().eta_value, "0s");
+            tx.send(TransferMsg::WaitingForReceiver).unwrap();
+            app.poll_transfer();
+            assert_eq!(app.transfer_phase, TransferPhase::WaitingForReceiver);
+            assert!(app.build_preparation_panel_data().is_none());
+            assert_eq!(app.transfer_progress, 0.0);
+            app.transfer_total_bytes = Some(1000);
+            app.animation_time = 10.0;
+            tx.send(TransferMsg::SenderTransferActivity).unwrap();
+            tx.send(TransferMsg::Progress(0.25)).unwrap();
+            // A delayed preparation event must never regress the phase or payload.
+            tx.send(TransferMsg::PreparationProgress(PreparationProgress {
+                done: 1000,
+                total: 1000,
+                speed_bps: 99999.0,
+            }))
+            .unwrap();
+            app.poll_transfer();
+            assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+            assert_eq!(app.transfer_progress, 0.25);
+            assert_eq!(app.transfer_done_bytes, Some(250));
+            assert_eq!(app.transfer_payload_start_time, Some(10.0));
+            assert!(app.build_preparation_panel_data().is_none());
+            assert_ne!(app.transfer_speed_bps, Some(99999.0));
+            app.reset_transfer();
+            assert!(app.preparation_progress.is_none());
+        }
+    }
+}
+
+#[test]
+fn sendme_resumed_sender_uses_cached_baseline_without_a_speed_spike() {
+    for tool in [SelectedTool::Sendme, SelectedTool::EazySendme] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = tool;
+        app.view = AppView::Send;
+        app.sendme_one_shot = true;
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Started).unwrap();
+        tx.send(TransferMsg::SenderTransferActivity).unwrap();
+        tx.send(TransferMsg::Progress(0.0)).unwrap();
+        app.poll_transfer();
+        app.animation_time = 10.0;
+        tx.send(TransferMsg::SendmeSenderProgress {
+            done: 750_000,
+            total: 1_000_000,
+            speed_bps: 0.0,
+        })
+        .unwrap();
+        app.poll_transfer();
+        assert_eq!(app.transfer_progress, 0.75);
+        assert_eq!(app.transfer_done_bytes, Some(750_000));
+        assert_eq!(app.transfer_speed_bps, None);
+        let panel = app.build_sendme_panel_data(
+            app.transfer_progress,
+            750_000,
+            1_000_000,
+        );
+        assert_eq!(panel.rate_value, "--");
+        assert_eq!(panel.eta_value, "--");
+        app.animation_time = 11.0;
+        tx.send(TransferMsg::SendmeSenderProgress {
+            done: 800_000,
+            total: 1_000_000,
+            speed_bps: 50_000.0,
+        })
+        .unwrap();
+        app.poll_transfer();
+        assert_eq!(app.transfer_progress, 0.8);
+        assert_eq!(app.transfer_speed_bps, Some(50_000.0));
+    }
+}
+
+#[test]
+fn sendme_sender_activity_switches_to_transferring() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.sendme_one_shot = true;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::SenderTransferActivity)
+        .expect("send activity");
+    drop(tx);
+
+    app.poll_transfer();
+
+    assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+    assert!(app.sendme_had_transfer);
+}
+
+#[test]
+fn easy_sendme_sender_keeps_sharing_after_receiver_disconnects() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.eazysendme_auto_retry = true;
+    app.sendme_one_shot = true;
+    app.transfer_code = Some("resume-code".into());
+    app.eazysendme_ticket = Some("saved-ticket".into());
+    app.transfer_progress = 1.0;
+    app.sendme_had_transfer = true;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::ReceiverDisconnected).unwrap();
+
+    app.poll_transfer();
+
+    assert_eq!(app.transfer_state, TransferState::Running);
+    assert_eq!(app.transfer_phase, TransferPhase::EazyWaitingForPeer);
+    assert_eq!(app.transfer_progress, 0.0);
+    assert_eq!(app.transfer_code.as_deref(), Some("resume-code"));
+    assert_eq!(app.eazysendme_ticket.as_deref(), Some("saved-ticket"));
+    assert!(app.eazy_next_retry_time.is_none());
+
+    tx.send(TransferMsg::SenderTransferActivity).unwrap();
+    app.poll_transfer();
+    assert_eq!(app.transfer_phase, TransferPhase::Transferring);
+
+    tx.send(TransferMsg::Error("Sendme transfer failed on sender side".into())).unwrap();
+    app.poll_transfer();
+    assert!(matches!(app.transfer_state, TransferState::Failed(_)));
+    assert!(app.eazy_next_retry_time.is_some());
+}
+
+#[test]
+fn easy_sendme_resume_requires_matching_content_from_a_fresh_code() {
+    use super::{native_ticket_to_hex_hash, EasyReceiveAttempt};
+    let saved_ticket = "blobacxfr74igmsbvsbnn73wcecg5vt3kbzncqwfrdiampuufwnhkublmaaaaafyju2y4tel43bymjvsdax7k5mbrotl2p2lsbdetff6ctftksqhe";
+    let saved_hash = native_ticket_to_hex_hash(saved_ticket).unwrap();
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.eazysendme_auto_retry = true;
+    app.easy_receive_attempt = EasyReceiveAttempt::SavedTicket;
+    app.eazysendme_ticket = Some(saved_ticket.into());
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::SendmeSenderUnavailable("Connection timed out".into())).unwrap();
+
+    app.poll_transfer();
+
+    assert!(matches!(&app.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(hash) if hash == &saved_hash));
+    assert!(app.eazy_next_retry_time.is_none());
+    assert_eq!(app.eazysendme_ticket.as_deref(), Some(saved_ticket));
+
+    app.transfer_state = TransferState::Running;
+    app.eazysendme_ticket = None;
+    let other_hash = "0".repeat(64);
+    assert_ne!(saved_hash, other_hash);
+    app.easy_receive_attempt = EasyReceiveAttempt::RefreshingTicket(other_hash.clone());
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::ReceivedText(saved_ticket.into())).unwrap();
+    tx.send(TransferMsg::Completed).unwrap();
+
+    app.poll_transfer();
+
+    assert!(matches!(&app.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(hash) if hash == &other_hash));
+    assert!(app.eazysendme_ticket.is_none());
+    assert!(app.transfer_handle.is_none());
+    assert!(app.eazysendme_code_ticket_map.is_empty());
+}
+
+#[test]
+fn sendme_one_shot_incomplete_on_early_peer_disconnect() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.sendme_one_shot = true;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.sendme_had_transfer = true;
+    app.transfer_total_bytes = Some(4096);
+    app.transfer_done_bytes = Some(2048); // 50% — early disconnect
+    app.transfer_progress = 0.5;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::PeerDisconnected)
+        .expect("send peer disconnected");
+    drop(tx);
+
+    app.poll_transfer();
+
+    assert!(
+        matches!(app.transfer_state, TransferState::Failed(_)),
+        "expected Failed for 50% progress disconnect, got {:?}",
+        app.transfer_state
+    );
+}
+
+#[test]
+fn sendme_explicit_failure_at_full_queued_progress_is_not_success() {
+    for tool in [SelectedTool::Sendme, SelectedTool::EazySendme] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = tool;
+        app.view = AppView::Send;
+        app.transfer_state = TransferState::Running;
+        app.sendme_one_shot = true;
+        app.eazysendme_auto_retry = false;
+        app.sendme_had_transfer = true;
+        app.transfer_total_bytes = Some(4096);
+        app.transfer_done_bytes = Some(4096);
+        app.transfer_progress = 1.0;
+        app.sendme_sender_payload_complete = true;
+        let (tx, rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        tx.send(TransferMsg::Error("Sendme transfer failed on sender side".into())).unwrap();
+        app.poll_transfer();
+        assert!(matches!(app.transfer_state, TransferState::Failed(_)));
+    }
+}
+
+#[test]
+fn sendme_one_shot_completes_on_peer_disconnected_signal() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.sendme_one_shot = true;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.sendme_had_transfer = true;
+    app.transfer_total_bytes = Some(4096);
+    app.transfer_done_bytes = Some(4096); // 100% — normal completion
+    app.transfer_progress = 1.0;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::PeerDisconnected)
+        .expect("send peer disconnected");
+    drop(tx);
+
+    app.poll_transfer();
+
+    assert_eq!(app.transfer_state, TransferState::Completed);
+}
+
+#[test]
+fn eazy_local_check_watch_stays_armed_during_verification_silence() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    let deadline = Instant::now() + TICKET_VERIFICATION_TIMEOUT;
+    app.ticket_verification_deadline = Some(deadline);
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Output(
+        "[Local] still checking cached blobs".to_string(),
+    ))
+    .expect("send output");
+
+    app.poll_transfer();
+
+    assert_eq!(app.ticket_verification_deadline, Some(deadline));
+}
+
+#[test]
+fn eazy_local_check_watch_clears_when_local_export_starts() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    let deadline = Instant::now() + TICKET_VERIFICATION_TIMEOUT;
+    app.ticket_verification_deadline = Some(deadline);
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Output(
+        "[local] Blobs complete locally, exporting...".to_string(),
+    ))
+    .expect("send output");
+    drop(tx);
+
+    app.poll_transfer();
+
+    assert!(app.ticket_verification_deadline.is_none());
+}
+
+#[test]
+fn eazy_local_check_watch_clears_on_local_export_progress() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    let deadline = Instant::now() + TICKET_VERIFICATION_TIMEOUT;
+    app.ticket_verification_deadline = Some(deadline);
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Progress(0.25))
+        .expect("send progress");
+    drop(tx);
+
+    app.poll_transfer();
+
+    assert!(app.ticket_verification_deadline.is_none());
+}
+
+static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    static THREAD_SETTINGS_FILE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn thread_settings_file_override() -> Option<std::path::PathBuf> {
+    THREAD_SETTINGS_FILE.with(|slot| slot.borrow().clone())
+}
+
+/// Guards test settings overrides so each test thread stays isolated from
+/// unrelated parallel tests while serializing key-cache resets.
+struct SettingsFileGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+impl SettingsFileGuard {
+    fn set(path: &std::path::Path) -> Self {
+        let lock = SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        THREAD_SETTINGS_FILE.with(|slot| {
+            *slot.borrow_mut() = Some(path.to_path_buf());
+        });
+        SettingsFileGuard(lock)
+    }
+}
+impl Drop for SettingsFileGuard {
+    fn drop(&mut self) {
+        THREAD_SETTINGS_FILE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+struct TestSettingsEnv {
+    _guard: SettingsFileGuard,
+    settings: std::path::PathBuf,
+    dir: tempfile::TempDir,
+}
+impl TestSettingsEnv {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let guard = SettingsFileGuard::set(&settings);
+        Self { _guard: guard, settings, dir }
+    }
+    fn in_subdir(sub: &str, clear_keys: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_dir = dir.path().join(sub);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let settings = sub_dir.join("settings.json");
+        let guard = SettingsFileGuard::set(&settings);
+        if clear_keys {
+            super::secure_storage::clear_cached_keys_for_tests();
+        }
+        Self { _guard: guard, settings, dir }
+    }
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+    fn cfg_dir(&self) -> &std::path::Path {
+        self.settings.parent().unwrap()
+    }
+}
+
+fn collect_test_labels_inner(
+    shape: &egui::Shape,
+    labels: &mut Vec<(String, egui::Rect)>,
+    mut paths: Option<&mut usize>,
+) {
+    match shape {
+        egui::Shape::Text(text) => {
+            labels.push((
+                text.galley.job.text.clone(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+            ));
+        }
+        egui::Shape::Path(_) => {
+            if let Some(count) = paths.as_deref_mut() {
+                *count += 1;
+            }
+        }
+        egui::Shape::Vec(shapes) => {
+            for inner in shapes {
+                collect_test_labels_inner(inner, labels, paths.as_deref_mut());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_test_labels(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+    let mut labels = Vec::new();
+    for shape in &output.shapes {
+        collect_test_labels_inner(&shape.shape, &mut labels, None);
+    }
+    labels
+}
+
+fn run_themed_ui(
+    size: egui::Vec2,
+    events: Vec<egui::Event>,
+    ui_fn: impl FnMut(&egui::Context),
+) -> (egui::Context, egui::FullOutput) {
+    let ctx = egui::Context::default();
+    crate::theme::apply_theme(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    let output = ctx.run(
+        egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+        ui_fn,
+    );
+    (ctx, output)
+}
+
+fn render_themed_labels(
+    size: egui::Vec2,
+    ui_fn: impl FnMut(&egui::Context),
+) -> Vec<(String, egui::Rect)> {
+    extract_test_labels(&run_themed_ui(size, Vec::new(), ui_fn).1)
+}
+
+fn pointer_click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+fn assert_labels_in_screen(
+    labels: &[(String, egui::Rect)],
+    expected_list: &[&str],
+    screen: egui::Rect,
+    width: f32,
+    kind: &str,
+) {
+    for expected in expected_list {
+        let found = labels
+            .iter()
+            .find(|(text, _)| text == expected)
+            .unwrap_or_else(|| {
+                panic!("missing {kind} label {expected} at width {width}: {labels:?}")
+            });
+        assert!(
+            screen.contains_rect(found.1),
+            "label {expected} clipped outside screen at width {width}: {:?}",
+            found.1
+        );
+    }
+}
+
+#[test]
+fn test_settings_never_fall_back_to_user_config_dir() {
+    {
+        let _lock = SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(DataBeamApp::settings_file_path().is_none());
+        assert!(DataBeamApp::send_draft_path().is_none());
+        assert!(DataBeamApp::croc_history_path().is_none());
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    {
+        let _guard = SettingsFileGuard::set(&path);
+        assert_eq!(DataBeamApp::settings_file_path().as_deref(), Some(path.as_path()));
+    }
+    let _lock = SETTINGS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert!(DataBeamApp::settings_file_path().is_none());
+}
+
+#[test]
+fn interrupted_send_requires_the_full_payload_to_start_immediately() {
+    let _lock = super::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let directory = tempfile::tempdir().unwrap();
+    let _settings = SettingsFileGuard::set(&directory.path().join("settings.json"));
+    let file = directory.path().join("original.txt");
+    std::fs::write(&file, "payload").unwrap();
+    let missing = directory.path().join("missing.txt");
+    let mut sender = DataBeamApp::default();
+    sender.selected_tool = SelectedTool::EazySendme;
+    sender.add_path(file.clone());
+    sender.add_path(missing.clone());
+    sender.record_send_draft(None, Some("original-code".into()));
+    drop(sender);
+
+    let mut reopened = DataBeamApp::default();
+    reopened.load_interrupted_send();
+    assert_eq!(reopened.view, AppView::Send);
+    assert_eq!(reopened.selected_tool, SelectedTool::EazySendme);
+    assert!(reopened.send_items.is_empty());
+    let draft = reopened.reopened_send.clone().unwrap();
+    assert!(!reopened.restore_send_draft(draft));
+    assert_eq!(reopened.send_paths(), [file.clone()]);
+    assert_eq!(reopened.eazysendme_custom_code, "original-code");
+    assert_eq!(reopened.transfer_state, TransferState::Idle);
+
+    std::fs::write(&missing, "restored file").unwrap();
+    reopened.load_interrupted_send();
+    let draft = reopened.reopened_send.clone().unwrap();
+    assert!(reopened.restore_send_draft(draft));
+    assert_eq!(reopened.send_paths(), [file, missing]);
+
+    reopened.selected_tool = SelectedTool::Croc;
+    reopened.send_items.clear();
+    reopened.record_send_draft(Some("saved text".into()), None);
+    reopened.load_interrupted_send();
+    let draft = reopened.reopened_send.clone().unwrap();
+    assert!(reopened.restore_send_draft(draft));
+    assert!(reopened.croc_text_mode);
+    assert_eq!(reopened.croc_text_value, "saved text");
+
+    reopened.clear_send_draft();
+    reopened.load_interrupted_send();
+    assert!(reopened.reopened_send.is_none());
+}
+
+#[test]
+fn startup_prompts_for_a_remembered_easy_sendme_partial() {
+    let _lock = super::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let env = TestSettingsEnv::new();
+    let root = env.path().join("blobs");
+    let code = "test-easy-receive";
+    let ticket = "blobacxfr74igmsbvsbnn73wcecg5vt3kbzncqwfrdiampuufwnhkublmaaaaafyju2y4tel43bymjvsdax7k5mbrotl2p2lsbdetff6ctftksqhe";
+    let hash = super::native_ticket_to_hex_hash(ticket).unwrap();
+    let cache = root.join(format!(".sendme-recv-{hash}"));
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("partial"), vec![0; 1024 * 1024 + 1]).unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.sendme_blob_dir_mode = super::SendmeBlobDirMode::Custom;
+    app.sendme_blob_custom_dir = Some(root);
+    app.eazysendme_code_ticket_map.insert(code.into(), super::EazyCacheEntry {
+        ticket: ticket.into(),
+        timestamp: 0,
+    });
+    app.persist_user_settings();
+
+    let mut restarted = DataBeamApp::default();
+    restarted.load_user_settings();
+    restarted.start_blob_cleanup_scan(&egui::Context::default(), true);
+    let scan = restarted.cleanup_scan_rx.take().unwrap()
+        .recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    restarted.apply_blob_cleanup_scan(scan);
+
+    assert!(restarted.cleanup_prompt_open);
+    assert!(restarted.cleanup_targets.contains(&cache));
+    assert_eq!(restarted.eazysendme_code_ticket_map[code].ticket, ticket);
+    assert_eq!(restarted.cleanup_receive_codes(), [code.to_owned()]);
+    restarted.populate_cleanup_receive(code);
+    assert_eq!(restarted.selected_tool, SelectedTool::EazySendme);
+    assert_eq!(restarted.view, AppView::Receive);
+    assert_eq!(restarted.easy_receive_code(), code);
+    assert_eq!(restarted.transfer_state, TransferState::Idle);
+    assert!(cache.is_dir());
+}
+
+#[test]
+fn blob_cleanup_history_survives_destination_change_and_prunes_after_removal() {
+    let _lock = super::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let env = TestSettingsEnv::new();
+    let old = env.path().join("old");
+    let new = env.path().join("new");
+    let cache = old.join(format!(".sendme-recv-{}", "a".repeat(64)));
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir(&new).unwrap();
+    std::fs::write(cache.join("data"), vec![0; 1024 * 1024 + 1]).unwrap();
+    let mut app = DataBeamApp::default();
+    app.sendme_blob_dir_mode = super::SendmeBlobDirMode::DownloadDir;
+    app.receive_output_dir = Some(old.clone());
+    app.remember_sendme_blob_dir();
+    app.remember_sendme_blob_dir();
+    assert_eq!(app.sendme_blob_cleanup_dirs, [old.clone()]);
+    app.receive_output_dir = Some(new.clone());
+    app.persist_user_settings();
+
+    let mut restarted = DataBeamApp::default();
+    restarted.load_user_settings();
+    assert!(restarted.sendme_blob_scan_roots().contains(&old));
+    assert!(restarted.sendme_blob_scan_roots().contains(&new));
+    restarted.apply_blob_cleanup_scan(crate::blob_cleanup::scan(vec![old.clone(), new.clone()], true));
+    assert_eq!(restarted.cleanup_targets, [cache.clone()]);
+    assert!(restarted.cleanup_prompt_open);
+
+    assert!(cache.starts_with(env.path()));
+    std::fs::remove_dir_all(&cache).unwrap();
+    restarted.apply_blob_cleanup_scan(crate::blob_cleanup::scan(vec![old.clone()], false));
+    let mut restored = DataBeamApp::default();
+    restored.load_user_settings();
+    assert!(!restored.sendme_blob_cleanup_dirs.contains(&old));
+
+    restored.remember_sendme_blob_dir();
+    restored.view = AppView::Home;
+    restored.transfer_state = TransferState::Running;
+    restored.apply_blob_cleanup_scan(crate::blob_cleanup::scan(vec![new.clone()], false));
+    assert!(restored.sendme_blob_cleanup_dirs.contains(&new), "do not prune a receiver's directory before its store is created");
+}
+
+#[test]
+fn default_blob_cache_is_download_dir_for_receives_only() {
+    let mut app = DataBeamApp::default();
+    assert_eq!(app.sendme_blob_dir_mode, super::SendmeBlobDirMode::DownloadDir);
+    let dl = std::path::PathBuf::from("dummy-downloads");
+    let custom = std::path::PathBuf::from("dummy-custom");
+    app.receive_output_dir = Some(dl.clone());
+    app.sendme_blob_custom_dir = Some(custom.clone());
+    assert_eq!(app.effective_sendme_blob_dir().as_ref(), Some(&dl));
+    assert_eq!(app.effective_sendme_send_blob_dir(), None);
+    app.sendme_blob_dir_mode = super::SendmeBlobDirMode::Custom;
+    assert_eq!(app.effective_sendme_blob_dir().as_ref(), Some(&custom));
+    assert_eq!(app.effective_sendme_send_blob_dir().as_ref(), Some(&custom));
+}
+
+#[test]
+fn pick_restore_hwnd_prefers_startup_capture() {
+    use super::DataBeamApp;
+    // Startup capture always wins: it is taken unconditionally, while the
+    // cached one only exists when a prior tray init ran. Toggle-time init
+    // with no prior init used to pass None (silent dead restores).
+    assert_eq!(DataBeamApp::pick_restore_hwnd(Some(123), Some(456)), Some(123));
+    assert_eq!(DataBeamApp::pick_restore_hwnd(Some(123), None), Some(123));
+    assert_eq!(DataBeamApp::pick_restore_hwnd(None, Some(456)), Some(456));
+    assert_eq!(DataBeamApp::pick_restore_hwnd(None, None), None);
+    // Default has no capture yet (filled in new()).
+    assert_eq!(DataBeamApp::default().startup_hwnd, None);
+}
+
+#[test]
+fn restore_size_override_only_fires_below_minimum() {
+    use super::restore_size_override;
+    // Healthy sizes (default, user-resized, exactly minimum): untouched.
+    assert_eq!(restore_size_override([620.0, 820.0], [800.0, 600.0]), None);
+    assert_eq!(restore_size_override([800.0, 600.0], [800.0, 600.0]), None);
+    assert_eq!(restore_size_override([460.0, 400.0], [620.0, 820.0]), None);
+    // Shrunken restore states: forced to last good.
+    assert_eq!(
+        restore_size_override([160.0, 31.0], [620.0, 820.0]),
+        Some([620.0, 820.0])
+    );
+    assert_eq!(
+        restore_size_override([0.0, 0.0], [800.0, 600.0]),
+        Some([800.0, 600.0])
+    );
+    assert_eq!(
+        restore_size_override([620.0, 399.0], [620.0, 820.0]),
+        Some([620.0, 820.0])
+    );
+}
+
+// Windows-only: drives the real tray init, whose muda Menu construction
+// panics on non-main threads on macOS (test harness uses worker threads).
+#[cfg_attr(not(target_os = "windows"), ignore)]
+#[test]
+fn tray_toggle_setter_drives_init_drop_and_persist() {
+    let _test_guard = super::tray::TRAY_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    // Redirect settings so this test never touches real user data.
+    // Regression test: the checkbox must go through the setter with the
+    // not-yet-applied value. Binding `&mut app.minimize_to_tray`
+    // directly flips the field first, making the setter's changed-guard
+    // always true — toggle ON then silently never initialized the tray.
+    let dir = std::env::temp_dir().join(format!(
+        "databeam-test-settings-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("test settings dir");
+    let file = dir.join("settings.json");
+    let _guard = SettingsFileGuard::set(&file);
+
+    let mut app = DataBeamApp::default();
+    assert!(app.minimize_to_tray);
+    let ctx = eframe::egui::Context::default();
+
+    // OFF: flips the field and persists (no icon was ever created).
+    // May briefly show a tray icon on machines with a tray; it is
+    // dropped with `app` at test end.
+    app.set_minimize_to_tray(&ctx, false);
+    assert!(!app.minimize_to_tray);
+    assert!(app.tray_state.is_none());
+    let raw = std::fs::read_to_string(&file).expect("settings written");
+    assert!(crate::secure_storage::is_encrypted_file(&file));
+    assert!(!raw.contains("minimize_to_tray"));
+    let mut reloaded = DataBeamApp::default();
+    reloaded.load_user_settings();
+    assert!(!reloaded.minimize_to_tray);
+
+    // ON: flips back and ATTEMPTS init (graceful None headless).
+    app.set_minimize_to_tray(&ctx, true);
+    assert!(app.minimize_to_tray);
+
+    // Same value: no-op, still on.
+    app.set_minimize_to_tray(&ctx, true);
+    assert!(app.minimize_to_tray);
+
+    // Persisted file reflects the final value.
+    let raw = std::fs::read_to_string(&file).expect("settings written");
+    assert!(crate::secure_storage::is_encrypted_file(&file));
+    assert!(!raw.contains("minimize_to_tray"));
+    let mut reloaded_on = DataBeamApp::default();
+    reloaded_on.load_user_settings();
+    assert!(reloaded_on.minimize_to_tray);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sendme_recommend_croc_skips_auto_retry_and_sets_fallback() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Receive;
+    app.eazysendme_auto_retry = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.transfer_rx = Some(rx);
+    app.transfer_state = TransferState::Running;
+    let msg = "Not enough free space for Sendme (needs 200.0 MB; 150.0 MB available). Switch to Croc instead, which only needs 100.0 MB.".to_string();
+    tx.send(TransferMsg::SendmeRecommendCroc(msg.clone())).unwrap();
+    drop(tx);
+    app.poll_transfer();
+    assert!(app.sendme_suggest_croc);
+    assert!(app.eazy_next_retry_time.is_none());
+    assert_eq!(app.eazy_retry_count, 0);
+    assert_eq!(app.transfer_state, TransferState::Failed(msg));
+}
+
+#[test]
+fn croc_partial_prompt_responds_and_clears_on_cancel() {
+    let mut app = DataBeamApp::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+    app.transfer_rx = Some(rx);
+    app.transfer_state = TransferState::Running;
+    tx.send(TransferMsg::CrocPartialPrompt {
+        summary: "movie.mkv".into(),
+        total_bytes: 1000,
+        saved_bytes: 400,
+        ready_to_save: false,
+        created_at_epoch_secs: 100,
+        responder: std::sync::Arc::new(std::sync::Mutex::new(Some(resp_tx))),
+    })
+    .unwrap();
+    app.poll_transfer();
+    let prompt = app.croc_partial_prompt.as_ref().expect("prompt queued");
+    assert_eq!(prompt.summary, "movie.mkv");
+    assert_eq!(prompt.saved_bytes, 400);
+    app.cancel_transfer();
+    assert!(app.croc_partial_prompt.is_none());
+    assert_eq!(resp_rx.recv().unwrap(), super::backend::CrocPartialDecision::Cancel);
+}
+
+#[test]
+fn croc_partial_prompt_closes_after_receive_failure() {
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Receive;
+    app.selected_tool = SelectedTool::Croc;
+    app.transfer_state = TransferState::Running;
+    let (tx, rx) = mpsc::channel();
+    let (responder, response) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::CrocPartialPrompt {
+        summary: "sample.bin".into(),
+        total_bytes: 512,
+        saved_bytes: 64,
+        ready_to_save: false,
+        created_at_epoch_secs: 100,
+        responder: std::sync::Arc::new(std::sync::Mutex::new(Some(responder))),
+    }).unwrap();
+    app.poll_transfer();
+    assert!(app.croc_partial_prompt.is_some());
+    tx.send(TransferMsg::Error("The sender disconnected.".into())).unwrap();
+    app.poll_transfer();
+    assert!(app.croc_partial_prompt.is_none());
+    assert!(matches!(app.transfer_state, TransferState::Failed(_)));
+    assert!(matches!(response.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+}
+
+#[test]
+fn send_history_records_and_updates_completion_and_failure() {
+    let env = TestSettingsEnv::new();
+    let file = env.path().join("report.pdf");
+    std::fs::write(&file, "hello").unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Send;
+    app.selected_tool = SelectedTool::Croc;
+    app.add_path(file.clone());
+    app.begin_send_history(None, Some("7777-alpha-beta".into()), 5, false);
+    app.transfer_start_time = Some(1.0);
+    app.animation_time = 2.5;
+    app.update_send_history(true, None);
+
+    let send_dir = DataBeamApp::send_history_path().unwrap();
+    let saved = super::croc_history::send_entries(&send_dir);
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].complete);
+    assert_eq!(saved[0].title, "report.pdf");
+    assert_eq!(saved[0].code.as_deref(), Some("7777-alpha-beta"));
+    assert_eq!(saved[0].paths, vec![std::path::absolute(&file).unwrap()]);
+
+    app.begin_send_history(Some("secret note".into()), None, 0, false);
+    app.update_send_history(false, Some("Stopped".into()));
+    let saved = super::croc_history::send_entries(&send_dir);
+    assert_eq!(saved.len(), 2);
+    assert!(!saved[0].complete);
+    assert_eq!(saved[0].error, "Stopped");
+}
+
+#[test]
+fn desktop_inline_history_renders_in_central_panel_without_popup() {
+    let _env = TestSettingsEnv::new();
+    for width in [super::WINDOW_MIN_W, 340.0] {
+        let mut app = DataBeamApp::default();
+        app.view = AppView::History;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 640.0));
+        let labels = render_themed_labels(screen.size(), |ctx| {
+            app.show_top_bar(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| app.show_history_page(ui));
+        });
+        assert_labels_in_screen(&labels, &["Transfer history", "Receive", "Send"], screen, width, "inline history");
+    }
+}
+
+#[test]
+fn desktop_inline_settings_renders_in_central_panel_without_popup() {
+    let _env = TestSettingsEnv::new();
+    for width in [super::WINDOW_MIN_W, 340.0] {
+        let mut app = DataBeamApp::default();
+        app.view = AppView::Settings;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 720.0));
+        let labels = render_themed_labels(screen.size(), |ctx| {
+            app.show_top_bar(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| app.show_settings_page(ui, ctx));
+        });
+        assert_labels_in_screen(
+            &labels,
+            &["Settings", "Transfers", "Files and storage", "Relays"],
+            screen,
+            width,
+            "inline settings",
+        );
+    }
+}
+
+#[test]
+fn croc_partial_prompt_clears_and_forwards_continue_and_new_decisions() {
+    for decision in [
+        super::backend::CrocPartialDecision::ContinuePrevious,
+        super::backend::CrocPartialDecision::StartNew,
+    ] {
+        let mut app = DataBeamApp::default();
+        let (tx, rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        app.transfer_rx = Some(rx);
+        app.transfer_state = TransferState::Running;
+        tx.send(TransferMsg::CrocPartialPrompt {
+            summary: "archive.tar".into(),
+            total_bytes: 2048,
+            saved_bytes: 512,
+            ready_to_save: false,
+            created_at_epoch_secs: 100,
+            responder: std::sync::Arc::new(std::sync::Mutex::new(Some(resp_tx))),
+        })
+        .unwrap();
+        app.poll_transfer();
+        assert!(app.croc_partial_prompt.is_some());
+        app.respond_croc_partial_prompt(decision);
+        assert!(app.croc_partial_prompt.is_none());
+        assert_eq!(resp_rx.recv().unwrap(), decision);
+    }
+}
+
+#[test]
+fn switching_views_preserves_selected_send_items() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("payload.bin");
+    std::fs::write(&file, b"hello").unwrap();
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Send;
+    app.add_path(file.clone());
+    assert_eq!(app.send_paths(), [file.clone()]);
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 720.0));
+    let (context, output) = run_themed_ui(screen.size(), Vec::new(), |ctx| {
+        app.show_top_bar(ctx);
+    });
+    let labels = extract_test_labels(&output);
+    let pos = labels
+        .iter()
+        .find(|(text, _)| text.contains("Receive"))
+        .map(|(_, rect)| rect.center())
+        .expect("Receive tab button");
+    let _ = context.run(
+        egui::RawInput { screen_rect: Some(screen), events: pointer_click_events(pos), ..Default::default() },
+        |ctx| {
+            app.show_top_bar(ctx);
+        },
+    );
+    assert_eq!(app.view, AppView::Receive);
+    assert_eq!(app.send_paths(), [file]);
+    assert!(DataBeamApp::explain_croc_failure("unexpected EOF (reconnect attempt 1 failed: timed out after 7s waiting for peer to rejoin)").unwrap().contains("within 7s"));
+}
+
+#[test]
+fn receive_code_input_keeps_focus_after_first_char_reveals_clear_button() {
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Receive;
+    let context = egui::Context::default();
+    crate::theme::apply_theme(&context);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+    let render = |app: &mut DataBeamApp, events: Vec<egui::Event>| {
+        context.run(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.show_receive(ui);
+                });
+            },
+        )
+    };
+    let initial = render(&mut app, Vec::new());
+    let labels = extract_test_labels(&initial);
+    let (_, hint_rect) = labels
+        .iter()
+        .find(|(text, _)| text.contains("1234-ocean-monkey"))
+        .expect("receive code hint");
+    let mut events = pointer_click_events(hint_rect.center());
+    events.push(egui::Event::Text("i".to_string()));
+    render(&mut app, events);
+    assert_eq!(app.receive_code, "i");
+    assert_eq!(context.memory(|m| m.focused()), Some(egui::Id::new("receive_code_input")));
+
+    render(&mut app, vec![egui::Event::Text("n".to_string())]);
+    assert_eq!(app.receive_code, "in");
+    assert_eq!(context.memory(|m| m.focused()), Some(egui::Id::new("receive_code_input")));
+}
+
+#[test]
+fn completed_croc_file_receive_renders_transfer_card_like_other_engines() {
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Receive;
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_received_text = None;
+    app.transfer_state = TransferState::Completed;
+    app.transfer_total_bytes = Some(1024 * 1024);
+    app.transfer_done_bytes = Some(1024 * 1024);
+    let labels = render_themed_labels(egui::vec2(560.0, 680.0), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.show_receive(ui);
+        });
+    });
+    let all_text: Vec<&str> = labels.iter().map(|(text, _)| text.as_str()).collect();
+    assert!(all_text.iter().any(|t| t.contains("Complete")), "{all_text:?}");
+    assert!(all_text.iter().any(|t| t.contains("New Transfer")), "{all_text:?}");
+    assert!(all_text.iter().any(|t| t.contains("Open Folder")), "{all_text:?}");
+    assert!(!all_text.iter().any(|t| t == &"Files saved"), "{all_text:?}");
+}
+
+#[test]
+fn eazysendme_send_records_custom_code_immediately_and_shows_recent_picker() {
+    let env = TestSettingsEnv::new();
+    let fake_sendme = env.path().join("sendme-fake.exe");
+    std::fs::write(&fake_sendme, b"").unwrap();
+    let payload = env.path().join("sample.bin");
+    std::fs::write(&payload, b"payload").unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Send;
+    app.selected_tool = SelectedTool::EazySendme;
+    app.eazysendme_random_code = false;
+    app.eazysendme_custom_code = "teamshare".to_string();
+    app.tool_statuses.push(super::ToolStatus {
+        tool: super::Tool::Sendme,
+        available: true,
+        version: Some("1.0".into()),
+        path: Some(fake_sendme.to_string_lossy().into_owned()),
+    });
+    app.tool_statuses.push(super::ToolStatus {
+        tool: super::Tool::Croc,
+        available: true,
+        version: Some("11.6.9".into()),
+        path: Some(fake_sendme.to_string_lossy().into_owned()),
+    });
+    app.add_path(payload);
+    app.start_send(false);
+    app.reset_transfer();
+
+    assert_eq!(app.eazysendme_recent_codes, vec!["teamshare-esm"]);
+    assert_eq!(super::strip_easy_sendme_wire_suffix("teamshare-esm"), "teamshare");
+
+    app.eazysendme_random_code = true;
+    let labels = render_themed_labels(egui::vec2(560.0, 680.0), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.show_send(ui);
+        });
+    });
+    assert!(
+        labels.iter().any(|(text, _)| text.contains("Recent codes")),
+        "EasySendMe send must surface Recent codes even when Random code is active"
+    );
+}
+
+#[test]
+fn croc_history_resume_rejects_easysendme_code_with_clear_guidance() {
+    let env = TestSettingsEnv::new();
+    let history_dir = DataBeamApp::croc_history_path().unwrap();
+    let id = format!("{:032x}", 0xabu128);
+    let entry: super::croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
+        "id": id,
+        "mode": "Croc",
+        "destination": env.path(),
+        "original_code": "alpha-bravo-charlie",
+        "code": "alpha-bravo-charlie",
+        "done": 100,
+        "total": 200,
+        "complete": false,
+        "ready_to_save": false,
+        "unwrap_on_save": true,
+        "updated": 1
+    }))
+    .unwrap();
+    std::fs::create_dir_all(&history_dir).unwrap();
+    std::fs::write(
+        history_dir.join(format!("{id}.offer")),
+        r#"{"wrapper":"files_databeam","total":200,"strong":true}"#,
+    )
+    .unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.history_code = "dogmann-esm".to_string();
+    app.history_resume = Some(entry);
+
+    let context = egui::Context::default();
+    crate::theme::apply_theme(&context);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+    let mut labels = Vec::new();
+    for _ in 0..2 {
+        let output = context.run(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ctx| {
+                app.show_croc_history(ctx);
+            },
+        );
+        labels = extract_test_labels(&output);
+    }
+    let combined = labels.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join(" ");
+    assert!(
+        combined.contains("EasySendMe code (-esm)") && combined.contains("using Croc"),
+        "Expected -esm rejection hint in Resume Croc receive modal, got: {combined}"
+    );
+    assert!(app.history_resume.is_some());
+}
+
+#[test]
+fn empty_code_field_on_send_and_receive_shows_custom_code_not_entered_toast() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = dir.path().join("sample.bin");
+    std::fs::write(&payload, b"payload").unwrap();
+    let fake_bin = dir.path().join("fake.exe");
+    std::fs::write(&fake_bin, b"").unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.tool_statuses.push(super::ToolStatus {
+        tool: super::Tool::Croc,
+        available: true,
+        version: Some("1.0".into()),
+        path: Some(fake_bin.to_string_lossy().into_owned()),
+    });
+    app.tool_statuses.push(super::ToolStatus {
+        tool: super::Tool::Sendme,
+        available: true,
+        version: Some("1.0".into()),
+        path: Some(fake_bin.to_string_lossy().into_owned()),
+    });
+    app.add_path(payload);
+
+    // Croc Send with Custom code selected and empty field
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    app.croc_use_custom_code = true;
+    app.croc_custom_code.clear();
+    app.start_send(false);
+    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Custom code phrase is not entered"));
+
+    // EasySendMe Send with Custom code selected and empty field
+    app.toast_msg = None;
+    app.selected_tool = SelectedTool::EazySendme;
+    app.eazysendme_random_code = false;
+    app.eazysendme_custom_code.clear();
+    app.start_send(false);
+    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Custom code phrase is not entered"));
+
+    // Receive with empty code field across engines
+    for tool in [SelectedTool::Croc, SelectedTool::EazySendme, SelectedTool::Sendme] {
+        app.toast_msg = None;
+        app.selected_tool = tool;
+        app.view = AppView::Receive;
+        app.receive_code.clear();
+        app.start_receive(false);
+        let want = if tool == SelectedTool::Sendme {
+            "Ticket is not entered"
+        } else {
+            "Code phrase is not entered"
+        };
+        assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some(want));
+    }
+}
+
+#[test]
+fn toast_renders_with_black_text_for_all_colors() {
+    fn find_text_colors(shape: &egui::Shape, needle: &str, out: &mut Vec<(egui::Color32, usize)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                if text.galley.job.text.contains(needle) {
+                    let rows = text.galley.rows.len();
+                    if let Some(c) = text.override_text_color {
+                        out.push((c, rows));
+                    } else {
+                        for sec in &text.galley.job.sections {
+                            out.push((sec.format.color, rows));
+                        }
+                    }
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for inner in shapes {
+                    find_text_colors(inner, needle, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for color in [super::SUCCESS, super::WARNING, super::ERROR] {
+        let mut app = DataBeamApp::default();
+        app.show_toast("Custom code phrase is not entered".to_string(), color);
+        let context = egui::Context::default();
+        crate::theme::apply_theme(&context);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+        let mut colors = Vec::new();
+        for frame_time in [100.0, 100.1] {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame_time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_toast(ctx);
+                },
+            );
+            colors.clear();
+            for shape in &output.shapes {
+                find_text_colors(&shape.shape, "Custom code phrase is not entered", &mut colors);
+            }
+        }
+        assert!(!colors.is_empty());
+        assert!(colors.iter().all(|(c, rows)| *c == egui::Color32::BLACK && *rows == 1), "expected single-line BLACK text, got {colors:?}");
+    }
+}
+
+#[test]
+fn old_settings_default_to_follow_system_theme_and_theme_mode_roundtrips() {
+    let legacy: super::UserSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(legacy.theme_mode, crate::theme::ThemeMode::System);
+
+    for mode in crate::theme::ThemeMode::ALL {
+        let serialized = serde_json::json!({ "theme_mode": mode });
+        let parsed: super::UserSettings = serde_json::from_value(serialized).unwrap();
+        assert_eq!(parsed.theme_mode, mode);
+    }
+}
+
+#[test]
+fn offline_prechecks_block_online_actions_with_expected_messages() {
+    let mut app = DataBeamApp::default();
+    app.online_check = || false;
+
+    // Public-relay Send and Receive are blocked with the offline transfer toast before mutating state.
+    app.start_send(false);
+    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert_eq!(
+        app.toast_msg.as_ref().map(|(msg, _, _)| msg.as_str()),
+        Some(super::OFFLINE_TRANSFER_TOAST),
+    );
+
+    app.toast_msg = None;
+    app.receive_code = "7-delta-alpha".to_string();
+    app.start_receive(false);
+    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert_eq!(
+        app.toast_msg.as_ref().map(|(msg, _, _)| msg.as_str()),
+        Some(super::OFFLINE_TRANSFER_TOAST),
+    );
+
+    // Online-only utility actions (relay checks, croc update check, ?) use the offline connection toast.
+    app.toast_msg = None;
+    assert!(!app.ensure_online_for_action());
+    assert_eq!(
+        app.toast_msg.as_ref().map(|(msg, _, _)| msg.as_str()),
+        Some(crate::app_update::OFFLINE_CHECK_MESSAGE),
+    );
+
+    // Private/LAN custom Croc relay is allowed offline, whereas Sendme/browser-send still require internet.
+    app.croc_custom_relay = "192.168.1.50:9009".to_string();
+    assert!(app.allows_offline_lan_croc(SelectedTool::Croc, false));
+    assert!(!app.allows_offline_lan_croc(SelectedTool::Croc, true));
+    assert!(!app.allows_offline_lan_croc(SelectedTool::Sendme, false));
+    app.croc_custom_relay = "relay.example.com:9009".to_string();
+    assert!(!app.allows_offline_lan_croc(SelectedTool::Croc, false));
+}
+
+#[test]
+fn retry_actions_probe_online_status_at_most_once() {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn count_online() -> bool {
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    let mut app = DataBeamApp::default();
+    app.online_check = count_online;
+
+    CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    app.retry_send(false);
+    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    app.retry_send(true);
+    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    app.receive_code = "invalid".to_string();
+    CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    app.retry_receive(false);
+    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    app.retry_receive(true);
+    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn croc_sas_toggle_persists_until_completion_or_clear_all_and_pauses_deadlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = SettingsFileGuard::set(&dir.path().join("settings.json"));
+
+    let mut app = DataBeamApp::default();
+    assert!(!app.croc_verify_sas_send, "Send 2FA toggle must default OFF");
+    assert!(!app.croc_verify_sas_receive, "Receive 2FA toggle must default OFF");
+    app.croc_verify_sas_send = true;
+    app.croc_verify_sas_receive = true;
+    app.persist_user_settings();
+    let mut reopened = DataBeamApp::default();
+    reopened.load_user_settings();
+    assert!(reopened.croc_verify_sas_send, "Send 2FA toggle must persist across restarts while uncompleted");
+    assert!(reopened.croc_verify_sas_receive, "Receive 2FA toggle must persist across restarts while uncompleted");
+
+    app.reset_transfer();
+    app.switch_tool(SelectedTool::Croc);
+    app.transfer_state = TransferState::Running;
+    app.cancel_transfer();
+    assert!(app.croc_verify_sas_send, "reset/switch/cancel must not uncheck Send 2FA");
+    assert!(app.croc_verify_sas_receive, "reset/switch/cancel must not uncheck Receive 2FA");
+    app.fail_transfer("Simulated error".into());
+    assert!(app.croc_verify_sas_send, "fail_transfer must not uncheck Send 2FA");
+    assert!(app.croc_verify_sas_receive, "fail_transfer must not uncheck Receive 2FA");
+
+    app.send_items.push(super::SendItem {
+        path: std::path::PathBuf::from("dummy.bin"),
+        size: Some(1),
+        is_dir: false,
+    });
+    app.clear_all_send_payload();
+    assert!(!app.croc_verify_sas_send, "Clear All payload must uncheck Send 2FA");
+    assert!(app.croc_verify_sas_receive, "Clear All payload must preserve Receive 2FA");
+    let mut after_clear = DataBeamApp::default();
+    after_clear.load_user_settings();
+    assert!(!after_clear.croc_verify_sas_send, "Clear All payload must persist unchecked Send 2FA");
+    assert!(after_clear.croc_verify_sas_receive, "Clear All payload must preserve Receive 2FA");
+
+    app.croc_verify_sas_send = true;
+    app.persist_user_settings();
+    app.mark_sendme_one_shot_completed();
+    assert!(!app.croc_verify_sas_send, "Completed transfer must uncheck Send 2FA");
+    assert!(app.croc_verify_sas_receive, "Completed Send must preserve Receive 2FA");
+    let mut after_complete = DataBeamApp::default();
+    after_complete.load_user_settings();
+    assert!(!after_complete.croc_verify_sas_send, "Completed transfer must persist unchecked Send 2FA");
+
+    let (sas_tx, sas_rx) = mpsc::channel();
+    let (partial_tx, partial_rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    app.transfer_state = TransferState::Running;
+    app.ticket_verification_deadline = Some(Instant::now() + TICKET_VERIFICATION_TIMEOUT);
+    tx.send(TransferMsg::CrocSasPrompt {
+        words: ["cedar".into(), "delta".into()],
+        session: "abcdef123456".into(),
+        responder: std::sync::Arc::new(std::sync::Mutex::new(Some(sas_tx))),
+    }).unwrap();
+    tx.send(TransferMsg::CrocPartialPrompt {
+        summary: "file.zip".into(),
+        total_bytes: 100,
+        saved_bytes: 50,
+        ready_to_save: false,
+        created_at_epoch_secs: 1,
+        responder: std::sync::Arc::new(std::sync::Mutex::new(Some(partial_tx))),
+    }).unwrap();
+    app.poll_transfer();
+    assert!(app.ticket_verification_deadline.is_none(), "SAS prompt must pause ticket verification deadline");
+    assert!(app.croc_sas_prompt.is_some());
+
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        app.render_croc_partial_prompt(ctx);
+    });
+    // Rejecting SAS responds false cleanly and does not hang partial responder.
+    app.respond_croc_sas_prompt(false);
+    assert_eq!(sas_rx.recv().unwrap(), false);
+    assert!(app.croc_sas_prompt.is_none());
+    app.cancel_transfer();
+    assert_eq!(partial_rx.recv().unwrap(), crate::backend::CrocPartialDecision::Cancel);
+}
+
+#[test]
+fn easy_sendme_sas_refusal_never_auto_retries_and_validation_keeps_toggle() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.eazysendme_auto_retry = true;
+    app.online_check = || false;
+
+    // Validation failure (offline / missing code / empty send) must not clear the 2FA checkbox.
+    app.croc_verify_sas_receive = true;
+    app.croc_verify_sas_send = true;
+    app.view = AppView::Receive;
+    app.receive_code = "alpha-bravo-charlie-esm".into();
+    app.start_receive(false);
+    assert!(app.croc_verify_sas_receive, "failed offline check must preserve 2FA toggle");
+
+    app.online_check = || true;
+    app.receive_code.clear();
+    app.start_receive(false);
+    assert!(app.croc_verify_sas_receive, "empty code validation error must preserve 2FA toggle");
+
+    app.view = AppView::Send;
+    app.eazysendme_random_code = false;
+    app.eazysendme_custom_code.clear();
+    app.send_items.push(super::SendItem {
+        path: std::path::PathBuf::from("dummy.bin"),
+        size: Some(1),
+        is_dir: false,
+    });
+    app.start_send(false);
+    assert!(app.croc_verify_sas_send, "missing custom code error must preserve 2FA toggle");
+
+    // Explicit SAS rejection or peer refusal must never trigger auto-retry (even with auto_retry=true).
+    for (view, msg) in [
+        (AppView::Receive, "SAS verification refused"),
+        (AppView::Send, "peer refused SAS verification"),
+        (AppView::Send, "SAS initialization/reveal timed out"),
+    ] {
+        app.view = view;
+        app.transfer_state = TransferState::Running;
+        app.ticket_verification_deadline = None;
+        app.eazy_retry_count = 0;
+        app.eazy_next_retry_time = None;
+        app.eazysendme_confirm_sas = true;
+        app.eazysendme_retry_confirm_sas = true;
+        app.fail_transfer(msg.to_string());
+        assert!(app.eazy_next_retry_time.is_none(), "SAS failure '{msg}' must not schedule auto-retry");
+        assert_eq!(app.eazy_retry_count, 0);
+        assert!(!app.eazysendme_confirm_sas);
+        assert!(!app.eazysendme_retry_confirm_sas);
+    }
+}
+
+#[test]
+fn croc_receive_history_cache_invalidates_on_cancel_fail_and_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("croc-receives");
+    let dest = dir.path().join("dest");
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+
+    let mut app = DataBeamApp::default();
+    let ctx = egui::Context::default();
+    app.ensure_history_cache(&ctx, &history, false);
+    assert!(!app.history_cache_dirty);
+    assert!(app.cached_receive_history.is_empty());
+
+    // Creating a partial Croc receive on disk and cancelling must invalidate history cache.
+    let id = format!("{:032x}", 99);
+    let mut entry: crate::croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
+        "id": id,
+        "mode": "Croc",
+        "destination": dest,
+        "original_code": "delta-echo-foxtrot",
+        "code": "delta-echo-foxtrot",
+        "wrapper": null,
+        "done": 1024,
+        "total": 4096,
+        "complete": false,
+        "ready_to_save": false,
+        "unwrap_on_save": true,
+        "updated": 1,
+        "error": "Transfer cancelled",
+    }))
+    .unwrap();
+    std::fs::create_dir_all(dest.join(format!(".databeam-croc-{id}"))).unwrap();
+    entry.save(&history).unwrap();
+
+    app.transfer_state = TransferState::Running;
+    app.cancel_transfer();
+    assert!(app.history_cache_dirty, "cancel_transfer must invalidate history cache");
+    app.ensure_history_cache(&ctx, &history, false);
+    assert_eq!(app.cached_receive_history.len(), 1);
+    assert_eq!(app.cached_receive_history[0].0.id, id);
+    let ctx_fail = egui::Context::default();
+
+    // fail_transfer must also invalidate cache even without an active_send_entry.
+    app.transfer_state = TransferState::Running;
+    app.fail_transfer("Simulated error".into());
+    assert!(app.history_cache_dirty, "fail_transfer must invalidate history cache");
+    app.ensure_history_cache(&ctx_fail, &history, false);
+    assert!(!app.history_cache_dirty);
+
+    // TransferMsg::Completed on Croc receive must invalidate cache.
+    let (tx, rx) = mpsc::channel();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Completed).unwrap();
+    app.poll_transfer();
+    assert!(app.history_cache_dirty, "TransferMsg::Completed must invalidate history cache");
+}
+
+#[test]
+fn engine_info_modal_and_settings_how_to_guide_render_expected_copy() {
+    use super::{EngineInfoTab, ENGINE_INFO_SECTIONS, HOW_TO_USE_URL};
+    assert_eq!(HOW_TO_USE_URL, "https://wisesloth.pages.dev/DataBeam/how-to-use.html");
+
+    let croc = ENGINE_INFO_SECTIONS.iter().find(|s| s.name == "Croc").unwrap();
+    assert!(croc.pros.contains(&"Faster free public relays"));
+    assert!(croc.pros.contains(&"Fewest disk writes and lowest free space needed"));
+    assert!(croc.cons.iter().any(|c| c.contains("Default relay/direct path is fixed at start")));
+
+    let sendme = ENGINE_INFO_SECTIONS.iter().find(|s| s.name == "Sendme").unwrap();
+    assert!(sendme.pros.contains(&"Strongest default security (no 2FA needed)"));
+    assert!(sendme.cons.iter().any(|c| c.contains("2x temp space")));
+
+    let esm = ENGINE_INFO_SECTIONS.iter().find(|s| s.name == "EasySendMe").unwrap();
+    assert!(esm.cons.iter().all(|c| !c.contains("Broadcast")));
+
+    let mut app = DataBeamApp::default();
+    app.engine_info_open = true;
+    let ctx = egui::Context::default();
+    for tab in [EngineInfoTab::Pros, EngineInfoTab::Cons] {
+        app.engine_info_tab = tab;
+        for width in [340.0_f32, 460.0_f32] {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 400.0),
+            ));
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.show_settings_page(ui, ctx);
+                });
+                app.show_engine_info_modal(ctx);
+            });
+        }
+    }
+    assert!(app.engine_info_open);
+
+    assert!(DataBeamApp::explain_croc_failure("SAS commitment mismatch")
+        .unwrap()
+        .contains("2FA code-word verification"));
+    assert!(DataBeamApp::explain_croc_failure("SAS initialization/reveal timed out")
+        .unwrap()
+        .contains("timed out"));
+
+    let (_tx, rx) = mpsc::channel();
+    app.eazysendme_croc_rx = Some(rx);
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.eazysendme_croc_handle = Some(crate::backend::ProcessHandle {
+        cancel: std::sync::Arc::clone(&cancel_flag),
+        child_pid: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        receive_shutdown: None,
+    });
+    app.transfer_state = TransferState::Running;
+    app.cancel_transfer();
+    assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(app.eazysendme_croc_handle.is_none());
+    assert!(app.eazysendme_croc_rx.is_none());
+}
+
+#[test]
+fn croc_send_sas_resume_token_lifecycle_and_settings_atomic_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested_dir = dir.path().join("cfg");
+    let settings_path = nested_dir.join("settings.json");
+    let _guard = SettingsFileGuard::set(&settings_path);
+
+    let payload1 = dir.path().join("one.bin");
+    let payload2 = dir.path().join("two.bin");
+    std::fs::write(&payload1, b"alpha").unwrap();
+    std::fs::write(&payload2, b"beta").unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Send;
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_verify_sas_send = true;
+    app.croc_use_custom_code = true;
+    app.croc_custom_code = "alpha-bravo-charlie".into();
+    app.add_path(payload1.clone());
+    app.persist_user_settings();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    let token_raw = "  0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  ";
+    let expected_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    app.record_send_draft(None, Some("alpha-bravo-charlie".into()));
+    app.begin_send_history(None, Some("alpha-bravo-charlie".into()), 5, false);
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    app.transfer_state = TransferState::Running;
+    tx.send(TransferMsg::CrocSasResumeToken("too-short".into())).unwrap();
+    app.poll_transfer();
+    assert!(app.active_send_sas_resume_token.is_none());
+
+    tx.send(TransferMsg::CrocSasResumeToken(token_raw.into())).unwrap();
+    app.poll_transfer();
+
+    assert_eq!(app.active_send_sas_resume_token.as_deref(), Some(expected_token));
+    let send_dir = DataBeamApp::send_history_path().unwrap();
+    let saved_entries = super::croc_history::send_entries(&send_dir);
+    assert_eq!(saved_entries[0].sas_resume_token.as_deref(), Some(expected_token));
+
+    // Unchecking/clearing after reopening an interrupted send must clear unfinished-send.json on disk too.
+    let mut reopened2 = DataBeamApp::default();
+    reopened2.load_user_settings();
+    reopened2.load_interrupted_send();
+    assert_eq!(
+        reopened2.reopened_send.as_ref().unwrap().sas_resume_token.as_deref(),
+        Some(expected_token)
+    );
+    reopened2.clear_send_sas_resume_token();
+    let mut reopened3 = DataBeamApp::default();
+    reopened3.load_user_settings();
+    reopened3.load_interrupted_send();
+    assert!(reopened3.reopened_send.as_ref().unwrap().sas_resume_token.is_none());
+
+    // Restore with intact payload + 2FA enabled preserves token.
+    app.record_send_draft(None, Some("alpha-bravo-charlie".into()));
+    let mut reopened = DataBeamApp::default();
+    reopened.load_user_settings();
+    reopened.load_interrupted_send();
+    let draft = reopened.reopened_send.clone().unwrap();
+    assert_eq!(draft.sas_resume_token.as_deref(), Some(expected_token));
+    assert!(reopened.restore_send_draft(draft));
+    assert_eq!(reopened.active_send_sas_resume_token.as_deref(), Some(expected_token));
+
+    // Adding another file invalidates the active token and clears send_draft.json.
+    reopened.add_path(payload2.clone());
+    assert!(reopened.active_send_sas_resume_token.is_none());
+
+    // Switching tool invalidates any armed token.
+    reopened.active_send_sas_resume_token = Some(expected_token.into());
+    reopened.switch_tool(SelectedTool::Sendme);
+    assert!(reopened.active_send_sas_resume_token.is_none());
+
+    // Browser send ignores CrocSasResumeToken messages.
+    reopened.switch_tool(SelectedTool::Croc);
+    reopened.croc_verify_sas_send = true;
+    reopened.croc_browser_send = true;
+    let (btx, brx) = mpsc::channel();
+    reopened.transfer_rx = Some(brx);
+    reopened.transfer_state = TransferState::Running;
+    btx.send(TransferMsg::CrocSasResumeToken(token_raw.into())).unwrap();
+    reopened.poll_transfer();
+    assert!(reopened.active_send_sas_resume_token.is_none());
+
+    // Completing a transfer clears sas_resume_token in history and memory.
+    app.update_send_history(true, None);
+    let after_complete = super::croc_history::send_entries(&send_dir);
+    assert!(after_complete[0].sas_resume_token.is_none());
+    app.active_send_sas_resume_token = Some(expected_token.into());
+    app.clear_completed_inputs();
+    assert!(app.active_send_sas_resume_token.is_none());
+
+    // Manually unchecking 2FA in UI clears both send token and history_resume receive token.
+    let history_dir = DataBeamApp::croc_history_path().unwrap();
+    let recv_id = format!("{:032x}", 0x77u128);
+    let work_dir = dir.path().join(format!(".databeam-croc-{recv_id}"));
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let mut recv_entry: super::croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
+        "id": recv_id,
+        "mode": "Croc",
+        "destination": dir.path(),
+        "original_code": "alpha-bravo-charlie",
+        "code": "alpha-bravo-charlie",
+        "done": 100,
+        "total": 200,
+        "complete": false,
+        "ready_to_save": false,
+        "unwrap_on_save": true,
+        "files": [],
+        "updated": 1,
+        "wrapper": null,
+        "sas_resume_token": expected_token
+    }))
+    .unwrap();
+    recv_entry.save(&history_dir).unwrap();
+    let mut send_incomplete = super::croc_history::SendEntry {
+        id: format!("{:032x}", 0x88u128),
+        mode: super::croc_history::TransferEngine::Croc,
+        title: "one.bin".into(),
+        paths: vec![payload1.clone()],
+        code: Some("alpha-bravo-charlie".into()),
+        total: 5,
+        updated: 1,
+        sas_resume_token: Some(expected_token.into()),
+        ..Default::default()
+    };
+    super::croc_history::save_send(&send_dir, &mut send_incomplete).unwrap();
+
+    app.croc_verify_sas_send = true;
+    app.croc_verify_sas_receive = true;
+    app.active_send_sas_resume_token = Some(expected_token.into());
+    app.history_resume = Some(recv_entry);
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 200.0));
+    let output = ctx.run(
+        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_sas_verify_checkbox(ui, true, true);
+            });
+        },
+    );
+    let labels = extract_test_labels(&output);
+    let checkbox_pos = labels
+        .iter()
+        .find(|(text, _)| text.contains("Verify 2 code words"))
+        .map(|(_, rect)| rect.center())
+        .expect("2FA checkbox label");
+    let click_input = egui::RawInput {
+        screen_rect: Some(screen),
+        events: pointer_click_events(checkbox_pos),
+        ..Default::default()
+    };
+    let _ = ctx.run(click_input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            app.render_sas_verify_checkbox(ui, true, true);
+        });
+    });
+    assert!(!app.croc_verify_sas_send, "clicking Send 2FA checkbox must uncheck it");
+    assert!(app.croc_verify_sas_receive, "unchecking Send 2FA must leave Receive 2FA untouched");
+    assert!(app.active_send_sas_resume_token.is_none());
+    assert_eq!(app.history_resume.as_ref().unwrap().sas_resume_token.as_deref(), Some(expected_token));
+    let reloaded_sends = super::croc_history::send_entries(&send_dir);
+    assert!(reloaded_sends.iter().all(|e| e.sas_resume_token.is_none()));
+    let reloaded_recv = super::croc_history::entries(&history_dir);
+    assert_eq!(reloaded_recv[0].sas_resume_token.as_deref(), Some(expected_token));
+
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: pointer_click_events(checkbox_pos),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_sas_verify_checkbox(ui, false, true);
+            });
+        },
+    );
+    assert!(!app.croc_verify_sas_receive, "clicking Receive 2FA checkbox must uncheck it");
+    assert!(app.history_resume.as_ref().unwrap().sas_resume_token.is_none());
+    let reloaded_recv = super::croc_history::entries(&history_dir);
+    assert!(reloaded_recv[0].sas_resume_token.is_none());
+
+    // clear_all_send_payload clears token too.
+    app.croc_verify_sas_send = true;
+    app.active_send_sas_resume_token = Some(expected_token.into());
+    app.clear_all_send_payload();
+    assert!(app.active_send_sas_resume_token.is_none());
+    assert!(!app.croc_verify_sas_send);
+}
+
+#[test]
+fn desktop_encrypted_storage_hides_secrets_and_migrates_legacy_plaintext() {
+    let env = TestSettingsEnv::in_subdir("databeam", true);
+    let settings_path = &env.settings;
+
+    let secret_code = "super-secret-custom-code";
+    let secret_relay = "private-relay.internal:9009";
+    let secret_text = "Confidential OTP 987654";
+    let secret_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. Seed legacy plaintext settings & unfinished-send draft and verify auto-migration.
+    std::fs::write(
+        settings_path,
+        serde_json::json!({
+            "croc_recent_codes": [secret_code],
+            "croc_custom_relay": secret_relay,
+            "croc_custom_code": secret_code,
+            "croc_use_custom_code": true,
+            "croc_verify_sas_send": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let draft_path = DataBeamApp::send_draft_path().unwrap();
+    std::fs::write(
+        &draft_path,
+        serde_json::json!({
+            "tool": "Croc",
+            "paths": [],
+            "text": secret_text,
+            "custom_code": secret_code,
+            "browser": false,
+            "broadcast": false,
+            "sas_resume_token": secret_token
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.load_user_settings();
+    app.load_interrupted_send();
+    assert_eq!(app.croc_recent_codes, vec![secret_code]);
+    assert_eq!(app.croc_custom_relay, secret_relay);
+    assert_eq!(
+        app.reopened_send.as_ref().and_then(|d| d.text.as_deref()),
+        Some(secret_text)
+    );
+    assert_eq!(
+        app.reopened_send
+            .as_ref()
+            .and_then(|d| d.sas_resume_token.as_deref()),
+        Some(secret_token)
+    );
+
+    let disk_settings = std::fs::read_to_string(&settings_path).unwrap();
+    let disk_draft = std::fs::read_to_string(&draft_path).unwrap();
+    assert!(super::secure_storage::is_encrypted_file(&settings_path));
+    assert!(super::secure_storage::is_encrypted_file(&draft_path));
+    assert!(!disk_settings.contains(secret_code));
+    assert!(!disk_settings.contains(secret_relay));
+    assert!(!disk_draft.contains(secret_text));
+    assert!(!disk_draft.contains(secret_token));
+
+    // 2. Encrypt send & receive history records with zero plaintext leakage on disk.
+    app.view = AppView::Send;
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_verify_sas_send = true;
+    app.active_send_sas_resume_token = Some(secret_token.into());
+    app.begin_send_history(Some(secret_text.into()), Some(secret_code.into()), 10, false);
+
+    let send_dir = DataBeamApp::send_history_path().unwrap();
+    let send_json_file = std::fs::read_dir(&send_dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .unwrap()
+        .path();
+    assert!(super::secure_storage::is_encrypted_file(&send_json_file));
+    let disk_send_entry = std::fs::read_to_string(&send_json_file).unwrap();
+    assert!(!disk_send_entry.contains(secret_code));
+    assert!(!disk_send_entry.contains(secret_text));
+    assert!(!disk_send_entry.contains(secret_token));
+
+    // 3. Clearing RAM key cache still unlocks & decrypts cleanly from Windows DPAPI / OS keyring/keyfile.
+    super::secure_storage::clear_cached_keys_for_tests();
+    let mut fresh_app = DataBeamApp::default();
+    fresh_app.load_user_settings();
+    fresh_app.load_interrupted_send();
+    assert_eq!(fresh_app.croc_custom_code, secret_code);
+    assert_eq!(fresh_app.croc_custom_relay, secret_relay);
+    let reloaded_sends = super::croc_history::send_entries(&send_dir);
+    assert_eq!(reloaded_sends.len(), 1);
+    assert_eq!(reloaded_sends[0].text.as_deref(), Some(secret_text));
+    assert_eq!(reloaded_sends[0].sas_resume_token.as_deref(), Some(secret_token));
+
+    // 4. Domain AAD mismatch & tampered ciphertext must fail cleanly (never return legacy/partial data).
+    assert!(super::secure_storage::read_encrypted_or_legacy_json::<super::UserSettings>(
+        env.cfg_dir(),
+        &draft_path,
+        b"databeam:settings:v1",
+    )
+    .is_err());
+
+    let mut env_json: serde_json::Value = serde_json::from_str(&disk_settings).unwrap();
+    env_json["ciphertext"] = serde_json::Value::String("AAAA".into());
+    let tampered_path = env.cfg_dir().join("tampered.json");
+    std::fs::write(&tampered_path, env_json.to_string()).unwrap();
+    assert!(super::secure_storage::read_encrypted_or_legacy_json::<super::UserSettings>(
+        env.cfg_dir(),
+        &tampered_path,
+        b"databeam:settings:v1",
+    )
+    .is_err());
+}
+
+#[test]
+fn unreadable_settings_file_blocks_overwrite_on_persist() {
+    let env = TestSettingsEnv::in_subdir("databeam", true);
+    let settings_path = &env.settings;
+
+    let future_envelope = r#"{"databeam_enc":2,"alg":"aes-256-gcm","nonce":"a","ciphertext":"b"}"#;
+    std::fs::write(&settings_path, future_envelope).unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.load_user_settings();
+    assert!(app.settings_load_blocked);
+    app.croc_custom_code = "should-not-overwrite".into();
+    app.persist_user_settings();
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), future_envelope);
+}
+
+#[test]
+fn storage_compat_break_clears_history_partials_drafts_and_tickets() {
+    let env = TestSettingsEnv::in_subdir("databeam", true);
+    let blob_root = env.path().join("blobs");
+    let recv_partial_dir = blob_root.join(format!(".sendme-recv-{}", "a".repeat(64)));
+    let send_partial_dir = blob_root.join(".sendme-send-abc");
+    std::fs::create_dir_all(&recv_partial_dir).unwrap();
+    std::fs::create_dir_all(&send_partial_dir).unwrap();
+    std::fs::write(recv_partial_dir.join("data.bin"), b"part").unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.minimize_to_tray = false;
+    app.croc_verify_sas_send = true;
+    app.croc_verify_sas_receive = true;
+    app.croc_custom_code = "stale-custom".into();
+    app.croc_recent_codes.push("stale-custom".into());
+    app.sendme_blob_cleanup_dirs.push(blob_root.clone());
+    app.eazysendme_code_ticket_map.insert(
+        "old-code-esm".into(),
+        super::EazyCacheEntry { ticket: "old-ticket".into(), timestamp: 1 },
+    );
+    app.persist_user_settings();
+
+    let draft_path = DataBeamApp::send_draft_path().unwrap();
+    std::fs::write(&draft_path, r#"{"tool":"Croc","paths":[],"text":"old"}"#).unwrap();
+
+    let history_dir = DataBeamApp::croc_history_path().unwrap();
+    let send_dir = DataBeamApp::send_history_path().unwrap();
+    let dest = env.path().join("downloads");
+    std::fs::create_dir_all(&dest).unwrap();
+    let id = "55555555555545558555555555555555";
+    let croc_work = dest.join(format!(".databeam-croc-{id}"));
+    std::fs::create_dir_all(&croc_work).unwrap();
+    std::fs::create_dir_all(&send_dir).unwrap();
+    let mut recv_entry: super::croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
+        "id": id,
+        "mode": "Croc",
+        "destination": dest,
+        "code": "stale",
+        "done": 5,
+        "total": 10,
+        "complete": false,
+        "ready_to_save": false,
+        "unwrap_on_save": true,
+        "updated": 1,
+        "name": "partial.bin"
+    }))
+    .unwrap();
+    recv_entry.save(&history_dir).unwrap();
+
+    std::fs::write(DataBeamApp::compat_epoch_path().unwrap(), "1").unwrap();
+
+    let mut upgraded = DataBeamApp::default();
+    assert!(upgraded.apply_storage_compat_break_if_needed());
+    upgraded.load_user_settings();
+    upgraded.load_interrupted_send();
+
+    assert!(!recv_partial_dir.exists());
+    assert!(!send_partial_dir.exists());
+    assert!(!croc_work.exists());
+    assert!(!draft_path.exists());
+    assert!(super::croc_history::entries(&history_dir).is_empty());
+    assert!(upgraded.eazysendme_code_ticket_map.is_empty());
+    assert!(upgraded.croc_recent_codes.is_empty());
+    assert!(!upgraded.croc_verify_sas_send);
+    assert!(!upgraded.croc_verify_sas_receive);
+    assert!(!upgraded.minimize_to_tray);
+    assert_eq!(
+        std::fs::read_to_string(DataBeamApp::compat_epoch_path().unwrap()).unwrap(),
+        super::CURRENT_STORAGE_COMPAT_EPOCH.to_string()
+    );
+    assert!(!upgraded.apply_storage_compat_break_if_needed());
+}
+
+#[test]
+fn tray_hidden_prompts_auto_restore_and_utf8_sas_session_never_panics() {
+    let mut app = DataBeamApp::default();
+    app.window_in_tray = true;
+    let (sas_tx, _sas_rx) = mpsc::channel();
+    app.croc_sas_prompt = Some(super::CrocSasPromptState {
+        words: ["apple".into(), "zebra".into()],
+        session: "αβγδεζηθικλμνξο".into(),
+        responder: std::sync::Arc::new(std::sync::Mutex::new(Some(sas_tx))),
+    });
+
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        let tray_ui_hidden = app.window_in_tray;
+        if tray_ui_hidden && app.croc_sas_prompt.is_some() {
+            app.show_main_window(ctx);
+        }
+        app.render_croc_sas_prompt(ctx);
+    });
+    assert!(!app.window_in_tray, "active SAS prompt must unhide tray window");
+}
+
+#[test]
+fn eazysendme_croc_rx_fails_on_error_or_unexpected_disconnect_and_keeps_phase2_deadline() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::EazySharingTicket;
+    let (tx, rx) = mpsc::channel();
+    app.eazysendme_croc_rx = Some(rx);
+    tx.send(TransferMsg::Error("wrong password".into())).unwrap();
+    app.poll_transfer();
+    assert!(matches!(app.transfer_state, TransferState::Failed(_)));
+    assert!(app.eazysendme_croc_rx.is_none());
+
+    let mut app2 = DataBeamApp::default();
+    app2.selected_tool = SelectedTool::EazySendme;
+    app2.view = AppView::Send;
+    app2.transfer_state = TransferState::Running;
+    app2.transfer_phase = TransferPhase::EazyWaitingForPeer;
+    let (tx2, rx2) = mpsc::channel();
+    app2.eazysendme_croc_rx = Some(rx2);
+    drop(tx2);
+    app2.poll_transfer();
+    assert!(matches!(app2.transfer_state, TransferState::Failed(_)));
+
+    let mut recv = DataBeamApp::default();
+    recv.selected_tool = SelectedTool::EazySendme;
+    recv.view = AppView::Receive;
+    recv.start_easy_sendme_download(
+        "blobnotvalid".into(),
+        super::EasyReceiveAttempt::New,
+    );
+    assert!(
+        recv.ticket_verification_deadline.is_some(),
+        "Phase 2 Sendme download must preserve a fresh verification deadline"
+    );
+    recv.cancel_transfer();
+}
+
+#[test]
+fn compat_break_skips_downgrade_and_blocks_unreadable_settings_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let settings_path = cfg_dir.join("settings.json");
+    let _guard = SettingsFileGuard::set(&settings_path);
+    super::secure_storage::clear_cached_keys_for_tests();
+
+    let send_dir = DataBeamApp::send_history_path().unwrap();
+    std::fs::create_dir_all(&send_dir).unwrap();
+    let mut app = DataBeamApp::default();
+    app.croc_recent_codes = vec!["keep-code-1234".into()];
+    app.persist_user_settings();
+
+    let higher_epoch = (super::CURRENT_STORAGE_COMPAT_EPOCH + 1).to_string();
+    std::fs::write(DataBeamApp::compat_epoch_path().unwrap(), &higher_epoch).unwrap();
+
+    let mut downgraded = DataBeamApp::default();
+    assert!(!downgraded.apply_storage_compat_break_if_needed());
+    assert_eq!(
+        std::fs::read_to_string(DataBeamApp::compat_epoch_path().unwrap()).unwrap(),
+        higher_epoch
+    );
+
+    let other_dir = dir.path().join("no_key_cfg");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let no_key_settings = other_dir.join("settings.json");
+    std::fs::copy(&settings_path, &no_key_settings).unwrap();
+    drop(_guard);
+    let _guard2 = SettingsFileGuard::set(&no_key_settings);
+    super::secure_storage::clear_cached_keys_for_tests();
+
+    let mut blocked_only = DataBeamApp::default();
+    blocked_only.load_user_settings();
+    assert!(blocked_only.settings_load_blocked);
+    assert!(no_key_settings.exists());
+    blocked_only.croc_recent_codes.push("should-not-overwrite".into());
+    blocked_only.persist_user_settings();
+    assert!(super::secure_storage::is_encrypted_file(&no_key_settings));
+
+    let mut compat_clear = DataBeamApp::default();
+    assert!(compat_clear.apply_storage_compat_break_if_needed());
+    assert!(!no_key_settings.exists());
+}
+
+#[test]
+fn send_history_and_sas_token_follow_transfer_is_send_across_tab_switches() {
+    let _env = TestSettingsEnv::in_subdir("cfg", true);
+
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Send;
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_browser_send = false;
+    app.croc_verify_sas_send = true;
+    app.transfer_is_send = Some(true);
+    app.transfer_state = TransferState::Running;
+    app.begin_send_history(None, Some("7777-alpha-beta".into()), 64, false);
+
+    app.view = AppView::History;
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    tx.send(TransferMsg::CrocSasResumeToken(token.into()))
+        .unwrap();
+    app.poll_transfer();
+    assert_eq!(
+        app.active_send_sas_resume_token.as_deref(),
+        Some(token)
+    );
+
+    app.view = AppView::Receive;
+    app.update_send_history(true, None);
+    let entry = app.active_send_entry.as_ref().unwrap();
+    assert!(entry.complete);
+    assert!(entry.sas_resume_token.is_none());
+}
+
+#[test]
+fn tray_hidden_history_review_entry_without_file_does_not_force_restore() {
+    let _env = TestSettingsEnv::in_subdir("cfg", true);
+
+    let mut app = DataBeamApp::default();
+    app.window_in_tray = true;
+    app.history_review_entry = Some("11111111111111118111111111111111".into());
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        let has_pending_review = app.history_review_entry.as_deref().is_some_and(|id| {
+            DataBeamApp::croc_history_path()
+                .is_some_and(|dir| super::croc_history::pending_review(&dir, id).is_some())
+        });
+        if app.window_in_tray && has_pending_review {
+            app.show_main_window(ctx);
+        }
+    });
+    assert!(app.window_in_tray);
+}
+
+#[test]
+fn compat_break_wipes_tampered_settings_and_advances_epoch() {
+    let env = TestSettingsEnv::in_subdir("cfg", true);
+    let settings_path = &env.settings;
+
+    let mut app = DataBeamApp::default();
+    app.croc_recent_codes = vec!["stale-code-9999".into()];
+    app.persist_user_settings();
+
+    let mut env_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    env_json["ciphertext"] = serde_json::Value::String("AAAA".into());
+    std::fs::write(&settings_path, env_json.to_string()).unwrap();
+
+    let history_dir = DataBeamApp::croc_history_path().unwrap();
+    let send_dir = DataBeamApp::send_history_path().unwrap();
+    std::fs::create_dir_all(&send_dir).unwrap();
+    std::fs::write(history_dir.join("stale.json"), b"bad").unwrap();
+    std::fs::write(DataBeamApp::compat_epoch_path().unwrap(), "1").unwrap();
+
+    let mut upgraded = DataBeamApp::default();
+    assert!(upgraded.apply_storage_compat_break_if_needed());
+    assert!(!settings_path.exists());
+    assert!(!history_dir.join("stale.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(DataBeamApp::compat_epoch_path().unwrap()).unwrap(),
+        super::CURRENT_STORAGE_COMPAT_EPOCH.to_string()
+    );
+}
+
+#[test]
+fn blobs_incomplete_receive_starts_phase2_even_when_user_switched_tabs() {
+    let _env = TestSettingsEnv::in_subdir("cfg", true);
+
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::History;
+    app.transfer_is_send = Some(false);
+    app.transfer_state = TransferState::Running;
+    app.eazysendme_ticket = Some("blobtestticket".into());
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Error("blobs-incomplete".into())).unwrap();
+    app.poll_transfer();
+
+    assert!(matches!(
+        app.easy_receive_attempt,
+        super::EasyReceiveAttempt::SavedTicket
+    ));
+    assert!(app.ticket_verification_deadline.is_some());
+    assert!(!matches!(app.transfer_state, TransferState::Failed(_)));
+    app.cancel_transfer();
+}
+
+#[test]
+fn receive_history_renders_text_entry_with_view_and_copy_actions_instead_of_open_folder() {
+    let env = TestSettingsEnv::in_subdir("cfg", true);
+
+    let history_dir = DataBeamApp::croc_history_path().unwrap();
+    let dest = env.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let id = format!("{:032x}", 42);
+    let payload = "Hello from macOS";
+    let mut entry: super::croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
+        "id": id,
+        "mode": "Croc",
+        "destination": dest,
+        "done": 0,
+        "total": 0,
+        "complete": false,
+        "ready_to_save": false,
+        "unwrap_on_save": false,
+        "is_text": false,
+        "updated": 0,
+        "name": ""
+    }))
+    .unwrap();
+    super::croc_history::finish_text_receive(&history_dir, &mut entry, payload).unwrap();
+
+    let mut app = DataBeamApp::default();
+    app.view = AppView::History;
+    app.history_tab = super::croc_history::HistoryDirection::Receive;
+    let labels = render_themed_labels(egui::vec2(640.0, 720.0), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| app.show_history_page(ui));
+    });
+    assert!(labels.iter().any(|(s, _)| s == "Text: Hello from macOS"));
+    assert!(labels.iter().any(|(s, _)| s == "View"));
+    assert!(labels.iter().any(|(s, _)| s == "Copy text"));
+    assert!(!labels.iter().any(|(s, _)| s == "Open folder"));
+    assert!(!labels.iter().any(|(s, _)| s.contains("16 B of 16 B")));
+    assert_eq!(app.cached_receive_history.len(), 1);
+    assert_eq!(super::croc_history::read_received_text(&history_dir, &id).unwrap(), payload);
+}
+
+#[test]
+fn easysendme_auto_retry_triggers_on_phase1_drop_and_ignores_relay_rotation_reset() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    app.view = AppView::Receive;
+    app.transfer_is_send = Some(false);
+    app.eazysendme_auto_retry = true;
+    app.transfer_state = TransferState::Running;
+    let initial_deadline = Instant::now() + std::time::Duration::from_secs(30);
+    app.ticket_verification_deadline = Some(initial_deadline);
+    app.croc_status_detail = "Connecting to Croc relay…";
+
+    // Relay rotation oscillations must NOT extend ticket_verification_deadline.
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Output("looking for sender...".into())).unwrap();
+    app.poll_transfer();
+    drop(tx);
+    assert_eq!(app.ticket_verification_status, "");
+    assert_eq!(app.ticket_verification_deadline, Some(initial_deadline));
+
+    // Transient Phase 1 EOF while deadline has NOT expired must allow auto-retry.
+    app.eazy_retry_count = 0;
+    app.fail_transfer("EOF".into());
+    assert_eq!(app.eazy_retry_count, 1);
+    assert!(app.eazy_next_retry_time.is_some());
+
+    // Offline auto-retry re-arms instead of abandoning retry loop.
+    app.online_check = || false;
+    app.eazy_next_retry_time = None;
+    app.receive_code = "alpha-bravo-charlie-esm".into();
+    app.retry_receive(true);
+    assert!(app.eazy_next_retry_time.is_some());
+}
+
+#[test]
+fn relay_replacement_preserves_random_and_browser_flags_and_reports_dynamic_wait() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_browser_send = true;
+    app.croc_use_custom_code = false;
+    app.croc_custom_code = "user-saved".into();
+    app.handle_croc_relay_status("Replaced".into(), Some("new-browser-code".into()), false);
+    assert!(!app.croc_use_custom_code);
+    assert_eq!(app.croc_custom_code, "user-saved");
+
+    assert!(DataBeamApp::explain_croc_failure("timed out after 30s waiting for peer to rejoin")
+        .unwrap()
+        .contains("within 30s"));
+    assert!(DataBeamApp::explain_croc_failure(
+        "relay connection failed: could not connect to relay.crocapp.dev:9009: relay admission rejected"
+    )
+    .unwrap()
+    .contains("rate-limiting"));
+}
+
+#[test]
+fn send_entry_persists_browser_flag_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let send_dir = dir.path().join("send");
+    let mut entry = super::croc_history::SendEntry {
+        id: format!("{:032x}", 99u128),
+        mode: super::croc_history::TransferEngine::Croc,
+        title: "clip.bin".into(),
+        paths: vec![dir.path().join("clip.bin")],
+        browser: true,
+        total: 10,
+        ..Default::default()
+    };
+    super::croc_history::save_send(&send_dir, &mut entry).unwrap();
+    let loaded = super::croc_history::send_entries(&send_dir);
+    assert_eq!(loaded.len(), 1);
+    assert!(loaded[0].browser);
+}
+
+#[test]
+fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
+    use super::{ConnectionDelayMode, NORMAL_CONNECTION_TIMEOUT_SECS};
+    let mut app = DataBeamApp::default();
+    app.transfer_state = TransferState::Running;
+    app.transfer_is_send = Some(false);
+    app.active_transfer_wait_secs = NORMAL_CONNECTION_TIMEOUT_SECS;
+    app.ticket_verification_deadline = Some(Instant::now() + std::time::Duration::from_secs(7));
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+
+    tx.send(TransferMsg::PeerVpn(true)).unwrap();
+    app.poll_transfer();
+    assert!(app.peer_vpn_detected);
+    assert_eq!(app.connection_wait_duration().as_secs(), 30);
+    assert_eq!(app.vpn_status_badge(), None);
+    assert_eq!(
+        app.peer_vpn_status_badge().as_deref(),
+        Some("Peer VPN detected · 30s wait")
+    );
+    assert!(
+        app.ticket_verification_deadline
+            .unwrap()
+            .saturating_duration_since(Instant::now())
+            >= std::time::Duration::from_secs(28)
+    );
+
+    app.vpn_detected = true;
+    assert_eq!(
+        app.vpn_status_badge().as_deref(),
+        Some("VPN detected · 30s wait")
+    );
+    assert_eq!(
+        app.peer_vpn_status_badge().as_deref(),
+        Some("Peer VPN detected · 30s wait")
+    );
+
+    app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+    app.active_transfer_wait_secs = NORMAL_CONNECTION_TIMEOUT_SECS;
+    assert_eq!(app.connection_wait_duration().as_secs(), 7);
+    assert_eq!(
+        app.vpn_status_badge().as_deref(),
+        Some("VPN detected · 7s wait")
+    );
+    assert_eq!(
+        app.peer_vpn_status_badge().as_deref(),
+        Some("Peer VPN detected · 7s wait")
+    );
+
+    let parsed = super::parse_croc_receive_input(
+        "https://getcroc.com/?code=custom%2B123&relay=3.getcroc.com%3A9009&vpn=1",
+    );
+    assert_eq!(
+        parsed,
+        super::ParsedCrocReceiveInput {
+            code: "custom+123".into(),
+            relay: Some("3.getcroc.com:9009".into()),
+            peer_vpn: true,
+        }
+    );
+    let plain = super::parse_croc_receive_input("1234-amber-river-cloud-esm");
+    assert_eq!(
+        plain,
+        super::ParsedCrocReceiveInput {
+            code: "1234-amber-river-cloud-esm".into(),
+            relay: None,
+            peer_vpn: false,
+        }
+    );
+    let blob = super::parse_croc_receive_input("blobafake1234");
+    assert!(!blob.peer_vpn);
+    assert_eq!(blob.code, "blobafake1234");
+
+    // Pending peer-VPN hint (e.g. `?vpn=1` before state reaches Running) still initializes a 30s
+    // engine budget in Auto mode, while SevenSec overrides it and stale Completed cards do not.
+    let mut init_app = DataBeamApp::default();
+    init_app.connection_delay_mode = ConnectionDelayMode::Auto;
+    assert_eq!(init_app.init_transfer_session(false, false, false, true).0.as_secs(), 30);
+    assert_eq!(init_app.effective_wait_for_direction(false, true, true).0, 30);
+    init_app.transfer_state = TransferState::Completed;
+    assert!(init_app.peer_vpn_detected);
+    assert_eq!(init_app.connection_wait_duration().as_secs(), 7);
+    init_app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+    assert_eq!(init_app.init_transfer_session(false, false, false, true).0.as_secs(), 7);
+}
+
+#[test]
+fn direction_aware_seven_sec_timeout_escalates_next_three_transfers_and_persists() {
+    use super::ConnectionDelayMode;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let _guard = SettingsFileGuard::set(&path);
+
+    let mut app = DataBeamApp::default();
+    app.view = AppView::Receive;
+    app.connection_delay_mode = ConnectionDelayMode::Auto;
+
+    // 1. Non-timeout errors must never trigger escalation.
+    app.transfer_state = TransferState::Running;
+    app.transfer_is_send = Some(false);
+    app.active_transfer_wait_secs = 7;
+    app.fail_transfer("Room not found".into());
+    assert_eq!(app.receive_thirty_sec_transfers_remaining, 0);
+
+    app.transfer_state = TransferState::Running;
+    app.transfer_is_send = Some(false);
+    app.active_transfer_wait_secs = 7;
+    app.fail_transfer("SAS verification refused".into());
+    assert_eq!(app.receive_thirty_sec_transfers_remaining, 0);
+
+    // 2. Receive 7s timeout -> next 3 Receives use 30s; Sends remain at 7s.
+    app.transfer_state = TransferState::Running;
+    app.transfer_is_send = Some(false);
+    app.active_transfer_wait_secs = 7;
+    app.fail_transfer(TICKET_VERIFICATION_GUIDANCE.into());
+    assert_eq!(app.receive_thirty_sec_transfers_remaining, 3);
+    assert_eq!(app.send_thirty_sec_transfers_remaining, 0);
+    assert_eq!(app.effective_wait_for_direction(false, true, false).0, 30);
+    assert_eq!(app.effective_wait_for_direction(true, true, false).0, 7);
+    assert_eq!(
+        app.vpn_status_badge().as_deref(),
+        Some("30s timeout active (3 transfers left)")
+    );
+
+    // Persists across restart.
+    let mut reloaded = DataBeamApp::default();
+    reloaded.load_user_settings();
+    assert_eq!(reloaded.receive_thirty_sec_transfers_remaining, 3);
+    assert_eq!(reloaded.send_thirty_sec_transfers_remaining, 0);
+
+    // Consumes exactly 3 user-initiated receives, then returns to 7s.
+    // Auto-retry during transfer #3 must NOT drop back to 7s or consume extra slots.
+    for expected_remaining_after in [2u8, 1u8, 0u8] {
+        app.reset_transfer();
+        app.transfer_is_send = Some(false);
+        let wait = app.begin_transfer_wait_budget(false, true, false);
+        assert_eq!(wait.as_secs(), 30);
+        assert!(app.active_transfer_extended_timeout);
+        assert_eq!(app.receive_thirty_sec_transfers_remaining, expected_remaining_after);
+        // Simulated internal retry (`user_initiated = false`) keeps 30s without decrementing.
+        let prev = app.active_transfer_extended_timeout;
+        app.reset_transfer();
+        app.transfer_is_send = Some(false);
+        app.active_transfer_extended_timeout = prev;
+        let retry_wait = app.begin_transfer_wait_budget(false, false, false);
+        assert_eq!(retry_wait.as_secs(), 30);
+        assert_eq!(app.receive_thirty_sec_transfers_remaining, expected_remaining_after);
+    }
+    // 4th Receive reverts to 7s.
+    app.reset_transfer();
+    app.transfer_is_send = Some(false);
+    assert_eq!(app.begin_transfer_wait_budget(false, true, false).as_secs(), 7);
+    assert!(!app.active_transfer_extended_timeout);
+
+    // 3. Also works when user selected manual 7s mode AND for Send mid-transfer rejoin timeouts.
+    app.connection_delay_mode = ConnectionDelayMode::SevenSec;
+    app.transfer_state = TransferState::Running;
+    app.transfer_is_send = Some(true);
+    app.active_transfer_wait_secs = 7;
+    app.fail_transfer("timed out after 7s waiting for peer to rejoin".into());
+    assert_eq!(app.send_thirty_sec_transfers_remaining, 3);
+    assert_eq!(app.effective_wait_for_direction(true, true, false).0, 30);
+    assert_eq!(app.effective_wait_for_direction(false, true, false).0, 7);
+
+    // 30s timeout itself never re-escalates, and changing delay mode clears counters.
+    app.clear_thirty_sec_escalations();
+    assert_eq!(app.send_thirty_sec_transfers_remaining, 0);
+    app.transfer_state = TransferState::Running;
+    app.transfer_is_send = Some(true);
+    app.active_transfer_wait_secs = 30;
+    app.fail_transfer("timed out after 30s waiting for peer to rejoin".into());
+    assert_eq!(app.send_thirty_sec_transfers_remaining, 0);
+}
+
+#[test]
+fn blob_cache_controls_moved_to_settings_files_and_storage() {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 900.0));
+    // Open "Files and storage" header in Settings even while Croc is selected.
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Settings;
+    let (ctx, prime_out) = run_themed_ui(screen.size(), Vec::new(), |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
+    });
+    let prime_texts = extract_test_labels(&prime_out);
+    let header_pos = prime_texts
+        .iter()
+        .find(|(text, _)| text == "Files and storage")
+        .expect("Files and storage header rendered")
+        .1
+        .center();
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: pointer_click_events(header_pos),
+            ..Default::default()
+        },
+        |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
+        },
+    );
+    // Advance past egui collapsing animation and inspect Settings with "Files and storage" open.
+    let settings_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(2.0),
+            ..Default::default()
+        },
+        |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_settings_page(ui, ui_ctx));
+        },
+    );
+    let settings_texts = extract_test_labels(&settings_out);
+    assert!(
+        settings_texts.iter().any(|(t, _)| t == "Blob Cache"),
+        "Settings -> Files and storage must contain Blob Cache; got {:?}",
+        settings_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+    );
+
+    app.selected_tool = SelectedTool::Sendme;
+    app.view = AppView::Receive;
+    let receive_texts = render_themed_labels(screen.size(), |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_receive(ui));
+    });
+    assert!(
+        !receive_texts.iter().any(|(t, _)| t == "Blob Cache"),
+        "Receive view must no longer render Blob Cache"
+    );
+}
+
+#[test]
+fn vpn_monitor_uses_single_thread_and_skips_idle_repaints() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    };
+    static STATE: AtomicBool = AtomicBool::new(false);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static THREADS: OnceLock<Mutex<Vec<std::thread::ThreadId>>> = OnceLock::new();
+    fn probe() -> bool {
+        THREADS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        STATE.load(Ordering::SeqCst)
+    }
+
+    STATE.store(false, Ordering::SeqCst);
+    CALLS.store(0, Ordering::SeqCst);
+    let mut app = DataBeamApp::default();
+    app.vpn_check = probe;
+    let ctx = egui::Context::default();
+    app.start_vpn_check(&ctx);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while CALLS.load(Ordering::SeqCst) < 1 {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for initial VPN probe");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    app.poll_vpn_check(&ctx, true);
+    assert!(!app.vpn_detected);
+    assert!(!app.local_vpn_flag.load(Ordering::Relaxed));
+
+    STATE.store(true, Ordering::SeqCst);
+    app.start_vpn_check(&ctx);
+    while CALLS.load(Ordering::SeqCst) < 2 {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for refreshed VPN probe");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Wait briefly for the worker to publish the transition on its channel.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let _ = ctx.run(egui::RawInput::default(), |ui_ctx| {
+        app.poll_vpn_check(ui_ctx, false);
+    });
+    assert!(app.vpn_detected);
+    assert!(app.local_vpn_flag.load(Ordering::Relaxed));
+    let idle_out = ctx.run(egui::RawInput::default(), |ui_ctx| {
+        app.poll_vpn_check(ui_ctx, false);
+    });
+    assert_eq!(
+        idle_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::MAX,
+        "poll_vpn_check must not schedule periodic idle repaints"
+    );
+
+    let seen = THREADS.get().unwrap().lock().unwrap();
+    assert!(seen.len() >= 2);
+    assert!(seen.iter().all(|id| *id == seen[0]), "VPN monitor must reuse one OS thread, saw {seen:?}");
+}
+
+#[test]
+fn reconnect_handshake_timeout_and_network_change_errors_are_classified_accurately() {
+    use crate::backend;
+    let msg = DataBeamApp::explain_croc_failure(
+        "transfer disconnected: wsarecv: connection aborted (reconnect attempt 1 failed: could not reconnect to any relay (waiting for peer to rejoin): 1.getcroc.com:9009: timed out waiting for reconnect handshake)",
+    )
+    .unwrap();
+    assert!(msg.contains("did not rejoin"), "{msg}");
+    assert!(!msg.contains("within 7s"), "{msg}");
+
+    assert!(!DataBeamApp::is_seven_sec_timeout_failure(
+        backend::croc_network_change_message(false),
+        backend::croc_network_change_message(false),
+        false,
+        7,
+    ));
+    assert!(DataBeamApp::is_seven_sec_timeout_failure(
+        "could not reconnect to any relay (waiting for peer to rejoin)",
+        &msg,
+        false,
+        7,
+    ));
+    assert!(!DataBeamApp::is_seven_sec_timeout_failure(
+        "could not reconnect to any relay (waiting for peer to rejoin)",
+        &msg,
+        false,
+        30,
+    ));
+}
+
+#[test]
+fn refresh_vpn_status_and_minimized_idle_window_update_monitor_cleanly() {
+    use std::sync::atomic::Ordering;
+    static VPN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn fake_vpn() -> bool {
+        VPN.load(Ordering::SeqCst)
+    }
+    VPN.store(false, Ordering::SeqCst);
+    let mut app = DataBeamApp::default();
+    app.vpn_check = fake_vpn;
+    app.refresh_vpn_status();
+    let initial_epoch = app.network_epoch.load(Ordering::SeqCst);
+
+    VPN.store(true, Ordering::SeqCst);
+    app.refresh_vpn_status();
+    assert!(app.vpn_detected);
+    assert!(app.network_epoch.load(Ordering::SeqCst) > initial_epoch);
+
+    // Idle minimized viewport parks VpnMonitor polling until restored.
+    let ctx = egui::Context::default();
+    let mut min_input = egui::RawInput::default();
+    min_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+    let _ = ctx.run(min_input, |ui_ctx| {
+        let minimized = ui_ctx.input(|i| i.viewport().minimized == Some(true));
+        app.poll_vpn_check(ui_ctx, !minimized);
+    });
+    assert!(!app.vpn_monitor.shared.state.lock().unwrap().active_polling);
+
+    let mut restore_input = egui::RawInput::default();
+    restore_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(false);
+    let _ = ctx.run(restore_input, |ui_ctx| {
+        let minimized = ui_ctx.input(|i| i.viewport().minimized == Some(true));
+        app.poll_vpn_check(ui_ctx, !minimized);
+    });
+    assert!(app.vpn_monitor.shared.state.lock().unwrap().active_polling);
+}
+
+#[test]
+fn active_minimized_and_waiting_for_peer_throttle_repaints_and_skip_hidden_ui() {
+    assert_eq!(
+        DataBeamApp::active_ui_repaint_delay(true, true, false, false),
+        Some(std::time::Duration::from_millis(500))
+    );
+    assert_eq!(
+        DataBeamApp::active_ui_repaint_delay(false, true, true, false),
+        Some(std::time::Duration::from_millis(300))
+    );
+    assert_eq!(
+        DataBeamApp::active_ui_repaint_delay(false, true, false, false),
+        Some(std::time::Duration::from_millis(100))
+    );
+    assert_eq!(DataBeamApp::active_ui_repaint_delay(true, false, false, true), None);
+
+    let mut app = DataBeamApp::default();
+    app.launch_size_fixed = true;
+    app.initialized_once = true;
+    app.croc_update_startup_check_done = true;
+    app.troubleshoot_monitor.defer_check_for_test();
+    app.app_updater.defer_check_for_test();
+    app.croc_relay_monitor.defer_check_for_test();
+    app.theme_watcher.defer_for_test();
+    app.tray_startup_pending = false;
+    app.vpn_check = || false;
+    app.vpn_monitor.record_status(false);
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::EazyWaitingForPeer;
+    let ctx = egui::Context::default();
+    let mut min_input = egui::RawInput::default();
+    min_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+    // Prime one initial frame so first-time egui/watcher setup finishes before checking steady state.
+    let _ = ctx.run(min_input.clone(), |ui_ctx| {
+        app.run_frame(ui_ctx);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let min_out = ctx.run(min_input, |ui_ctx| {
+        app.run_frame(ui_ctx);
+    });
+    let min_delay = min_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        min_delay >= std::time::Duration::from_millis(450)
+            && min_delay <= std::time::Duration::from_millis(500),
+        "unexpected minimized repaint delay: {min_delay:?}"
+    );
+    assert!(
+        min_out.shapes.is_empty(),
+        "minimized active transfer must skip widget rendering, saw {} shapes",
+        min_out.shapes.len()
+    );
+
+    let mut vis_input = egui::RawInput::default();
+    vis_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(false);
+    let _ = ctx.run(vis_input.clone(), |ui_ctx| {
+        app.run_frame(ui_ctx);
+    });
+    let wait_out = ctx.run(vis_input.clone(), |ui_ctx| {
+        app.run_frame(ui_ctx);
+    });
+    let wait_delay = wait_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        wait_delay >= std::time::Duration::from_millis(250)
+            && wait_delay <= std::time::Duration::from_millis(300),
+        "unexpected waiting-for-peer repaint delay: {wait_delay:?}"
+    );
+    assert!(!wait_out.shapes.is_empty());
+
+    app.transfer_phase = TransferPhase::Transferring;
+    let xfer_out = ctx.run(vis_input, |ui_ctx| {
+        app.run_frame(ui_ctx);
+    });
+    let xfer_delay = xfer_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        xfer_delay >= std::time::Duration::from_millis(50)
+            && xfer_delay <= std::time::Duration::from_millis(120),
+        "unexpected transferring repaint delay: {xfer_delay:?}"
+    );
+}
+
+#[test]
+fn croc_copy_to_clipboard_defaults_on_and_persists_when_toggled() {
+    let _env = TestSettingsEnv::new();
+
+    let app = DataBeamApp::default();
+    assert!(app.croc_copy_to_clipboard);
+
+    let settings: super::UserSettings = serde_json::from_str("{}").unwrap();
+    assert!(settings.croc_copy_to_clipboard);
+
+    let mut saved = DataBeamApp::default();
+    saved.croc_copy_to_clipboard = false;
+    saved.persist_user_settings();
+
+    let mut reloaded = DataBeamApp::default();
+    assert!(reloaded.croc_copy_to_clipboard);
+    reloaded.load_user_settings();
+    assert!(!reloaded.croc_copy_to_clipboard);
+}
+
+#[test]
+fn croc_browser_send_shows_only_copy_link_without_copy_code() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.transfer_code = Some("amber-river-cloud".to_string());
+    app.croc_browser_send = true;
+    app.croc_qr_popup_open = true;
+
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 560.0));
+    let (ctx, output) = run_themed_ui(screen.size(), Vec::new(), |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| {
+            app.show_transfer_status(ui);
+        });
+        app.render_croc_qr_popup(ui_ctx);
+    });
+    let labels = extract_test_labels(&output);
+    assert!(
+        labels.iter().any(|(text, _)| text.contains("Share this link:")),
+        "expected browser link label in card: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|(text, _)| text.contains("https://getcroc.com/?code=amber-river-cloud&relay=")),
+        "expected full browser URL in card/QR popup: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|(text, _)| text == "amber-river-cloud" || text.contains("Share this code:")),
+        "browser Croc send card must hide standalone raw Croc code: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|(text, _)| text.contains("Copy Link")),
+        "expected Copy Link button in Croc browser transfer card: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|(text, _)| text.contains("Show QR")),
+        "expected Show QR button in Croc browser transfer card: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|(text, _)| text.contains("Copy Code") || text.contains("📋 Copy")),
+        "browser Croc send must not show Copy Code button: {labels:?}"
+    );
+
+    app.croc_browser_send = false;
+    let regular_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| {
+                app.show_transfer_status(ui);
+            });
+            app.render_croc_qr_popup(ui_ctx);
+        },
+    );
+    let regular_labels = extract_test_labels(&regular_out);
+    assert!(
+        !regular_labels.iter().any(|(text, _)| text.contains("Copy Link")),
+        "non-browser Croc send must not show Copy Link: {regular_labels:?}"
+    );
+    assert!(
+        regular_labels.iter().any(|(text, _)| text.contains("Copy Code")),
+        "non-browser Croc send QR popup must keep Copy Code: {regular_labels:?}"
+    );
+    assert!(
+        regular_labels.iter().any(|(text, _)| text.contains("📋 Copy")),
+        "non-browser Croc send card must keep Copy button: {regular_labels:?}"
+    );
+}
+
+fn transfer_card_labels(app: &mut DataBeamApp) -> Vec<(String, egui::Rect)> {
+    render_themed_labels(egui::vec2(520.0, 560.0), |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| {
+            app.show_transfer_status(ui);
+        });
+    })
+}
+
+#[test]
+fn receive_cards_never_show_a_share_code_or_qr_button() {
+    for (tool, code) in [
+        (SelectedTool::Croc, "amber-river-cloud"),
+        (SelectedTool::EazySendme, "amber-river-cloud-esm"),
+        (SelectedTool::Sendme, "blobabc"),
+    ] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = tool;
+        app.view = AppView::Receive;
+        app.transfer_state = TransferState::Running;
+        app.transfer_phase = TransferPhase::Transferring;
+        app.transfer_code = Some(code.to_string());
+        app.transfer_log.push("Downloading ... 1.0 MiB/2.0 MiB".to_string());
+
+        let labels = transfer_card_labels(&mut app);
+        for hidden in ["Share this code:", "Share this ticket:", "EasySendMe code:", "Show QR"] {
+            assert!(
+                !labels.iter().any(|(text, _)| text.contains(hidden)),
+                "{tool:?} receive must hide {hidden:?}: {labels:?}"
+            );
+        }
+        assert!(
+            labels.iter().any(|(text, _)| text.contains("Copy Log")),
+            "{tool:?} receive must keep the log button: {labels:?}"
+        );
+    }
+}
+
+#[test]
+fn local_vpn_badge_stays_in_header_and_peer_vpn_badge_stays_on_transfer_card() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Receive;
+    app.transfer_state = TransferState::Running;
+    app.transfer_is_send = Some(false);
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.vpn_detected = true;
+    app.peer_vpn_detected = true;
+    app.ticket_verification_deadline =
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(7));
+
+    let card = transfer_card_labels(&mut app);
+    assert!(
+        card.iter().any(|(text, _)| text == "Peer VPN detected · 30s wait"),
+        "the transfer card must show the peer VPN badge near progress: {card:?}"
+    );
+    assert!(
+        !card.iter().any(|(text, _)| text.starts_with("VPN detected")
+            || text.contains("Local & Peer VPN")
+            || text.contains("30s timeout")),
+        "the transfer card must not show the local header VPN/timeout badge: {card:?}"
+    );
+
+    let labels = render_themed_labels(egui::vec2(520.0, 560.0), |ui_ctx| {
+        app.show_top_bar(ui_ctx);
+        egui::CentralPanel::default().show(ui_ctx, |ui| {
+            app.show_transfer_status(ui);
+        });
+    });
+    let local_badges: Vec<_> = labels
+        .iter()
+        .filter(|(text, _)| text.starts_with("VPN detected") || text.contains("Local & Peer VPN"))
+        .collect();
+    let peer_badges: Vec<_> = labels
+        .iter()
+        .filter(|(text, _)| text.starts_with("Peer VPN detected"))
+        .collect();
+    assert_eq!(
+        local_badges.len(),
+        1,
+        "local VPN badge must render once (header only): {labels:?}"
+    );
+    assert_eq!(
+        peer_badges.len(),
+        1,
+        "peer VPN badge must render once (transfer card only): {labels:?}"
+    );
+    assert!(
+        local_badges[0].0 == "VPN detected · 30s wait",
+        "header badge must be local-only: {local_badges:?}"
+    );
+    assert!(
+        peer_badges[0].0 == "Peer VPN detected · 30s wait",
+        "card badge must be peer-only: {peer_badges:?}"
+    );
+}
+
+#[test]
+fn send_cards_still_show_the_share_code_and_qr_button() {
+    for (tool, expected) in [
+        (SelectedTool::Croc, "Share this code:"),
+        (SelectedTool::EazySendme, "EasySendMe code:"),
+        (SelectedTool::Sendme, "Share this ticket:"),
+    ] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = tool;
+        app.view = AppView::Send;
+        app.transfer_state = TransferState::Running;
+        app.transfer_phase = TransferPhase::WaitingForReceiver;
+        app.transfer_code = Some("amber-river-cloud".to_string());
+
+        let labels = transfer_card_labels(&mut app);
+        assert!(
+            labels.iter().any(|(text, _)| text.contains(expected)),
+            "{tool:?} send must keep {expected:?}: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|(text, _)| text.contains("Show QR")),
+            "{tool:?} send must keep the QR button: {labels:?}"
+        );
+    }
+}
+
+#[test]
+fn croc_send_hides_the_code_only_while_preparing() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Preparing;
+    app.transfer_code = Some("amber-river-cloud".to_string());
+
+    let preparing = transfer_card_labels(&mut app);
+    assert!(
+        !preparing.iter().any(|(text, _)| text.contains("Share this code:")),
+        "Croc send must hide the code while preparing: {preparing:?}"
+    );
+
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    let sharing = transfer_card_labels(&mut app);
+    assert!(
+        sharing.iter().any(|(text, _)| text.contains("Share this code:")),
+        "Croc send must show the code once the relay accepts it: {sharing:?}"
+    );
+}
+
+#[test]
+fn saved_custom_croc_relay_management_password_rules_and_isolation() {
+    let _env = TestSettingsEnv::new();
+    let mut app = DataBeamApp::default();
+
+    // Non-public, non-loopback custom relay requires password before saving or transferring.
+    app.open_custom_croc_relay_editor(None);
+    app.croc_relay_draft_endpoint = "129.225.84.238:9109".to_string();
+    app.croc_relay_draft_password.clear();
+    assert!(app.save_custom_croc_relay_draft().is_err());
+
+    app.croc_relay_draft_password = "vault-password".to_string();
+    app.save_custom_croc_relay_draft().unwrap();
+    assert_eq!(app.croc_saved_relays.len(), 1);
+    assert_eq!(app.custom_croc_relay().as_deref(), Some("129.225.84.238:9109"));
+    assert_eq!(
+        app.active_custom_croc_relay_and_password().unwrap(),
+        Some(("129.225.84.238:9109".to_string(), Some("vault-password".to_string())))
+    );
+
+    // EasySendMe omits user non-loopback custom relays.
+    assert_eq!(app.easy_sendme_croc_relay(), None);
+
+    // Selecting None clears active custom relay without deleting saved entry.
+    app.select_saved_custom_croc_relay(None);
+    assert_eq!(app.custom_croc_relay(), None);
+    assert_eq!(app.croc_saved_relays.len(), 1);
+
+    // Adding a known public Croc relay allows blank password, and loopback harnesses work for ESM.
+    app.open_custom_croc_relay_editor(None);
+    app.croc_relay_draft_endpoint = "croc.schollz.com:9009".to_string();
+    app.croc_relay_draft_password.clear();
+    app.save_custom_croc_relay_draft().unwrap();
+    assert_eq!(
+        app.active_custom_croc_relay_and_password().unwrap(),
+        Some(("croc.schollz.com:9009".to_string(), None))
+    );
+
+    app.open_custom_croc_relay_editor(None);
+    app.croc_relay_draft_endpoint = "127.0.0.1:19009".to_string();
+    app.save_custom_croc_relay_draft().unwrap();
+    assert_eq!(app.easy_sendme_croc_relay().as_deref(), Some("127.0.0.1:19009"));
+
+    // Relay password and room-not-found explanations match strict Option A diagnostics.
+    assert!(DataBeamApp::explain_croc_failure("bad password")
+        .unwrap()
+        .contains("relay password"));
+    assert!(DataBeamApp::explain_croc_failure("room not found")
+        .unwrap()
+        .contains("different/custom relay"));
+}
+
+fn click_label_in_ui(
+    ctx: &egui::Context,
+    size: egui::Vec2,
+    target: &str,
+    mut ui_fn: impl FnMut(&egui::Context),
+) -> (Vec<(String, egui::Rect)>, Vec<(String, egui::Rect)>) {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    // Brand-new egui::Window instances run a sizing pass on frame 1 with no painted shapes.
+    let mut before = Vec::new();
+    let mut rect = None;
+    for _ in 0..3 {
+        let pass = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut ui_fn,
+        );
+        before = extract_test_labels(&pass);
+        if let Some((_, found)) = before.iter().find(|(text, _)| text == target) {
+            rect = Some(*found);
+            break;
+        }
+    }
+    let rect = rect.unwrap_or_else(|| panic!("button/label {target:?} not found in {before:?}"));
+    let events = pointer_click_events(rect.center());
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        },
+        &mut ui_fn,
+    );
+    // Settle one extra frame so newly opened/closed egui::Window modals reflect the click.
+    let settled = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut ui_fn,
+    );
+    (before, extract_test_labels(&settled))
+}
+
+#[test]
+fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
+    use super::{
+        backend, croc_history, CrocPartialPromptState, CrocSasPromptState, EngineInfoTab,
+        SendItem, SendmeBlobDirMode, Tool, ToolStatus,
+    };
+    // Strictly isolated temp config/history/draft dir — never touches real user settings or Downloads.
+    let env = TestSettingsEnv::new();
+    let size = egui::vec2(720.0, 960.0);
+    let ctx = egui::Context::default();
+    crate::theme::apply_theme(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+
+    let mut app = DataBeamApp::default();
+    app.online_check = || true;
+    app.vpn_check = || false;
+    app.net_snapshot_check = || super::vpn::NetworkSnapshot::default();
+    app.tool_statuses = vec![
+        ToolStatus { tool: Tool::Croc, available: true, version: Some("11.6.9-databeam".into()), path: Some("croc".into()) },
+        ToolStatus { tool: Tool::Sendme, available: true, version: Some("0.37.1".into()), path: Some("sendme".into()) },
+    ];
+    app.sendme_blob_dir_mode = SendmeBlobDirMode::Custom;
+    app.sendme_blob_custom_dir = Some(env.path().join("blob-cache"));
+    app.receive_output_dir = Some(env.path().join("downloads"));
+
+    let has = |labels: &[(String, egui::Rect)], needle: &str| {
+        labels.iter().any(|(text, _)| text.contains(needle))
+    };
+    // 1. Home view, Engine info modal (Pros -> Cons -> Close), and all Quick Actions.
+    let home_labels = extract_test_labels(&ctx.run(
+        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ui_ctx| {
+            app.show_top_bar(ui_ctx);
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_home(ui));
+            app.show_engine_info_modal(ui_ctx);
+        },
+    ));
+    for expected in ["DataBeam", "Engine", "Croc", "Sendme", "Quick Actions", "Croc files", "Croc text", "Send to browser", "EasySendMe", "Sendme Broadcast"] {
+        assert!(has(&home_labels, expected), "Home missing {expected:?}: {home_labels:?}");
+    }
+    let (_, info_labels) = click_label_in_ui(&ctx, size, "i", |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_home(ui));
+        app.show_engine_info_modal(ui_ctx);
+    });
+    assert!(app.engine_info_open, "Engine info modal did not open");
+    assert!(has(&info_labels, "About transfer engines") && has(&info_labels, "Pros") && has(&info_labels, "Cons"));
+    let (_, cons_labels) = click_label_in_ui(&ctx, size, "Cons", |ui_ctx| app.show_engine_info_modal(ui_ctx));
+    assert_eq!(app.engine_info_tab, EngineInfoTab::Cons);
+    assert!(has(&cons_labels, "Default relay/direct path is fixed at start"));
+    click_label_in_ui(&ctx, size, "Close", |ui_ctx| app.show_engine_info_modal(ui_ctx));
+    assert!(!app.engine_info_open, "Engine info modal did not close");
+
+    for (action, want_tool, want_view, want_browser, want_text, want_one_shot) in [
+        ("Croc files", SelectedTool::Croc, AppView::Send, false, false, true),
+        ("Croc text", SelectedTool::Croc, AppView::Send, false, true, true),
+        ("Send to browser", SelectedTool::Croc, AppView::Send, true, false, true),
+        ("EasySendMe", SelectedTool::EazySendme, AppView::Send, false, false, true),
+        ("Sendme Broadcast", SelectedTool::Sendme, AppView::Send, false, false, false),
+    ] {
+        app.view = AppView::Home;
+        click_label_in_ui(&ctx, size, action, |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| app.show_home(ui));
+        });
+        assert_eq!(app.selected_tool, want_tool, "Quick Action {action} tool mismatch");
+        assert_eq!(app.view, want_view, "Quick Action {action} view mismatch");
+        assert_eq!(app.croc_browser_send, want_browser, "Quick Action {action} browser flag mismatch");
+        assert_eq!(app.croc_text_mode, want_text, "Quick Action {action} text flag mismatch");
+        assert_eq!(app.sendme_one_shot, want_one_shot, "Quick Action {action} broadcast flag mismatch");
+    }
+
+    // 2. Settings sections, custom relay editor/help modal, validation copy, Croc-only strip, and isolated destructive delete.
+    app.view = AppView::Settings;
+    let settings_labels = extract_test_labels(&ctx.run(
+        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| app.show_settings_page(ui, ui_ctx));
+            });
+        },
+    ));
+    for expected in [
+        "Settings",
+        "How to use DataBeam",
+        "Appearance",
+        "Theme",
+        "Transfers",
+        "Croc file routing",
+        "Connection wait timeout",
+        "Skip identical files when sending",
+        "Auto-copy Croc code to clipboard",
+        "Files and storage",
+        "Window and tray",
+        "Relays",
+    ] {
+        assert!(has(&settings_labels, expected), "Settings missing {expected:?}: {settings_labels:?}");
+    }
+    // Expand Relays and exercise + Add custom relay -> How to use -> validation errors -> Save -> Edit -> Delete.
+    let tall_size = egui::vec2(720.0, 1800.0);
+    let tall_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, tall_size);
+    let render_settings_tall = |a: &mut DataBeamApp, ui_ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| a.show_settings_page(ui, ui_ctx));
+    };
+    click_label_in_ui(&ctx, tall_size, "Relays", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+    let relay_labels = extract_test_labels(&ctx.run(
+        egui::RawInput { screen_rect: Some(tall_screen), ..Default::default() },
+        |ui_ctx| render_settings_tall(&mut app, ui_ctx),
+    ));
+    for expected in [
+        "Custom Croc relays",
+        "None (Auto public relays)",
+        "+ Add custom relay",
+        "Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).",
+        "Check Croc public relays",
+        "Check Sendme public relay",
+    ] {
+        assert!(has(&relay_labels, expected), "Relays missing {expected:?}: {relay_labels:?}");
+    }
+    click_label_in_ui(&ctx, tall_size, "+ Add custom relay", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+    assert!(app.croc_relay_editor_open);
+    click_label_in_ui(&ctx, tall_size, "How to use", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+    assert!(app.croc_relay_help_open);
+    let help_labels = extract_test_labels(&ctx.run(
+        egui::RawInput { screen_rect: Some(tall_screen), ..Default::default() },
+        |ui_ctx| render_settings_tall(&mut app, ui_ctx),
+    ));
+    for example in ["Custom relay address", "host:port", "relay.example.com:9009", "192.168.1.50:9009", "[2001:db8::1]:9009", "localhost:9009"] {
+        assert!(has(&help_labels, example), "Relay help modal missing {example:?}");
+    }
+    app.croc_relay_help_open = false;
+    // Trigger private-relay missing-password error via Save button.
+    app.croc_relay_draft_endpoint = "10.0.0.5:9109".to_string();
+    app.croc_relay_draft_password.clear();
+    click_label_in_ui(&ctx, tall_size, "Save", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+    assert!(
+        app.croc_relay_editor_error.as_deref().is_some_and(|e| e.to_lowercase().contains("password")),
+        "Expected password-required error, got {:?}", app.croc_relay_editor_error
+    );
+    // Save a valid relay into isolated TestSettingsEnv, then verify Croc-only strip & mid-transfer disable.
+    let temp_relay_pass = std::env::var("DATABEAM_TEST_CUSTOM_RELAY_PASSWORD").unwrap_or_else(|_| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("{:x}-{nanos:x}", std::process::id())
+    });
+    app.croc_relay_draft_password = temp_relay_pass;
+    app.save_custom_croc_relay_draft().unwrap();
+    assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.5:9109"));
+
+    app.view = AppView::Send;
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_browser_send = false;
+    let croc_send_labels = render_themed_labels(size, |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    });
+    assert!(has(&croc_send_labels, "Custom relay") && has(&croc_send_labels, "10.0.0.5:9109") && has(&croc_send_labels, "Turn off custom relay"));
+    // EasySendMe and Send to browser hide the custom relay strip.
+    app.selected_tool = SelectedTool::EazySendme;
+    let esm_labels = render_themed_labels(size, |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    });
+    assert!(!has(&esm_labels, "Turn off custom relay"));
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_browser_send = true;
+    let browser_labels = render_themed_labels(size, |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    });
+    assert!(!has(&browser_labels, "Turn off custom relay"));
+    // Mid-transfer guard: Turn off custom relay stays disabled while running.
+    app.croc_browser_send = false;
+    app.transfer_state = TransferState::Running;
+    click_label_in_ui(&ctx, size, "Turn off custom relay", |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    });
+    assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.5:9109"), "Turn off custom relay must be blocked while Running");
+    // Idle click turns custom relay off without deleting saved entry.
+    app.transfer_state = TransferState::Idle;
+    click_label_in_ui(&ctx, size, "Turn off custom relay", |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    });
+    assert_eq!(app.custom_croc_relay(), None);
+    assert_eq!(app.croc_saved_relays.len(), 1);
+    // Destructive delete inside isolated settings removes the saved entry only in temp dir.
+    app.view = AppView::Settings;
+    click_label_in_ui(&ctx, tall_size, "Delete", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+    assert!(app.croc_saved_relays.is_empty());
+
+    // 3. Modals & Prompts: 2FA SAS, Continue previous (partial + ready_to_save), Review updated files, Resume Croc receive, Cleanup, Confirm, Text popup.
+    let (sas_tx, sas_rx) = mpsc::channel();
+    app.croc_sas_prompt = Some(CrocSasPromptState {
+        words: ["amber".into(), "falcon".into()],
+        session: "abcdef1234567890".into(),
+        responder: std::sync::Arc::new(std::sync::Mutex::new(Some(sas_tx))),
+    });
+    let (sas_labels, _) = click_label_in_ui(&ctx, size, "Words match — Continue", |ui_ctx| app.render_croc_sas_prompt(ui_ctx));
+    for expected in ["Verify 2FA code words", "amber   falcon", "Session: abcdef123456", "Words match — Continue", "Do not match — Reject"] {
+        assert!(has(&sas_labels, expected), "SAS modal missing {expected:?}: {sas_labels:?}");
+    }
+    assert_eq!(sas_rx.try_recv().ok(), Some(true));
+    assert!(app.croc_sas_prompt.is_none());
+
+    for ready in [false, true] {
+        let (ptx, prx) = mpsc::channel();
+        app.croc_partial_prompt = Some(CrocPartialPromptState {
+            summary: "bundle.bin".into(),
+            total_bytes: 1024 * 1024,
+            saved_bytes: 512 * 1024,
+            ready_to_save: ready,
+            created_at_epoch_secs: 1_766_000_000,
+            responder: std::sync::Arc::new(std::sync::Mutex::new(Some(ptx))),
+        });
+        let button = if ready { "Save previous" } else { "Continue previous" };
+        let (partial_labels, _) = click_label_in_ui(&ctx, size, button, |ui_ctx| app.render_croc_partial_prompt(ui_ctx));
+        assert!(has(&partial_labels, "Continue previous transfer?") && has(&partial_labels, "Start new") && has(&partial_labels, "Cancel"));
+        assert_eq!(prx.try_recv().ok(), Some(backend::CrocPartialDecision::ContinuePrevious));
+    }
+
+    // Seed real Croc history entry + pending review strictly inside TestSettingsEnv (32-hex IDs).
+    let history_dir = DataBeamApp::croc_history_path().unwrap();
+    std::fs::create_dir_all(&history_dir).unwrap();
+    let entry_id = "0123456789abcdef0123456789abcdef".to_string();
+    let review_id = "fedcba9876543210fedcba9876543210".to_string();
+    std::fs::write(
+        history_dir.join(format!("{entry_id}.offer.review")),
+        serde_json::json!({
+            "id": review_id,
+            "replaced": ["edit.bin"],
+            "added": ["added.bin"],
+            "removed": ["old.bin"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    app.transfer_state = TransferState::Running;
+    app.history_review_entry = Some(entry_id.clone());
+    let (review_labels, _) = click_label_in_ui(&ctx, size, "Apply changes and resume", |ui_ctx| app.show_croc_history(ui_ctx));
+    for expected in ["Review updated Croc files", "Replace", "edit.bin", "Add", "added.bin", "Remove", "old.bin", "Keep partial files", "Apply changes and resume"] {
+        assert!(has(&review_labels, expected), "Review modal missing {expected:?}: {review_labels:?}");
+    }
+    assert!(app.history_review_entry.is_none());
+    app.transfer_state = TransferState::Idle;
+
+    // Resume Croc receive modal with -esm warning wording.
+    app.history_resume = Some(
+        serde_json::from_str::<croc_history::ReceiveEntry>(
+            &serde_json::json!({
+                "id": entry_id,
+                "destination": env.path().join("downloads"),
+                "original_code": "orig-code-123",
+                "code": "orig-code-123",
+                "done": 512,
+                "total": 1024,
+                "complete": false,
+                "ready_to_save": false,
+                "updated": 1_766_000_000
+            })
+            .to_string(),
+        )
+        .unwrap(),
+    );
+    app.cached_resume_can_change_code = Some((entry_id, true));
+    app.history_code = "wrong-mode-code-esm".to_string();
+    let (resume_labels, _) = click_label_in_ui(&ctx, size, "Cancel", |ui_ctx| app.show_croc_history(ui_ctx));
+    for expected in ["Resume Croc receive", "That is an EasySendMe code (-esm)", "Verify 2 code words", "Resume", "Cancel"] {
+        assert!(has(&resume_labels, expected), "Resume modal missing {expected:?}: {resume_labels:?}");
+    }
+    assert!(app.history_resume.is_none());
+
+    // Incomplete Downloads Detected modal (deletes only temp dir inside TestSettingsEnv).
+    let fake_partial = env.path().join(".sendme-recv-gauntlet");
+    std::fs::create_dir_all(&fake_partial).unwrap();
+    std::fs::write(fake_partial.join("part.bin"), vec![1u8; 4096]).unwrap();
+    app.cleanup_targets = vec![fake_partial.clone()];
+    app.cleanup_bytes = 4096;
+    app.cleanup_prompt_open = true;
+    let (cleanup_labels, _) = click_label_in_ui(&ctx, size, "Delete Files", |ui_ctx| app.render_cleanup_popup(ui_ctx));
+    for expected in ["Incomplete Downloads Detected", "1 folder(s)", "Continue transfer", "Delete Files"] {
+        assert!(has(&cleanup_labels, expected), "Cleanup modal missing {expected:?}: {cleanup_labels:?}");
+    }
+    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Deleted incomplete downloads"));
+
+    // History confirm modal & Received text popup.
+    let mut confirm_choice = None;
+    let (confirm_labels, _) = click_label_in_ui(&ctx, size, "Clear", |ui_ctx| {
+        let res = DataBeamApp::show_history_confirm_modal(
+            ui_ctx,
+            "Clear completed history?",
+            "Saved files remain on disk.",
+            "Clear",
+            false,
+        );
+        if res.is_some() {
+            confirm_choice = res;
+        }
+    });
+    assert!(has(&confirm_labels, "Clear completed history?") && has(&confirm_labels, "Saved files remain on disk."));
+    assert_eq!(confirm_choice, Some(true));
+
+    fn render_settled<F: FnMut(&egui::Context)>(
+        c: &egui::Context,
+        screen: egui::Rect,
+        mut ui_fn: F,
+    ) -> Vec<(String, egui::Rect)> {
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let pass = c.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                &mut ui_fn,
+            );
+            out = extract_test_labels(&pass);
+        }
+        out
+    }
+    app.croc_text_popup_open = true;
+    app.croc_received_text = None;
+    let empty_text_labels = render_settled(&ctx, screen, |ui_ctx| app.render_croc_text_popup(ui_ctx));
+    assert!(has(&empty_text_labels, "Received text") && has(&empty_text_labels, "No text received yet"));
+    app.croc_received_text = Some("Hello gauntlet text".into());
+    let text_labels = render_settled(&ctx, screen, |ui_ctx| app.render_croc_text_popup(ui_ctx));
+    assert!(has(&text_labels, "Hello gauntlet text"));
+
+    // 4. Validation & guard toasts (exact strings).
+    app.toast_msg = None;
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_browser_send = false;
+    app.croc_text_mode = false;
+    app.send_items.clear();
+    app.start_send(false);
+    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Add files first"));
+
+    app.croc_text_mode = true;
+    app.croc_text_value.clear();
+    app.croc_use_custom_code = false;
+    app.start_send(false);
+    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Enter text to send in text mode"));
+
+    app.croc_use_custom_code = true;
+    app.croc_custom_code.clear();
+    app.start_send(false);
+    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Custom code phrase is not entered"));
+
+    app.croc_custom_code = "bad-code-esm".into();
+    app.start_send(false);
+    assert_eq!(
+        app.toast_msg.as_ref().map(|t| t.0.as_str()),
+        Some("Choose a Croc code that ends with something other than esm.")
+    );
+
+    app.selected_tool = SelectedTool::EazySendme;
+    app.eazysendme_random_code = false;
+    app.eazysendme_custom_code = "a b".into();
+    app.send_items = vec![SendItem { path: env.path().join("dummy.txt"), size: Some(1), is_dir: false }];
+    app.start_send(false);
+    assert_eq!(
+        app.toast_msg.as_ref().map(|t| t.0.as_str()),
+        Some("Enter an EasySendMe code with at least 7 characters and no spaces or URLs.")
+    );
+
+    app.selected_tool = SelectedTool::Croc;
+    app.receive_code.clear();
+    app.start_receive(false);
+    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Code phrase is not entered"));
+
+    app.selected_tool = SelectedTool::EazySendme;
+    app.receive_code = "bad".into();
+    app.start_receive(false);
+    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Enter the sender’s EasySendMe code."));
+
+    app.app_updater.installing = true;
+    app.start_send(false);
+    assert_eq!(
+        app.toast_msg.as_ref().map(|t| t.0.as_str()),
+        Some("DataBeam is updating. Transfers will be available after restart.")
+    );
+    app.app_updater.installing = false;
+}

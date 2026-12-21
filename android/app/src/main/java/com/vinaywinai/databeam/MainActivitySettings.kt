@@ -1,0 +1,626 @@
+package com.vinaywinai.databeam
+import android.app.*
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.doOnNextLayout
+import androidx.core.view.doOnPreDraw
+import android.graphics.Bitmap
+import android.content.*
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.*
+import android.view.*
+import android.widget.*
+import org.json.*
+import java.io.File
+import java.util.UUID
+
+
+internal fun MainActivity.showSettings(focusSection:String?=null){
+    settingsConfiguration.clear()
+    settingsFolder=null;settingsFolderWarning=null;settingsBackground=null;batteryButton=null;notificationsButton=null
+    settingsProfileSwitch=null;settingsProfileInfo=null
+    sendmeEngineToggle=null;crocEngineToggle=null;easySendMeEngineToggle=null;defaultEngineButton=null
+    val panel=settingsPanel
+    panel.removeAllViews()
+    button(panel,"How to use DataBeam",styled=false){
+        openExternalUrl(MainActivity.HOW_TO_USE_URL,"Could not open how-to guide")
+    }.apply{(layoutParams as? LinearLayout.LayoutParams)?.bottomMargin=dp(8)}
+    var resettingDefaults=false
+    val profileCard=LinearLayout(this).apply{
+        orientation=LinearLayout.VERTICAL
+        setPadding(dp(12),dp(10),dp(12),dp(10))
+        background=rounded(Color.rgb(25,25,25))
+        panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
+    }
+    val profileHeader=LinearLayout(this).apply{
+        orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+        profileCard.addView(this)
+    }
+    profileHeader.addView(TextView(this).apply{
+        text="Settings profile";textSize=15f;setTextColor(ink)
+        setTypeface(typeface,android.graphics.Typeface.BOLD)
+    },LinearLayout.LayoutParams(0,-2,1f))
+    settingsProfileInfo=infoButton(profileHeader,"About settings profile",44,38){
+        AlertDialog.Builder(this@showSettings).setTitle("Settings profile")
+            .setMessage("Pro shows all engines and sets Croc routing to Prefer Direct. Switching back to Casual resets transfer defaults and deletes saved custom Croc relays.")
+            .setPositiveButton("Close",null).show()
+    }
+    val profileRow=LinearLayout(this).apply{
+        orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+        setPadding(0,dp(6),0,dp(2))
+        profileCard.addView(this)
+    }
+    val isPro=AppSettings.isProProfile(this)
+    val casualLabel=TextView(this).apply{
+        text="Casual";textSize=15f;setTextColor(if(!isPro)accent else Color.LTGRAY)
+        setPadding(0,dp(6),dp(12),dp(6))
+        profileRow.addView(this)
+    }
+    var updatingProfile=false
+    val profileSwitch=Switch(this).apply{
+        isChecked=isPro
+        contentDescription="Settings profile"
+        profileRow.addView(this)
+    }
+    settingsProfileSwitch=profileSwitch
+    val proLabel=TextView(this).apply{
+        text="Pro";textSize=15f;setTextColor(if(isPro)accent else Color.LTGRAY)
+        setPadding(dp(12),dp(6),0,dp(6))
+        profileRow.addView(this)
+    }
+    casualLabel.setOnClickListener{if(profileSwitch.isEnabled && profileSwitch.isChecked)profileSwitch.isChecked=false}
+    proLabel.setOnClickListener{if(profileSwitch.isEnabled && !profileSwitch.isChecked)profileSwitch.isChecked=true}
+    profileSwitch.setOnCheckedChangeListener{_,pro->
+        if(!updatingProfile){
+            runCatching{
+                require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before changing settings profile"}
+                resettingDefaults=true
+                AppSettings.applySettingsProfile(this@showSettings,if(pro)SettingsProfile.PRO else SettingsProfile.CASUAL)
+                broadcastChoice.isChecked=AppSettings.broadcast(this@showSettings)
+                refreshEngines(selectedMode())
+                updateSaveLocation()
+                updateBackgroundStatus()
+                showSettings()
+            }.onFailure{
+                resettingDefaults=false
+                Toast.makeText(this@showSettings,it.message ?: "Could not change settings profile",Toast.LENGTH_LONG).show()
+                updatingProfile=true
+                profileSwitch.isChecked=AppSettings.isProProfile(this@showSettings)
+                updatingProfile=false
+            }
+        }
+    }
+    settingsConfiguration.add(profileRow)
+    var hasExpandedLowerSection=false
+    val sectionTogglers=mutableListOf<Pair<String,(Boolean)->Unit>>()
+    fun scrollToBottom(){
+        screenScroll.doOnPreDraw{screenScroll.scrollTo(0,screenLayout.height)}
+        screenLayout.doOnNextLayout{screenScroll.post{screenScroll.scrollTo(0,screenLayout.height)}}
+    }
+    fun section(id:String,title:String):LinearLayout {
+        val header=Button(this).apply{
+            isAllCaps=false;gravity=Gravity.START or Gravity.CENTER_VERTICAL
+            setTextColor(ink);setPadding(dp(12),0,dp(12),0)
+            background=rounded(Color.rgb(25,25,25))
+            panel.addView(this,LinearLayout.LayoutParams(-1,dp(46)).apply{topMargin=dp(8)})
+        }
+        val body=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL;setPadding(dp(8),dp(4),dp(8),dp(8))
+            panel.addView(this)
+        }
+        fun expand(expanded:Boolean){
+            body.visibility=if(expanded)View.VISIBLE else View.GONE
+            header.text="${if(expanded)"▾" else "›"}  $title"
+            header.contentDescription="$title, ${if(expanded)"expanded" else "collapsed"}"
+        }
+        sectionTogglers.add(id to ::expand)
+        val initiallyExpanded=if(focusSection!=null)id==focusSection else AppSettings.settingsSectionExpanded(this,id)
+        if(focusSection!=null && id==focusSection)AppSettings.setSettingsSectionExpanded(this,id,true)
+        expand(initiallyExpanded)
+        if(id!="transfers" && initiallyExpanded)hasExpandedLowerSection=true
+        header.setOnClickListener{
+            val expanded=body.visibility!=View.VISIBLE
+            if(expanded){
+                for((otherId,setExpanded) in sectionTogglers){
+                    if(otherId!=id)setExpanded(false)
+                }
+            }
+            expand(expanded)
+            AppSettings.setSettingsSectionExpanded(this,id,expanded)
+            if(id!="transfers" && expanded)scrollToBottom()
+        }
+        return body
+    }
+    val transfers=section("transfers","Transfers")
+    var updatingEngines=false
+    fun toggle(engine:String)=Switch(this).apply{
+        text="Show $engine in the engine picker";isChecked=AppSettings.engineEnabled(this@showSettings,engine);setTextColor(ink);transfers.addView(this)
+        setOnCheckedChangeListener{_,enabled->
+            if(!updatingEngines){
+                runCatching{
+                    require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before changing engines"}
+                    val selected=selectedMode()
+                    AppSettings.setEngineEnabled(this@showSettings,engine,enabled)
+                    refreshEngines(selected)
+                }.onFailure{Toast.makeText(this@showSettings,it.message ?: "Keep at least one engine enabled",Toast.LENGTH_LONG).show()}
+                updatingEngines=true
+                sendmeEngineToggle?.isChecked=AppSettings.engineEnabled(this@showSettings,"Sendme")
+                crocEngineToggle?.isChecked=AppSettings.engineEnabled(this@showSettings,"Croc")
+                easySendMeEngineToggle?.isChecked=AppSettings.engineEnabled(this@showSettings,"EasySendMe")
+                defaultEngineButton?.text="Default engine · ${AppSettings.defaultEngine(this@showSettings)}"
+                updatingEngines=false
+            }
+        }
+    }
+    sendmeEngineToggle=toggle("Sendme");crocEngineToggle=toggle("Croc")
+    easySendMeEngineToggle=toggle("EasySendMe")
+    label(transfers,"Quick actions, QR codes, and saved transfers can still use hidden engines.").textSize=12f
+    label(transfers,"EasySendMe uses Croc and Sendme internally.").textSize=12f
+    fun <T> singleChoiceSettingButton(
+        parent:LinearLayout,title:String,items:()->List<T>,labelOf:(T)->String,currentIndex:(List<T>)->Int,
+        errorFallback:String="Could not save $title",onSelect:(T)->Unit,
+    ):Button{
+        lateinit var btn:Button
+        btn=button(parent,"",styled=false){
+            val list=items()
+            AlertDialog.Builder(this).setTitle(title)
+                .setSingleChoiceItems(list.map(labelOf).toTypedArray(),currentIndex(list)){dialog,index->
+                    runCatching{onSelect(list[index])}
+                        .onSuccess{val fresh=items();btn.text="$title · ${labelOf(fresh[currentIndex(fresh)])}"}
+                        .onFailure{alert(it.message ?: errorFallback)}
+                    dialog.dismiss()
+                }.setNegativeButton("Cancel",null).show()
+        }
+        val initial=items()
+        btn.text="$title · ${labelOf(initial[currentIndex(initial)])}"
+        settingsConfiguration.add(btn)
+        return btn
+    }
+    fun settingSwitch(parent:LinearLayout,title:String,checked:Boolean,onChanged:(Boolean)->Unit)=
+        settingsConfiguration.add(Switch(this).apply{
+            text=title;isChecked=checked;setTextColor(ink);parent.addView(this)
+            setOnCheckedChangeListener{_,value->onChanged(value)}
+        })
+    defaultEngineButton=singleChoiceSettingButton(
+        transfers,"Default engine",{AppSettings.modes(this)},{it},{it.indexOf(AppSettings.defaultEngine(this))},
+        errorFallback="Could not save the default engine",{AppSettings.setDefaultEngine(this,it)},
+    )
+    singleChoiceSettingButton(
+        transfers,"Croc file routing",{CrocRoutePreference.entries},{it.label},{AppSettings.crocRoutePreference(this).ordinal},
+    ){AppSettings.setCrocRoutePreference(this,it)}
+    label(transfers,"Auto uses Tailcat remotely for 128 MiB+. Prefer Direct tries Tailcat at any size. Prefer Relay (keep LAN) keeps LAN Direct. Always Relay skips Direct.").textSize=12f
+    singleChoiceSettingButton(
+        transfers,"Connection wait timeout",{ConnectionDelayMode.entries},{it.label},{AppSettings.connectionDelayMode(this).ordinal},
+    ){AppSettings.setConnectionDelayMode(this,it);updateVpnBadges()}
+    label(transfers,"Auto uses 7s normally, or 30s on local/peer VPN, slow paths, or for 3 transfers after a 7s timeout.").textSize=12f
+    settingSwitch(transfers,"Skip identical files when sending",AppSettings.skipDuplicateFiles(this)){
+        AppSettings.setSkipDuplicateFiles(this,it)
+    }
+    label(transfers,"Applies to individually selected files. Folder contents are kept.").textSize=12f
+
+    val storage=section("storage","Files and storage")
+    label(storage,"Download folder",topPad=8)
+    val locationRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}
+    settingsFolder=TextView(this).apply{text=AppSettings.folderLabel(this@showSettings);setTextColor(accent);setPadding(0,dp(10),dp(8),dp(8));locationRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))}
+    Button(this).apply{
+        text="Open";isAllCaps=false;contentDescription="Open download folder"
+        locationRow.addView(this,LinearLayout.LayoutParams(-2,dp(48)))
+        setSafeClick("Could not open this folder"){openDownloadFolder(AppSettings.folder(this@showSettings))}
+    }
+    settingsConfiguration.add(button(storage,"Change folder…",styled=false){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
+    settingsConfiguration.add(button(storage,"Use Downloads / DataBeam",styled=false){AppSettings.setFolder(this,null);updateSaveLocation()})
+    label(storage,"Folder changes apply to new transfers.").textSize=12f
+    settingsFolderWarning=label(storage,"").apply{textSize=12f;visibility=View.GONE}
+    updateSaveLocation()
+    settingSwitch(storage,"Always unwrap payload after download",AppSettings.unwrapPayload(this)){
+        AppSettings.setUnwrapPayload(this,it)
+    }
+    label(storage,"Save verified files and folders directly in the download folder.").textSize=12f
+    label(storage,"Auto-clear history and partials").textSize=13f
+    val cleanupOptions=listOf(0,7,30)
+    settingsConfiguration.add(Spinner(this).apply{
+        adapter=spinnerAdapter(listOf("Off","After 1 week","After 1 month"))
+        setSelection(cleanupOptions.indexOf(AppSettings.cleanupDays(this@showSettings)))
+        onItemSelected{pos->
+            if(!configurationLocked() && cleanupOptions[pos]!=AppSettings.cleanupDays(this@showSettings)){
+                AppSettings.setCleanupDays(this@showSettings,cleanupOptions[pos])
+            }
+        }
+        storage.addView(this)
+    })
+    label(storage,"Saved files are kept.").textSize=12f
+    settingSwitch(storage,"Cap transfer history (20 send, 20 receive)",AppSettings.historyCapEnabled(this)){checked->
+        if(resettingDefaults || configurationLocked())return@settingSwitch
+        AppSettings.setHistoryCapEnabled(this,checked)
+        if(checked)runAsyncUi({TransferCleanup.capHistory(applicationContext)}){refreshHistoryPanel(true)}
+    }
+    label(storage,"Keeps the 20 most recent send and 20 most recent receive entries.").textSize=12f
+    settingsConfiguration.add(button(storage,"Review and clean transfer storage",styled=false){showStorageCleanup(true)})
+
+    val background=section("background","Background transfers")
+    settingsBackground=label(background,"").apply{setTextColor(accent)}
+    batteryButton=button(background,"Battery settings",styled=false){
+        // Application details is supported across vendors; Samsung exposes Battery here.
+        startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
+    }
+    if(!unrestricted())label(background,"Open Battery and choose Unrestricted.").textSize=12f
+    notificationsButton=button(background,"Notifications",styled=false){
+        val manager=getSystemService(NotificationManager::class.java)
+        val channel=manager.getNotificationChannel(TransferService.CHANNEL)
+        val intent=if(manager.areNotificationsEnabled() && channel?.importance==NotificationManager.IMPORTANCE_NONE)
+            Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_CHANNEL_ID,TransferService.CHANNEL)
+        else Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        startActivity(intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName))
+    }
+    updateBackgroundStatus()
+
+    val relays=section("relays","Relays")
+    label(relays,"Custom Croc relays").apply{textSize=14f;setTypeface(typeface,android.graphics.Typeface.BOLD)}
+    val customRelaysContainer=LinearLayout(this).apply{
+        orientation=LinearLayout.VERTICAL
+        relays.addView(this,LinearLayout.LayoutParams(-1,-2))
+    }
+    fun openCustomRelayEditor(existing:AppSettings.SavedCustomCrocRelay?){
+        customRelayDialog?.dismiss()
+        val body=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(20),dp(12),dp(20),0)
+        }
+        val endpointInput=EditText(this).apply{
+            hint="host:port"
+            setSingleLine();setText(existing?.endpoint.orEmpty())
+            body.addView(this)
+        }
+        val howToUse=TextView(this).apply{
+            text="How to use"
+            setTextColor(accent);textSize=13f
+            setPadding(0,dp(2),0,dp(6))
+            setOnClickListener{
+                AlertDialog.Builder(this@showSettings)
+                    .setTitle("Custom relay address")
+                    .setMessage("Enter the relay as host:port. The port is required; IPv6 addresses must be in brackets. Private/LAN addresses are allowed — no https://, paths, or spaces.\n\nValid examples:\n✓ relay.example.com:9009\n✓ 192.168.1.50:9009\n✓ myrelay:9009\n✓ [2001:db8::1]:9009\n✓ localhost:9009")
+                    .setPositiveButton("OK",null)
+                    .show()
+            }
+            body.addView(this)
+        }
+        val passwordInput=EditText(this).apply{
+            hint="Relay password (required for private relays)"
+            setSingleLine()
+            inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(existing?.password.orEmpty())
+            body.addView(this)
+        }
+        val showPass=CheckBox(this).apply{
+            text="Show password"
+            setOnCheckedChangeListener{_,checked->
+                val sel=passwordInput.selectionEnd
+                passwordInput.inputType=if(checked)
+                    android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                else
+                    android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                if(sel>=0)passwordInput.setSelection(sel.coerceAtMost(passwordInput.text.length))
+            }
+            body.addView(this)
+        }
+        TextView(this).apply{
+            text="Public and loopback Croc relays allow a blank password; private relays require a matching password on both devices. Saving verifies the password first."
+            textSize=12f
+            setPadding(0,dp(4),0,dp(4))
+            body.addView(this)
+        }
+        val errorLabel=TextView(this).apply{
+            setTextColor(Color.rgb(255,140,120));textSize=12f;visibility=View.GONE
+            body.addView(this)
+        }
+        val dlg=AlertDialog.Builder(this)
+            .setTitle(if(existing==null)"Add custom Croc relay" else "Edit custom Croc relay")
+            .setView(body)
+            .setNegativeButton("Cancel",null)
+            .setPositiveButton("Save",null)
+            .create()
+        customRelayDialog=dlg
+        dlg.setOnDismissListener{if(customRelayDialog===dlg)customRelayDialog=null}
+        dlg.show()
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+            // Save-time verification is mandatory: pre-validate locally, then
+            // ask the relay to accept the entered password, and only persist
+            // the entry after the relay has accepted it.
+            val endpointResult=RelayRecovery.validateCustomRelayEndpoint(endpointInput.text.toString())
+            if(endpointResult.isFailure){
+                errorLabel.text=endpointResult.exceptionOrNull()?.message ?: "Invalid custom relay"
+                errorLabel.visibility=View.VISIBLE
+                return@setOnClickListener
+            }
+            val endpoint=endpointResult.getOrThrow()
+            val password=passwordInput.text.toString().trim()
+            if(AppSettings.customRelayRequiresPassword(endpoint) && password.isEmpty()){
+                errorLabel.text="Password is required for custom non-public Croc relays."
+                errorLabel.visibility=View.VISIBLE
+                return@setOnClickListener
+            }
+            if(AppSettings.savedCustomRelays(this).any{it.endpoint.equals(endpoint,true) && existing?.id!=it.id}){
+                errorLabel.text="Relay $endpoint is already in your saved list."
+                errorLabel.visibility=View.VISIBLE
+                return@setOnClickListener
+            }
+            val saveButton=dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            saveButton.isEnabled=false;saveButton.text="Verifying…"
+            endpointInput.isEnabled=false;passwordInput.isEnabled=false;showPass.isEnabled=false;howToUse.isEnabled=false
+            errorLabel.visibility=View.GONE
+            Thread{
+                val verified=RelayRecovery.verifyCustomRelayPassword(
+                    endpoint,password,
+                    File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,
+                    cacheDir,filesDir,
+                )
+                runOnUiThread{
+                    if(isDestroyed || !dlg.isShowing)return@runOnUiThread
+                    saveButton.isEnabled=true;saveButton.text="Save"
+                    endpointInput.isEnabled=true;passwordInput.isEnabled=true;showPass.isEnabled=true;howToUse.isEnabled=true
+                    verified.onSuccess{
+                        val res=AppSettings.upsertCustomRelay(this@showSettings,existing?.id,endpoint,password)
+                        res.onSuccess{saved->
+                            customRelayHealth.remove(saved.id)
+                            dlg.dismiss()
+                            renderCustomRelaysList()
+                            updatePanels()
+                        }.onFailure{err->
+                            errorLabel.text=err.message ?: "Invalid custom relay"
+                            errorLabel.visibility=View.VISIBLE
+                        }
+                    }.onFailure{err->
+                        errorLabel.text=err.message ?: "Could not verify the relay password"
+                        errorLabel.visibility=View.VISIBLE
+                    }
+                }
+            }.start()
+        }
+    }
+    renderCustomRelaysList={
+        settingsConfiguration.removeAll(dynamicRelaySettingsViews)
+        dynamicRelaySettingsViews.clear()
+        customRelaysContainer.removeAllViews()
+        val saved=AppSettings.savedCustomRelays(this)
+        val activeId=AppSettings.activeCustomRelayId(this)
+        val locked=configurationLocked()
+        val noneRadio=android.widget.RadioButton(this).apply{
+            text="None (Auto public relays)"
+            isChecked=activeId==null
+            setTextColor(ink)
+            buttonTintList=tintOf()
+            setOnClickListener{
+                if(configurationLocked())return@setOnClickListener
+                AppSettings.selectCustomRelay(this@showSettings,null)
+                renderCustomRelaysList()
+                updatePanels()
+            }
+        }
+        customRelaysContainer.addView(noneRadio)
+        dynamicRelaySettingsViews.add(noneRadio)
+        for(entry in saved){
+            val rowRadio=android.widget.RadioButton(this).apply{
+                val isPublic=RelayRecovery.isKnownPublicRelay(entry.endpoint)
+                val isLoopback=RelayDns.isLoopbackEndpoint(entry.endpoint)
+                val tag=when{
+                    entry.password.isNotBlank()->"(Password set)"
+                    isPublic->"(Default password)"
+                    isLoopback->"(No password)"
+                    else->"(Password required)"
+                }
+                text="${entry.endpoint} $tag"
+                isChecked=entry.id==activeId
+                setTextColor(if(!isPublic && !isLoopback && entry.password.isBlank())Color.rgb(255,205,110) else ink)
+                buttonTintList=tintOf()
+                setOnClickListener{
+                    if(configurationLocked())return@setOnClickListener
+                    AppSettings.selectCustomRelay(this@showSettings,entry.id)
+                    renderCustomRelaysList()
+                    updatePanels()
+                }
+            }
+            customRelaysContainer.addView(rowRadio)
+            dynamicRelaySettingsViews.add(rowRadio)
+            val statusLabel=label(customRelaysContainer,"").apply{textSize=12f;visibility=View.GONE}
+            if(checkingCustomRelayId==entry.id){
+                statusLabel.visibility=View.VISIBLE
+                statusLabel.setTextColor(Color.LTGRAY)
+                statusLabel.text="Checking ${entry.endpoint}…"
+            } else customRelayHealth[entry.id]?.let{health->
+                statusLabel.visibility=View.VISIBLE
+                health.onSuccess{ok->
+                    statusLabel.text=if(ok)"Reachable" else "Unreachable"
+                    statusLabel.setTextColor(if(ok)Color.rgb(115,220,130) else Color.rgb(255,205,110))
+                }.onFailure{err->
+                    statusLabel.text=err.message ?: "Check failed"
+                    statusLabel.setTextColor(Color.rgb(255,205,110))
+                }
+            }
+            val btnRow=LinearLayout(this).apply{
+                orientation=LinearLayout.HORIZONTAL
+                customRelaysContainer.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(4)})
+            }
+            val checkOne=button(btnRow,if(checkingCustomRelayId==entry.id)"Checking…" else "Check",styled=false){
+                val host=RelayDns.parseEndpoint(entry.endpoint)?.first ?: entry.endpoint
+                val allowOffline=NetworkStatus.isPrivateOrLocalRelayHost(host) || RelayDns.isLoopbackEndpoint(entry.endpoint)
+                if(!allowOffline && !ensureOnlineForAction())return@button
+                checkingCustomRelayId=entry.id
+                customRelayHealth.remove(entry.id)
+                renderCustomRelaysList()
+                Thread{
+                    val res=RelayRecovery.checkCustomRelayForSettings(entry.endpoint,stopped={isDestroyed})
+                    runOnUiThread{
+                        if(isFinishing || isDestroyed)return@runOnUiThread
+                        if(checkingCustomRelayId==entry.id)checkingCustomRelayId=null
+                        if(AppSettings.savedCustomRelays(this@showSettings).any{it.id==entry.id}){
+                            customRelayHealth[entry.id]=res
+                        }
+                        renderCustomRelaysList()
+                    }
+                }.start()
+            }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
+            val editBtn=button(btnRow,"Edit",styled=false){openCustomRelayEditor(entry)}.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
+            val delBtn=button(btnRow,"Delete",styled=false){
+                AppSettings.deleteCustomRelay(this@showSettings,entry.id)
+                customRelayHealth.remove(entry.id)
+                if(checkingCustomRelayId==entry.id)checkingCustomRelayId=null
+                renderCustomRelaysList()
+                updatePanels()
+            }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
+            dynamicRelaySettingsViews.addAll(listOf(checkOne,editBtn,delBtn))
+        }
+        val addRelay=button(customRelaysContainer,"+ Add custom relay",styled=false){openCustomRelayEditor(null)}
+        dynamicRelaySettingsViews.add(addRelay)
+        settingsConfiguration.addAll(dynamicRelaySettingsViews)
+        for(v in dynamicRelaySettingsViews){
+            val busyCheck=checkingCustomRelayId!=null && v is Button
+            v.isEnabled=!locked && !busyCheck
+            v.alpha=if(locked).45f else 1f
+        }
+    }
+    renderCustomRelaysList()
+    label(relays,"Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).").textSize=12f
+    val results=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
+    val check=button(relays,"Check Croc public relays",styled=false){}
+    check.setOnClickListener{
+        if(!ensureOnlineForAction())return@setOnClickListener
+        check.isEnabled=false;results.visibility=View.VISIBLE;results.text="Checking Croc public relays…"
+        Thread{
+            val outcome=runCatching{
+                val publicSnapshot=RelayRecovery.relays
+                val esmSnapshot=RelayRecovery.esmRelays.filter{it !in publicSnapshot}
+                val healthyPublic=RelayRecovery.healthyForCheck(stopped={isDestroyed})
+                val healthyEsm=RelayRecovery.healthyEsmForCheck(esmSnapshot,stopped={isDestroyed})
+                Triple(publicSnapshot to esmSnapshot,healthyPublic,healthyEsm)
+            }
+            runOnUiThread{
+                if(isFinishing || isDestroyed)return@runOnUiThread
+                check.isEnabled=true
+                results.text=outcome.fold({(pools,healthyPublic,healthyEsm)->
+                    val (publicList,esmList)=pools
+                    val publicLines=publicList.map{"$it · ${if(it in healthyPublic)"Reachable" else "Unreachable"}"}
+                    val esmLines=esmList.map{"$it (ESM) · ${if(it in healthyEsm)"Reachable" else "Unreachable"}"}
+                    val allLines=publicLines+esmLines
+                    allLines.joinToString("\n")+"\n\n"+
+                    if(healthyPublic.isEmpty() && healthyEsm.isEmpty())"No public relay reachable. Use Sendme instead." else "Reachability from this phone; a transfer may still fail later."
+                },{"Check failed: ${it.message}"})
+                results.text=relayResultColors(results.text)
+            }
+        }.start()
+    }
+    val sendmeResults=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
+    val checkSendme=button(relays,"Check Sendme public relay",styled=false){}
+    checkSendme.setOnClickListener{
+        if(!ensureOnlineForAction())return@setOnClickListener
+        checkSendme.isEnabled=false;sendmeResults.visibility=View.VISIBLE;sendmeResults.text="Connecting to a Sendme public relay…"
+        Thread{
+            val outcome=runCatching{JSONObject(NativeBridge.checkSendmeRelay())}
+            runOnUiThread{
+                if(isDestroyed)return@runOnUiThread
+                checkSendme.isEnabled=true
+                sendmeResults.text=outcome.fold({result->
+                    if(result.optBoolean("reachable"))"Reachable · ${result.getJSONArray("relays").let{a->(0 until a.length()).joinToString(", "){a.getString(it)}}}\nIroh relay connection established. Transfers may use Direct or Relay."
+                    else "Unreachable · "+result.optString("message","Sendme relay could not be reached.")
+                },{"Check failed: ${it.message}"})
+                sendmeResults.setTextColor(if(outcome.getOrNull()?.optBoolean("reachable")==true)Color.rgb(115,220,130) else Color.rgb(255,205,110))
+            }
+        }.start()
+    }
+    button(panel,"Privacy policy",styled=false){
+        openExternalUrl(MainActivity.PRIVACY_POLICY_URL,"Could not open privacy policy")
+    }.apply{(layoutParams as? LinearLayout.LayoutParams)?.topMargin=dp(12)}
+    settingsConfiguration.add(button(panel,"Reset to defaults",styled=false){
+        require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
+        AlertDialog.Builder(this).setTitle("Reset settings?")
+            .setMessage("Restores default preferences, deletes saved custom Croc relays, and clears 2FA checkboxes. Transfer history, saved files, and partial downloads are kept.")
+            .setNegativeButton("Cancel",null).setPositiveButton("Reset"){_,_->
+                runCatching{
+                    require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
+                    resettingDefaults=true
+                    AppSettings.resetDefaults(this)
+                    clearSendSasToken()
+                    clearSavedSasToken("send")
+                    clearSavedSasToken("receive")
+                    TransferCleanup.enqueue{
+                        TransferCleanup.clearSasTokens(applicationContext,"send")
+                        TransferCleanup.clearSasTokens(applicationContext,"receive")
+                    }
+                    broadcastChoice.isChecked=AppSettings.broadcast(this)
+                    setVerifySasChecked(true,AppSettings.verifySas(this,"send"),persist=false)
+                    setVerifySasChecked(false,AppSettings.verifySas(this,"receive"),persist=false)
+                    refreshEngines(AppSettings.defaultEngine(this))
+                    updateSaveLocation()
+                    showSettings()
+                }.onFailure{resettingDefaults=false;alert(it.message ?: "Could not reset settings")}
+            }.show()
+    })
+    @Suppress("DEPRECATION") val version=packageManager.getPackageInfo(packageName,0).versionName.orEmpty()
+    label(panel,"v$version").apply{textSize=12f;contentDescription="Version $version";setTextColor(Color.LTGRAY);setPadding(0,dp(14),0,dp(4))}
+    selectTab("settings")
+    lockConfiguration(configurationLocked(),force=true)
+    if(hasExpandedLowerSection)scrollToBottom()
+}
+internal fun MainActivity.showStorageCleanup(manual:Boolean){
+    if(configurationLocked() || TransferService.isBusy()){
+        if(manual)alert("End the active or paused connection before cleaning transfer storage.");return
+    }
+    if(cleanupScanning || cleanupDialog?.isShowing==true)return
+    val extra=sources.filter{it.scheme=="file"}.mapNotNull{it.path}
+    cleanupScanning=true
+    if(manual)Toast.makeText(this,"Checking transfer storage…",Toast.LENGTH_SHORT).show()
+    Thread{
+        val result=runCatching{TransferCleanup.scan(this,extra)}
+        runOnUiThread{
+            cleanupScanning=false;if(isDestroyed || isFinishing || configurationLocked() || TransferService.isBusy())return@runOnUiThread
+            result.onFailure{if(manual)alert(it.message ?: "Could not check transfer storage")}.onSuccess{report->
+                if(!manual)cleanupScanned=true
+                val candidates=if(manual)report.candidates else report.candidates.filter{it.bytes>1024*1024}
+                val available=report.receives.filter{it.mode in AppSettings.modes(this)}
+                val bytes=candidates.sumOf{it.bytes}
+                if(!manual && candidates.isEmpty() && available.isEmpty()){
+                    if(report.reclaimed>0)Toast.makeText(this,"Freed ${ProgressEvents.size(report.reclaimed)} of saved working copies",Toast.LENGTH_LONG).show()
+                    return@onSuccess
+                }
+                val message="Freed ${ProgressEvents.size(report.reclaimed)} automatically.\nIncomplete transfer data: ${ProgressEvents.size(bytes)}.\nKept for resume/restart: ${ProgressEvents.size(report.protectedBytes)}.\n\nDeleting removes older caches and temporary copies; saved files stay intact.\n\nTo remove protected resume data, delete its entry in History → Incoming first."
+                val dialog=AlertDialog.Builder(this).setTitle("Transfer storage").setMessage(message).setNegativeButton("Keep",null)
+                if(available.isNotEmpty())dialog.setNeutralButton("Continue transfer"){_,_->continueSavedReceive(available)}
+                if(candidates.isNotEmpty())dialog.setPositiveButton("Delete incomplete data"){_,_->
+                    cleanupBusy=true;lockConfiguration(true)
+                    Thread{
+                        val removed=runCatching{TransferCleanup.deleteUnused(this,candidates,extra)}
+                        runOnUiThread{cleanupBusy=false;if(!isFinishing && !isDestroyed){lockConfiguration(configurationLocked());removed.onSuccess{alert("Freed ${ProgressEvents.size(it)}. Saved files and current resume/restart data were kept.")}.onFailure{alert(it.message ?: "Cleanup could not finish")}}}
+                    }.start()
+                }
+                cleanupDialog=dialog.create().apply{setOnDismissListener{cleanupDialog=null};show()}
+            }
+        }
+    }.start()
+}
+internal fun MainActivity.continueSavedReceive(receives:List<TransferCleanup.ReceiveDraft>){
+    if(!ensureOnlineForTransfer(false))return
+    fun populate(draft:TransferCleanup.ReceiveDraft){
+        if(configurationLocked() || TransferService.isBusy())return
+        val restored=TransferCleanup.savedReceive(this,draft.id)
+        if(restored==null){alert("This saved transfer is no longer available.");return}
+        TransferService.saveState(this,restored,sync=true)
+        selectMode(draft.mode)
+        selectTab("transfer")
+        code.setText(draft.input)
+        previous="";render()
+        screenScroll.smoothScrollTo(0,0)
+    }
+    if(receives.size==1){populate(receives.single());return}
+    val labels=receives.map{draft->
+        val name=if(draft.mode=="EasySendMe")"${draft.mode} · ${draft.input}" else draft.mode
+        if(draft.updatedAt>0)"$name · ${formatTimestamp(draft.updatedAt)}" else name
+    }
+    AlertDialog.Builder(this).setTitle("Continue which receive?").setItems(labels.toTypedArray()){_,index->populate(receives[index])}
+        .setNegativeButton("Cancel",null).show()
+}
+

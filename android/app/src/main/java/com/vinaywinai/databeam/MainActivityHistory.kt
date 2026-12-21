@@ -1,0 +1,363 @@
+package com.vinaywinai.databeam
+import android.app.*
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.doOnNextLayout
+import androidx.core.view.doOnPreDraw
+import android.graphics.Bitmap
+import android.content.*
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.*
+import android.view.*
+import android.widget.*
+import org.json.*
+import java.io.File
+import java.util.UUID
+
+
+internal fun MainActivity.openTransferHistory(direction:String="receive"){
+    historyDirection=direction
+    renderedHistorySignature=""
+    selectTab("history")
+}
+internal fun MainActivity.copyTextToClipboard(label:String,text:String,toastMessage:String="Text copied"){
+    runCatching{
+        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label,text))
+        Toast.makeText(this,toastMessage,Toast.LENGTH_SHORT).show()
+    }.onFailure{alert(it.message ?: "Could not copy text")}
+}
+internal fun MainActivity.sendHistoryTitle(entry:JSONObject):String {
+    TransferCleanup.textTitle(entry.optString("text"))?.let{return it}
+    val names=entry.optJSONArray("payloadNames") ?: entry.optJSONArray("sourceNames")
+    val first=names?.optString(0).orEmpty()
+    val count=names?.length() ?: 0
+    return when {
+        first.isNotEmpty() && count>1->"$first + ${count-1} more"
+        first.isNotEmpty()->first
+        else->"${entry.optString("mode")} send"
+    }
+}
+internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
+    if(!hasHistoryPanel())return
+    if(force || historyDirection!=lastHistoryTabDirection){
+        lastHistoryTabDirection=historyDirection
+        styleTabButton(historyReceiveTab,historyDirection=="receive")
+        styleTabButton(historySendTab,historyDirection=="send")
+    }
+    val busy=TransferService.isBusy()
+    // Stat-signature gate BEFORE the disk load (A1): unchanged catalog +
+    // same direction/filters/busy means the rendered panel is current.
+    val stamp=TransferCleanup.historyStamp(this)
+    val stampSig="$stamp|$historyDirection|${historyStatusFilter.name}|${historyEngineFilter.name}|$busy"
+    if(!force && stampSig==renderedHistoryStamp && renderedHistorySignature.isNotEmpty())return
+    val all=if(historyDirection=="send")TransferCleanup.sendHistory(this) else TransferCleanup.receiveHistory(this)
+    val hasCompleted=all.any{it.optString("status")=="complete"}
+    historyClearCompleted.visibility=if(hasCompleted)View.VISIBLE else View.GONE
+    historyClearCompleted.isEnabled=!busy
+    val items=all.filter{HistoryFilter.matches(it.optString("status"),it.optString("mode"),historyStatusFilter,historyEngineFilter)}
+    val signature=buildString{
+        append(historyDirection).append('|').append(historyStatusFilter.name).append('|').append(historyEngineFilter.name).append('|').append(busy)
+        for(item in items){
+            append('|').append(item.optString("id")).append(':')
+                .append(item.optString("status")).append(':')
+                .append(item.optLong("done")).append(':')
+                .append(item.optLong("updatedAt")).append(':')
+                .append(item.optBoolean("crocMoved") || item.optBoolean("nativeMoved")).append(':')
+                .append(item.optBoolean("isText"))
+        }
+    }
+    if(!force && signature==renderedHistorySignature){renderedHistoryStamp=stampSig;return}
+    renderedHistorySignature=signature
+    renderedHistoryStamp=stampSig
+    historyList.removeAllViews()
+    historyEmpty.visibility=if(items.isEmpty())View.VISIBLE else View.GONE
+    historyList.visibility=if(items.isEmpty())View.GONE else View.VISIBLE
+    historyEmpty.text=when {
+        all.isEmpty() && historyDirection=="send"->"Sent files and unfinished shares will appear here."
+        all.isEmpty()->"Received files, text, and unfinished downloads will appear here."
+        else->"No matching transfers."
+    }
+    for(entry in items){
+        val mode=entry.optString("mode")
+        val state=TransferLabels.title(entry)
+        val total=entry.optLong("total")
+        val done=entry.optLong("done")
+        val statusValue=entry.optString("status")
+        val complete=statusValue=="complete"
+        val active=statusValue in listOf("running","stopping") || (historyDirection=="receive" && entry.optBoolean("connectionRetained"))
+        val details=crocHistoryDetails(entry)
+        val wrapper=if(historyDirection=="receive")TransferCleanup.receiveWrapper(entry) else ""
+        val availableFolder=wrapper.takeUnless{entry.optBoolean("crocMoved") || entry.optBoolean("nativeMoved")}.orEmpty()
+        val isText=historyDirection=="receive" && entry.optBoolean("isText")
+        val canUnwrap=historyDirection=="receive" && complete && !active && !isText && availableFolder.isNotEmpty() &&
+            entry.optString("saveFolder").isEmpty() && Build.VERSION.SDK_INT>=29
+        val titleText=when {
+            historyDirection=="send"->sendHistoryTitle(entry)
+            isText->entry.optString("textPreview").ifBlank{"Text receive"}
+            else->{
+                val names=entry.optJSONArray("payloadNames")
+                wrapper.ifBlank{names?.optString(0).orEmpty().ifBlank{"$mode receive"}}
+            }
+        }
+        val subText=when {
+            historyDirection=="send"->{
+                val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
+                val broadcast=if(TransferLabels.broadcast(entry))" · Broadcast" else ""
+                "$mode$broadcast · $state$size"
+            }
+            isText->{
+                val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
+                val truncated=if(entry.optBoolean("textTruncated"))" · preview saved" else ""
+                "$mode · $state$size$truncated"
+            }
+            else->{
+                val progress=if(total>0)" · ${ProgressEvents.size(done)} of ${ProgressEvents.size(total)}" else ""
+                "$mode · $state$progress"
+            }
+        }
+        val metaList=if(historyDirection=="send"){
+            historyDetailsWithFallback(entry)
+        } else if(complete) details else emptyList()
+        val card=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            background=rounded(Color.rgb(20,20,20))
+            setPadding(dp(14),dp(12),dp(14),dp(12))
+            isClickable=true;isFocusable=true
+            addView(TextView(this@refreshHistoryPanel).apply{
+                text=titleText;textSize=15f;setTextColor(ink)
+                setTypeface(typeface,android.graphics.Typeface.BOLD)
+            })
+            addView(TextView(this@refreshHistoryPanel).apply{
+                text=subText;textSize=13f;setTextColor(Color.LTGRAY);setPadding(0,dp(2),0,0)
+            })
+            if(metaList.isNotEmpty()){
+                addView(TextView(this@refreshHistoryPanel).apply{
+                    text=metaList.joinToString(" · ");textSize=12f
+                    setTextColor(if(complete)accent else Color.rgb(180,180,180))
+                    setPadding(0,dp(2),0,0)
+                })
+            }
+            if(!complete){
+                val msg=entry.optString("message").ifBlank{TransferLabels.interruptedMessage(entry)}
+                if(msg.isNotBlank()){
+                    addView(TextView(this@refreshHistoryPanel).apply{
+                        text=msg;textSize=12f;maxLines=4;setTextColor(Color.rgb(255,195,110));setPadding(0,dp(2),0,0)
+                    })
+                }
+            }
+            if(!active){
+                val actionsRow=LinearLayout(this@refreshHistoryPanel).apply{
+                    orientation=LinearLayout.HORIZONTAL
+                    gravity=Gravity.CENTER_VERTICAL
+                    setPadding(0,dp(8),0,0)
+                }
+                fun itemButton(label:String,action:()->Unit)=Button(this@refreshHistoryPanel).apply{
+                    text=label;isAllCaps=false;textSize=13f;setTextColor(ink);isEnabled=!busy
+                    background=rounded(Color.rgb(32,32,32));setPadding(dp(12),0,dp(12),0)
+                    minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
+                    actionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(38)).apply{marginEnd=dp(8)})
+                    setSafeClick(action=action)
+                }
+                if(isText && complete)itemButton("Copy"){
+                    val id=entry.optString("id")
+                    runAsyncUi({TransferCleanup.readReceivedText(this@refreshHistoryPanel,id)}){outcome->
+                        val text=outcome.getOrNull()
+                        if(text!=null)copyTextToClipboard("Received text",text)
+                        else alert("Saved text is no longer available")
+                    }
+                }
+                if(canUnwrap)itemButton("Unwrap"){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}
+                if(historyDirection=="send"){
+                    itemButton("Clear"){confirmRemoveSendHistory(entry){refreshHistoryPanel(true)}}
+                }else{
+                    itemButton("Clear"){confirmRemoveCrocHistory(entry,complete){refreshHistoryPanel(true)}}
+                }
+                actionsRow.addView(View(this@refreshHistoryPanel),LinearLayout.LayoutParams(0,0,1f))
+                actionsRow.addView(TextView(this@refreshHistoryPanel).apply{
+                    text="Tap for more";textSize=12f;setTextColor(Color.rgb(155,165,175))
+                })
+                addView(actionsRow)
+            }else{
+                addView(TextView(this@refreshHistoryPanel).apply{
+                    text="Tap for more";textSize=12f;setTextColor(Color.rgb(155,165,175))
+                    gravity=Gravity.END;setPadding(0,dp(6),0,0)
+                })
+            }
+            setOnClickListener{
+                if(historyDirection=="send")showSendHistoryEntry(entry,::sendHistoryTitle){refreshHistoryPanel(true)}
+                else showCrocHistoryEntry(entry){refreshHistoryPanel(true)}
+            }
+        }
+        historyList.addView(card,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
+    }
+}
+internal fun MainActivity.unwrapHistoryEntry(entry:JSONObject,onChanged:(()->Unit)?=null){
+    check(!TransferService.isBusy()){"Finish the active transfer first"}
+    runAsyncUi({TransferCleanup.moveReceive(this,entry)}){result->
+        result.onSuccess{
+            alert("Files moved to Downloads / DataBeam")
+            onChanged?.invoke()
+            render()
+        }.onFailure{alert(it.message ?: "Could not move files")}
+    }
+}
+internal fun MainActivity.confirmRemoveSendHistory(entry:JSONObject,onChanged:()->Unit)=
+    confirmAsyncAction("Remove this send history entry? Your source files will stay.","Remove","Could not remove transfer",
+        {TransferCleanup.discardSend(this,entry.getString("id"))},{onChanged();render()})
+internal fun MainActivity.historyDetailsWithFallback(entry:JSONObject):List<String> =
+    crocHistoryDetails(entry).ifEmpty{entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()}
+internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObject)->String,onChanged:()->Unit){
+    val mode=entry.optString("mode")
+    val complete=entry.optString("status")=="complete"
+    val active=entry.optString("status") in listOf("running","stopping")
+    val details=historyDetailsWithFallback(entry)
+    val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
+    val dialog=AlertDialog.Builder(this).setTitle(titleOf(entry))
+        .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
+        .setNegativeButton("Close",null)
+    if(!active && TransferLabels.hasSendPayload(entry) && mode in AppSettings.modes(this)){
+        dialog.setPositiveButton("Resend"){_,_->
+            runCatching{
+                check(!configurationLocked() && !TransferService.isBusy()){"Finish or end the active transfer first"}
+                restoreSendPayload(entry,allowCompleted=true)
+            }.onFailure{alert(it.message ?: "Could not resend")}
+        }
+    }
+    if(!active && !TransferService.isBusy()){
+        dialog.setNeutralButton("Clear"){_,_->confirmRemoveSendHistory(entry,onChanged)}
+    }
+    dialog.show()
+}
+internal fun MainActivity.crocHistoryDetails(entry:JSONObject):List<String> = buildList {
+    entry.optLong("completedAt").takeIf{it>0L}?.let{add(formatTimestamp(it))}
+    TransferTiming.elapsedText(entry).takeIf(String::isNotBlank)?.let(::add)
+    entry.optString("route").takeIf(TransferRoute::isKnown)?.let{add(TransferRoute.label(listOf(it)))}
+}
+
+internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->Unit)?=null){
+    val mode=entry.optString("mode")
+    val complete=entry.optString("status")=="complete"
+    val active=entry.optString("status") in listOf("running","stopping") || entry.optBoolean("connectionRetained")
+    val wrapper=TransferCleanup.receiveWrapper(entry)
+    val availableFolder=wrapper.takeUnless{entry.optBoolean("crocMoved") || entry.optBoolean("nativeMoved")}.orEmpty()
+    val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+crocHistoryDetails(entry)
+    if(entry.optBoolean("isText")){
+        val id=entry.optString("id")
+        runAsyncUi({TransferCleanup.readReceivedText(this,id)}){outcome->
+            val savedText=outcome.getOrNull()
+            val previewTitle=entry.optString("textPreview").ifBlank{"Text receive"}
+            val body=when {
+                savedText==null->"Saved text is no longer available."
+                savedText.length>4000->savedText.take(4000)+"\n… (copy for full text)"
+                else->savedText
+            }
+            val messageText=(summary.filter(String::isNotBlank).distinct()+body).joinToString("\n\n")
+            val dialog=AlertDialog.Builder(this).setTitle(previewTitle)
+                .setMessage(messageText)
+                .setNegativeButton("Close",null)
+            if(savedText!=null)dialog.setPositiveButton("Copy text"){_,_->
+                copyTextToClipboard("Received text",savedText)
+            }
+            if(!active && !TransferService.isBusy())dialog.setNeutralButton("Clear"){_,_->
+                confirmRemoveCrocHistory(entry,complete,onChanged)
+            }
+            dialog.show()
+        }
+        return
+    }
+    val dialog=AlertDialog.Builder(this).setTitle(wrapper.ifBlank{"$mode receive"})
+        .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
+        .setNegativeButton("Close",null)
+    if(!active)dialog.setPositiveButton(if(complete)"Open folder" else "Resume"){_,_->
+        runCatching{
+            if(!complete)check(!configurationLocked() && !TransferService.isBusy()){"Finish or end the active transfer first"}
+            when {
+                complete->openDownloadFolder(entry.optString("saveFolder"),availableFolder)
+                mode=="Croc"->showCrocResume(entry)
+                entry.optBoolean("nativeReadyToSave")->start(entry)
+                else->{
+                    val restored=checkNotNull(TransferCleanup.savedReceive(this,entry.getString("id"))){"Saved download is no longer available"}
+                    TransferService.saveState(this,restored,sync=true)
+                    selectMode(mode);selectTab("transfer");code.setText(receivedCodeText(restored));previous="";render()
+                    showResume()
+                }
+            }
+        }
+            .onFailure{alert(it.message ?: "Could not open transfer")}
+    }
+    if(!active && !TransferService.isBusy())dialog.setNeutralButton(if(complete)"Clear" else "Discard partial files"){_,_->
+        confirmRemoveCrocHistory(entry,complete,onChanged)
+    }
+    dialog.show()
+}
+
+internal fun MainActivity.confirmRemoveCrocHistory(entry:JSONObject,complete:Boolean,onChanged:(()->Unit)?=null){
+    val prompt=when {
+        entry.optBoolean("isText") && complete->"Remove this received text from history?"
+        complete->"Remove this history entry? Saved files will stay."
+        else->"Delete the partial data for this transfer? Files already saved will stay."
+    }
+    confirmAsyncAction(prompt,"Remove","Could not remove transfer",
+        {TransferCleanup.discardReceive(this,entry.getString("id"))},{onChanged?.invoke();render()})
+}
+internal fun MainActivity.crocResumeCode(raw:String):String =
+    QrSharing.reconnectValue(raw,"Croc"){NativeBridge.hash(it).isNotEmpty()}
+
+internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
+    require(!TransferService.isBusy() && !configurationLocked()){"Finish or end the active transfer first"}
+    if(entry.optBoolean("crocReadyToSave")){start(JSONObject(entry.toString()).put("resumingCroc",true));return}
+    val entryRelay=entry.optString("relay")
+    if(!ensureOnlineForMode("Croc",false,entryRelay))return
+    val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entryRelay)
+    val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
+    val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
+    val (panel,input)=buildQrInputPanel(canChange,{launchQrScanner(crocHistoryScanner)}){
+        setText(draft ?: entry.optString("code"));isEnabled=canChange
+    }
+    var updatingDialogSas=false
+    val sasCheckbox=CheckBox(this).apply{
+        text="Verify 2 code words before transfer (2FA)"
+        isEnabled=!TransferService.isBusy()
+        isChecked=verifySasReceiveChoice.isChecked
+        setOnCheckedChangeListener{_,checked->
+            if(updatingDialogSas)return@setOnCheckedChangeListener
+            if(configurationLocked() || TransferService.isBusy()){
+                updatingDialogSas=true
+                try{isChecked=!checked}finally{updatingDialogSas=false}
+                return@setOnCheckedChangeListener
+            }
+            setVerifySasChecked(false,checked)
+            if(!checked){
+                entry.remove("crocSasResumeToken")
+                clearSavedSasToken("receive")
+                val snapshot=JSONObject(entry.toString())
+                TransferCleanup.enqueue{
+                    TransferCleanup.updateSasAndClearTokens(applicationContext,snapshot,"receive")
+                }
+            }
+        }
+        panel.addView(this)
+    }
+    crocHistoryDialog?.dismiss()
+    crocHistoryId=entry.getString("id");crocHistoryInput=input
+    crocHistoryDialog=AlertDialog.Builder(this).setTitle("Resume Croc receive")
+        .setMessage(if(canChange)"Enter the sender’s current code. You’ll review any changes to the file list." else "Ask the sender to share the original files with the original code.")
+        .setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Resume"){_,_->
+            if(!ensureOnlineForTransfer(allowLanCroc))return@setPositiveButton
+            runCatching{
+                val entered=crocResumeCode(input.text.toString())
+                start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",sasCheckbox.isChecked))
+            }.onFailure{alert(it.message ?: "Could not resume")}
+        }.create().also{dialog->
+            dialog.setOnDismissListener{if(crocHistoryDialog===dialog){crocHistoryDialog=null;crocHistoryId=null;crocHistoryInput=null}}
+            dialog.show()
+        }
+}
+
+

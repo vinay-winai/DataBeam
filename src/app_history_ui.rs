@@ -1,0 +1,599 @@
+use crate::*;
+use eframe::egui;
+use std::path::PathBuf;
+use egui::RichText;
+
+impl DataBeamApp {
+    pub(crate) fn show_history_page(&mut self, ui: &mut egui::Ui) {
+        let p = Palette::for_ui(ui);
+        section_header(ui, "🕒", "Transfer history");
+        let Some(directory) = Self::croc_history_path() else {
+            ui.label("Transfer history is unavailable.");
+            return;
+        };
+        let busy = self.transfer_state == TransferState::Running;
+        let mut selected_native = None;
+        let mut resend_entry: Option<croc_history::SendEntry> = None;
+
+        card_frame(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut self.history_tab,
+                    croc_history::HistoryDirection::Receive,
+                    "Receive",
+                );
+                ui.selectable_value(
+                    &mut self.history_tab,
+                    croc_history::HistoryDirection::Send,
+                    "Send",
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for status in [
+                    croc_history::HistoryStatusFilter::All,
+                    croc_history::HistoryStatusFilter::Partial,
+                    croc_history::HistoryStatusFilter::Complete,
+                ] {
+                    ui.selectable_value(
+                        &mut self.history_status_filter,
+                        status,
+                        status.label(),
+                    );
+                }
+                ui.separator();
+                egui::ComboBox::from_id_salt("history_engine_filter")
+                    .selected_text(self.history_engine_filter.label())
+                    .show_ui(ui, |ui| {
+                        for engine in [
+                            croc_history::HistoryEngineFilter::All,
+                            croc_history::HistoryEngineFilter::Croc,
+                            croc_history::HistoryEngineFilter::Sendme,
+                            croc_history::HistoryEngineFilter::EasySendMe,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.history_engine_filter,
+                                engine,
+                                engine.label(),
+                            );
+                        }
+                    });
+            });
+        });
+        ui.add_space(6.0);
+
+        enum HistoryAction {
+            OpenFolder(PathBuf),
+            Unwrap(usize),
+            ViewText(usize),
+            CopyText(usize),
+            ResumeCroc(usize),
+            ResumeNative(usize),
+            DiscardReceive(usize),
+            Resend(usize),
+            DiscardSend(usize),
+        }
+        let mut action: Option<HistoryAction> = None;
+
+        self.ensure_history_cache(ui.ctx(), &directory, busy);
+        match self.history_tab {
+            croc_history::HistoryDirection::Receive => {
+                if Self::history_clear_completed_button(ui, busy, self.cached_receive_history.iter().any(|(e, _)| e.complete)) {
+                    self.history_clear_completed = Some(croc_history::HistoryDirection::Receive);
+                }
+                let mut any_matching = false;
+                for (index, (entry, title)) in self.cached_receive_history.iter().enumerate() {
+                    if !croc_history::item_matches(entry, self.history_status_filter, self.history_engine_filter) {
+                        continue;
+                    }
+                    any_matching = true;
+                    ui.push_id(&entry.id, |ui| {
+                        card_frame(ui, |ui| {
+                            ui.label(RichText::new(title).strong());
+                            let status = if entry.complete { "Received" }
+                                else if entry.ready_to_save { "Ready to save" }
+                                else { "Interrupted" };
+                            if entry.is_text {
+                                let size_part = if entry.total > 0 {
+                                    format!(" · {}", backend::format_size_unit(entry.total))
+                                } else {
+                                    String::new()
+                                };
+                                ui.label(format!("{} · {status}{size_part}", entry.mode.label()));
+                            } else {
+                                ui.label(format!(
+                                    "{} · {status} · {} of {}",
+                                    entry.mode.label(),
+                                    backend::format_size_unit(entry.done),
+                                    backend::format_size_unit(entry.total)
+                                ));
+                            }
+                            if entry.complete {
+                                Self::history_metadata_label(
+                                    ui,
+                                    p,
+                                    entry.completed_at,
+                                    entry.elapsed_ms,
+                                    entry.route,
+                                );
+                            }
+                            if !entry.complete && !entry.error.is_empty() {
+                                ui.label(RichText::new(&entry.error).color(p.text_muted));
+                            }
+                            ui.add_space(4.0);
+                            ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
+                                if entry.complete && entry.is_text {
+                                    if ui.button("View").clicked() {
+                                        action = Some(HistoryAction::ViewText(index));
+                                    }
+                                    if ui.button("Copy text").clicked() {
+                                        action = Some(HistoryAction::CopyText(index));
+                                    }
+                                } else if entry.complete {
+                                    if ui.button("Open folder").clicked() {
+                                        action = Some(HistoryAction::OpenFolder(entry.location().to_path_buf()));
+                                    }
+                                    if entry.wrapper.is_some() && ui.button("Unwrap").clicked() {
+                                        action = Some(HistoryAction::Unwrap(index));
+                                    }
+                                } else if ui.button("Resume").clicked() {
+                                    if entry.mode == croc_history::ReceiveMode::Croc {
+                                        action = Some(HistoryAction::ResumeCroc(index));
+                                    } else {
+                                        action = Some(HistoryAction::ResumeNative(index));
+                                    }
+                                }
+                                if ui.button(if entry.complete { "Remove from history" } else { "Discard partial files" }).clicked() {
+                                    action = Some(HistoryAction::DiscardReceive(index));
+                                }
+                            }));
+                        });
+                        ui.add_space(4.0);
+                    });
+                }
+                Self::history_empty_state_card(
+                    ui,
+                    self.cached_receive_history.is_empty(),
+                    any_matching,
+                    "Received files, text, and unfinished downloads will appear here.",
+                    "No matching receive transfers.",
+                );
+            }
+            croc_history::HistoryDirection::Send => {
+                if Self::history_clear_completed_button(ui, busy, self.cached_send_history.iter().any(|e| e.complete)) {
+                    self.history_clear_completed = Some(croc_history::HistoryDirection::Send);
+                }
+                let mut any_matching = false;
+                for (index, entry) in self.cached_send_history.iter().enumerate() {
+                    if !croc_history::item_matches(entry, self.history_status_filter, self.history_engine_filter) {
+                        continue;
+                    }
+                    any_matching = true;
+                    ui.push_id(&entry.id, |ui| {
+                        card_frame(ui, |ui| {
+                            ui.label(RichText::new(&entry.title).strong());
+                            let status = if entry.complete { "Sent" } else { "Incomplete" };
+                            let mode_note = if entry.broadcast { " · Broadcast" } else { "" };
+                            let size_part = if entry.total > 0 {
+                                format!(" · {}", backend::format_size_unit(entry.total))
+                            } else {
+                                String::new()
+                            };
+                            ui.label(format!("{}{mode_note} · {status}{size_part}", entry.mode.label()));
+                            Self::history_metadata_label(
+                                ui,
+                                p,
+                                entry.completed_at.or(Some(entry.updated)),
+                                entry.elapsed_ms,
+                                entry.route,
+                            );
+                            if !entry.complete && !entry.error.is_empty() {
+                                ui.label(RichText::new(&entry.error).color(p.text_muted));
+                            }
+                            ui.add_space(4.0);
+                            ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
+                                if entry.can_resend() && ui.button("Resend").clicked() {
+                                    action = Some(HistoryAction::Resend(index));
+                                }
+                                if ui.button("Remove from history").clicked() {
+                                    action = Some(HistoryAction::DiscardSend(index));
+                                }
+                            }));
+                        });
+                        ui.add_space(4.0);
+                    });
+                }
+                Self::history_empty_state_card(
+                    ui,
+                    self.cached_send_history.is_empty(),
+                    any_matching,
+                    "Sent files and unfinished shares will appear here.",
+                    "No matching send transfers.",
+                );
+            }
+        }
+
+        match action {
+            Some(HistoryAction::OpenFolder(location)) => {
+                if let Err(error) = open::that(location) {
+                    self.show_toast(error.to_string(), ERROR);
+                }
+            }
+            Some(HistoryAction::Unwrap(index)) => {
+                if let Some((entry, _)) = self.cached_receive_history.get_mut(index) {
+                    let outcome = croc_history::unwrap(&directory, entry);
+                    match outcome {
+                        Err(error) => self.show_toast(error.to_string(), ERROR),
+                        Ok(()) => self.invalidate_history_cache(),
+                    }
+                }
+            }
+            Some(HistoryAction::ViewText(index) | HistoryAction::CopyText(index)) => {
+                let is_copy = matches!(action, Some(HistoryAction::CopyText(_)));
+                if let Some((entry, title)) = self.cached_receive_history.get(index) {
+                    match croc_history::read_received_text(&directory, &entry.id) {
+                        Ok(text) if is_copy => {
+                            self.copy_with_toast(ui.ctx(), text, "Text copied");
+                        }
+                        Ok(text) => {
+                            self.history_view_text = Some((title.clone(), text));
+                            self.history_text_copied_until = None;
+                        }
+                        Err(_) => self.show_toast("Saved received text is no longer available.".to_string(), ERROR),
+                    }
+                }
+            }
+            Some(HistoryAction::ResumeCroc(index)) => {
+                if let Some((entry, _)) = self.cached_receive_history.get(index) {
+                    self.history_code = entry.code.clone().unwrap_or_default();
+                    self.cached_resume_can_change_code =
+                        Some((entry.id.clone(), entry.can_change_code(&directory)));
+                    self.history_resume = Some(entry.clone());
+                }
+            }
+            Some(HistoryAction::ResumeNative(index)) => {
+                selected_native = self.cached_receive_history.get(index).map(|(entry, _)| entry.clone());
+            }
+            Some(HistoryAction::DiscardReceive(index)) => {
+                self.history_discard = self.cached_receive_history.get(index).map(|(entry, _)| entry.clone());
+            }
+            Some(HistoryAction::Resend(index)) => {
+                resend_entry = self.cached_send_history.get(index).cloned();
+            }
+            Some(HistoryAction::DiscardSend(index)) => {
+                self.history_send_discard = self.cached_send_history.get(index).cloned();
+            }
+            None => {}
+        }
+
+        if let Some(entry) = selected_native {
+            if self.ensure_online_for_transfer(false) {
+                self.populate_native_receive(entry);
+            }
+        }
+        if let Some(entry) = resend_entry {
+            let tool = match entry.mode {
+                croc_history::ReceiveMode::Croc => SelectedTool::Croc,
+                croc_history::ReceiveMode::Sendme => SelectedTool::Sendme,
+                croc_history::ReceiveMode::EasySendMe => SelectedTool::EazySendme,
+            };
+            let draft = SendDraft {
+                tool,
+                paths: entry.paths,
+                text: entry.text,
+                custom_code: entry.code,
+                browser: entry.browser,
+                broadcast: entry.broadcast,
+                sas_resume_token: (!entry.complete).then_some(entry.sas_resume_token).flatten(),
+            };
+            if self.ensure_online_for_transfer(self.allows_offline_lan_croc(draft.tool, draft.browser))
+                && self.restore_send_draft(draft)
+            {
+                self.start_send_inner(false, true);
+            }
+        }
+    }
+
+    pub(crate) fn show_croc_history(&mut self, ctx: &egui::Context) {
+        self.render_croc_sas_prompt(ctx);
+        self.render_croc_partial_prompt(ctx);
+        let Some(directory) = Self::croc_history_path() else { return; };
+        let send_directory = directory.join("send");
+        let busy = self.transfer_state == TransferState::Running;
+        if busy {
+            if let Some(entry_id) = self.history_review_entry.clone() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+                if let Some(review) = croc_history::pending_review(&directory, &entry_id) {
+                    let mut open = true;
+                    let mut answer = None;
+                    egui::Window::new("Review updated Croc files").open(&mut open)
+                        .collapsible(false).default_width(420.0).show(ctx, |ui| {
+                            ui.label("Matching files keep their progress. Removed files are discarded from this unfinished receive.");
+                            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                                for (label, files) in [
+                                    ("Replace", &review.replaced), ("Add", &review.added), ("Remove", &review.removed),
+                                ] {
+                                    if !files.is_empty() {
+                                        ui.label(RichText::new(label).strong());
+                                        for file in files { ui.label(file.as_str()); }
+                                    }
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Keep partial files").clicked() { answer = Some(false); }
+                                if ui.button("Apply changes and resume").clicked() { answer = Some(true); }
+                            });
+                        });
+                    if let Some(apply) = answer.or_else(|| (!open).then_some(false)) {
+                        if let Err(error) = croc_history::answer_review(&directory, &entry_id, &review.id, apply) {
+                            self.show_toast(error.to_string(), ERROR);
+                        } else {
+                            self.history_review_entry = None;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.history_review_entry = None;
+        }
+        if let Some(entry) = self.history_resume.clone() {
+            let can_change = if entry.ready_to_save {
+                false
+            } else {
+                match &self.cached_resume_can_change_code {
+                    Some((cached_id, allowed)) if cached_id == &entry.id => *allowed,
+                    _ => {
+                        let allowed = entry.can_change_code(&directory);
+                        self.cached_resume_can_change_code = Some((entry.id.clone(), allowed));
+                        allowed
+                    }
+                }
+            };
+            egui::Window::new("Resume Croc receive").collapsible(false).resizable(false).show(ctx, |ui| {
+                if !entry.ready_to_save {
+                    ui.label(if can_change { "Enter the sender’s current code. You’ll review any changes to the file list." }
+                        else { "Ask the sender to share the same files using the original code." });
+                    ui.add_enabled(can_change, egui::TextEdit::singleline(&mut self.history_code));
+                    if !entry.ready_to_save && has_easy_sendme_wire_suffix(&self.history_code) {
+                        let p = Palette::for_ui(ui);
+                        ui.label(
+                            RichText::new("That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe.")
+                                .color(p.warning_text)
+                                .size(11.0),
+                        );
+                    }
+                    if !entry.ready_to_save {
+                        ui.add_space(4.0);
+                        self.render_sas_verify_checkbox(ui, false, !busy);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.history_resume = None;
+                        self.cached_resume_can_change_code = None;
+                    }
+                    let valid_code = entry.ready_to_save || self.history_code.trim().len() >= 7;
+                    if ui.add_enabled(!busy && valid_code, egui::Button::new("Resume")).clicked() {
+                        if !entry.ready_to_save
+                            && !self.ensure_online_for_transfer(
+                                self.allows_offline_lan_croc(SelectedTool::Croc, false),
+                            )
+                        {
+                            return;
+                        }
+                        let parsed = parse_croc_receive_input(&self.history_code);
+                        let code = parsed.code;
+                        if !entry.ready_to_save && has_easy_sendme_wire_suffix(&code) {
+                            self.show_toast(
+                                "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe.".to_string(),
+                                WARNING,
+                            );
+                            return;
+                        }
+                        let (binary, resume_relay, resume_relay_password) = if entry.ready_to_save {
+                            (String::new(), None, None)
+                        } else {
+                            let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
+                                self.show_toast("Croc not found".to_string(), ERROR);
+                                return;
+                            };
+                            let (resume_relay, resume_relay_password) =
+                                match self.active_custom_croc_relay_and_password() {
+                                    Ok(Some((ep, pass))) => (Some(ep), pass),
+                                    Ok(None) => (parsed.relay.clone(), None),
+                                    Err(error) => {
+                                        self.show_toast(error, ERROR);
+                                        return;
+                                    }
+                                };
+                            (binary, resume_relay, resume_relay_password)
+                        };
+                        let review_entry = entry.id.clone();
+                        self.refresh_vpn_status();
+                        let verify_sas = self.croc_verify_sas_receive;
+                        let apply_peer_vpn = !entry.ready_to_save && parsed.peer_vpn;
+                        let (wait_secs, _) =
+                            self.effective_wait_for_direction(false, true, apply_peer_vpn);
+                        let wait_duration = std::time::Duration::from_secs(wait_secs);
+                        let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
+                        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
+                        match croc_history::start(
+                            directory.clone(),
+                            entry.destination.clone(),
+                            &binary,
+                            Some(entry),
+                            self.always_unwrap,
+                            backend::CrocReceiveOptions {
+                                code: code.clone(),
+                                confirm_sas: verify_sas,
+                                local_vpn: self.vpn_detected,
+                                allow_peer_vpn_wait,
+                                relay: resume_relay,
+                                relay_password: resume_relay_password,
+                                alternate_relay_wait: Some(alternate_wait),
+                                reconnect_timeout: Some(wait_duration),
+                                network_watch: Some(self.croc_network_watch(true)),
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok((rx, handle)) => {
+                                self.switch_tool(SelectedTool::Croc);
+                                self.reset_transfer();
+                                self.transfer_is_send = Some(false);
+                                if apply_peer_vpn {
+                                    self.peer_vpn_detected = true;
+                                }
+                                self.begin_transfer_wait_budget(false, true, apply_peer_vpn);
+                                self.view = AppView::Receive;
+                                self.receive_code = code.clone();
+                                self.transfer_code = Some(code);
+                                self.transfer_rx = Some(rx);
+                                self.transfer_handle = Some(handle);
+                                self.transfer_state = TransferState::Running;
+                                self.transfer_start_time = Some(self.animation_time);
+                                self.history_resume = None;
+                                self.cached_resume_can_change_code = None;
+                                self.history_review_entry = Some(review_entry);
+                                self.invalidate_history_cache();
+                            }
+                            Err(error) => {
+                                self.show_toast(error.to_string(), ERROR);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(entry) = self.history_discard.clone() {
+            let prompt = if entry.complete && entry.is_text {
+                "Remove this received text from history?"
+            } else if entry.complete {
+                "Remove this history entry? Saved files will stay."
+            } else {
+                "Delete the partial data for this transfer? Files already saved will stay."
+            };
+            match Self::show_history_confirm_modal(ctx, "Remove transfer", prompt, "Remove", busy) {
+                Some(false) => self.history_discard = None,
+                Some(true) => match croc_history::discard(&directory, &entry) {
+                    Err(error) => self.show_toast(error.to_string(), ERROR),
+                    Ok(()) => {
+                        self.history_discard = None;
+                        if entry.is_text {
+                            self.history_view_text = None;
+                            self.history_text_copied_until = None;
+                        }
+                        self.invalidate_history_cache();
+                    }
+                },
+                None => {}
+            }
+        }
+        if let Some(direction) = self.history_clear_completed {
+            let prompt = match direction {
+                croc_history::HistoryDirection::Receive => "Remove all completed receive history entries? Saved files will stay.",
+                croc_history::HistoryDirection::Send => "Remove all completed send history entries? Your source files will stay.",
+            };
+            match Self::show_history_confirm_modal(ctx, "Clear completed history", prompt, "Clear", busy) {
+                Some(false) => self.history_clear_completed = None,
+                Some(true) => {
+                    let outcome = match direction {
+                        croc_history::HistoryDirection::Receive => croc_history::clear_completed_receive(&directory),
+                        croc_history::HistoryDirection::Send => croc_history::clear_completed_send(&send_directory),
+                    };
+                    match outcome {
+                        Err(error) => self.show_toast(error.to_string(), ERROR),
+                        Ok(_) => {
+                            self.history_clear_completed = None;
+                            if direction == croc_history::HistoryDirection::Receive {
+                                self.history_view_text = None;
+                                self.history_text_copied_until = None;
+                            }
+                            self.invalidate_history_cache();
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Some(entry) = self.history_send_discard.clone() {
+            match Self::show_history_confirm_modal(
+                ctx,
+                "Remove send record",
+                "Remove this send history entry? Your source files will stay.",
+                "Remove",
+                busy,
+            ) {
+                Some(false) => self.history_send_discard = None,
+                Some(true) => match croc_history::discard_send(&send_directory, &entry.id) {
+                    Err(error) => self.show_toast(error.to_string(), ERROR),
+                    Ok(()) => {
+                        self.history_send_discard = None;
+                        self.invalidate_history_cache();
+                    }
+                },
+                None => {}
+            }
+        }
+    }
+
+    pub(crate) fn history_clear_completed_button(ui: &mut egui::Ui, busy: bool, has_completed: bool) -> bool {
+        if !has_completed {
+            return false;
+        }
+        let clicked = ui
+            .add_enabled_ui(!busy, |ui| ui.button("Clear completed").clicked())
+            .inner;
+        ui.add_space(4.0);
+        clicked
+    }
+
+    pub(crate) fn history_metadata_label(
+        ui: &mut egui::Ui,
+        p: Palette,
+        at: Option<u64>,
+        elapsed_ms: Option<u64>,
+        route: Option<CrocRoute>,
+    ) {
+        let meta = Self::format_history_metadata(at, elapsed_ms, route);
+        if !meta.is_empty() {
+            ui.label(RichText::new(meta).color(p.text_muted).size(11.5));
+        }
+    }
+
+    pub(crate) fn history_empty_state_card(
+        ui: &mut egui::Ui,
+        is_empty: bool,
+        any_matching: bool,
+        empty_msg: &str,
+        no_match_msg: &str,
+    ) {
+        if is_empty {
+            card_frame(ui, |ui| { ui.label(empty_msg); });
+        } else if !any_matching {
+            card_frame(ui, |ui| { ui.label(no_match_msg); });
+        }
+    }
+
+    pub(crate) fn show_history_confirm_modal(
+        ctx: &egui::Context,
+        title: &str,
+        prompt: &str,
+        confirm_label: &str,
+        busy: bool,
+    ) -> Option<bool> {
+        let mut choice = None;
+        egui::Window::new(title).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.label(prompt);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+                if ui.add_enabled(!busy, egui::Button::new(confirm_label)).clicked() {
+                    choice = Some(true);
+                }
+            });
+        });
+        choice
+    }
+
+}
