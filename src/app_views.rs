@@ -1823,7 +1823,9 @@ impl DataBeamApp {
                         } else if self.transfer_phase == TransferPhase::Transferring {
                             animated_progress_bar(ui, effective_progress, accent);
                         } else {
-                            pulsing_progress_bar(ui, self.animation_time, accent);
+                            // Keep a static track while waiting/preparing; at ~3 Hz
+                            // repaints a sliding bar looks choppy.
+                            animated_progress_bar(ui, 0.0, accent);
                         }
                         let pct_text = format!("{:>5.1}%", effective_progress * 100.0);
                         if !panel_active {

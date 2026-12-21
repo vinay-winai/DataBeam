@@ -266,32 +266,6 @@ pub fn animated_progress_bar(ui: &mut egui::Ui, progress: f32, color: Color32) {
     }
 }
 
-/// An indeterminate/pulsing progress bar for when we don't know the progress
-pub fn pulsing_progress_bar(ui: &mut egui::Ui, time: f64, color: Color32) {
-    if let Some((rect, rounding)) = paint_progress_track(ui) {
-        // Pulsing segment
-        let cycle = (time * 0.8) % 1.0;
-        let seg_width = rect.width() * 0.3;
-        let x = rect.left() + (rect.width() + seg_width) * cycle as f32 - seg_width;
-        let x_min = x.max(rect.left());
-        let x_max = (x + seg_width).min(rect.right());
-        if x_max > x_min {
-            let pulse_rect = Rect::from_min_max(
-                Pos2::new(x_min, rect.top()),
-                Pos2::new(x_max, rect.bottom()),
-            );
-            let alpha = (0.5 + 0.5 * (time * 3.0).sin() as f32).clamp(0.4, 1.0);
-            let pulse_color = Color32::from_rgba_unmultiplied(
-                color.r(),
-                color.g(),
-                color.b(),
-                (alpha * 220.0) as u8,
-            );
-            ui.painter().rect_filled(pulse_rect, rounding, pulse_color);
-        }
-    }
-}
-
 // ── Croc-style Transfer Panel ──────────────────────────────────────
 
 pub struct CrocPanelData {
