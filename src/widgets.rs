@@ -35,11 +35,12 @@ pub fn received_text_card(
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let button = egui::Button::new(
-                        RichText::new(if copied { "✅ Copied" } else { "Copy text" })
-                            .size(12.0).color(if copied { Color32::BLACK } else { p.text_primary })
+                        RichText::new(if copied { "Copied" } else { "Copy text" })
+                            .size(12.0).color(if copied { contrast_text_color(SUCCESS) } else { p.text_primary })
                     ).min_size(Vec2::new(88.0, 30.0))
-                        .fill(if copied { SUCCESS } else { p.bg_card })
-                        .stroke(Stroke::new(1.0_f32, p.border_subtle));
+                        .fill(if copied { SUCCESS } else { p.bg_card_hover })
+                        .stroke(Stroke::new(1.0_f32, if copied { SUCCESS } else { p.border_subtle }))
+                        .corner_radius(BUTTON_ROUNDING);
                     if ui.add(button).on_hover_text("Copy the complete original message").clicked() {
                         ui.ctx().copy_text(text.to_owned());
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
@@ -80,7 +81,7 @@ pub fn received_text_card(
 // ── Accent Button ──────────────────────────────────────────────────
 
 pub fn accent_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let desired_size = Vec2::new(ui.available_width().min(280.0), 36.0);
+    let desired_size = Vec2::new(ui.available_width().min(280.0), 38.0);
     accent_button_sized(ui, text, color, desired_size)
 }
 
@@ -90,24 +91,50 @@ pub fn accent_button_sized(
     color: Color32,
     size: Vec2,
 ) -> egui::Response {
+    let p = Palette::for_ui(ui);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
     if ui.is_rect_visible(rect) {
-        let bg = if response.hovered() {
-            lighten(color, 25)
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
+        let enabled = ui.is_enabled();
+        let bg = if !enabled {
+            darken(color, 18)
+        } else if pressed {
+            darken(color, 20)
+        } else if hovered {
+            lighten(color, 22)
         } else {
             color
         };
-
-        ui.painter().rect_filled(rect, BUTTON_ROUNDING, bg);
-
-        let text_color = Color32::BLACK;
-
+        let border = if pressed {
+            darken(color, 34)
+        } else if hovered {
+            lighten(color, 44)
+        } else if p.dark {
+            lighten(color, 20)
+        } else {
+            darken(color, 20)
+        };
+        let draw_rect = if pressed && enabled {
+            rect.translate(egui::vec2(0.0, 1.0))
+        } else {
+            rect
+        };
+        ui.painter().rect_filled(draw_rect, BUTTON_ROUNDING, bg);
+        ui.painter().rect_stroke(
+            draw_rect,
+            BUTTON_ROUNDING,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let text_color = contrast_text_color(bg);
         ui.painter().text(
-            rect.center(),
+            draw_rect.center(),
             egui::Align2::CENTER_CENTER,
             text,
-            FontId::new(12.0, FontFamily::Proportional),
+            FontId::new(12.5, FontFamily::Proportional),
             text_color,
         );
     }
@@ -130,15 +157,16 @@ pub fn toggle_button_sized(
         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
         |ui| {
             ui.add(
-                egui::Button::new(RichText::new(text).size(12.0).color(
-                    if selected { Color32::BLACK } else { p.text_secondary },
+                egui::Button::new(RichText::new(text).size(12.5).color(
+                    if selected { contrast_text_color(color) } else { p.text_secondary },
                 ))
                 .selected(selected)
                 .fill(if selected { color } else { p.bg_card })
-                .stroke(Stroke::new(1.0_f32, if selected { color } else { p.border_subtle }))
+                .stroke(Stroke::new(1.0_f32, if selected { lighten(color, 24) } else { p.border_subtle }))
                 .corner_radius(BUTTON_ROUNDING)
                 .min_size(size),
             )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
         },
     ).inner
 }
@@ -149,7 +177,13 @@ pub fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         .fill(p.bg_card)
         .corner_radius(CARD_ROUNDING)
         .stroke(Stroke::new(1.0_f32, p.border_subtle))
-        .inner_margin(egui::Margin::same(12))
+        .shadow(egui::Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.dark { 48 } else { 14 }),
+        })
+        .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             add_contents(ui);
         });
@@ -426,12 +460,28 @@ pub fn tool_card(
     content.add_space(2.0);
     content.label(RichText::new(description).size(12.0).color(p.text_secondary));
 
-    let response = card.allocate_space(ui).interact(Sense::click());
+    let response = card
+        .allocate_space(ui)
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if available && (response.hovered() || response.has_focus()) {
         card.frame.fill = p.bg_card_hover;
         card.frame.stroke.color = color;
     }
+    card.frame.shadow = egui::Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 40 } else { 12 }),
+    };
     card.paint(ui);
+    if selected {
+        let strip = Rect::from_min_size(
+            response.rect.left_top() + egui::vec2(3.0, 12.0),
+            Vec2::new(3.0, (response.rect.height() - 24.0).max(8.0)),
+        );
+        ui.painter().rect_filled(strip, CornerRadius::same(2), color);
+    }
     response
 }
 
@@ -492,11 +542,11 @@ pub fn code_display_with_copy(
     let p = Palette::for_ui(ui);
     let mut copied = false;
     let id = ui.id().with(code);
-    let mut btn_text = "📋 Copy";
+    let mut btn_text = "Copy";
     if show_copy {
         if let Some(time) = ui.data(|d| d.get_temp::<f64>(id)) {
             if ui.input(|i| i.time) - time < 2.0 {
-                btn_text = "✅ Copied";
+                btn_text = "Copied";
             }
         }
     }
@@ -514,7 +564,33 @@ pub fn code_display_with_copy(
                 ui.label(RichText::new(label).size(11.0).color(Color32::BLACK));
                 if show_copy {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if accent_button_sized(ui, btn_text, lighten(color, 28), Vec2::new(76.0, 24.0)).clicked() {
+                        let copy_bg = lighten(color, 28);
+                        let (rect, response) = ui.allocate_exact_size(Vec2::new(72.0, 24.0), Sense::click());
+                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if ui.is_rect_visible(rect) {
+                            let bg = if response.is_pointer_button_down_on() {
+                                color
+                            } else if response.hovered() {
+                                lighten(copy_bg, 16)
+                            } else {
+                                copy_bg
+                            };
+                            ui.painter().rect_filled(rect, BUTTON_ROUNDING, bg);
+                            ui.painter().rect_stroke(
+                                rect,
+                                BUTTON_ROUNDING,
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 45)),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                btn_text,
+                                FontId::new(12.0, FontFamily::Proportional),
+                                Color32::BLACK,
+                            );
+                        }
+                        if response.clicked() {
                             let current_time = ui.input(|i| i.time);
                             ui.ctx().copy_text(code.to_string());
                             ui.data_mut(|d| d.insert_temp(id, current_time));
@@ -568,6 +644,14 @@ fn lighten(color: Color32, amount: u8) -> Color32 {
         color.r().saturating_add(amount),
         color.g().saturating_add(amount),
         color.b().saturating_add(amount),
+    )
+}
+
+fn darken(color: Color32, amount: u8) -> Color32 {
+    Color32::from_rgb(
+        color.r().saturating_sub(amount),
+        color.g().saturating_sub(amount),
+        color.b().saturating_sub(amount),
     )
 }
 

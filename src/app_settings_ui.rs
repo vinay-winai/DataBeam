@@ -599,7 +599,7 @@ impl DataBeamApp {
                 ui.horizontal(|ui| {
                     if browser_send {
                         self.copy_browser_link_button(ui, &qr_payload, accent);
-                    } else if accent_button_sized(ui, "📋 Copy Code", accent, Vec2::new(100.0, 24.0))
+                    } else if accent_button_sized(ui, "Copy Code", accent, Vec2::new(96.0, 26.0))
                         .clicked()
                     {
                         self.copy_with_toast(ui.ctx(), code.clone(), "Code copied");

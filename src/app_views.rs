@@ -1325,7 +1325,7 @@ impl DataBeamApp {
                 self.show_transfer_status(ui);
                 ui.add_space(8.0);
                 let accent = self.engine_color();
-                if accent_button_sized(ui, "🆕 New Transfer", accent, Vec2::new(130.0, 32.0))
+                if accent_button_sized(ui, "New Transfer", accent, Vec2::new(130.0, 32.0))
                     .clicked()
                 {
                     self.reset_transfer();
@@ -1336,11 +1336,11 @@ impl DataBeamApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let accent = self.engine_color();
-                    if accent_button_sized(ui, "🔄 Retry", accent, Vec2::new(100.0, 32.0)).clicked()
+                    if accent_button_sized(ui, "Retry", accent, Vec2::new(92.0, 32.0)).clicked()
                     {
                         self.retry_send(false);
                     }
-                    if accent_button_sized(ui, "🆕 New", accent, Vec2::new(100.0, 32.0)).clicked()
+                    if accent_button_sized(ui, "New", accent, Vec2::new(86.0, 32.0)).clicked()
                     {
                         self.clear_send_sas_resume_token();
                         self.reset_transfer();
@@ -1667,7 +1667,7 @@ impl DataBeamApp {
                         .or_else(|| self.effective_receive_folder()) {
                         if accent_button_sized(
                             ui,
-                            "📂 Open Folder",
+                            "Open Folder",
                             self.engine_color(),
                             Vec2::new(100.0, 32.0),
                         )
@@ -1682,7 +1682,7 @@ impl DataBeamApp {
                 self.show_transfer_status(ui);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if accent_button_sized(ui, "🆕 New", self.engine_color(), Vec2::new(100.0, 32.0))
+                    if accent_button_sized(ui, "New", self.engine_color(), Vec2::new(86.0, 32.0))
                         .clicked()
                     {
                         self.reset_transfer();
@@ -1690,7 +1690,7 @@ impl DataBeamApp {
                     }
                     if self.selected_tool != SelectedTool::Croc {
                         let fresh_ticket = matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_));
-                        let (label, width) = if fresh_ticket { ("Get fresh ticket", 130.0) } else { ("🔄 Retry", 100.0) };
+                        let (label, width) = if fresh_ticket { ("Get fresh ticket", 130.0) } else { ("Retry", 92.0) };
                         if accent_button_sized(ui, label, self.engine_color(), Vec2::new(width, 32.0)).clicked() {
                             self.retry_receive(false);
                         }
@@ -2047,7 +2047,7 @@ impl DataBeamApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if accent_button_sized(ui, "🔳 Show QR", color, Vec2::new(100.0, 24.0))
+                        if accent_button_sized(ui, "Show QR", color, Vec2::new(92.0, 26.0))
                             .clicked()
                         {
                             wants_show_qr = true;
@@ -2064,7 +2064,7 @@ impl DataBeamApp {
                 ui.add_space(6.0);
                 if accent_button_sized(
                     ui,
-                    "📋 Copy Log",
+                    "Copy Log",
                     self.engine_color(),
                     Vec2::new(90.0, 22.0),
                 )

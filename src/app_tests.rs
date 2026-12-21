@@ -4545,7 +4545,7 @@ fn croc_browser_send_shows_only_copy_link_without_copy_code() {
         "expected Show QR button in Croc browser transfer card: {labels:?}"
     );
     assert!(
-        !labels.iter().any(|(text, _)| text.contains("Copy Code") || text.contains("📋 Copy")),
+        !labels.iter().any(|(text, _)| text.contains("Copy Code") || text == "Copy"),
         "browser Croc send must not show Copy Code button: {labels:?}"
     );
 
@@ -4572,7 +4572,7 @@ fn croc_browser_send_shows_only_copy_link_without_copy_code() {
         "non-browser Croc send QR popup must keep Copy Code: {regular_labels:?}"
     );
     assert!(
-        regular_labels.iter().any(|(text, _)| text.contains("📋 Copy")),
+        regular_labels.iter().any(|(text, _)| text == "Copy"),
         "non-browser Croc send card must keep Copy button: {regular_labels:?}"
     );
 }

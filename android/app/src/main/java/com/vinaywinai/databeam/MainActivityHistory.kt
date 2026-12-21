@@ -126,7 +126,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
         } else if(complete) details else emptyList()
         val card=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
-            background=rounded(Color.rgb(20,20,20))
+            background=cardSurface(Color.rgb(24,28,36),radiusDp=12)
             setPadding(dp(14),dp(12),dp(14),dp(12))
             isClickable=true;isFocusable=true
             addView(TextView(this@refreshHistoryPanel).apply{
@@ -158,8 +158,9 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                     setPadding(0,dp(8),0,0)
                 }
                 fun itemButton(label:String,action:()->Unit)=Button(this@refreshHistoryPanel).apply{
+                    stateListAnimator=null;elevation=0f;translationZ=0f
                     text=label;isAllCaps=false;textSize=13f;setTextColor(ink);isEnabled=!busy
-                    background=rounded(Color.rgb(32,32,32));setPadding(dp(12),0,dp(12),0)
+                    background=rippleRounded(Color.rgb(34,40,51),radiusDp=10,strokeColor=Color.rgb(54,62,78));setPadding(dp(12),0,dp(12),0)
                     minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
                     actionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(38)).apply{marginEnd=dp(8)})
                     setSafeClick(action=action)

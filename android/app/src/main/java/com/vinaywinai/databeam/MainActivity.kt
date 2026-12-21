@@ -290,9 +290,17 @@ class MainActivity:ComponentActivity() {
     internal fun formatTimestamp(ms:Long):String=java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT).format(java.util.Date(ms))
     internal fun View.setSafeClick(fallback:String="Operation failed",action:()->Unit)=
         setOnClickListener{runCatching(action).onFailure{alert(it.message ?: fallback)}}
-    internal fun styleTabButton(button:Button,active:Boolean,inactiveBg:Int=28){
-        button.background=rounded(if(active)accent else Color.rgb(inactiveBg,inactiveBg,inactiveBg))
-        button.setTextColor(if(active)Color.BLACK else ink)
+    internal fun styleTabButton(button:Button,active:Boolean,inactiveBg:Int=30){
+        button.stateListAnimator=null
+        val fill=if(active)accent else Color.rgb(inactiveBg,inactiveBg+5,inactiveBg+13)
+        val stroke=if(active)accent else Color.rgb(50,58,72)
+        button.background=rippleRounded(fill,radiusDp=10,strokeColor=stroke)
+        button.setTextColor(if(active)contrastInk(fill) else ink)
+    }
+    internal fun contrastInk(color:Int):Int{
+        fun ch(v:Int):Double{val s=v/255.0;return if(s<=0.04045)s/12.92 else Math.pow((s+0.055)/1.055,2.4)}
+        val lum=0.2126*ch(Color.red(color))+0.7152*ch(Color.green(color))+0.0722*ch(Color.blue(color))
+        return if((lum+0.05)/0.05 >= 1.05/(lum+0.05))Color.BLACK else Color.WHITE
     }
     internal fun spinnerAdapter(items:List<String>)=
         ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,items)
@@ -307,24 +315,35 @@ class MainActivity:ComponentActivity() {
     }
     private fun row(parent:LinearLayout)=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;parent.addView(this)}
     internal fun card(parent:LinearLayout)=LinearLayout(this).apply{
-        orientation=LinearLayout.VERTICAL;background=rounded(Color.rgb(10,10,10))
-        setPadding(dp(16),dp(10),dp(16),dp(12))
+        orientation=LinearLayout.VERTICAL;background=cardSurface()
+        setPadding(dp(16),dp(12),dp(16),dp(14))
         parent.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
     }
     internal fun button(parent:LinearLayout,text:String,emphasized:Boolean=false,styled:Boolean=true,action:()->Unit)=Button(this).apply{
-        this.text=text;isAllCaps=false
+        this.text=text;isAllCaps=false;stateListAnimator=null;elevation=0f;translationZ=0f
         if(styled){
             textSize=14f;minHeight=0;minimumHeight=0
-            setTextColor(if(emphasized)Color.BLACK else ink);background=rounded(if(emphasized)accent else Color.rgb(28,28,28))
+            val fill=if(emphasized)accent else Color.rgb(30,35,45)
+            val stroke=if(emphasized)null else Color.rgb(52,60,74)
+            setTextColor(if(emphasized)contrastInk(fill) else ink)
+            background=rippleRounded(fill,radiusDp=12,strokeColor=stroke)
+            setPadding(dp(14),0,dp(14),0)
             val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(46),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
             parent.addView(this,params)
-        } else parent.addView(this)
+        } else {
+            textSize=13.5f;minHeight=0;minimumHeight=0
+            setTextColor(ink)
+            background=rippleRounded(Color.rgb(30,35,45),radiusDp=10,strokeColor=Color.rgb(50,58,72))
+            setPadding(dp(14),dp(10),dp(14),dp(10))
+            val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(-2,dp(44)).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(44)).apply{topMargin=dp(6)}
+            parent.addView(this,params)
+        }
         setSafeClick(action=action)
     }
     internal fun infoButton(parent:LinearLayout,description:String,sizeDp:Int,bgShade:Int,onClick:()->Unit)=ImageButton(this).apply{
         setImageResource(R.drawable.ic_info)
         imageTintList=tintOf(ink)
-        background=rounded(Color.rgb(bgShade,bgShade,bgShade))
+        background=rippleRounded(Color.rgb(bgShade,bgShade+4,bgShade+10),radiusDp=12,strokeColor=Color.rgb(50,58,72))
         contentDescription=description
         parent.addView(this,LinearLayout.LayoutParams(dp(sizeDp),dp(sizeDp)))
         setOnClickListener{onClick()}
@@ -333,9 +352,10 @@ class MainActivity:ComponentActivity() {
         parent:LinearLayout,description:String,textSizeSp:Float,textColor:Int,bgShade:Int,
         params:LinearLayout.LayoutParams,hidden:Boolean=false,action:()->Unit,
     )=Button(this).apply{
+        stateListAnimator=null;elevation=0f;translationZ=0f
         text="×";isAllCaps=false;textSize=textSizeSp;includeFontPadding=false;gravity=Gravity.CENTER
         setPadding(0,0,0,0);minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
-        setTextColor(textColor);background=rounded(Color.rgb(bgShade,bgShade,bgShade))
+        setTextColor(textColor);background=rippleRounded(Color.rgb(bgShade,bgShade+4,bgShade+10),radiusDp=10,strokeColor=Color.rgb(50,58,72))
         contentDescription=description;if(hidden)visibility=View.GONE
         parent.addView(this,params);setSafeClick(action=action)
     }
@@ -372,7 +392,21 @@ class MainActivity:ComponentActivity() {
         return panel to input
     }
     internal fun dp(value:Int)=(resources.displayMetrics.density*value).toInt()
-    internal fun rounded(color:Int)=android.graphics.drawable.GradientDrawable().apply{setColor(color);cornerRadius=dp(14).toFloat()}
+    internal fun rounded(color:Int)=android.graphics.drawable.GradientDrawable().apply{setColor(color);cornerRadius=dp(12).toFloat()}
+    internal fun cardSurface(color:Int=Color.rgb(22,26,34),radiusDp:Int=14)=android.graphics.drawable.GradientDrawable().apply{
+        setColor(color);cornerRadius=dp(radiusDp).toFloat();setStroke(dp(1),Color.rgb(44,52,66))
+    }
+    internal fun rippleRounded(color:Int,radiusDp:Int=12,strokeColor:Int?=null):android.graphics.drawable.Drawable{
+        val content=android.graphics.drawable.GradientDrawable().apply{
+            setColor(color);cornerRadius=dp(radiusDp).toFloat()
+            if(strokeColor!=null)setStroke(dp(1),strokeColor)
+        }
+        val mask=android.graphics.drawable.GradientDrawable().apply{
+            setColor(Color.WHITE);cornerRadius=dp(radiusDp).toFloat()
+        }
+        val rippleColor=if(contrastInk(color)==Color.BLACK)Color.argb(46,0,0,0) else Color.argb(54,255,255,255)
+        return android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(rippleColor),content,mask)
+    }
     private fun quickBackArrowIcon():android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
         private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{
             color=brandAccent
@@ -497,14 +531,14 @@ class MainActivity:ComponentActivity() {
         hasTransferCard=renderedSession.isNotEmpty()
         tab=savedInstanceState?.getString("tab") ?: if(renderedSession.isNotEmpty() &&
             current.optString("status") !in listOf("","complete"))"transfer" else "send"
-        val scroll=ScrollView(this).apply{setBackgroundColor(Color.BLACK);isFillViewport=true}
+        val scroll=ScrollView(this).apply{setBackgroundColor(Color.rgb(13,15,20));isFillViewport=true}
         screenScroll=scroll
-        val screen=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.BLACK)}
+        val screen=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.rgb(13,15,20))}
         val layout=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(12),dp(20),dp(24))}
         screenLayout=layout
         scroll.addView(layout);screen.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         notificationGate=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setBackgroundColor(Color.BLACK)
+            orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setBackgroundColor(Color.rgb(13,15,20))
             setPadding(dp(24),dp(32),dp(24),dp(32));visibility=View.GONE
             addView(ImageView(this@MainActivity).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(64),dp(64)).apply{bottomMargin=dp(16)})
             addView(TextView(this@MainActivity).apply{text="Allow notifications to continue";textSize=22f;setTextColor(ink);gravity=Gravity.CENTER;setPadding(0,0,0,dp(10))})
@@ -513,16 +547,17 @@ class MainActivity:ComponentActivity() {
                 textSize=14f;setTextColor(Color.LTGRAY);gravity=Gravity.CENTER;setPadding(0,0,0,dp(22))
             })
             addView(Button(this@MainActivity).apply{
-                text="Allow notifications";isAllCaps=false;textSize=15f;setTextColor(Color.BLACK);background=rounded(brandAccent)
+                stateListAnimator=null;elevation=0f;translationZ=0f
+                text="Allow notifications";isAllCaps=false;textSize=15f;setTextColor(contrastInk(brandAccent));background=rippleRounded(brandAccent)
                 setOnClickListener{requestNotificationsAccess()}
             },LinearLayout.LayoutParams(-1,dp(48)))
         }
         screen.addView(notificationGate,LinearLayout.LayoutParams(-1,0,1f))
-        val root=FrameLayout(this).apply{setBackgroundColor(Color.BLACK)}
+        val root=FrameLayout(this).apply{setBackgroundColor(Color.rgb(13,15,20))}
         root.addView(screen,FrameLayout.LayoutParams(-1,-1))
         topToast=TextView(this).apply{
             textSize=14f;setTextColor(ink);gravity=Gravity.CENTER
-            background=rounded(Color.rgb(34,34,34)).apply{setStroke(dp(1),accent)}
+            background=rounded(Color.rgb(28,33,43)).apply{setStroke(dp(1),accent)}
             setPadding(dp(16),dp(10),dp(16),dp(10))
             elevation=dp(8).toFloat();visibility=View.GONE
             setOnClickListener{handler.removeCallbacks(hideTopToast);visibility=View.GONE}
@@ -580,8 +615,9 @@ class MainActivity:ComponentActivity() {
             layoutParams=LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(10);bottomMargin=dp(14)}
         }
         quickActions=Button(this).apply{
+            stateListAnimator=null;elevation=0f;translationZ=0f
             text="☰  Quick actions";isAllCaps=false;textSize=14f;minHeight=0;minimumHeight=0
-            setTextColor(ink);background=rounded(Color.rgb(28,28,28))
+            setTextColor(ink);background=rippleRounded(Color.rgb(28,33,43),radiusDp=12,strokeColor=Color.rgb(48,56,70))
             setSafeClick{showQuickActions()}
             quickActionsRow.addView(this,LinearLayout.LayoutParams(0,dp(48),0.6f))
         }
@@ -593,7 +629,7 @@ class MainActivity:ComponentActivity() {
             text="";isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER
             minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0;setPadding(0,0,0,0)
             stateListAnimator=null;elevation=0f;translationZ=0f
-            background=android.graphics.drawable.LayerDrawable(arrayOf(rounded(Color.rgb(28,28,28)),quickBackArrowIcon()))
+            background=android.graphics.drawable.LayerDrawable(arrayOf(rippleRounded(Color.rgb(28,33,43),radiusDp=12,strokeColor=Color.rgb(48,56,70)),quickBackArrowIcon()))
             contentDescription="Return from quick action";visibility=View.GONE
             setSafeClick("Cannot change the active transfer"){returnFromQuickAction()}
             quickBackSpacer.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)))
@@ -834,7 +870,7 @@ class MainActivity:ComponentActivity() {
         val help=FrameLayout(this).also{header.addView(it,LinearLayout.LayoutParams(dp(48),dp(48)))}
         troubleshootButton=Button(this).apply{
             stateListAnimator=null;elevation=0f;translationZ=0f
-            text="?";textSize=20f;isAllCaps=false;setTextColor(ink);setPadding(0,0,0,0);background=rounded(Color.rgb(28,28,28));contentDescription="Troubleshoot"
+            text="?";textSize=20f;isAllCaps=false;setTextColor(ink);setPadding(0,0,0,0);background=rippleRounded(Color.rgb(28,33,43),radiusDp=12,strokeColor=Color.rgb(48,56,70));contentDescription="Troubleshoot"
             help.addView(this,FrameLayout.LayoutParams(-1,-1))
             setOnClickListener{
                 openExternalUrl(TroubleshootNews.GUIDE_URL,"Could not open troubleshooting guidance"){
@@ -847,14 +883,14 @@ class MainActivity:ComponentActivity() {
             help.addView(this,FrameLayout.LayoutParams(dp(9),dp(9),Gravity.TOP or Gravity.END).apply{topMargin=dp(5);marginEnd=dp(5)})
         }
         footer=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.rgb(13,13,13))
-            setPadding(dp(12),dp(4),dp(12),dp(10))
+            orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.rgb(19,22,29))
+            setPadding(dp(12),dp(6),dp(12),dp(10))
             screen.addView(this,LinearLayout.LayoutParams(-1,-2))
         }
         primary=button(footer,"Share files",true){launch(tab)}
         val navigation=row(footer).apply{
-            background=rounded(Color.rgb(28,28,28))
-            setPadding(dp(3),dp(3),dp(3),dp(3))
+            background=cardSurface(Color.rgb(26,30,39),radiusDp=14)
+            setPadding(dp(4),dp(4),dp(4),dp(4))
             (layoutParams as LinearLayout.LayoutParams).topMargin=dp(8)
         }
         for((page,title) in listOf(
@@ -1205,14 +1241,14 @@ class MainActivity:ComponentActivity() {
         val tint=tintOf(color)
         bar.progressTintList=tint
         bar.indeterminateTintList=tint
-        listOf(resumeButton,resend,openReceived,receiveTextTicket).forEach{it.background=rounded(color)}
+        listOf(resumeButton,resend,openReceived,receiveTextTicket).forEach{it.background=rippleRounded(color);it.setTextColor(contrastInk(color))}
     }
     private fun updateAccent(mode:String){
         val color=engineAccent(mode)
         if(accent==color)return
         accent=color
         val tint=tintOf(color)
-        primary.background=rounded(color)
+        primary.background=rippleRounded(color);primary.setTextColor(contrastInk(color))
         listOf(browserGuidance,saveLocation,settingsFolder,settingsBackground).forEach{it?.setTextColor(color)}
         browserGuidance.setLinkTextColor(color)
         broadcastChoice.buttonTintList=tint
@@ -1254,7 +1290,7 @@ class MainActivity:ComponentActivity() {
         for((page,button) in navigationTabs){
             val selectedPage=tab==page
             button.isSelected=selectedPage
-            button.background=rounded(if(selectedPage)Color.rgb(12,12,12) else Color.TRANSPARENT)
+            button.background=rippleRounded(if(selectedPage)Color.rgb(15,18,24) else Color.TRANSPARENT,radiusDp=10,strokeColor=if(selectedPage)Color.rgb(52,60,74) else null)
             val tabColor=if(selectedPage)accent else ink
             button.setTextColor(tabColor)
             button.compoundDrawables[1]?.setTint(tabColor)

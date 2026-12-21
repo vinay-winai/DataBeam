@@ -74,19 +74,19 @@ pub struct Palette {
 impl Palette {
     pub const DARK: Self = Self {
         dark: true,
-        bg_window: Color32::from_rgb(8, 8, 8),
-        bg_panel: Color32::from_rgb(12, 12, 12),
-        bg_card: Color32::from_rgb(18, 18, 18),
-        bg_card_hover: Color32::from_rgb(28, 28, 28),
-        bg_input: Color32::from_rgb(14, 14, 14),
-        bg_button_muted: Color32::from_rgb(190, 190, 190),
-        bg_clear_btn: Color32::from_rgb(180, 115, 115),
+        bg_window: Color32::from_rgb(13, 15, 20),
+        bg_panel: Color32::from_rgb(19, 22, 29),
+        bg_card: Color32::from_rgb(24, 28, 36),
+        bg_card_hover: Color32::from_rgb(34, 40, 51),
+        bg_input: Color32::from_rgb(16, 19, 25),
+        bg_button_muted: Color32::from_rgb(44, 51, 64),
+        bg_clear_btn: Color32::from_rgb(156, 56, 62),
         // Linear-premultiplied alpha equivalents so egui renders translucent fills without additive washout.
-        progress_track: Color32::from_rgba_premultiplied(105, 105, 105, 36),
-        text_primary: Color32::from_rgb(245, 245, 245),
-        text_secondary: Color32::from_rgb(220, 220, 220),
-        text_muted: Color32::from_rgb(165, 165, 165),
-        border_subtle: Color32::from_rgb(66, 66, 66),
+        progress_track: Color32::from_rgba_premultiplied(32, 36, 44, 60),
+        text_primary: Color32::from_rgb(242, 245, 249),
+        text_secondary: Color32::from_rgb(206, 213, 224),
+        text_muted: Color32::from_rgb(152, 162, 179),
+        border_subtle: Color32::from_rgb(48, 56, 70),
         success_text: SUCCESS,
         warning_text: WARNING,
         error_text: ERROR,
@@ -98,18 +98,18 @@ impl Palette {
 
     pub const LIGHT: Self = Self {
         dark: false,
-        bg_window: Color32::from_rgb(245, 247, 250),
-        bg_panel: Color32::from_rgb(235, 238, 244),
+        bg_window: Color32::from_rgb(243, 245, 249),
+        bg_panel: Color32::from_rgb(233, 237, 244),
         bg_card: Color32::from_rgb(255, 255, 255),
-        bg_card_hover: Color32::from_rgb(236, 240, 246),
+        bg_card_hover: Color32::from_rgb(237, 241, 247),
         bg_input: Color32::from_rgb(244, 246, 250),
-        bg_button_muted: Color32::from_rgb(214, 220, 230),
-        bg_clear_btn: Color32::from_rgb(220, 155, 155),
-        progress_track: Color32::from_rgba_premultiplied(2, 4, 10, 32),
+        bg_button_muted: Color32::from_rgb(218, 224, 235),
+        bg_clear_btn: Color32::from_rgb(214, 92, 92),
+        progress_track: Color32::from_rgba_premultiplied(4, 8, 16, 36),
         text_primary: Color32::from_rgb(20, 23, 28),
         text_secondary: Color32::from_rgb(64, 71, 84),
-        text_muted: Color32::from_rgb(102, 110, 124),
-        border_subtle: Color32::from_rgb(202, 209, 220),
+        text_muted: Color32::from_rgb(98, 108, 124),
+        border_subtle: Color32::from_rgb(204, 212, 224),
         success_text: Color32::from_rgb(16, 122, 40),
         warning_text: Color32::from_rgb(172, 92, 8),
         error_text: Color32::from_rgb(196, 43, 43),
@@ -143,10 +143,22 @@ pub fn notification_dot(ui: &egui::Ui, response: &egui::Response) {
         .circle_filled(center, 3.0, Palette::for_ui(ui).notification_orange);
 }
 
+/// Pick black or white foreground ink with the higher WCAG contrast against `bg`.
+pub fn contrast_text_color(bg: Color32) -> Color32 {
+    fn channel(v: u8) -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    }
+    let lum = 0.2126 * channel(bg.r()) + 0.7152 * channel(bg.g()) + 0.0722 * channel(bg.b());
+    let vs_white = 1.05 / (lum + 0.05);
+    let vs_black = (lum + 0.05) / 0.05;
+    if vs_black >= vs_white { Color32::BLACK } else { Color32::WHITE }
+}
+
 // ── Spacing & Sizing ───────────────────────────────────────────────
-pub const CARD_ROUNDING: CornerRadius = CornerRadius::same(10);
-pub const BUTTON_ROUNDING: CornerRadius = CornerRadius::same(8);
-pub const INPUT_ROUNDING: CornerRadius = CornerRadius::same(6);
+pub const CARD_ROUNDING: CornerRadius = CornerRadius::same(12);
+pub const BUTTON_ROUNDING: CornerRadius = CornerRadius::same(9);
+pub const INPUT_ROUNDING: CornerRadius = CornerRadius::same(8);
 pub const PILL_ROUNDING: CornerRadius = CornerRadius::same(20);
 
 pub const SPACING: Vec2 = Vec2::new(10.0, 8.0);
@@ -180,33 +192,40 @@ pub fn build_style(dark: bool) -> Style {
     visuals.panel_fill = p.bg_window;
 
     visuals.widgets.noninteractive.bg_fill = p.bg_card;
+    visuals.widgets.noninteractive.weak_bg_fill = p.bg_card;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
     visuals.widgets.noninteractive.corner_radius = BUTTON_ROUNDING;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
 
     visuals.widgets.inactive.bg_fill = p.bg_card;
+    visuals.widgets.inactive.weak_bg_fill = p.bg_card;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = BUTTON_ROUNDING;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
 
     visuals.widgets.hovered.bg_fill = p.bg_card_hover;
+    visuals.widgets.hovered.weak_bg_fill = p.bg_card_hover;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.hovered.corner_radius = BUTTON_ROUNDING;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
 
     if dark {
         visuals.widgets.active.bg_fill = ACCENT_BLUE;
+        visuals.widgets.active.weak_bg_fill = ACCENT_BLUE;
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     } else {
         // egui derives strong_text_color() from widgets.active.fg_stroke.
         visuals.widgets.active.bg_fill = Color32::from_rgb(244, 212, 205);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(244, 212, 205);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
         visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
     }
     visuals.widgets.active.corner_radius = BUTTON_ROUNDING;
 
     visuals.widgets.open.bg_fill = p.bg_card_hover;
+    visuals.widgets.open.weak_bg_fill = p.bg_card_hover;
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
     visuals.widgets.open.corner_radius = BUTTON_ROUNDING;
 
     if dark {
@@ -224,7 +243,7 @@ pub fn build_style(dark: bool) -> Style {
     style.visuals = visuals;
     style.spacing.item_spacing = SPACING;
     style.spacing.window_margin = egui::Margin::same(16);
-    style.spacing.button_padding = Vec2::new(14.0, 6.0);
+    style.spacing.button_padding = Vec2::new(15.0, 7.0);
 
     style.text_styles.insert(
         egui::TextStyle::Heading,

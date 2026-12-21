@@ -3,9 +3,9 @@
         <item name="android:colorAccent">@color/databeam_accent</item>
         <item name="android:colorBackground">@color/databeam_background</item>
         <item name="android:windowBackground">@color/databeam_background</item>
-        <item name="android:colorBackgroundFloating">#0A0A0A</item>
-        <item name="android:colorButtonNormal">#1C1C1C</item>
-        <item name="android:textColorPrimary">#F5F5F5</item>
-        <item name="android:textColorSecondary">#B0B0B0</item>
+        <item name="android:colorBackgroundFloating">#13161D</item>
+        <item name="android:colorButtonNormal">#1C212B</item>
+        <item name="android:textColorPrimary">#F2F5F9</item>
+        <item name="android:textColorSecondary">#A8B2C2</item>
     </style>
 </resources>

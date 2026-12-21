@@ -35,7 +35,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     val profileCard=LinearLayout(this).apply{
         orientation=LinearLayout.VERTICAL
         setPadding(dp(12),dp(10),dp(12),dp(10))
-        background=rounded(Color.rgb(25,25,25))
+        background=cardSurface(Color.rgb(25,29,36),radiusDp=12)
         panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
     }
     val profileHeader=LinearLayout(this).apply{
@@ -105,9 +105,10 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     }
     fun section(id:String,title:String):LinearLayout {
         val header=Button(this).apply{
+            stateListAnimator=null;elevation=0f;translationZ=0f
             isAllCaps=false;gravity=Gravity.START or Gravity.CENTER_VERTICAL
             setTextColor(ink);setPadding(dp(12),0,dp(12),0)
-            background=rounded(Color.rgb(25,25,25))
+            background=rippleRounded(Color.rgb(25,29,36),radiusDp=12,strokeColor=Color.rgb(48,56,70))
             panel.addView(this,LinearLayout.LayoutParams(-1,dp(46)).apply{topMargin=dp(8)})
         }
         val body=LinearLayout(this).apply{
