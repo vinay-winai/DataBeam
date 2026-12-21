@@ -504,7 +504,10 @@ def main() -> int:
         if d not in ("send", "receive"):
             raise SystemExit(f"Unsupported direction: {d}")
 
+    args.custom_relay = args.custom_relay.strip()
     custom_password = os.environ.get("DATABEAM_TEST_CUSTOM_RELAY_PASSWORD", "")
+    if "custom" in relays and not args.custom_relay:
+        raise SystemExit("Pass --custom-relay or set DATABEAM_TEST_CUSTOM_RELAY before running custom relay cases.")
     if "custom" in relays and not custom_password:
         raise SystemExit("Set DATABEAM_TEST_CUSTOM_RELAY_PASSWORD env var before running custom relay cases.")
 

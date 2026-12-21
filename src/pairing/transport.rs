@@ -1854,9 +1854,11 @@ async fn run_pairing_join(
     if !decoded.lan_addrs.is_empty() {
         lookup.set_endpoint_info(endpoint_addr(target_id, &decoded.lan_addrs));
     }
-    let ep = bind_ephemeral_endpoint(decoded.allow_wan && local_wan_enabled, Some(lookup))
-        .await
-        .map_err(|e| format!("Could not start pairing client: {e}"))?;
+    let ep = tokio::select! {
+        _ = &mut *cancel_rx => return Err("Pairing cancelled.".to_string()),
+        r = bind_ephemeral_endpoint(decoded.allow_wan && local_wan_enabled, Some(lookup)) => r
+            .map_err(|e| format!("Could not start pairing client: {e}"))?,
+    };
 
     let res = async {
         let conn = tokio::select! {
@@ -1865,7 +1867,13 @@ async fn run_pairing_join(
                 .map_err(|_| "Timed out connecting to the other device.".to_string())?
                 .map_err(|e| format!("Could not connect to the other device: {e}"))?,
         };
-        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("Pairing stream error: {e}"))?;
+        let (mut send, mut recv) = tokio::select! {
+            _ = &mut *cancel_rx => {
+                conn.close(0u32.into(), b"cancelled");
+                return Err("Pairing cancelled.".to_string());
+            }
+            r = conn.open_bi() => r.map_err(|e| format!("Pairing stream error: {e}"))?,
+        };
         let tls_exporter = export_pair_tls_secret(&conn)?;
         let req_bytes = serde_json::to_vec(&PairingRequest {
             v: PROTOCOL_VERSION,
@@ -1874,10 +1882,23 @@ async fn run_pairing_join(
             proof_hmac: pair_request_proof(&decoded.pair_psk, &decoded.token, &tls_exporter, my_name),
         })
         .map_err(|e| e.to_string())?;
-        write_bounded_frame(&mut send, &req_bytes).await?;
+        tokio::select! {
+            _ = &mut *cancel_rx => {
+                conn.close(0u32.into(), b"cancelled");
+                return Err("Pairing cancelled.".to_string());
+            }
+            r = write_bounded_frame(&mut send, &req_bytes) => r?,
+        }
         let _ = send.finish();
 
-        let chal: PairingChallenge = serde_json::from_slice(&read_bounded_frame(&mut recv, 4096).await?)
+        let chal_raw = tokio::select! {
+            _ = &mut *cancel_rx => {
+                conn.close(0u32.into(), b"cancelled");
+                return Err("Pairing cancelled.".to_string());
+            }
+            r = read_bounded_frame(&mut recv, 4096) => r?,
+        };
+        let chal: PairingChallenge = serde_json::from_slice(&chal_raw)
             .map_err(|_| "Malformed pairing challenge.".to_string())?;
         if !verify_hex_mac(
             &chal.proof_hmac,
