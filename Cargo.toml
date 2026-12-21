@@ -29,7 +29,9 @@ aes-gcm = "0.10.3"
 base64 = "0.22.1"
 zeroize = "1.9.0"
 raw-window-handle = "0.6"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "io-util"] }
+iroh = "1.6.0"
+mdns-sd = "0.23.1"
 netdev = "0.48.1"
 sendme_native = { package = "sendme", path = "third_party/sendme", default-features = false }
 

@@ -1247,6 +1247,7 @@ impl DataBeamApp {
         }
 
         ui.add_space(8.0);
+        self.show_pairing_send_bar(ui);
 
         // ── Transfer action ──
         match &self.transfer_state {
@@ -2058,6 +2059,9 @@ impl DataBeamApp {
                             self.copy_browser_link_button(ui, link, color);
                         }
                     });
+                    if self.active_transfer_is_send() && !browser_send {
+                        self.show_pairing_active_send_row(ui);
+                    }
                 }
             }
 

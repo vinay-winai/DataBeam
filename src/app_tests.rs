@@ -2117,9 +2117,9 @@ pub(super) fn thread_settings_file_override() -> Option<std::path::PathBuf> {
 
 /// Guards test settings overrides so each test thread stays isolated from
 /// unrelated parallel tests while serializing key-cache resets.
-struct SettingsFileGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub(crate) struct SettingsFileGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 impl SettingsFileGuard {
-    fn set(path: &std::path::Path) -> Self {
+    pub(crate) fn set(path: &std::path::Path) -> Self {
         let lock = SETTINGS_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());

@@ -1,0 +1,88 @@
+package com.vinaywinai.databeam
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+
+class PairingStoreTest {
+    private val env = FakeAndroidTestEnv("databeam-pair-")
+
+    @Before fun setUp() {
+        env.installEngine()
+    }
+
+    @After fun tearDown() {
+        env.tearDown()
+    }
+
+    private fun peerJson(id: String, name: String, psk: String, pinned: Boolean, pairedAt: Long, wanUsed: Long): JSONObject =
+        JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("pair_psk", psk)
+            .put("role", "initiator")
+            .put("policy", "ask")
+            .put("pinned", pinned)
+            .put("paired_at_secs", pairedAt)
+            .put("last_wan_used_secs", wanUsed)
+
+    @Test fun storeEncryptsAtRestAndSupportsRevokeAndReset() {
+        val ctx = env.newContext(reuseSingleDir = true)
+        val secretPsk = "super-secret-base64-psk-value-123456"
+        PairingStore.upsertPeer(ctx, peerJson("p1", "Desk\u202ePC", secretPsk, false, 100, 100))
+
+        val rawStored = env.prefsBacking["databeam_pairing"]?.get("__enc_pairing_v1") as String
+        assertTrue(SecureStorage.isEncryptedEnvelope(rawStored))
+        assertFalse(rawStored.contains(secretPsk))
+        assertFalse(rawStored.contains("secret_key"))
+        assertFalse(rawStored.contains("endpoint_id"))
+
+        val loaded = PairingStore.load(ctx)
+        assertEquals(PairingStore.DiscoveryMode.PAIRED_ONLY, loaded.discoveryMode)
+        assertTrue(loaded.wanEnabled)
+        assertEquals(1, loaded.peers.length())
+
+        PairingStore.updatePeerPolicy(ctx, "p1", "auto_accept")
+        assertEquals("auto_accept", PairingStore.load(ctx).peers.getJSONObject(0).getString("policy"))
+
+        PairingStore.removePeer(ctx, "p1")
+        assertEquals(0, PairingStore.load(ctx).peers.length())
+
+        PairingStore.upsertPeer(ctx, peerJson("p2", "Laptop", "psk2", false, 200, 200))
+        PairingStore.upsertPeer(ctx, peerJson("p3", "Tablet", "psk3", false, 201, 201))
+        PairingStore.resetAll(ctx)
+        assertEquals(0, PairingStore.load(ctx).peers.length())
+    }
+
+    @Test fun wanSlotSelectionIsPinThenMruCappedAtTen() {
+        val arr = JSONArray()
+        for (i in 0 until 14) {
+            arr.put(peerJson("p$i", "P$i", "psk$i", i == 0 || i == 1, 100L + i, if (i == 2) 999L else 0L))
+        }
+        val active = PairingStore.activeWanSlotIds(arr, 10)
+        assertEquals(10, active.size)
+        assertTrue("p0" in active)
+        assertTrue("p1" in active)
+        assertTrue("p2" in active)
+        assertFalse("p3" in active)
+        assertFalse("p4" in active)
+    }
+
+    @Test fun sanitizeTextStripsBidiAndControlCharacters() {
+        assertEquals("Alice PC", PairingStore.sanitizeText("Alice\u202e \nPC\u0007", 48))
+    }
+
+    @Test fun pinCapEnforcesTenPinnedPeers() {
+        val ctx = env.newContext(reuseSingleDir = true)
+        for (i in 0 until 11) {
+            PairingStore.upsertPeer(ctx, peerJson("p$i", "P$i", "psk$i", false, 100L + i, 100L + i))
+        }
+        for (i in 0 until 10) {
+            assertTrue("pin $i should succeed", PairingStore.setPeerPinned(ctx, "p$i", true))
+        }
+        assertFalse("11th pin should fail", PairingStore.setPeerPinned(ctx, "p10", true))
+    }
+}

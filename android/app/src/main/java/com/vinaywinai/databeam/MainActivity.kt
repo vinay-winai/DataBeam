@@ -35,6 +35,9 @@ class MainActivity:ComponentActivity() {
             if(action=="send")sendChecked else receiveChecked
     }
     internal var engineInfoDialog:AlertDialog?=null
+    internal val pairingState=PairingSessionState()
+    internal lateinit var pairingSendBar:LinearLayout
+    internal lateinit var pairingSendList:LinearLayout
     internal var qrDialog:AlertDialog?=null
     private var reconnectDialog:AlertDialog?=null
     internal var resumeDialog:AlertDialog?=null
@@ -109,6 +112,7 @@ class MainActivity:ComponentActivity() {
             }
         }
     private val scanner=registerQrScanner({"Could not read this QR"}){acceptScannedCode(it)}
+    internal val pairQrScanner=registerQrScanner({"Could not read pairing QR"}){startPairingJoin(it)}
     internal val crocHistoryScanner=registerQrScanner({"Scan the sender’s Croc code"}){crocHistoryInput?.setText(crocResumeCode(it))}
     private var reconnectInput:EditText?=null
     private var reconnectTicketMode=false
@@ -199,7 +203,7 @@ class MainActivity:ComponentActivity() {
     private val restartedNames=mutableMapOf<Uri,String>()
     private val handler=Handler(Looper.getMainLooper())
     internal var previous=""
-    private val ticker=object:Runnable {override fun run(){render();handler.postDelayed(this,500)}}
+    private val ticker=object:Runnable {override fun run(){render();pollPairing();handler.postDelayed(this,500)}}
     // Debounced send-code persistence (A12): typing used to encrypt+write the
     // whole settings store per keystroke on the main thread.
     private var sendCodeDirty=false
@@ -237,6 +241,7 @@ class MainActivity:ComponentActivity() {
     internal lateinit var sharing:LinearLayout
     private lateinit var copyCode:Button
     private lateinit var copyBrowserLink:Button
+    private lateinit var sendToPairedDevice:Button
     private lateinit var bar:ProgressBar
     internal lateinit var detail:TextView
     private lateinit var transferPanel:LinearLayout
@@ -366,6 +371,7 @@ class MainActivity:ComponentActivity() {
         runCatching{startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(url)));afterOpen?.invoke()}.onFailure{alert(errorMessage)}
     }
     internal fun hasHistoryPanel() = ::historyPanel.isInitialized
+    internal fun hasPairingSendBar() = ::pairingSendBar.isInitialized
     internal fun runAsyncUi(work:()->Unit)=runAsyncUi<Unit>(work){}
     internal fun <T> runAsyncUi(work:()->T,onUi:(Result<T>)->Unit){
         Thread{
@@ -528,6 +534,7 @@ class MainActivity:ComponentActivity() {
             navigationBarStyle=SystemBarStyle.dark(Color.TRANSPARENT)
         )
         NativeBridge.initialize(applicationContext)
+        initPairing()
         val compatCleared=TransferCleanup.ensureCompatEpoch(this)
         RelayRecovery.ensureInitializedAsync(applicationContext)
         sendKind=savedInstanceState?.getString("sendKind") ?: "files"
@@ -829,6 +836,11 @@ class MainActivity:ComponentActivity() {
             setTextColor(Color.LTGRAY);visibility=View.GONE
         }
         receiveRelayOff=button(receivePanel,"Turn off custom relay"){turnOffCustomRelay()}.apply{visibility=View.GONE}
+        pairingSendBar=card(layout).apply{visibility=View.GONE}
+        val pairHeader=row(pairingSendBar).apply{gravity=Gravity.CENTER_VERTICAL}
+        pairHeader.addView(TextView(this).apply{text="Send to device";textSize=14f;setTextColor(ink);setTypeface(typeface,android.graphics.Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
+        button(pairHeader,"Pair",styled=false){openPairHostDialog()}
+        pairingSendList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;pairingSendBar.addView(this)}
         transferEmpty=label(layout,"No active or recent transfer").apply{setTextColor(Color.LTGRAY);visibility=View.GONE}
         val transfer=card(layout);transferPanel=transfer;transfer.visibility=View.GONE
         transferDirection=label(transfer,"",12f).apply{setTextColor(Color.LTGRAY)}
@@ -848,6 +860,7 @@ class MainActivity:ComponentActivity() {
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;visibility=View.GONE}
         button(sharing,"Show QR"){showQr()}
             .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
+        sendToPairedDevice=button(transfer,"Send to paired device",styled=false){openActiveOfferPeerPicker()}.apply{visibility=View.GONE}
         pause=button(transfer,"Pause"){startService(Intent(this,TransferService::class.java).setAction(if(TransferService.state(this).optString("action")=="receive")"pause" else "stop"))}
         resumeButton=button(transfer,"Resume",true){showResume()}
         resend=button(transfer,"Resend",true){restoreSendPayload()}
@@ -1366,6 +1379,7 @@ class MainActivity:ComponentActivity() {
         if(::receiveRelayBadge.isInitialized){
             updateRelayBadge(receiveRelayBadge,if(::receiveRelayOff.isInitialized)receiveRelayOff else null,selectedMode()=="Croc" && activeCustomRelay.isNotEmpty(),activeCustomRelay)
         }
+        refreshPairingSendBar()
         updatePrimaryLabel()
     }
     private fun updateTroubleshootBadge(){
@@ -1745,6 +1759,7 @@ class MainActivity:ComponentActivity() {
         } else "")
         ticket.visibility=if(ticket.text.isNotEmpty())View.VISIBLE else View.GONE
         sharing.visibility=if(running && !receiving && ticket.text.isNotEmpty())View.VISIBLE else View.GONE
+        sendToPairedDevice.visibility=if(running && !receiving && !browserSendActive && ticket.text.isNotEmpty() && !s.optBoolean("troubleshooting") && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF)View.VISIBLE else View.GONE
         copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE
         copyBrowserLink.visibility=if(browserSendActive && !s.optBoolean("troubleshooting"))View.VISIBLE else View.GONE
         if(s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
@@ -1903,8 +1918,12 @@ class MainActivity:ComponentActivity() {
             vpnCallbackRegistered=runCatching{cm.registerDefaultNetworkCallback(vpnNetworkCallback)}.isSuccess
         }
         updateVpnBadges()
+        if(pairingState.initialized && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF){
+            pairingState.lanDiscovery?.startOrRefresh()
+        }
     }
     override fun onStop(){
+        pairingState.lanDiscovery?.stop()
         if(vpnCallbackRegistered){
             runCatching{getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(vpnNetworkCallback)}
             vpnCallbackRegistered=false
@@ -1930,5 +1949,5 @@ class MainActivity:ComponentActivity() {
         }
     }
     override fun onPause(){flushPendingSendCodeSave();handler.removeCallbacks(ticker);super.onPause()}
-    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
+    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);clearPairingDialogs();pairingState.lanDiscovery?.stop();qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
 }

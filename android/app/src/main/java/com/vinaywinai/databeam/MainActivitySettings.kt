@@ -205,6 +205,9 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     }
     label(transfers,"Applies to individually selected files. Folder contents are kept.").textSize=12f
 
+    val pairing=section("pairing","Paired devices")
+    renderPairingSettingsSection(pairing)
+
     val storage=section("storage","Files and storage")
     label(storage,"Download folder",topPad=8)
     val locationRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}

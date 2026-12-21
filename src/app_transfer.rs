@@ -3098,6 +3098,7 @@ impl DataBeamApp {
         if self.cleanup_prompt_open {
             self.render_cleanup_popup(ctx);
         }
+        self.render_pairing_modals(ctx);
     }
 
     pub(crate) fn poll_relay_checks(&mut self) {

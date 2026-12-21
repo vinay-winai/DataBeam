@@ -106,6 +106,8 @@ impl DataBeamApp {
         app.selected_tool = default_startup_tool(&app.tool_statuses);
         app.start_vpn_check(&cc.egui_ctx);
         app.load_interrupted_send();
+        #[cfg(not(test))]
+        app.init_pairing(&cc.egui_ctx);
 
         if compat_cleared {
             app.transfer_log.push(

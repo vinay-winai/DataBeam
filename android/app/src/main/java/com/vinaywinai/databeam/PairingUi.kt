@@ -1,0 +1,705 @@
+package com.vinaywinai.databeam
+
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.StatFs
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+internal class PairingSessionState {
+    var initialized = false
+    var lanDiscovery: LanDiscovery? = null
+    var lastLanRefreshMs = 0L
+    var lastSnapshotMs = 0L
+    var snapshot = JSONObject()
+    var hostDialog: AlertDialog? = null
+    var hostStatusView: TextView? = null
+    var hostQrView: ImageView? = null
+    var hostCopyButton: Button? = null
+    var hostSessionId = ""
+    var hostQrCode = ""
+    var joinDialog: AlertDialog? = null
+    var joinConfirmDialog: AlertDialog? = null
+    var incomingDialog: AlertDialog? = null
+    val incomingQueue = ArrayDeque<JSONObject>()
+    var pendingTargetKind = ""
+    var pendingTargetId = ""
+    var pendingTargetName = ""
+    var dispatchedOfferForValue = ""
+    var lastSentPeerId = ""
+    var lastSentOfferId = ""
+    var lastSentHash = ""
+    var lastIncomingPeerId = ""
+    var lastIncomingHash = ""
+}
+
+internal fun MainActivity.initPairing() {
+    if (pairingState.initialized) return
+    pairingState.initialized = true
+    runCatching {
+        NativeBridge.pairingConfigure(PairingStore.toNativeConfigJson(this))
+    }
+    if (pairingState.lanDiscovery == null) {
+        pairingState.lanDiscovery = LanDiscovery(applicationContext)
+    }
+}
+
+internal fun MainActivity.syncPairingConfig() {
+    initPairing()
+    runCatching {
+        NativeBridge.pairingConfigure(PairingStore.toNativeConfigJson(this))
+    }
+    pairingState.lanDiscovery?.startOrRefresh()
+    refreshPairingSnapshot(force = true)
+    refreshPairingSendBar()
+}
+
+internal fun MainActivity.refreshPairingSnapshot(force: Boolean = false) {
+    val now = android.os.SystemClock.elapsedRealtime()
+    if (!force && now - pairingState.lastSnapshotMs < 2000L) return
+    pairingState.lastSnapshotMs = now
+    runCatching {
+        val raw = NativeBridge.pairingSnapshot()
+        if (raw.isNotBlank()) pairingState.snapshot = JSONObject(raw)
+    }
+}
+
+internal fun MainActivity.pollPairing() {
+    if (!pairingState.initialized) return
+    val now = android.os.SystemClock.elapsedRealtime()
+    if (now - pairingState.lastLanRefreshMs >= 10_000L) {
+        pairingState.lastLanRefreshMs = now
+        val cfg = PairingStore.load(this)
+        if (cfg.discoveryMode == PairingStore.DiscoveryMode.OFF) {
+            pairingState.lanDiscovery?.stop()
+        } else {
+            pairingState.lanDiscovery?.startOrRefresh()
+        }
+    }
+    val raw = runCatching { NativeBridge.pairingPollEvents() }.getOrNull().orEmpty()
+    if (raw.isNotBlank() && raw != "[]") {
+        val arr = runCatching { JSONArray(raw) }.getOrNull()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { handlePairingEvent(it) }
+            }
+        }
+    }
+    val prevSnapshotStr = pairingState.snapshot.toString()
+    refreshPairingSnapshot(force = false)
+    if (prevSnapshotStr != pairingState.snapshot.toString()) {
+        refreshPairingSendBar()
+    }
+    maybeDispatchPendingPairingOffer()
+    renderNextIncomingOfferIfIdle()
+}
+
+private fun MainActivity.handlePairingEvent(ev: JSONObject) {
+    when (ev.optString("kind")) {
+        "pairing_host_code_ready" -> {
+            val sid = ev.optString("session_id")
+            val qr = ev.optString("qr_code")
+            if (sid == pairingState.hostSessionId && qr.isNotEmpty()) {
+                pairingState.hostQrCode = qr
+                pairingState.hostStatusView?.text = "Scan this QR on your other device, or copy the pairing code (expires in 3 min, single use)."
+                pairingState.hostCopyButton?.visibility = View.VISIBLE
+                runCatching {
+                    val matrix = QrSharing.matrix(qr)
+                    val pixels = IntArray(matrix.width * matrix.height) { i ->
+                        if (matrix[i % matrix.width, i / matrix.width]) Color.BLACK else Color.WHITE
+                    }
+                    val bmp = Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
+                    pairingState.hostQrView?.setImageBitmap(bmp)
+                    pairingState.hostQrView?.visibility = View.VISIBLE
+                }
+            }
+        }
+        "pairing_incoming_confirm" -> {
+            val sid = ev.optString("session_id")
+            val peerName = ev.optString("peer_name", "DataBeam device")
+            val code = ev.optString("confirm_code")
+            pairingState.hostDialog?.dismiss()
+            pairingState.hostDialog = AlertDialog.Builder(this)
+                .setTitle("Confirm pairing")
+                .setMessage("Pair with $peerName?\n\nVerify this 6-digit code matches the other device:\n\n$code")
+                .setCancelable(false)
+                .setPositiveButton("Confirm pairing") { _, _ ->
+                    NativeBridge.pairingRespondConfirm(sid, true)
+                }
+                .setNegativeButton("Decline") { _, _ ->
+                    NativeBridge.pairingRespondConfirm(sid, false)
+                }
+                .show()
+        }
+        "pairing_join_confirm_code" -> {
+            val peerName = ev.optString("peer_name", "DataBeam device")
+            val code = ev.optString("confirm_code")
+            pairingState.joinDialog?.dismiss()
+            pairingState.joinConfirmDialog?.dismiss()
+            pairingState.joinConfirmDialog = AlertDialog.Builder(this)
+                .setTitle("Waiting for confirmation")
+                .setMessage("Waiting for $peerName to confirm pairing.\n\nVerify this 6-digit code matches:\n\n$code")
+                .setCancelable(false)
+                .setNegativeButton("Cancel") { _, _ -> NativeBridge.pairingCancel() }
+                .show()
+        }
+        "pairing_completed" -> {
+            val peer = ev.optJSONObject("peer") ?: return
+            PairingStore.upsertPeer(this, peer)
+            pairingState.hostDialog?.dismiss()
+            pairingState.joinDialog?.dismiss()
+            pairingState.joinConfirmDialog?.dismiss()
+            syncPairingConfig()
+            Toast.makeText(this, "Paired with ${peer.optString("name")}", Toast.LENGTH_LONG).show()
+            if (tab == "settings") showSettings("pairing")
+        }
+        "pairing_cancelled" -> {
+            pairingState.hostDialog?.dismiss()
+            pairingState.joinConfirmDialog?.dismiss()
+            Toast.makeText(this, ev.optString("reason", "Pairing cancelled."), Toast.LENGTH_LONG).show()
+        }
+        "peer_revoked" -> {
+            val pid = ev.optString("peer_id")
+            pairingState.incomingQueue.removeAll { it.optString("peer_id") == pid }
+            if (pairingState.lastIncomingPeerId == pid) {
+                pairingState.lastIncomingPeerId = ""
+                pairingState.lastIncomingHash = ""
+            }
+            refreshPairingSnapshot(force = true)
+            refreshPairingSendBar()
+        }
+        "wan_peer_promoted" -> {
+            PairingStore.updatePeerWanUsed(this, ev.optString("peer_id"), ev.optLong("last_wan_used_secs"))
+            refreshPairingSnapshot(force = true)
+        }
+        "peer_rx_counter_updated" -> {
+            PairingStore.updatePeerCounter(this, ev.optString("peer_id"), "last_rx_counter", ev.optLong("last_rx_counter"))
+        }
+        "peer_tx_counter_updated" -> {
+            PairingStore.updatePeerCounter(this, ev.optString("peer_id"), "last_tx_counter", ev.optLong("last_tx_counter"))
+        }
+        "offer_send_result" -> {
+            val label = ev.optString("target_label")
+            val via = if (ev.optBoolean("used_wan")) "WAN" else "LAN"
+            val msg = if (ev.optBoolean("ok")) {
+                if (ev.optString("ack_status") == "auto_accepted") "Offer sent to $label ($via) · auto-accepted"
+                else "Offer sent to $label ($via)"
+            } else {
+                ev.optString("error").ifEmpty { "Could not reach $label" }
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+        "discovery_auto_reverted" -> {
+            PairingStore.saveDiscoveryMode(this, PairingStore.DiscoveryMode.PAIRED_ONLY)
+            syncPairingConfig()
+            Toast.makeText(this, "LAN discovery reverted to Paired only.", Toast.LENGTH_LONG).show()
+        }
+        "incoming_offer" -> {
+            val paired = ev.optBoolean("paired")
+            val autoAccept = ev.optBoolean("auto_accept")
+            val engine = ev.optString("engine")
+            val customRelay = ev.optBoolean("uses_custom_relay")
+            val totalBytes = ev.optLong("total_bytes")
+            val canAuto = paired && autoAccept && !TransferService.isBusy() &&
+                !(engine == "croc" && customRelay) &&
+                hasEnoughFreeSpace(totalBytes)
+            if (canAuto) {
+                acceptIncomingOffer(ev, auto = true)
+            } else {
+                if (paired && autoAccept && !hasEnoughFreeSpace(totalBytes)) {
+                    Toast.makeText(this, "Auto-accept skipped: not enough free space.", Toast.LENGTH_LONG).show()
+                }
+                if (pairingState.incomingQueue.size < 8) pairingState.incomingQueue.addLast(ev)
+                renderNextIncomingOfferIfIdle()
+            }
+        }
+        "error" -> {
+            val msg = ev.optString("message")
+            if (msg.isNotEmpty()) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+}
+
+private fun MainActivity.hasEnoughFreeSpace(totalBytes: Long): Boolean {
+    if (totalBytes <= 0L) return true
+    return runCatching {
+        val stat = StatFs(filesDir.absolutePath)
+        stat.availableBytes >= totalBytes
+    }.getOrDefault(true)
+}
+
+internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean) {
+    if (configurationLocked()) {
+        Toast.makeText(this, "Finish or pause the active transfer first.", Toast.LENGTH_LONG).show()
+        return
+    }
+    val peerId = ev.optString("peer_id")
+    if (peerId.isNotEmpty()) {
+        pairingState.lastIncomingPeerId = peerId
+        pairingState.lastIncomingHash = ev.optString("content_hash")
+    }
+    val modeName = when (ev.optString("engine")) {
+        "croc" -> "Croc"
+        "sendme" -> "Sendme"
+        else -> "EasySendMe"
+    }
+    val secret = ev.optString("secret_value")
+    if (auto) {
+        Toast.makeText(this, "Auto-accepted ${ev.optString("summary")} from ${ev.optString("peer_name")}", Toast.LENGTH_LONG).show()
+    }
+    selectMode(modeName)
+    selectTab("receive")
+    code.setText(secret)
+    runCatching { launch("receive") }.onFailure { alert(it.message ?: "Could not start receive") }
+}
+
+private fun MainActivity.renderNextIncomingOfferIfIdle() {
+    if (isFinishing || isDestroyed || pairingState.incomingDialog?.isShowing == true) return
+    val ev = pairingState.incomingQueue.firstOrNull() ?: return
+    val paired = ev.optBoolean("paired")
+    val engineLabel = when (ev.optString("engine")) {
+        "croc" -> "Croc"
+        "sendme" -> "Sendme"
+        else -> "EasySendMe"
+    }
+    val sizeText = ev.optLong("total_bytes").takeIf { it > 0 }?.let { "\nSize: ${ProgressEvents.size(it)}" }.orEmpty()
+    val customRelayWarn = if (ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")) {
+        "\n\nWarning: Sender is using a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
+    } else ""
+    val incomingHash = ev.optString("content_hash")
+    val matchesPartial = paired &&
+        pairingState.lastIncomingPeerId.isNotEmpty() &&
+        pairingState.lastIncomingPeerId == ev.optString("peer_id") &&
+        incomingHash.length == 64 &&
+        incomingHash.equals(pairingState.lastIncomingHash, ignoreCase = true)
+    val matchNote = if (matchesPartial) "\n\nMatches an earlier transfer from this paired device." else ""
+    val badge = if (paired) "Paired" else "Unpaired LAN"
+    pairingState.incomingDialog = AlertDialog.Builder(this)
+        .setTitle(if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)")
+        .setMessage("From: ${ev.optString("peer_name")} ($badge)\nEngine: $engineLabel\nPayload: ${ev.optString("summary")}$sizeText$matchNote$customRelayWarn")
+        .setCancelable(false)
+        .setPositiveButton("Accept") { _, _ ->
+            pairingState.incomingQueue.removeFirstOrNull()
+            pairingState.incomingDialog = null
+            acceptIncomingOffer(ev, auto = false)
+        }
+        .setNegativeButton("Decline") { _, _ ->
+            pairingState.incomingQueue.removeFirstOrNull()
+            pairingState.incomingDialog = null
+        }
+        .create().also { d ->
+            d.setOnDismissListener { if (pairingState.incomingDialog === d) pairingState.incomingDialog = null }
+            d.show()
+        }
+}
+
+private fun MainActivity.currentOfferDraft(saved: JSONObject): JSONObject? {
+    if (saved.optString("action") != "send" || saved.optString("status") != "running") return null
+    if (saved.optBoolean("browserSend")) return null
+    val modeName = saved.optString("mode")
+    val secret = if (modeName == "Sendme") saved.optString("ticket") else saved.optString("code")
+    if (secret.isEmpty()) return null
+    val engineWire = when (modeName) {
+        "Croc" -> "croc"
+        "Sendme" -> "sendme"
+        "EasySendMe" -> "easy_send_me"
+        else -> return null
+    }
+    val ticketForHash = saved.optString("ticket")
+    if (modeName == "EasySendMe" && ticketForHash.isEmpty()) return null
+    val contentHash = if (modeName == "Sendme" || modeName == "EasySendMe") {
+        NativeBridge.hash(ticketForHash).takeIf { it.length == 64 }
+    } else null
+    val isText = modeName == "Croc" && saved.optString("text").isNotEmpty()
+    val names = saved.optJSONArray("payloadNames")
+    val summary = when {
+        isText -> "Text message"
+        names != null && names.length() > 1 -> "${names.optString(0)} + ${names.length() - 1} more"
+        names != null && names.length() == 1 -> names.optString(0)
+        else -> "Shared files"
+    }
+    return JSONObject()
+        .put("offer_id", UUID.randomUUID().toString().replace("-", ""))
+        .put("engine", engineWire)
+        .put("is_text", isText)
+        .put("secret_value", secret)
+        .put("summary", summary)
+        .put("total_bytes", saved.optLong("total"))
+        .put("item_count", if (isText) 1 else (names?.length() ?: 1))
+        .put("peer_vpn", saved.optBoolean("vpnDetected"))
+        .put("uses_custom_relay", modeName == "Croc" && saved.optString("relay").isNotEmpty())
+        .apply { if (contentHash != null) put("content_hash", contentHash) }
+}
+
+private fun MainActivity.maybeDispatchPendingPairingOffer() {
+    if (pairingState.pendingTargetId.isEmpty()) return
+    val saved = TransferService.state(this)
+    if (saved.optString("status") != "running" || saved.optString("action") != "send") {
+        pairingState.dispatchedOfferForValue = ""
+        return
+    }
+    val draft = currentOfferDraft(saved) ?: return
+    val secret = draft.optString("secret_value")
+    if (secret == pairingState.dispatchedOfferForValue) return
+    val kind = pairingState.pendingTargetKind
+    val id = pairingState.pendingTargetId
+    val name = pairingState.pendingTargetName
+    pairingState.dispatchedOfferForValue = secret
+    pairingState.pendingTargetKind = ""
+    pairingState.pendingTargetId = ""
+    pairingState.pendingTargetName = ""
+    dispatchPairingOffer(kind, id, name, draft)
+}
+
+private fun MainActivity.dispatchPairingOffer(kind: String, id: String, name: String, draft: JSONObject) {
+    val hash = draft.optString("content_hash")
+    if (kind == "paired") {
+        if (pairingState.lastSentPeerId == id && hash.isNotEmpty() && hash == pairingState.lastSentHash) {
+            draft.put("replaces_offer_id", pairingState.lastSentOfferId)
+        }
+        pairingState.lastSentPeerId = id
+        pairingState.lastSentOfferId = draft.optString("offer_id")
+        pairingState.lastSentHash = hash
+    }
+    val res = runCatching { JSONObject(NativeBridge.pairingSendOffer(kind, id, draft.toString())) }.getOrNull()
+    val err = res?.optString("error").orEmpty()
+    Toast.makeText(this, if (err.isNotEmpty()) err else "Sending offer to $name…", Toast.LENGTH_SHORT).show()
+}
+
+internal fun MainActivity.refreshPairingSendBar() {
+    if (!hasPairingSendBar()) return
+    val cfg = PairingStore.load(this)
+    val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
+    val show = tab == "send" &&
+        cfg.discoveryMode != PairingStore.DiscoveryMode.OFF &&
+        !browserSend &&
+        (cfg.peers.length() > 0 || lanPeers.length() > 0)
+    pairingSendBar.visibility = if (show) View.VISIBLE else View.GONE
+    if (!show) return
+    pairingSendList.removeAllViews()
+    val shownIds = mutableSetOf<String>()
+    for (i in 0 until lanPeers.length()) {
+        val lp = lanPeers.optJSONObject(i) ?: continue
+        val pid = lp.optString("paired_peer_id").takeIf { it.isNotEmpty() && it != "null" }
+        if (pid != null) shownIds.add(pid)
+        val label = if (pid != null) "${lp.optString("display_name")} (LAN)" else "${lp.optString("display_name")} (Unpaired LAN)"
+        button(pairingSendList, label, styled = false) {
+            queueSendToDevice(
+                kind = if (pid != null) "paired" else "lan",
+                id = pid ?: lp.optString("key"),
+                name = lp.optString("display_name"),
+            )
+        }
+    }
+    if (cfg.wanEnabled) {
+        for (i in 0 until cfg.peers.length()) {
+            val peer = cfg.peers.optJSONObject(i) ?: continue
+            val pid = peer.optString("id")
+            if (pid in shownIds) continue
+            button(pairingSendList, "${peer.optString("name")} (WAN)", styled = false) {
+                queueSendToDevice("paired", pid, peer.optString("name"))
+            }
+        }
+    }
+}
+
+private fun MainActivity.queueSendToDevice(kind: String, id: String, name: String) {
+    if (configurationLocked()) {
+        val draft = currentOfferDraft(TransferService.state(this))
+        if (draft != null) dispatchPairingOffer(kind, id, name, draft)
+        else Toast.makeText(this, "Preparing sharing code… try again in a moment.", Toast.LENGTH_SHORT).show()
+        return
+    }
+    pairingState.pendingTargetKind = kind
+    pairingState.pendingTargetId = id
+    pairingState.pendingTargetName = name
+    pairingState.dispatchedOfferForValue = ""
+    runCatching { launch("send") }.onFailure {
+        pairingState.pendingTargetId = ""
+        alert(it.message ?: "Could not start transfer")
+    }
+}
+
+internal fun MainActivity.openPairHostDialog() {
+    initPairing()
+    val res = runCatching { JSONObject(NativeBridge.pairingStartHost()) }.getOrNull()
+    val err = res?.optString("error").orEmpty()
+    val sid = res?.optString("sessionId").orEmpty()
+    if (err.isNotEmpty() || sid.isEmpty()) {
+        alert(err.ifEmpty { "Could not start pairing." })
+        return
+    }
+    pairingState.hostSessionId = sid
+    pairingState.hostQrCode = ""
+    val body = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(dp(20), dp(12), dp(20), dp(8))
+    }
+    val statusView = TextView(this).apply {
+        text = "Preparing one-time pairing QR…"
+        textSize = 13f
+        setTextColor(Color.LTGRAY)
+        body.addView(this)
+    }
+    val qrView = ImageView(this).apply {
+        adjustViewBounds = true
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        setBackgroundColor(Color.WHITE)
+        visibility = View.GONE
+        body.addView(this, LinearLayout.LayoutParams(dp(240), dp(240)).apply { topMargin = dp(10) })
+    }
+    val copyBtn = button(body, "Copy pairing code", styled = false) {
+        if (pairingState.hostQrCode.isNotEmpty()) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("DataBeam pairing", pairingState.hostQrCode))
+            Toast.makeText(this, "Pairing code copied", Toast.LENGTH_SHORT).show()
+        }
+    }.apply { visibility = View.GONE }
+    pairingState.hostStatusView = statusView
+    pairingState.hostQrView = qrView
+    pairingState.hostCopyButton = copyBtn
+    pairingState.hostDialog?.dismiss()
+    pairingState.hostDialog = AlertDialog.Builder(this)
+        .setTitle("Pair new device")
+        .setView(body)
+        .setNegativeButton("Cancel") { _, _ -> NativeBridge.pairingCancel() }
+        .setOnCancelListener { NativeBridge.pairingCancel() }
+        .show()
+}
+
+internal fun MainActivity.openPairJoinDialog(prefill: String? = null) {
+    initPairing()
+    val body = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(10), dp(20), dp(4))
+    }
+    val input = EditText(this).apply {
+        hint = "dbpair1:..."
+        setSingleLine(false)
+        maxLines = 4
+        if (!prefill.isNullOrBlank()) setText(prefill)
+        body.addView(this)
+    }
+    button(body, "Scan pairing QR", styled = false) {
+        pairingState.joinDialog?.dismiss()
+        launchQrScanner(pairQrScanner)
+    }
+    pairingState.joinDialog?.dismiss()
+    pairingState.joinDialog = AlertDialog.Builder(this)
+        .setTitle("Pair with code or QR")
+        .setView(body)
+        .setPositiveButton("Connect") { _, _ ->
+            startPairingJoin(input.text.toString().trim())
+        }
+        .setNegativeButton("Cancel", null)
+        .show()
+}
+
+internal fun MainActivity.startPairingJoin(raw: String) {
+    if (raw.isEmpty()) return
+    initPairing()
+    val res = runCatching { JSONObject(NativeBridge.pairingJoin(raw)) }.getOrNull()
+    val err = res?.optString("error").orEmpty()
+    if (err.isNotEmpty()) {
+        alert(err)
+    } else {
+        Toast.makeText(this, "Connecting to device…", Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun MainActivity.statusDotDrawable(color: Int) = GradientDrawable().apply {
+    shape = GradientDrawable.OVAL
+    setColor(color)
+    setSize(dp(8), dp(8))
+}
+
+internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) {
+    initPairing()
+    val cfg = PairingStore.load(this)
+    label(container, "Device name", size = 12f)
+    val nameRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        container.addView(this)
+    }
+    val nameInput = EditText(this).apply {
+        setSingleLine()
+        setText(cfg.deviceName)
+        nameRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
+    }
+    button(nameRow, "Save", styled = false) {
+        PairingStore.saveDeviceName(this, nameInput.text.toString())
+        syncPairingConfig()
+        Toast.makeText(this, "Device name saved", Toast.LENGTH_SHORT).show()
+    }
+    val modes = PairingStore.DiscoveryMode.entries
+    button(container, "Discovery mode · ${cfg.discoveryMode.label}", styled = false) {
+        AlertDialog.Builder(this)
+            .setTitle("Discovery mode")
+            .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), modes.indexOf(cfg.discoveryMode)) { d, idx ->
+                PairingStore.saveDiscoveryMode(this, modes[idx])
+                syncPairingConfig()
+                d.dismiss()
+                showSettings("pairing")
+            }.setNegativeButton("Cancel", null).show()
+    }
+    if (cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN) {
+        val rem = pairingState.snapshot.optLong("everyone_remaining_secs")
+        label(container, "Unpaired devices always require Accept/Decline. Auto-reverts in ${rem / 60}:%02d.".format(rem % 60), size = 12f)
+            .setTextColor(Color.rgb(255, 205, 110))
+    }
+    container.addView(Switch(this).apply {
+        text = "Allow WAN discovery (rotating daily keys, max 10 active slots)"
+        isChecked = cfg.wanEnabled
+        setTextColor(ink)
+        setOnCheckedChangeListener { _, checked ->
+            PairingStore.saveWanEnabled(this@renderPairingSettingsSection, checked)
+            syncPairingConfig()
+        }
+    })
+    label(container, "No global device ID is stored. LAN uses 5-minute rotating HMAC tags; WAN uses per-pair daily rotating keys (Pinned + most recently used).", size = 12f)
+        .setTextColor(Color.LTGRAY)
+    button(container, "Pair new device (show QR)", styled = false) { openPairHostDialog() }
+    button(container, "Scan QR or paste pairing code", styled = false) { openPairJoinDialog() }
+    if (cfg.peers.length() == 0) {
+        label(container, "No paired devices yet.", size = 13f).setTextColor(Color.LTGRAY)
+        return
+    }
+    val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
+    val wanSlotIds = PairingStore.activeWanSlotIds(cfg.peers)
+    for (i in 0 until cfg.peers.length()) {
+        val peer = cfg.peers.optJSONObject(i) ?: continue
+        val pid = peer.optString("id")
+        val peerName = peer.optString("name", "Device")
+        val policy = peer.optString("policy", "ask")
+        val pinned = peer.optBoolean("pinned")
+        val onLan = (0 until lanPeers.length()).any { lanPeers.optJSONObject(it)?.optString("paired_peer_id") == pid }
+        val onWan = cfg.wanEnabled && pid in wanSlotIds
+        val cardBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = cardSurface(Color.rgb(22, 26, 34), radiusDp = 10)
+            container.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            cardBox.addView(this)
+        }
+        val dotColor = when {
+            onLan -> Color.rgb(87, 214, 36)
+            onWan -> Color.rgb(11, 131, 230)
+            else -> Color.rgb(152, 162, 179)
+        }
+        titleRow.addView(View(this).apply { background = statusDotDrawable(dotColor) }, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
+        titleRow.addView(TextView(this).apply {
+            text = "$peerName · ${if (onLan) "LAN" else if (onWan) "WAN slot" else "LAN / code"}"
+            textSize = 14f; setTextColor(ink)
+        })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; cardBox.addView(this) }
+        button(actions, if (policy == "auto_accept") "Auto-accept" else "Ask", styled = false) {
+            val next = if (policy == "auto_accept") "ask" else "auto_accept"
+            PairingStore.updatePeerPolicy(this, pid, next)
+            syncPairingConfig()
+            showSettings("pairing")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) } }
+        button(actions, if (pinned) "Unpin" else "Pin WAN", styled = false) {
+            if (!PairingStore.setPeerPinned(this, pid, !pinned)) {
+                Toast.makeText(this, "Maximum 10 pinned WAN devices reached.", Toast.LENGTH_LONG).show()
+            } else {
+                syncPairingConfig()
+                showSettings("pairing")
+            }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(4) } }
+        button(actions, "Unpair", styled = false) {
+            PairingStore.removePeer(this, pid)
+            NativeBridge.pairingRevokePeer(pid)
+            syncPairingConfig()
+            showSettings("pairing")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+    }
+    button(container, "Reset all pairings", styled = false) {
+        AlertDialog.Builder(this)
+            .setTitle("Reset all pairings?")
+            .setMessage("Deletes every paired device secret immediately and closes all pairing listeners.")
+            .setPositiveButton("Reset all") { _, _ ->
+                PairingStore.resetAll(this)
+                NativeBridge.pairingResetAll()
+                syncPairingConfig()
+                showSettings("pairing")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+}
+
+internal fun MainActivity.openActiveOfferPeerPicker() {
+    initPairing()
+    val saved = TransferService.state(this)
+    val draft = currentOfferDraft(saved)
+    if (draft == null) {
+        Toast.makeText(this, "Start sharing first so the code or ticket is ready.", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val cfg = PairingStore.load(this)
+    val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
+    val items = mutableListOf<Triple<String, String, String>>() // (kind, id, label)
+    val shown = mutableSetOf<String>()
+    for (i in 0 until lanPeers.length()) {
+        val lp = lanPeers.optJSONObject(i) ?: continue
+        val pid = lp.optString("paired_peer_id").takeIf { it.isNotEmpty() && it != "null" }
+        if (pid != null) shown.add(pid)
+        val kind = if (pid != null) "paired" else "lan"
+        val id = pid ?: lp.optString("key")
+        val label = if (pid != null) "${lp.optString("display_name")} (LAN)" else "${lp.optString("display_name")} (Unpaired LAN)"
+        items.add(Triple(kind, id, label))
+    }
+    if (cfg.wanEnabled) {
+        for (i in 0 until cfg.peers.length()) {
+            val peer = cfg.peers.optJSONObject(i) ?: continue
+            val pid = peer.optString("id")
+            if (pid !in shown) items.add(Triple("paired", pid, "${peer.optString("name")} (WAN)"))
+        }
+    }
+    if (items.isEmpty()) {
+        AlertDialog.Builder(this)
+            .setTitle("Send to device")
+            .setMessage("No paired or nearby devices found. Pair a device in Settings -> Paired devices.")
+            .setPositiveButton("Pair now") { _, _ -> openPairHostDialog() }
+            .setNegativeButton("Close", null)
+            .show()
+        return
+    }
+    AlertDialog.Builder(this)
+        .setTitle("Send offer to device")
+        .setItems(items.map { it.third }.toTypedArray()) { _, idx ->
+            val (kind, id, label) = items[idx]
+            dispatchPairingOffer(kind, id, label, draft)
+        }
+        .setNegativeButton("Cancel", null)
+        .show()
+}
+
+internal fun MainActivity.clearPairingDialogs() {
+    pairingState.hostDialog?.dismiss(); pairingState.hostDialog = null
+    pairingState.joinDialog?.dismiss(); pairingState.joinDialog = null
+    pairingState.joinConfirmDialog?.dismiss(); pairingState.joinConfirmDialog = null
+    pairingState.incomingDialog?.dismiss(); pairingState.incomingDialog = null
+}

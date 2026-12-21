@@ -85,6 +85,7 @@ impl DataBeamApp {
                         }
                     });
                 });
+                self.show_pairing_settings_section(ui, ctx);
                 egui::CollapsingHeader::new("Files and storage").show(ui, |ui| {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
                         if Self::settings_checkbox(

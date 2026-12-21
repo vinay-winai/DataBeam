@@ -30,6 +30,8 @@ mod app_settings_ui;
 mod app_state;
 mod app_transfer;
 mod app_views;
+mod pairing;
+mod pairing_ui;
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod parse_tests;
@@ -715,6 +717,7 @@ struct DataBeamApp {
     cached_blob_dir_size: Option<(String, Option<PathBuf>, u64, Instant)>,
     settings_dirty_at: Option<Instant>,
     updater_manual_click: bool,
+    pairing: pairing_ui::PairingUiState,
 }
 
 struct VpnMonitorControl {
@@ -986,6 +989,7 @@ fn is_private_or_local_host(endpoint: &str) -> bool {
 
 impl Drop for DataBeamApp {
     fn drop(&mut self) {
+        self.pairing.shutdown();
         if self.settings_dirty_at.is_some() {
             self.persist_user_settings();
         }
@@ -1260,6 +1264,7 @@ impl Default for DataBeamApp {
             cached_blob_dir_size: None,
             settings_dirty_at: None,
             updater_manual_click: false,
+            pairing: pairing_ui::PairingUiState::default(),
         }
     }
 }
@@ -1437,6 +1442,7 @@ impl DataBeamApp {
         self.maybe_trigger_croc_update_check(ctx);
         self.expire_ticket_verification(Instant::now());
         self.expire_sas_reject(Instant::now());
+        self.poll_pairing(ctx);
 
         let mut window_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         if let TransferState::Failed(_) = self.transfer_state {
@@ -1483,6 +1489,7 @@ impl DataBeamApp {
         if (tray_ui_hidden || window_minimized)
             && (self.croc_sas_prompt.is_some()
                 || self.croc_partial_prompt.is_some()
+                || self.pairing.has_pending_prompt()
                 || has_pending_review)
         {
             self.show_main_window(ctx);

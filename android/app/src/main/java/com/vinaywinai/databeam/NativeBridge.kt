@@ -12,4 +12,18 @@ object NativeBridge {
     @JvmStatic external fun checkSendmeRelay():String
     @JvmStatic external fun networkChanged()
     @JvmStatic external fun setLocalVpn(active: Boolean)
+    @JvmStatic external fun pairingConfigure(configJson: String): String
+    @JvmStatic external fun pairingPollEvents(): String
+    @JvmStatic external fun pairingSnapshot(): String
+    @JvmStatic external fun pairingLanAdInfo(): String
+    @JvmStatic external fun pairingUpdateLanPeer(key: String, ipsJson: String, port: Int, txtJson: String)
+    @JvmStatic external fun pairingRemoveLanPeer(key: String)
+    @JvmStatic external fun pairingClearLanPeers()
+    @JvmStatic external fun pairingStartHost(): String
+    @JvmStatic external fun pairingRespondConfirm(sessionId: String, approved: Boolean): String
+    @JvmStatic external fun pairingCancel()
+    @JvmStatic external fun pairingJoin(qrRaw: String): String
+    @JvmStatic external fun pairingRevokePeer(peerId: String): String
+    @JvmStatic external fun pairingResetAll(): String
+    @JvmStatic external fun pairingSendOffer(targetKind: String, targetId: String, draftJson: String): String
 }
