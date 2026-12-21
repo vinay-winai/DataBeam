@@ -736,6 +736,7 @@ pub(crate) fn spawn_sendme_sender(
         let mut last_request_emit = Instant::now();
         let mut waiting_for_new_connection = false;
         let mut waiting_seen_zero_connections = false;
+        let mut active_connection_count = 0usize;
         let mut cycle = SenderCycleState::default();
         let mut route_tracker = SenderRouteTracker::default();
         let emit_activity = |cycle: &mut SenderCycleState| {
@@ -893,6 +894,7 @@ pub(crate) fn spawn_sendme_sender(
                     }
                 }
                 Ok(NativeSendmeEvent::ActiveConnectionCount(count)) => {
+                    active_connection_count = count;
                     let _ = tx.send(TransferMsg::ActiveTransfers(count));
                     if !opts.one_shot && waiting_for_new_connection {
                         if count == 0 {
@@ -952,7 +954,7 @@ pub(crate) fn spawn_sendme_sender(
                         ));
                         let _ = tx.send(TransferMsg::WaitingForReceiver);
                         waiting_for_new_connection = true;
-                        waiting_seen_zero_connections = false;
+                        waiting_seen_zero_connections = active_connection_count == 0;
                         cycle.reset();
                         route_tracker.reset();
                         continue;
@@ -1355,7 +1357,8 @@ pub fn sendme_check_local(
         let blob_dir = opts.blob_dir.clone();
         let overwrite = opts.overwrite;
         let (abort_tx, abort_rx) = tokio::sync::oneshot::channel::<()>();
-        let task = runtime.spawn(async move {
+        let mut abort_tx = Some(abort_tx);
+        let mut task = runtime.spawn(async move {
             native_check_and_export_local_in_with_check(
                 &ticket,
                 output_dir,
@@ -1371,9 +1374,16 @@ pub fn sendme_check_local(
         // Forward events to the transfer channel while task runs
         loop {
             if cancel2.load(Ordering::Relaxed) {
-                let _ = abort_tx.send(());
-                task.abort();
-                let _ = runtime.block_on(task);
+                if let Some(signal) = abort_tx.take() {
+                    let _ = signal.send(());
+                }
+                let finished = runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), &mut task).await
+                });
+                if finished.is_err() {
+                    task.abort();
+                    let _ = runtime.block_on(task);
+                }
                 let _ = tx.send(TransferMsg::Error("Transfer cancelled".to_string()));
                 return;
             }

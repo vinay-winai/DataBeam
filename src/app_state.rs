@@ -882,10 +882,20 @@ impl DataBeamApp {
         }
     }
 
+    pub(crate) fn effective_native_receive_folder(&self) -> Option<PathBuf> {
+        self.receive_output_dir
+            .clone()
+            .or_else(Self::cached_download_dir)
+            .or_else(|| {
+                static STARTUP_CWD: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+                STARTUP_CWD.get_or_init(|| std::env::current_dir().ok()).clone()
+            })
+    }
+
     pub(crate) fn effective_sendme_blob_dir(&self) -> Option<PathBuf> {
         match self.sendme_blob_dir_mode {
             SendmeBlobDirMode::SystemTemp => None,
-            SendmeBlobDirMode::DownloadDir => self.effective_receive_folder(),
+            SendmeBlobDirMode::DownloadDir => self.effective_native_receive_folder(),
             SendmeBlobDirMode::Custom => self
                 .sendme_blob_custom_dir
                 .clone()
@@ -1095,7 +1105,7 @@ impl DataBeamApp {
         match self.sendme_blob_dir_mode {
             SendmeBlobDirMode::SystemTemp => std::env::temp_dir().to_string_lossy().to_string(),
             SendmeBlobDirMode::DownloadDir => self
-                .effective_receive_folder()
+                .effective_native_receive_folder()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Same as download folder".to_string()),
             SendmeBlobDirMode::Custom => self
@@ -1920,14 +1930,15 @@ impl DataBeamApp {
         if enabled && !self.linux_tray_window_supported {
             self.minimize_to_tray = false;
             self.show_toast("Close-to-tray requires X11/XWayland on this desktop.".to_string(), WARNING);
-            self.mark_settings_dirty();
+            if persist {
+                self.mark_settings_dirty();
+            }
             return;
         }
         if self.minimize_to_tray == enabled {
             return;
         }
         self.minimize_to_tray = enabled;
-        let mut changed_on_error = false;
         if enabled && self.tray_state.is_none() {
             // No frame handle here; prefer the startup-captured HWND so the
             // direct Win32 wake works even when no prior tray init ran.
@@ -1941,7 +1952,6 @@ impl DataBeamApp {
                 self.tray_action_rx = Some(rx);
             } else {
                 self.minimize_to_tray = false;
-                changed_on_error = true;
                 let message = if cfg!(target_os = "linux") {
                     "System tray unavailable. Enable your desktop's AppIndicator/StatusNotifier support."
                 } else {
@@ -1954,7 +1964,7 @@ impl DataBeamApp {
             self.tray_state.take();
             self.tray_action_rx = None;
         }
-        if persist || changed_on_error {
+        if persist {
             self.mark_settings_dirty();
         }
     }

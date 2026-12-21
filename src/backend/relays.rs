@@ -121,10 +121,17 @@ where
             let tx = tx.clone();
             let query = Arc::clone(&query);
             query_count += 1;
-            spawn_worker(move || {
-                let ips = query(&url, record_type);
-                let _ = tx.send((record_type, ips));
-            });
+            let tx_send = tx.clone();
+            let spawned = thread::Builder::new()
+                .name("databeam-doh".to_string())
+                .spawn(move || {
+                    let ips = query(&url, record_type);
+                    let _ = tx_send.send((record_type, ips));
+                })
+                .is_ok();
+            if !spawned {
+                let _ = tx.send((record_type, Vec::new()));
+            }
         }
     }
     drop(tx);

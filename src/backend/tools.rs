@@ -284,10 +284,11 @@ pub(super) fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
     let tmp_path_str = tmp_path.to_string_lossy().to_string();
 
     let script = format!(
-        "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Headers @{{'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) DataBeam/{}'; 'Accept'='application/vnd.github+json, application/octet-stream'}} -Uri '{}' -OutFile '{}'",
-        env!("CARGO_PKG_VERSION"),
+        "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; $limit={}; $tmp='{}'; try {{ $req=[System.Net.HttpWebRequest]::Create('{}'); $req.Timeout=180000; $req.ReadWriteTimeout=180000; $req.UserAgent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) DataBeam/{}'; $req.Accept='application/vnd.github+json, application/octet-stream'; $resp=$req.GetResponse(); try {{ if ($resp.ContentLength -gt $limit) {{ throw \"Asset exceeds size limit: $($resp.ContentLength) bytes\" }}; $in=$resp.GetResponseStream(); $out=[System.IO.File]::Create($tmp); try {{ $buf=New-Object byte[] 65536; [long]$total=0; while (($n=$in.Read($buf,0,$buf.Length)) -gt 0) {{ $total+=$n; if ($total -gt $limit) {{ throw \"Downloaded asset exceeds size limit: $total bytes\" }}; $out.Write($buf,0,$n) }} }} finally {{ $out.Dispose(); $in.Dispose() }} }} finally {{ $resp.Dispose() }} }} catch {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw }}",
+        MAX_MANAGED_ASSET_BYTES,
+        escape_ps_single_quote(&tmp_path_str),
         escape_ps_single_quote(url),
-        escape_ps_single_quote(&tmp_path_str)
+        env!("CARGO_PKG_VERSION")
     );
 
     let output = new_hidden_command("powershell")

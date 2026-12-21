@@ -282,15 +282,21 @@ impl DataBeamApp {
         // next to Avg speed.
         if is_file_exists_error {
             self.eazy_retry_count = 0;
-            if self.selected_tool == SelectedTool::Croc {
+            let message = if self.selected_tool == SelectedTool::Croc {
                 let item = ["mkdir ", "open "].iter().find_map(|prefix| {
                     e.strip_prefix(prefix)?.rsplit_once(": ").map(|(path, _)| path)
                 });
-                self.transfer_state = TransferState::Failed(croc_conflict_message(item));
-            }
+                croc_conflict_message(item)
+            } else {
+                e
+            };
+            self.transfer_state = TransferState::Failed(message.clone());
             // NOTE: freeze end-time here too so the failure-path elapsed is
             // accurate on these early-return paths (same note as above).
             self.transfer_end_time = Some(self.animation_time);
+            if self.active_transfer_is_send() {
+                self.update_send_history(false, Some(message));
+            }
             return;
         }
 
