@@ -871,6 +871,21 @@ class TransferService : Service() {
         }
         c.put("cache",cache.apply{mkdirs()}.absolutePath)
         c.put("output",File(filesDir,"received/${c.getString("id")}").apply{mkdirs()}.absolutePath)
+        if(c.optString("action")=="send"){
+            val sentText=c.optString("text")
+            if(sentText.isNotEmpty()){
+                val savedText=runCatching{TransferCleanup.saveReceivedText(this,c.getString("id"),sentText)}.getOrNull()
+                if(savedText!=null){
+                    synchronized(this){
+                        state.put("isText",true)
+                            .put("textPreview",savedText.preview)
+                            .put("textBytes",savedText.bytes)
+                            .put("textTruncated",savedText.truncated)
+                            .put("total",savedText.bytes)
+                    }
+                }
+            }
+        }
         val (initRecord,initRev)=recordStateSnapshot{
             state.put("output",c.getString("output")).put("cacheBase",c.getString("cache"))
         }

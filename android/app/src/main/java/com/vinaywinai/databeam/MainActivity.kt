@@ -1811,7 +1811,9 @@ class MainActivity:ComponentActivity() {
         require(c.optString("mode") in EngineOptions.all){"Unknown transfer engine"}
         if(c.optString("action")=="send" && c.optString("mode")=="Croc"){
             c.put("browserSend",browserSend)
-            val route=if(quickCrocRelayKeepLan)CrocRoutePreference.PREFER_RELAY_KEEP_LAN else AppSettings.crocRoutePreference(this)
+            val savedRoute=AppSettings.crocRoutePreference(this)
+            // Never weaken an explicit Always Relay pin from the Quick Actions Croc shortcut.
+            val route=if(quickCrocRelayKeepLan && savedRoute!=CrocRoutePreference.ALWAYS_RELAY) CrocRoutePreference.PREFER_RELAY_KEEP_LAN else savedRoute
             c.put("crocRoutePreference",route.name)
         }
         val current=TransferService.state(this)

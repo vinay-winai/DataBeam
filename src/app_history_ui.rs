@@ -67,6 +67,8 @@ impl DataBeamApp {
             Unwrap(usize),
             ViewText(usize),
             CopyText(usize),
+            ViewSendText(usize),
+            CopySendText(usize),
             ResumeCroc(usize),
             ResumeNative(usize),
             DiscardReceive(usize),
@@ -192,6 +194,14 @@ impl DataBeamApp {
                             }
                             ui.add_space(4.0);
                             ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
+                                if entry.text.as_deref().is_some_and(|t| !t.is_empty()) {
+                                    if tone_button(ui, "View", None, SemanticTone::Info, ButtonSize::Small).clicked() {
+                                        action = Some(HistoryAction::ViewSendText(index));
+                                    }
+                                    if tone_button(ui, "Copy text", Some(UiIcon::Copy), SemanticTone::Success, ButtonSize::Small).clicked() {
+                                        action = Some(HistoryAction::CopySendText(index));
+                                    }
+                                }
                                 if entry.can_resend() && tone_button(ui, "Resend", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Small).clicked() {
                                     action = Some(HistoryAction::Resend(index));
                                 }
@@ -256,6 +266,19 @@ impl DataBeamApp {
             }
             Some(HistoryAction::DiscardReceive(index)) => {
                 self.history_discard = self.cached_receive_history.get(index).map(|(entry, _)| entry.clone());
+            }
+            Some(HistoryAction::ViewSendText(index) | HistoryAction::CopySendText(index)) => {
+                let is_copy = matches!(action, Some(HistoryAction::CopySendText(_)));
+                if let Some(entry) = self.cached_send_history.get(index) {
+                    if let Some(text) = entry.text.clone().filter(|t| !t.is_empty()) {
+                        if is_copy {
+                            self.copy_with_toast(ui.ctx(), text, "Text copied");
+                        } else {
+                            self.history_view_text = Some((entry.title.clone(), text));
+                            self.history_text_copied_until = None;
+                        }
+                    }
+                }
             }
             Some(HistoryAction::Resend(index)) => {
                 resend_entry = self.cached_send_history.get(index).cloned();

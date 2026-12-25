@@ -95,9 +95,11 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
         val wrapper=if(historyDirection=="receive")TransferCleanup.receiveWrapper(entry) else ""
         val availableFolder=wrapper.takeUnless{entry.optBoolean("crocMoved") || entry.optBoolean("nativeMoved")}.orEmpty()
         val isText=historyDirection=="receive" && entry.optBoolean("isText")
+        val isSendText=historyDirection=="send" && (entry.optBoolean("isText") || entry.optString("text").isNotEmpty())
         val canUnwrap=historyDirection=="receive" && complete && !active && !isText && availableFolder.isNotEmpty() &&
             entry.optString("saveFolder").isEmpty() && Build.VERSION.SDK_INT>=29
         val titleText=when {
+            isSendText->entry.optString("textPreview").ifBlank{sendHistoryTitle(entry)}
             historyDirection=="send"->sendHistoryTitle(entry)
             isText->entry.optString("textPreview").ifBlank{"Text receive"}
             else->{
@@ -166,11 +168,13 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                     actionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(34)).apply{marginEnd=dp(8)})
                     setSafeClick(action=action)
                 }
-                if(isText && complete)itemButton("Copy",MainActivity.ButtonTone.SUCCESS){
+                if((isText && complete) || isSendText)itemButton("Copy",MainActivity.ButtonTone.SUCCESS){
                     val id=entry.optString("id")
-                    runAsyncUi({TransferCleanup.readReceivedText(this@refreshHistoryPanel,id)}){outcome->
+                    val fallbackText=entry.optString("text").takeIf(String::isNotEmpty)
+                    val clipLabel=if(isSendText)"Sent text" else "Received text"
+                    runAsyncUi({TransferCleanup.readReceivedText(this@refreshHistoryPanel,id) ?: fallbackText}){outcome->
                         val text=outcome.getOrNull()
-                        if(text!=null)copyTextToClipboard("Received text",text)
+                        if(text!=null)copyTextToClipboard(clipLabel,text)
                         else alert("Saved text is no longer available")
                     }
                 }
@@ -216,10 +220,42 @@ internal fun MainActivity.historyDetailsWithFallback(entry:JSONObject):List<Stri
     crocHistoryDetails(entry).ifEmpty{entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()}
 internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObject)->String,onChanged:()->Unit){
     val mode=entry.optString("mode")
-    val complete=entry.optString("status")=="complete"
     val active=entry.optString("status") in listOf("running","stopping")
     val details=historyDetailsWithFallback(entry)
     val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
+    val isSendText=entry.optBoolean("isText") || entry.optString("text").isNotEmpty()
+    if(isSendText){
+        val id=entry.optString("id")
+        val fallbackText=entry.optString("text").takeIf(String::isNotEmpty)
+        runAsyncUi({TransferCleanup.readReceivedText(this,id) ?: fallbackText}){outcome->
+            val savedText=outcome.getOrNull()
+            val previewTitle=entry.optString("textPreview").ifBlank{titleOf(entry)}
+            val body=when {
+                savedText==null->"Saved text is no longer available."
+                savedText.length>4000->savedText.take(4000)+"\n… (copy for full text)"
+                else->savedText
+            }
+            val messageText=(summary.filter(String::isNotBlank).distinct()+body).joinToString("\n\n")
+            val dialog=AlertDialog.Builder(this).setTitle(previewTitle)
+                .setMessage(messageText)
+                .setNegativeButton("Close",null)
+            if(savedText!=null)dialog.setPositiveButton("Copy text"){_,_->
+                copyTextToClipboard("Sent text",savedText)
+            }
+            if(!active && TransferLabels.hasSendPayload(entry) && mode in AppSettings.modes(this)){
+                dialog.setNeutralButton("Resend"){_,_->
+                    runCatching{
+                        check(!configurationLocked() && !TransferService.isBusy()){"Finish or end the active transfer first"}
+                        restoreSendPayload(entry,allowCompleted=true)
+                    }.onFailure{alert(it.message ?: "Could not resend")}
+                }
+            }else if(!active && !TransferService.isBusy()){
+                dialog.setNeutralButton("Clear"){_,_->confirmRemoveSendHistory(entry,onChanged)}
+            }
+            dialog.show()
+        }
+        return
+    }
     val dialog=AlertDialog.Builder(this).setTitle(titleOf(entry))
         .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
         .setNegativeButton("Close",null)
