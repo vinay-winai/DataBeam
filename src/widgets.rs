@@ -168,11 +168,24 @@ impl UiIcon {
 
 /// Draw crisp vector icons with `ui.painter()` so bundled fonts never show missing-glyph boxes.
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
+    let ppp = painter.pixels_per_point().max(1.0);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let size_px = (rect.width().min(rect.height()) * ppp).round().max(10.0);
     let s = rect.width().min(rect.height()) / 24.0;
-    let ox = rect.center().x - 12.0 * s;
-    let oy = rect.center().y - 12.0 * s;
+    let ox = snap(rect.center().x - 12.0 * s);
+    let oy = snap(rect.center().y - 12.0 * s);
     let pt = |x: f32, y: f32| Pos2::new(ox + x * s, oy + y * s);
-    let st = Stroke::new((1.8 * s).max(1.2), color);
+    let st = Stroke::new(((1.8 * s).max(1.0) * ppp).round().max(1.0) / ppp, color);
+    let fill_px = |x0: f32, y0: f32, x1: f32, y1: f32, bx: f32, by: f32| {
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new((bx + x0) / ppp, (by + y0) / ppp),
+                Pos2::new((bx + x1) / ppp, (by + y1) / ppp),
+            ),
+            CornerRadius::ZERO,
+            color,
+        );
+    };
     let line = |a: (f32, f32), b: (f32, f32)| {
         painter.line_segment([pt(a.0, a.1), pt(b.0, b.1)], st);
     };
@@ -209,20 +222,31 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             line((5.0, 17.5), (13.0, 17.5));
         }
         UiIcon::Qr => {
-            for (x, y) in [(3.0, 3.0), (13.5, 3.0), (3.0, 13.5)] {
-                painter.rect_stroke(
-                    Rect::from_min_max(pt(x, y), pt(x + 7.5, y + 7.5)),
-                    CornerRadius::ZERO,
-                    st,
-                    StrokeKind::Inside,
-                );
+            let gap = if size_px >= 22.0 { 3.0 } else { 2.0 };
+            let dot_gap = if size_px >= 24.0 { 2.0 } else { 1.0 };
+            let mut finder = ((size_px - gap) * 0.5).floor().max(5.0);
+            // Keep `finder - dot_gap` even so the 2x2 data modules stay symmetric whole pixels.
+            if ((finder - dot_gap) as i32) % 2 != 0 {
+                finder -= 1.0;
             }
-            for (x, y) in [(13.5, 13.5), (18.0, 13.5), (13.5, 18.0), (18.0, 18.0)] {
-                painter.rect_filled(
-                    Rect::from_min_max(pt(x, y), pt(x + 3.0, y + 3.0)),
-                    CornerRadius::ZERO,
-                    color,
-                );
+            let border = (finder / 4.0).floor().max(1.0);
+            let total = finder * 2.0 + gap;
+            let bx = (rect.center().x * ppp - total * 0.5).round();
+            let by = (rect.center().y * ppp - total * 0.5).round();
+            let draw_finder = |fx: f32, fy: f32| {
+                fill_px(fx, fy, fx + finder, fy + border, bx, by);
+                fill_px(fx, fy + finder - border, fx + finder, fy + finder, bx, by);
+                fill_px(fx, fy + border, fx + border, fy + finder - border, bx, by);
+                fill_px(fx + finder - border, fy + border, fx + finder, fy + finder - border, bx, by);
+            };
+            draw_finder(0.0, 0.0);
+            draw_finder(finder + gap, 0.0);
+            draw_finder(0.0, finder + gap);
+            let dot = ((finder - dot_gap) * 0.5).max(1.0);
+            let ox2 = finder + gap;
+            let oy2 = finder + gap;
+            for (dx, dy) in [(0.0, 0.0), (dot + dot_gap, 0.0), (0.0, dot + dot_gap), (dot + dot_gap, dot + dot_gap)] {
+                fill_px(ox2 + dx, oy2 + dy, ox2 + dx + dot, oy2 + dy + dot, bx, by);
             }
         }
         UiIcon::Scan => {
@@ -315,11 +339,39 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             poly(&[(5.0, 12.5), (9.8, 17.3), (19.0, 7.2)]);
         }
         UiIcon::Trash => {
-            line((4.5, 7.0), (19.5, 7.0));
-            poly(&[(9.0, 7.0), (9.0, 4.5), (15.0, 4.5), (15.0, 7.0)]);
-            poly(&[(6.5, 7.0), (7.5, 19.5), (16.5, 19.5), (17.5, 7.0)]);
-            line((10.5, 10.5), (10.5, 16.0));
-            line((13.5, 10.5), (13.5, 16.0));
+            let t = (size_px / 11.0).floor().max(1.0);
+            let mut lid_w = size_px.floor();
+            // Keep odd width so handle and both inner bars align symmetrically on whole pixels.
+            if (lid_w as i32) % 2 == 0 {
+                lid_w -= 1.0;
+            }
+            let total_h = (size_px - 1.0).max(11.0).floor();
+            let bx = (rect.center().x * ppp - lid_w * 0.5).round();
+            let by = (rect.center().y * ppp - total_h * 0.5).round();
+            let can_inset = (t * 2.0).min((lid_w - 7.0 * t) * 0.5).max(t);
+            let can_l = can_inset;
+            let can_r = lid_w - can_inset;
+            let lid_y = (t * 2.0).round();
+            let raw_hw = ((can_r - can_l) * 0.55).round().max(3.0 * t);
+            let h_w = if (raw_hw as i32) % 2 != (lid_w as i32) % 2 { raw_hw + 1.0 } else { raw_hw };
+            let h_l = ((lid_w - h_w) * 0.5).round();
+            fill_px(h_l, 0.0, h_l + h_w, t, bx, by);
+            fill_px(h_l, t, h_l + t, lid_y, bx, by);
+            fill_px(h_l + h_w - t, t, h_l + h_w, lid_y, bx, by);
+            fill_px(0.0, lid_y, lid_w, lid_y + t, bx, by);
+            fill_px(can_l, lid_y + t, can_l + t, total_h, bx, by);
+            fill_px(can_r - t, lid_y + t, can_r, total_h, bx, by);
+            fill_px(can_l, total_h - t, can_r, total_h, bx, by);
+            let inner_w = can_r - can_l - 2.0 * t;
+            let bar_y0 = lid_y + 2.0 * t + if total_h >= 16.0 { t } else { 1.0 };
+            let bar_y1 = total_h - 2.0 * t;
+            if inner_w >= 5.0 * t && bar_y1 > bar_y0 {
+                let offset = ((inner_w - 2.0 * t) / 3.0).floor().max(t);
+                let b1 = can_l + t + offset;
+                let b2 = can_r - t - offset - t;
+                fill_px(b1, bar_y0, b1 + t, bar_y1, bx, by);
+                fill_px(b2, bar_y0, b2 + t, bar_y1, bx, by);
+            }
         }
         UiIcon::Close => {
             line((6.5, 6.5), (17.5, 17.5));
