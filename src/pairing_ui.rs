@@ -530,7 +530,7 @@ impl DataBeamApp {
                 let prompt = IncomingOfferPrompt {
                     peer_id, peer_name, paired, engine, secret_value, summary,
                     total_bytes, content_hash, peer_vpn, uses_custom_relay,
-                    local_wifi: if paired { local_wifi } else { None },
+                    local_wifi,
                     received_at: Instant::now(),
                 };
                 if self.is_duplicate_or_recently_accepted_offer(&prompt) {
@@ -1078,7 +1078,7 @@ impl DataBeamApp {
         let p = Palette::for_ctx(ctx);
         let (mut accept, mut decline, mut join_wifi) = (false, false, false);
         let title = if prompt.paired { "Incoming transfer" } else { "Incoming LAN transfer (unpaired)" };
-        let wifi_opt = prompt.paired.then(|| prompt.local_wifi.clone()).flatten();
+        let wifi_opt = prompt.local_wifi.clone();
         let needs_hotspot_join = wifi_opt.as_ref().is_some_and(|w| {
             self.pairing
                 .active_local_wifi
@@ -1107,11 +1107,12 @@ impl DataBeamApp {
                 if needs_hotspot_join {
                     if let Some(wifi) = wifi_opt.as_ref() {
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Direct Wi-Fi available ({}). Joining temporarily pauses regular Wi-Fi.", wifi.ssid))
-                                .size(11.0)
-                                .color(SENDME_COLOR),
-                        );
+                        let msg = if prompt.paired {
+                            format!("Direct Wi-Fi available ({}). Joining temporarily pauses regular Wi-Fi.", wifi.ssid)
+                        } else {
+                            format!("Unpaired device's direct Wi-Fi ({}). Joining temporarily pauses regular Wi-Fi.", wifi.ssid)
+                        };
+                        ui.label(RichText::new(msg).size(11.0).color(SENDME_COLOR));
                     }
                 }
                 ui.add_space(8.0);

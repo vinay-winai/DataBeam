@@ -381,7 +381,7 @@ fn make_incoming_offer(
         replaces_offer_id: if paired { offer.replaces_offer_id } else { None },
         peer_vpn: offer.peer_vpn,
         uses_custom_relay: offer.uses_custom_relay,
-        local_wifi: if paired { offer.local_wifi } else { None },
+        local_wifi: offer.local_wifi,
     }
 }
 
@@ -1484,9 +1484,7 @@ impl PairingManager {
         let mgr = Arc::clone(self);
         let rid = req_id.clone();
         self.rt().spawn(async move {
-            let mut sanitized_draft = draft;
-            sanitized_draft.local_wifi = None;
-            let offer = match draft_to_offer(sanitized_draft, &sender_name, 0) {
+            let offer = match draft_to_offer(draft, &sender_name, 0) {
                 Ok(o) => o,
                 Err(err) => {
                     mgr.emit(make_offer_result(rid, target_name, false, String::new(), false, Some(err)));
@@ -1708,10 +1706,6 @@ async fn handle_incoming_offer(
             if let Some((reason, msg)) = reject {
                 let _ = write_ack(&mut send, false, reason, None).await;
                 return Err(msg.into());
-            }
-            if offer.local_wifi.is_some() {
-                let _ = write_ack(&mut send, false, "paired_only", None).await;
-                return Err("Direct Wi-Fi handoff is only allowed for paired devices.".into());
             }
             validate_offer_payload(&mut offer)?;
             let wake = {
@@ -2012,11 +2006,7 @@ async fn send_offer_over(
     let tls_exporter = export_offer_tls_secret(&conn)?;
     let env = match psk {
         Some(k) => seal_paired_offer(k, &tls_exporter, offer)?.0,
-        None => {
-            let mut stripped = offer.clone();
-            stripped.local_wifi = None;
-            WireControlEnvelope::Unpaired { offer: stripped }
-        }
+        None => WireControlEnvelope::Unpaired { offer: offer.clone() },
     };
     let bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
     write_bounded_frame(&mut send, &bytes).await?;
@@ -2254,6 +2244,51 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
             let _ = client.close().await;
             assert!(rx_mgr.lan_endpoint_addr().is_some());
+        });
+        rx_mgr.shutdown();
+    }
+
+    #[test]
+    fn unpaired_offer_allows_valid_local_wifi_without_auto_accept() {
+        let rt = test_rt();
+        let deadline = unix_now_secs() + 600;
+        let rx_mgr = PairingManager::new("Receiver".into(), DiscoveryMode::EveryoneOnLan, Some(deadline), false, Vec::new()).unwrap();
+        rt.block_on(async {
+            let rx_addr = wait_for(|| rx_mgr.lan_endpoint_addr()).await;
+            let addrs: Vec<SocketAddr> = rx_addr
+                .addrs
+                .iter()
+                .filter_map(|a| match a { TransportAddr::Ip(s) => Some(*s), _ => None })
+                .collect();
+            let mut valid = build_offer_payload(
+                "off_u1".into(), "Guest Phone", OfferEngine::Sendme, false, "blobabcdefghijk".into(),
+                "note.txt", 12, 1, Some("b".repeat(64)), None, false, false, unix_now_millis(),
+            );
+            valid.local_wifi = Some(LocalWifiInfo {
+                ssid: "DIRECT-DB-1234".into(),
+                password: "passphrase-test-99".into(),
+                host_ip: "192.168.49.1".into(),
+            });
+            let ack = send_unpaired_offer_lan(None, rx_addr.id, &addrs, &valid).await.unwrap();
+            assert!(ack.accepted && ack.reason == "queued");
+            let seen = wait_for(|| {
+                rx_mgr.drain_events().into_iter().find_map(|ev| match ev {
+                    PairingEvent::IncomingOffer { offer_id, peer_name, paired, auto_accept, local_wifi, .. }
+                        if offer_id == "off_u1" => Some((peer_name, paired, auto_accept, local_wifi)),
+                    _ => None,
+                })
+            }).await;
+            assert_eq!(seen.0, "Guest Phone");
+            assert!(!seen.1);
+            assert!(!seen.2);
+            assert_eq!(seen.3.as_ref().map(|w| w.ssid.as_str()), Some("DIRECT-DB-1234"));
+
+            let mut invalid = valid.clone();
+            invalid.offer_id = "off_u2".into();
+            invalid.nonce = "nonce-invalid-wifi".into();
+            invalid.local_wifi.as_mut().unwrap().host_ip = "203.0.113.5".into();
+            let bad = send_unpaired_offer_lan(None, rx_addr.id, &addrs, &invalid).await;
+            assert!(bad.is_err() || !bad.unwrap().accepted);
         });
         rx_mgr.shutdown();
     }
