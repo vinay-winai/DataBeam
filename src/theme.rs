@@ -49,6 +49,25 @@ pub const WARNING: Color32 = Color32::from_rgb(255, 190, 95);
 pub const ERROR: Color32 = Color32::from_rgb(255, 100, 100);
 pub const NOTIFICATION_ORANGE: Color32 = Color32::from_rgb(255, 77, 0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticTone {
+    Primary,
+    Secondary,
+    Info,
+    Success,
+    Warning,
+    Destructive,
+    Ghost,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToneColors {
+    pub fill: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub has_border: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -168,6 +187,100 @@ impl Palette {
             Self::DARK
         }
     }
+
+    pub fn tone(self, tone: SemanticTone) -> ToneColors {
+        if self.dark {
+            match tone {
+                SemanticTone::Primary => ToneColors {
+                    fill: ACCENT_BLUE,
+                    border: ACCENT_BLUE,
+                    text: contrast_text_color(ACCENT_BLUE),
+                    has_border: false,
+                },
+                SemanticTone::Secondary => ToneColors {
+                    fill: Color32::from_rgb(36, 43, 56),
+                    border: Color32::from_rgb(68, 80, 100),
+                    text: self.text_primary,
+                    has_border: true,
+                },
+                SemanticTone::Info => ToneColors {
+                    fill: Color32::from_rgb(21, 40, 60),
+                    border: Color32::from_rgb(46, 106, 158),
+                    text: Color32::from_rgb(132, 201, 255),
+                    has_border: true,
+                },
+                SemanticTone::Success => ToneColors {
+                    fill: Color32::from_rgb(22, 44, 32),
+                    border: Color32::from_rgb(46, 125, 74),
+                    text: Color32::from_rgb(116, 232, 155),
+                    has_border: true,
+                },
+                SemanticTone::Warning => ToneColors {
+                    fill: Color32::from_rgb(48, 38, 23),
+                    border: Color32::from_rgb(140, 99, 36),
+                    text: Color32::from_rgb(255, 208, 123),
+                    has_border: true,
+                },
+                SemanticTone::Destructive => ToneColors {
+                    fill: Color32::from_rgb(48, 26, 30),
+                    border: Color32::from_rgb(112, 54, 62),
+                    text: Color32::from_rgb(255, 146, 154),
+                    has_border: true,
+                },
+                SemanticTone::Ghost => ToneColors {
+                    fill: Color32::TRANSPARENT,
+                    border: self.border_subtle,
+                    text: self.text_secondary,
+                    has_border: true,
+                },
+            }
+        } else {
+            match tone {
+                SemanticTone::Primary => ToneColors {
+                    fill: ACCENT_BLUE,
+                    border: ACCENT_BLUE,
+                    text: contrast_text_color(ACCENT_BLUE),
+                    has_border: false,
+                },
+                SemanticTone::Secondary => ToneColors {
+                    fill: Color32::from_rgb(235, 239, 246),
+                    border: Color32::from_rgb(196, 204, 218),
+                    text: self.text_primary,
+                    has_border: true,
+                },
+                SemanticTone::Info => ToneColors {
+                    fill: Color32::from_rgb(227, 240, 252),
+                    border: Color32::from_rgb(122, 174, 224),
+                    text: Color32::from_rgb(16, 84, 146),
+                    has_border: true,
+                },
+                SemanticTone::Success => ToneColors {
+                    fill: Color32::from_rgb(228, 246, 234),
+                    border: Color32::from_rgb(114, 184, 138),
+                    text: Color32::from_rgb(18, 96, 48),
+                    has_border: true,
+                },
+                SemanticTone::Warning => ToneColors {
+                    fill: Color32::from_rgb(253, 241, 217),
+                    border: Color32::from_rgb(214, 162, 72),
+                    text: Color32::from_rgb(126, 72, 0),
+                    has_border: true,
+                },
+                SemanticTone::Destructive => ToneColors {
+                    fill: Color32::from_rgb(252, 233, 235),
+                    border: Color32::from_rgb(214, 128, 136),
+                    text: Color32::from_rgb(156, 32, 44),
+                    has_border: true,
+                },
+                SemanticTone::Ghost => ToneColors {
+                    fill: Color32::TRANSPARENT,
+                    border: self.border_subtle,
+                    text: self.text_secondary,
+                    has_border: true,
+                },
+            }
+        }
+    }
 }
 
 /// Paint the badge inside the button's top-right corner.
@@ -190,9 +303,9 @@ pub fn contrast_text_color(bg: Color32) -> Color32 {
 }
 
 // ── Spacing & Sizing ───────────────────────────────────────────────
-pub const CARD_ROUNDING: CornerRadius = CornerRadius::same(10);
-pub const BUTTON_ROUNDING: CornerRadius = CornerRadius::same(8);
-pub const INPUT_ROUNDING: CornerRadius = CornerRadius::same(6);
+pub const CARD_ROUNDING: CornerRadius = CornerRadius::same(14);
+pub const BUTTON_ROUNDING: CornerRadius = CornerRadius::same(10);
+pub const INPUT_ROUNDING: CornerRadius = CornerRadius::same(8);
 pub const PILL_ROUNDING: CornerRadius = CornerRadius::same(20);
 
 pub const SPACING: Vec2 = Vec2::new(10.0, 8.0);
@@ -868,6 +981,21 @@ mod tests {
             assert!(contrast_ratio(p.warning_text, p.bg_card) >= 4.5);
             assert!(contrast_ratio(p.success_text, p.bg_card) >= 4.5);
             assert!(contrast_ratio(p.error_text, p.bg_card) >= 4.5);
+
+            for tone in [
+                SemanticTone::Primary,
+                SemanticTone::Secondary,
+                SemanticTone::Info,
+                SemanticTone::Success,
+                SemanticTone::Warning,
+                SemanticTone::Destructive,
+                SemanticTone::Ghost,
+            ] {
+                let tc = p.tone(tone);
+                let bg = if tc.fill == Color32::TRANSPARENT { p.bg_card } else { tc.fill };
+                let ratio = contrast_ratio(tc.text, bg);
+                assert!(ratio >= 4.5, "{mode:?} {tone:?} contrast too low ({ratio:.2})");
+            }
 
             for (name, c) in [
                 ("progress_track", p.progress_track),

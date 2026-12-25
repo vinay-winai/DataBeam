@@ -86,25 +86,403 @@ pub fn accent_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Res
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let p = Palette::for_ui(ui);
-    ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(p.text_secondary))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(BUTTON_ROUNDING),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    tone_button(ui, text, None, SemanticTone::Ghost, ButtonSize::Small)
 }
 
 pub fn destructive_button(ui: &mut egui::Ui, text: &str, small: bool) -> egui::Response {
-    let font_size = if small { 11.0 } else { 12.0 };
-    let radius = if small { CornerRadius::same(7) } else { BUTTON_ROUNDING };
-    let btn = egui::Button::new(RichText::new(text).size(font_size).color(Color32::from_rgb(255, 146, 154)))
-        .fill(Color32::from_rgb(48, 26, 30))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(112, 54, 62)))
-        .corner_radius(radius);
-    let btn = if small { btn.small() } else { btn };
-    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+    let size = if small { ButtonSize::Small } else { ButtonSize::Standard };
+    tone_button(ui, text, None, SemanticTone::Destructive, size)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonSize {
+    Hero,
+    Standard,
+    Small,
+    Icon,
+    Link,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiIcon {
+    Send,
+    Receive,
+    File,
+    Folder,
+    Text,
+    Qr,
+    Scan,
+    Devices,
+    History,
+    Settings,
+    Help,
+    Copy,
+    Check,
+    Stop,
+    Trash,
+    Close,
+    Back,
+    Info,
+    Warning,
+    Globe,
+    More,
+}
+
+impl UiIcon {
+    pub const ALL: [Self; 21] = [
+        Self::Send,
+        Self::Receive,
+        Self::File,
+        Self::Folder,
+        Self::Text,
+        Self::Qr,
+        Self::Scan,
+        Self::Devices,
+        Self::History,
+        Self::Settings,
+        Self::Help,
+        Self::Copy,
+        Self::Check,
+        Self::Stop,
+        Self::Trash,
+        Self::Close,
+        Self::Back,
+        Self::Info,
+        Self::Warning,
+        Self::Globe,
+        Self::More,
+    ];
+}
+
+/// Draw crisp vector icons with `ui.painter()` so bundled fonts never show missing-glyph boxes.
+pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
+    let s = rect.width().min(rect.height()) / 24.0;
+    let ox = rect.center().x - 12.0 * s;
+    let oy = rect.center().y - 12.0 * s;
+    let pt = |x: f32, y: f32| Pos2::new(ox + x * s, oy + y * s);
+    let st = Stroke::new((1.8 * s).max(1.2), color);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        painter.line_segment([pt(a.0, a.1), pt(b.0, b.1)], st);
+    };
+    let poly = |pts: &[(f32, f32)]| {
+        painter.add(egui::Shape::line(pts.iter().map(|&(x, y)| pt(x, y)).collect(), st));
+    };
+
+    match icon {
+        UiIcon::Send => {
+            line((12.0, 19.0), (12.0, 5.0));
+            poly(&[(6.5, 10.5), (12.0, 5.0), (17.5, 10.5)]);
+        }
+        UiIcon::Receive => {
+            line((12.0, 5.0), (12.0, 16.0));
+            poly(&[(7.0, 11.0), (12.0, 16.0), (17.0, 11.0)]);
+            poly(&[(5.0, 18.0), (5.0, 20.0), (19.0, 20.0), (19.0, 18.0)]);
+        }
+        UiIcon::File => {
+            poly(&[(6.0, 3.5), (14.5, 3.5), (18.5, 7.5), (18.5, 20.5), (6.0, 20.5), (6.0, 3.5)]);
+            poly(&[(14.0, 3.5), (14.0, 8.0), (18.5, 8.0)]);
+        }
+        UiIcon::Folder => {
+            poly(&[(3.5, 6.5), (9.5, 6.5), (11.5, 8.5), (20.5, 8.5), (20.5, 19.0), (3.5, 19.0), (3.5, 6.5)]);
+        }
+        UiIcon::Text => {
+            line((5.0, 6.5), (19.0, 6.5));
+            line((5.0, 12.0), (19.0, 12.0));
+            line((5.0, 17.5), (13.0, 17.5));
+        }
+        UiIcon::Qr => {
+            for (x, y) in [(4.0, 4.0), (14.0, 4.0), (4.0, 14.0)] {
+                painter.rect_stroke(Rect::from_min_max(pt(x, y), pt(x + 6.0, y + 6.0)), CornerRadius::same(1), st, StrokeKind::Middle);
+            }
+            painter.rect_filled(Rect::from_min_max(pt(14.5, 14.5), pt(16.8, 16.8)), CornerRadius::ZERO, color);
+            painter.rect_filled(Rect::from_min_max(pt(18.0, 18.0), pt(20.0, 20.0)), CornerRadius::ZERO, color);
+            painter.rect_filled(Rect::from_min_max(pt(18.0, 14.0), pt(20.0, 16.0)), CornerRadius::ZERO, color);
+            painter.rect_filled(Rect::from_min_max(pt(14.0, 18.0), pt(16.0, 20.0)), CornerRadius::ZERO, color);
+        }
+        UiIcon::Scan => {
+            poly(&[(4.0, 8.5), (4.0, 4.0), (8.5, 4.0)]);
+            poly(&[(15.5, 4.0), (20.0, 4.0), (20.0, 8.5)]);
+            poly(&[(20.0, 15.5), (20.0, 20.0), (15.5, 20.0)]);
+            poly(&[(8.5, 20.0), (4.0, 20.0), (4.0, 15.5)]);
+            line((5.5, 12.0), (18.5, 12.0));
+        }
+        UiIcon::Devices => {
+            painter.rect_stroke(Rect::from_min_max(pt(3.0, 5.5), pt(15.5, 15.0)), CornerRadius::same(1), st, StrokeKind::Middle);
+            line((7.0, 18.5), (12.0, 18.5));
+            painter.rect_stroke(Rect::from_min_max(pt(15.5, 9.5), pt(21.0, 19.5)), CornerRadius::same(1), st, StrokeKind::Middle);
+        }
+        UiIcon::History => {
+            let center = pt(12.0, 12.0);
+            let pts: Vec<_> = (0..=18)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU * (0.78 / 18.0);
+                    center + Vec2::new(a.cos(), a.sin()) * (7.2 * s)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, st));
+            poly(&[(6.0, 6.0), (5.2, 10.2), (9.5, 9.6)]);
+            poly(&[(12.0, 7.8), (12.0, 12.2), (15.2, 14.0)]);
+        }
+        UiIcon::Settings => {
+            painter.circle_stroke(pt(12.0, 12.0), 3.2 * s, st);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let dir = Vec2::new(a.cos(), a.sin());
+                painter.line_segment([pt(12.0, 12.0) + dir * (6.2 * s), pt(12.0, 12.0) + dir * (8.6 * s)], st);
+            }
+        }
+        UiIcon::Help => {
+            painter.circle_stroke(pt(12.0, 12.0), 8.5 * s, st);
+            poly(&[(9.5, 9.2), (10.5, 7.4), (13.3, 7.4), (14.5, 9.0), (14.0, 10.8), (12.0, 12.0), (12.0, 13.6)]);
+            painter.circle_filled(pt(12.0, 16.7), (1.1 * s).max(0.9), color);
+        }
+        UiIcon::Copy => {
+            painter.rect_stroke(Rect::from_min_max(pt(9.0, 9.0), pt(19.0, 19.5)), CornerRadius::same(1), st, StrokeKind::Middle);
+            poly(&[(15.0, 9.0), (15.0, 4.8), (5.0, 4.8), (5.0, 15.0), (9.0, 15.0)]);
+        }
+        UiIcon::Check => {
+            poly(&[(5.0, 12.5), (9.8, 17.3), (19.0, 7.2)]);
+        }
+        UiIcon::Stop => {
+            painter.rect_filled(Rect::from_min_max(pt(6.5, 6.5), pt(17.5, 17.5)), CornerRadius::same(2), color);
+        }
+        UiIcon::Trash => {
+            line((4.5, 7.0), (19.5, 7.0));
+            poly(&[(9.0, 7.0), (9.0, 4.5), (15.0, 4.5), (15.0, 7.0)]);
+            poly(&[(6.5, 7.0), (7.5, 19.5), (16.5, 19.5), (17.5, 7.0)]);
+            line((10.5, 10.5), (10.5, 16.0));
+            line((13.5, 10.5), (13.5, 16.0));
+        }
+        UiIcon::Close => {
+            line((6.5, 6.5), (17.5, 17.5));
+            line((17.5, 6.5), (6.5, 17.5));
+        }
+        UiIcon::Back => {
+            line((18.5, 12.0), (5.5, 12.0));
+            poly(&[(11.0, 6.5), (5.5, 12.0), (11.0, 17.5)]);
+        }
+        UiIcon::Info => {
+            painter.circle_stroke(pt(12.0, 12.0), 8.5 * s, st);
+            painter.circle_filled(pt(12.0, 8.0), (1.1 * s).max(0.9), color);
+            line((12.0, 11.2), (12.0, 16.8));
+        }
+        UiIcon::Warning => {
+            poly(&[(12.0, 4.2), (20.2, 18.8), (3.8, 18.8), (12.0, 4.2)]);
+            line((12.0, 9.6), (12.0, 14.0));
+            painter.circle_filled(pt(12.0, 16.6), (1.0 * s).max(0.85), color);
+        }
+        UiIcon::Globe => {
+            painter.circle_stroke(pt(12.0, 12.0), 8.2 * s, st);
+            line((3.8, 12.0), (20.2, 12.0));
+            painter.circle_stroke(pt(12.0, 12.0), 4.0 * s, st);
+        }
+        UiIcon::More => {
+            for x in [6.5, 12.0, 17.5] {
+                painter.circle_filled(pt(x, 12.0), (1.6 * s).max(1.2), color);
+            }
+        }
+    }
+}
+
+pub fn tone_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: Option<UiIcon>,
+    tone: SemanticTone,
+    size: ButtonSize,
+) -> egui::Response {
+    if size == ButtonSize::Link {
+        return link_button(ui, label, tone);
+    }
+    if size == ButtonSize::Icon {
+        return icon_button(
+            ui,
+            icon.unwrap_or(UiIcon::More),
+            tone,
+            label,
+            30.0,
+        );
+    }
+    let p = Palette::for_ui(ui);
+    let tc = p.tone(tone);
+    let (height, font_size, pad_x, icon_size, radius) = match size {
+        ButtonSize::Hero => (42.0, 13.5, 20.0, 16.0, BUTTON_ROUNDING),
+        ButtonSize::Standard => (33.0, 12.5, 14.0, 15.0, BUTTON_ROUNDING),
+        ButtonSize::Small => (27.0, 11.5, 11.0, 13.0, PILL_ROUNDING),
+        ButtonSize::Icon | ButtonSize::Link => unreachable!(),
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::new(font_size, FontFamily::Proportional),
+        tc.text,
+    );
+    let gap = if icon.is_some() { 6.0 } else { 0.0 };
+    let icon_w = if icon.is_some() { icon_size } else { 0.0 };
+    let natural_w = pad_x * 2.0 + icon_w + gap + galley.size().x;
+    let width = if size == ButtonSize::Hero {
+        ui.available_width().min(320.0).max(natural_w)
+    } else {
+        natural_w
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
+        let fill = if tc.fill == Color32::TRANSPARENT {
+            if pressed && enabled {
+                p.bg_card_hover
+            } else if hovered && enabled {
+                p.bg_card_hover
+            } else {
+                Color32::TRANSPARENT
+            }
+        } else if !enabled {
+            darken(tc.fill, 14)
+        } else if pressed {
+            darken(tc.fill, 14)
+        } else if hovered {
+            lighten(tc.fill, 14)
+        } else {
+            tc.fill
+        };
+        let draw_rect = if pressed && enabled {
+            rect.translate(egui::vec2(0.0, 1.0))
+        } else {
+            rect
+        };
+        ui.painter().rect_filled(draw_rect, radius, fill);
+        if tc.has_border {
+            let stroke_col = if hovered && enabled {
+                lighten(tc.border, 24)
+            } else {
+                tc.border
+            };
+            ui.painter().rect_stroke(
+                draw_rect,
+                radius,
+                Stroke::new(1.0_f32, stroke_col),
+                StrokeKind::Inside,
+            );
+        }
+        let content_w = icon_w + gap + galley.size().x;
+        let start_x = draw_rect.center().x - content_w * 0.5;
+        let ink = if enabled { tc.text } else { p.text_muted };
+        if let Some(ic) = icon {
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(start_x + icon_size * 0.5, draw_rect.center().y),
+                Vec2::splat(icon_size),
+            );
+            paint_icon(ui.painter(), icon_rect, ic, ink);
+        }
+        let text_galley = if enabled {
+            galley
+        } else {
+            ui.painter().layout_no_wrap(
+                label.to_owned(),
+                FontId::new(font_size, FontFamily::Proportional),
+                ink,
+            )
+        };
+        ui.painter().galley(
+            Pos2::new(start_x + icon_w + gap, draw_rect.center().y - text_galley.size().y * 0.5),
+            text_galley,
+            ink,
+        );
+    }
+    response
+}
+
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: UiIcon,
+    tone: SemanticTone,
+    tooltip: &str,
+    size_px: f32,
+) -> egui::Response {
+    let p = Palette::for_ui(ui);
+    let tc = p.tone(tone);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size_px), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip));
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
+        let fill = if tc.fill == Color32::TRANSPARENT {
+            if hovered && enabled { p.bg_card_hover } else { Color32::TRANSPARENT }
+        } else if hovered && enabled {
+            lighten(tc.fill, 14)
+        } else if pressed && enabled {
+            darken(tc.fill, 12)
+        } else {
+            tc.fill
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, BUTTON_ROUNDING, fill);
+        }
+        if tc.has_border && (tc.fill != Color32::TRANSPARENT || hovered) {
+            ui.painter().rect_stroke(
+                rect,
+                BUTTON_ROUNDING,
+                Stroke::new(1.0_f32, if hovered && enabled { lighten(tc.border, 24) } else { tc.border }),
+                StrokeKind::Inside,
+            );
+        }
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat((size_px * 0.58).round()));
+        paint_icon(ui.painter(), icon_rect, icon, if enabled { tc.text } else { p.text_muted });
+    }
+    response.on_hover_text(tooltip)
+}
+
+pub fn link_button(ui: &mut egui::Ui, label: &str, tone: SemanticTone) -> egui::Response {
+    let p = Palette::for_ui(ui);
+    let tc = p.tone(tone);
+    let base_color = if tone == SemanticTone::Primary {
+        ACCENT_BLUE
+    } else {
+        tc.text
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::new(12.0, FontFamily::Proportional),
+        base_color,
+    );
+    let size = Vec2::new(galley.size().x + 4.0, (galley.size().y + 6.0).max(22.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let color = if !enabled {
+            p.text_muted
+        } else if response.hovered() {
+            lighten(base_color, 20)
+        } else {
+            base_color
+        };
+        let text_galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            FontId::new(12.0, FontFamily::Proportional),
+            color,
+        );
+        let pos = Pos2::new(rect.left() + 2.0, rect.center().y - text_galley.size().y * 0.5);
+        let text_w = text_galley.size().x;
+        let text_h = text_galley.size().y;
+        ui.painter().galley(pos, text_galley, color);
+        if response.hovered() && enabled {
+            let y = pos.y + text_h - 1.0;
+            ui.painter().line_segment(
+                [Pos2::new(pos.x, y), Pos2::new(pos.x + text_w, y)],
+                Stroke::new(1.0_f32, color),
+            );
+        }
+    }
+    response
 }
 
 pub fn accent_button_sized(
@@ -728,6 +1106,34 @@ mod tests {
                 label_colors.iter().any(|(s, c)| s == "esm" && *c == Color32::BLACK),
                 "{mode:?} esm badge text color mismatch: {label_colors:?}"
             );
+        }
+    }
+
+    #[test]
+    fn phase1_icons_and_tone_buttons_render_in_all_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Original] {
+            let ctx = egui::Context::default();
+            apply_theme_mode(&ctx, mode);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = tone_button(ui, "Send", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Hero);
+                        let _ = tone_button(ui, "Add files", Some(UiIcon::File), SemanticTone::Secondary, ButtonSize::Standard);
+                        let _ = tone_button(ui, "Scan QR", Some(UiIcon::Scan), SemanticTone::Info, ButtonSize::Small);
+                        let _ = icon_button(ui, UiIcon::Settings, SemanticTone::Ghost, "Settings", 30.0);
+                        let _ = link_button(ui, "Clear all", SemanticTone::Destructive);
+                        for icon in UiIcon::ALL {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                            paint_icon(ui.painter(), r, icon, Color32::WHITE);
+                        }
+                    });
+                },
+            );
+            assert!(!out.shapes.is_empty(), "{mode:?} produced no shapes");
         }
     }
 }

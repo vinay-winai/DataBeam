@@ -220,8 +220,8 @@ class MainActivity:ComponentActivity() {
     internal var cachedQrValue=""
     internal var cachedQrBitmap:Bitmap?=null
     internal var lastHistoryTabDirection=""
-    internal val ink=Color.rgb(245,245,245)
-    private val brandAccent=Color.rgb(255,77,0)
+    internal val ink=ThemeTokens.textPrimary
+    private val brandAccent=ThemeTokens.brandAccent
     internal var accent=brandAccent
     private var transferAccent=brandAccent
     private lateinit var sendPanel:LinearLayout
@@ -302,11 +302,7 @@ class MainActivity:ComponentActivity() {
         button.background=rippleRounded(fill,radiusDp=10,strokeColor=stroke)
         button.setTextColor(if(active)contrastInk(fill) else ink)
     }
-    internal fun contrastInk(color:Int):Int{
-        fun ch(v:Int):Double{val s=v/255.0;return if(s<=0.04045)s/12.92 else Math.pow((s+0.055)/1.055,2.4)}
-        val lum=0.2126*ch(Color.red(color))+0.7152*ch(Color.green(color))+0.0722*ch(Color.blue(color))
-        return if((lum+0.05)/0.05 >= 1.05/(lum+0.05))Color.BLACK else Color.WHITE
-    }
+    internal fun contrastInk(color:Int):Int=ThemeTokens.contrastInk(color)
     internal fun spinnerAdapter(items:List<String>)=
         ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,items)
     internal fun Spinner.onItemSelected(onSelect:(Int)->Unit){
@@ -324,19 +320,106 @@ class MainActivity:ComponentActivity() {
         setPadding(dp(16),dp(12),dp(16),dp(14))
         parent.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
     }
-    internal enum class ButtonTone { PRIMARY, SECONDARY, GHOST, DESTRUCTIVE }
-    internal fun Button.applyTone(tone: ButtonTone, accentColor: Int = accent, radiusDp: Int = 12) {
-        val (fill, stroke, textColor, bold) = when (tone) {
-            ButtonTone.PRIMARY -> QuadStyle(accentColor, null, contrastInk(accentColor), true)
-            ButtonTone.SECONDARY -> QuadStyle(Color.rgb(36, 43, 56), Color.rgb(68, 80, 100), ink, false)
-            ButtonTone.GHOST -> QuadStyle(Color.TRANSPARENT, Color.rgb(54, 64, 82), Color.rgb(196, 204, 218), false)
-            ButtonTone.DESTRUCTIVE -> QuadStyle(Color.rgb(48, 26, 30), Color.rgb(112, 54, 62), Color.rgb(255, 146, 154), false)
+    internal enum class ButtonTone { PRIMARY, SECONDARY, INFO, SUCCESS, WARNING, DESTRUCTIVE, GHOST, LINK }
+    internal enum class ButtonSize { HERO, STANDARD, SMALL, ICON, LINK }
+    internal fun Button.applyTone(
+        tone: ButtonTone,
+        accentColor: Int = accent,
+        radiusDp: Int = ThemeTokens.BUTTON_RADIUS_DP,
+        iconRes: Int? = null,
+        iconSizeDp: Int = 18,
+    ) {
+        val style = ThemeTokens.tone(tone, accentColor)
+        setTextColor(style.ink)
+        setTypeface(typeface, if (style.bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        background = if (tone == ButtonTone.LINK) {
+            android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(Color.argb(38, Color.red(style.ink), Color.green(style.ink), Color.blue(style.ink))),
+                null,
+                null,
+            )
+        } else {
+            rippleRounded(style.fill, radiusDp = radiusDp, strokeColor = style.stroke)
         }
-        setTextColor(textColor)
-        setTypeface(typeface, if (bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-        background = rippleRounded(fill, radiusDp = radiusDp, strokeColor = stroke)
+        if (iconRes != null) {
+            val drawable = getDrawable(iconRes)?.mutate()?.apply {
+                setBounds(0, 0, dp(iconSizeDp), dp(iconSizeDp))
+                setTint(style.ink)
+            }
+            setCompoundDrawables(drawable, null, null, null)
+            compoundDrawablePadding = dp(8)
+        } else {
+            setCompoundDrawables(null, null, null, null)
+        }
     }
-    private data class QuadStyle(val fill: Int, val stroke: Int?, val textColor: Int, val bold: Boolean)
+    internal fun actionButton(
+        parent: LinearLayout,
+        text: String,
+        tone: ButtonTone = ButtonTone.SECONDARY,
+        size: ButtonSize = ButtonSize.STANDARD,
+        iconRes: Int? = null,
+        action: () -> Unit,
+    ): Button = Button(this).apply {
+        this.text = text
+        isAllCaps = false
+        stateListAnimator = null
+        elevation = 0f
+        translationZ = 0f
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        minWidth = 0
+        minimumWidth = 0
+        val (heightDp, textSp, padXDp, radiusDp, iconDp) = when (size) {
+            ButtonSize.HERO -> intArrayOf(50, 15, 20, ThemeTokens.BUTTON_RADIUS_DP + 2, 20)
+            ButtonSize.STANDARD -> intArrayOf(40, 14, 14, ThemeTokens.BUTTON_RADIUS_DP, 18)
+            ButtonSize.SMALL -> intArrayOf(32, 12, 12, ThemeTokens.PILL_RADIUS_DP, 15)
+            ButtonSize.ICON -> intArrayOf(40, 12, 0, ThemeTokens.BUTTON_RADIUS_DP, 20)
+            ButtonSize.LINK -> intArrayOf(36, 13, 4, 0, 15)
+        }
+        textSize = textSp.toFloat()
+        minHeight = dp(ThemeTokens.MIN_TOUCH_TARGET_DP)
+        minimumHeight = dp(ThemeTokens.MIN_TOUCH_TARGET_DP)
+        setPadding(dp(padXDp), 0, dp(padXDp), 0)
+        val insetY = dp(((ThemeTokens.MIN_TOUCH_TARGET_DP - heightDp).coerceAtLeast(0)) / 2)
+        applyTone(tone, radiusDp = radiusDp, iconRes = iconRes, iconSizeDp = iconDp)
+        if (insetY > 0 && background != null) {
+            background = android.graphics.drawable.InsetDrawable(background, 0, insetY, 0, insetY)
+        }
+        val params = when (size) {
+            ButtonSize.HERO -> LinearLayout.LayoutParams(-1, dp(heightDp)).apply { topMargin = dp(8) }
+            else -> LinearLayout.LayoutParams(-2, dp(maxOf(heightDp, ThemeTokens.MIN_TOUCH_TARGET_DP))).apply {
+                if (parent.orientation == LinearLayout.HORIZONTAL) marginEnd = dp(8) else topMargin = dp(4)
+            }
+        }
+        parent.addView(this, params)
+        setSafeClick(action = action)
+    }
+    internal fun iconActionButton(
+        parent: LinearLayout,
+        iconRes: Int,
+        description: String,
+        tone: ButtonTone = ButtonTone.GHOST,
+        sizeDp: Int = 40,
+        action: () -> Unit,
+    ): ImageButton = ImageButton(this).apply {
+        val style = ThemeTokens.tone(tone)
+        setImageResource(iconRes)
+        imageTintList = tintOf(style.ink)
+        contentDescription = description
+        scaleType = ImageView.ScaleType.CENTER_INSIDE
+        val dimDp = maxOf(sizeDp, ThemeTokens.MIN_TOUCH_TARGET_DP)
+        val inset = dp(((dimDp - sizeDp).coerceAtLeast(0)) / 2)
+        val iconPad = inset + dp(((sizeDp - 20) / 2).coerceAtLeast(6))
+        setPadding(iconPad, iconPad, iconPad, iconPad)
+        val rawBg = rippleRounded(style.fill, radiusDp = ThemeTokens.BUTTON_RADIUS_DP, strokeColor = style.stroke)
+        background = if (inset > 0) android.graphics.drawable.InsetDrawable(rawBg, inset) else rawBg
+        val dim = dp(dimDp)
+        val params = LinearLayout.LayoutParams(dim, dim).apply {
+            if (parent.orientation == LinearLayout.HORIZONTAL) marginEnd = dp(4)
+        }
+        parent.addView(this, params)
+        setSafeClick(action = action)
+    }
     internal fun button(parent:LinearLayout,text:String,emphasized:Boolean=false,styled:Boolean=true,action:()->Unit)=Button(this).apply{
         this.text=text;isAllCaps=false;stateListAnimator=null;elevation=0f;translationZ=0f
         if(styled){
