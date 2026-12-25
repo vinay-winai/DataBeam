@@ -910,7 +910,7 @@ private fun MainActivity.stylePeerStatusBadge(badge: TextView, onLan: Boolean, o
     val (labelText, tone) = when {
         onLan -> "LAN" to MainActivity.ButtonTone.SUCCESS
         onWan -> "Remote" to MainActivity.ButtonTone.INFO
-        else -> "Nearby" to MainActivity.ButtonTone.SECONDARY
+        else -> "Paired" to MainActivity.ButtonTone.SECONDARY
     }
     val st = ThemeTokens.tone(tone)
     badge.text = labelText

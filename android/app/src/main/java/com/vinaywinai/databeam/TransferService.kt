@@ -577,6 +577,21 @@ class TransferService : Service() {
                     state.put("paths",config.optJSONArray("paths"))
                     if(config.optString("action")=="send" && !state.has("payloadNames"))state.put("payloadNames",if(config.optString("text").isNotEmpty())JSONArray().put("Text") else JSONArray((0 until (config.optJSONArray("paths")?.length() ?: 0)).map{File(config.getJSONArray("paths").getString(it)).name}))
                 }
+                if(config.optString("action")=="send"){
+                    val sentText=config.optString("text")
+                    if(sentText.isNotEmpty()){
+                        val savedText=runCatching{TransferCleanup.saveReceivedText(this,config.getString("id"),sentText)}.getOrNull()
+                        if(savedText!=null){
+                            synchronized(this){
+                                state.put("isText",true)
+                                    .put("textPreview",savedText.preview)
+                                    .put("textBytes",savedText.bytes)
+                                    .put("textTruncated",savedText.truncated)
+                                    .put("total",savedText.bytes)
+                            }
+                        }
+                    }
+                }
                 persist()
                 check(!stopping.get()) {"Stopped"}
                 val mode=config.getString("mode")
@@ -871,21 +886,6 @@ class TransferService : Service() {
         }
         c.put("cache",cache.apply{mkdirs()}.absolutePath)
         c.put("output",File(filesDir,"received/${c.getString("id")}").apply{mkdirs()}.absolutePath)
-        if(c.optString("action")=="send"){
-            val sentText=c.optString("text")
-            if(sentText.isNotEmpty()){
-                val savedText=runCatching{TransferCleanup.saveReceivedText(this,c.getString("id"),sentText)}.getOrNull()
-                if(savedText!=null){
-                    synchronized(this){
-                        state.put("isText",true)
-                            .put("textPreview",savedText.preview)
-                            .put("textBytes",savedText.bytes)
-                            .put("textTruncated",savedText.truncated)
-                            .put("total",savedText.bytes)
-                    }
-                }
-            }
-        }
         val (initRecord,initRev)=recordStateSnapshot{
             state.put("output",c.getString("output")).put("cacheBase",c.getString("cache"))
         }

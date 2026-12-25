@@ -711,7 +711,7 @@ impl DataBeamApp {
                     } else if on_wan_slot {
                         ("Remote", theme::SemanticTone::Info)
                     } else {
-                        ("Nearby", theme::SemanticTone::Secondary)
+                        ("Paired", theme::SemanticTone::Secondary)
                     };
                     let dot = if on_lan { p.success_text } else if on_wan_slot { SENDME_COLOR } else { p.text_muted };
                     ui.group(|ui| {
