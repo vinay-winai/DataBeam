@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -191,7 +190,6 @@ class LanDiscovery(private val context: Context) {
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 val name = serviceInfo.serviceName ?: return
                 if (name == instanceName) return
-                Log.d("LanDiscovery", "nsd-lost $name")
                 schedulePendingRemoval(name)
                 mainHandler.post { maybeRediscoverOnLoss() }
             }
@@ -326,7 +324,6 @@ class LanDiscovery(private val context: Context) {
         lastRediscoverAtMs = 0L
         resolving = false
         releaseMulticastLock()
-        Log.d("LanDiscovery", "stop-clear")
         synchronized(pendingRemovals) {
             runCatching { NativeBridge.pairingClearLanPeers() }
         }
@@ -335,7 +332,6 @@ class LanDiscovery(private val context: Context) {
     private fun restartDiscoveryLocked(manager: NsdManager, nowMs: Long) {
         // Start the replacement listener before stopping the old one so MdnsSocketProvider's
         // refcount stays >= 1 and Android does not destroy the socket and cache every cycle.
-        Log.d("LanDiscovery", "nsd-restart")
         val oldDisc = activeDiscoveryListener
         val stalePending = pendingStopDiscoveryListener
         val listener = newDiscoveryListener()
@@ -408,7 +404,6 @@ class LanDiscovery(private val context: Context) {
         }
         if (toClose != null) runCatching { toClose.close() }
         if (staleKeys.isNotEmpty()) {
-            Log.d("LanDiscovery", "udp-stop remove=${staleKeys.size}")
             synchronized(pendingRemovals) {
                 for (k in staleKeys) {
                     runCatching { NativeBridge.pairingRemoveLanPeer(k) }
@@ -491,7 +486,6 @@ class LanDiscovery(private val context: Context) {
                             }
                         }
                         udpLastSeenMs[key] = nowMs
-                        if (isNew) Log.d("LanDiscovery", "udp-add $key")
                         if (isNew && udpAdPayload != null && nowMs - udpLastSentMs >= 1_000L) {
                             udpLastSentMs = nowMs
                             replyPayload = udpAdPayload
@@ -518,7 +512,6 @@ class LanDiscovery(private val context: Context) {
                 val expired = udpLastSeenMs.entries.filter { nowMs - it.value >= UDP_STALE_MS }.map { it.key }
                 for (k in expired) {
                     udpLastSeenMs.remove(k)
-                    Log.d("LanDiscovery", "udp-expire $k")
                     runCatching { NativeBridge.pairingRemoveLanPeer(k) }
                 }
             }
@@ -755,7 +748,6 @@ class LanDiscovery(private val context: Context) {
                         pendingRemovals.remove(name)
                         detachedCb = detachServiceInfoCallbackLocked(name)
                         if (active) {
-                            Log.d("LanDiscovery", "nsd-remove $name")
                             NativeBridge.pairingRemoveLanPeer(name)
                         }
                         true
