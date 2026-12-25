@@ -824,7 +824,7 @@ impl DataBeamApp {
         let mut turn_off = false;
         egui::Frame::NONE
             .fill(p.bg_card_hover)
-            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {

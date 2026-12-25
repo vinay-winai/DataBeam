@@ -941,7 +941,7 @@ impl DataBeamApp {
     }
 
     /// Seconds between automatic croc update checks (after the on-open check).
-    const CROC_UPDATE_INTERVAL_SECS: f64 = 6.0 * 3600.0;
+    pub(crate) const CROC_UPDATE_INTERVAL_SECS: f64 = 6.0 * 3600.0;
 
     /// One-line self-update status for the home page (`None` when idle).
     pub(crate) fn croc_update_status_line(&self) -> Option<String> {
