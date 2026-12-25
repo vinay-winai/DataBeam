@@ -133,9 +133,13 @@ pub fn shared_store_runtime() -> &'static tokio::runtime::Handle {
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
+                .worker_threads(if cfg!(target_os = "android") { 2 } else { 4 })
                 .thread_name("sendme-blob-store")
-                .thread_keep_alive(Duration::from_secs(365 * 24 * 3600))
+                .thread_keep_alive(if cfg!(target_os = "android") {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::from_secs(365 * 24 * 3600)
+                })
                 .enable_all()
                 .build()
                 .expect("create shared sendme blob-store runtime")

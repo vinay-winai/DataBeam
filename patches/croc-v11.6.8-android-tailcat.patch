@@ -277,7 +277,7 @@ index 77196ed87696e251c44f9df19ab9649f654e4016..6eacff95485ef05e5017ae9b0faaf862
  		sys.Tun.Get(),
  		sys.Engine.Get(),
  		sys.MagicSock.Get(),
-@@ -1337,6 +1385,79 @@ func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
+@@ -1337,6 +1385,82 @@ func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
  		sys.DNSManager.Get(),
  		sys.ProxyMapper(),
  	)
@@ -328,10 +328,13 @@ index 77196ed87696e251c44f9df19ab9649f654e4016..6eacff95485ef05e5017ae9b0faaf862
 +		return
 +	}
 +	v := reflect.ValueOf(tc).Elem().FieldByName("ep")
-+	if !v.IsValid() {
++	if !v.IsValid() || !v.CanAddr() {
 +		return
 +	}
-+	ep := reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().Interface().(tcpip.Endpoint)
++	ep, ok := reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().Interface().(tcpip.Endpoint)
++	if !ok || ep == nil {
++		return
++	}
 +	if te, ok := ep.(stack.TransportEndpoint); ok {
 +		te.HandleError(&tailcatPacketTooBigError{mtu: mtu}, nil)
 +	}

@@ -631,11 +631,14 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_hash(
     _: JClass,
     ticket: JString,
 ) -> jstring {
-    let text = env
-        .get_string(&ticket)
-        .map(String::from)
-        .unwrap_or_default();
-    let hash = sendme::ticket_to_hex_hash(&text).unwrap_or_default();
+    let hash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let text = env
+            .get_string(&ticket)
+            .map(String::from)
+            .unwrap_or_default();
+        sendme::ticket_to_hex_hash(&text).unwrap_or_default()
+    }))
+    .unwrap_or_default();
     into_jstring(env, hash)
 }
 
@@ -679,10 +682,13 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_setLocalVpn(
 #[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_prepare(_: JNIEnv, _: JClass) {
     ensure_tracing_initialized();
-    let _current = CANCEL
+    let current = CANCEL
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if current.is_some() {
+        return;
+    }
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     EVENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).clear();
 }

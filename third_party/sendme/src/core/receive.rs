@@ -557,14 +557,15 @@ pub async fn download(
                 async move {
                     let mut paths = connection.paths_stream();
                     let mut last = None;
-                    let mut last_paths_json: Option<String> = None;
+                    let mut last_topology: Option<Vec<(String, bool, bool)>> = None;
                     while let Some(list) = paths.next().await {
-                        // Coalesce (B3): describe_paths builds a JSON string
-                        // per update; only emit when it actually changed.
-                        let paths_json = super::network::describe_paths(&list).to_string();
-                        if last_paths_json.as_deref() != Some(paths_json.as_str()) {
+                        // Coalesce on topology (remote, selected, route) so 1 ms RTT jitter
+                        // does not repeatedly serialize and emit identical path updates.
+                        let topology = super::network::path_topology_key(&list);
+                        if last_topology.as_ref() != Some(&topology) {
+                            let paths_json = super::network::describe_paths(&list).to_string();
                             emit_event_with_payload(&app_handle, "receive-paths", &paths_json);
-                            last_paths_json = Some(paths_json);
+                            last_topology = Some(topology);
                         }
                         let selected = (&list)
                             .into_iter()
@@ -825,13 +826,9 @@ pub async fn download(
         let backup = backup_endpoint.lock().unwrap().take();
         if let Some((endpoint_close, network_handle)) = active {
             drop(network_handle);
-            if outcome.is_ok() {
-                endpoint_close.close().await;
-            } else {
-                // Drop active transfer futures before draining, and bound cancel/error
-                // close so Pause does not stall 5-11s waiting for QUIC close ACKs over relay.
-                close_endpoint_bounded(endpoint_close, Duration::from_millis(450)).await;
-            }
+            // Bound close on both success and error paths so completed receives
+            // do not stall waiting for QUIC close ACKs over a slow relay.
+            close_endpoint_bounded(endpoint_close, Duration::from_millis(450)).await;
         }
         if let Some(ep) = backup {
             close_endpoint_bounded(ep, Duration::from_millis(450)).await;

@@ -60,6 +60,13 @@ pub(super) fn watch_endpoint(endpoint: iroh::Endpoint) -> n0_future::task::Abort
     }))
 }
 
+pub(super) fn path_topology_key(paths: &iroh::endpoint::PathList<'_>) -> Vec<(String, bool, bool)> {
+    paths
+        .iter()
+        .map(|path| (path.remote_addr().to_string(), path.is_selected(), path.is_relay()))
+        .collect()
+}
+
 pub(super) fn describe_paths(paths: &iroh::endpoint::PathList<'_>) -> serde_json::Value {
     serde_json::Value::Array(paths.iter().map(|path| serde_json::json!({
         "remote": path.remote_addr().to_string(),
