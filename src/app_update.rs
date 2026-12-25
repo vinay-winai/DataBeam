@@ -174,7 +174,6 @@ enum PackageKind {
     WindowsExe,
     MacDmg,
     LinuxAppImage,
-    LinuxDeb,
 }
 
 #[derive(Clone, Debug)]

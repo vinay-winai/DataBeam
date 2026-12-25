@@ -545,8 +545,6 @@ struct DataBeamApp {
     croc_has_live_rate: bool,
     croc_has_overall_progress: bool,
     croc_verifying: bool,
-    transfer_speed_samples: Vec<f64>,
-    latest_cli_progress_line: Option<String>,
     croc_file_progress: Option<(u64, u64)>,
     /// Live croc progressbar state: current bar's file name.
     croc_bar_file: Option<String>,
@@ -1119,8 +1117,6 @@ impl Default for DataBeamApp {
             croc_has_live_rate: false,
             croc_has_overall_progress: false,
             croc_verifying: false,
-            transfer_speed_samples: Vec::new(),
-            latest_cli_progress_line: None,
             croc_file_progress: None,
             croc_bar_file: None,
             croc_bar_done: 0,

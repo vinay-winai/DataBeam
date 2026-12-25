@@ -114,17 +114,14 @@ pub enum UiIcon {
     Text,
     Qr,
     Scan,
-    Devices,
     Broadcast,
     History,
     Settings,
     Help,
     Copy,
     Check,
-    Stop,
     Trash,
     Close,
-    Back,
     Info,
     Warning,
     Globe,
@@ -137,7 +134,7 @@ pub enum UiIcon {
 
 #[cfg(test)]
 impl UiIcon {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 24] = [
         Self::Home,
         Self::Send,
         Self::Receive,
@@ -146,17 +143,14 @@ impl UiIcon {
         Self::Text,
         Self::Qr,
         Self::Scan,
-        Self::Devices,
         Self::Broadcast,
         Self::History,
         Self::Settings,
         Self::Help,
         Self::Copy,
         Self::Check,
-        Self::Stop,
         Self::Trash,
         Self::Close,
-        Self::Back,
         Self::Info,
         Self::Warning,
         Self::Globe,
@@ -234,11 +228,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             poly(&[(8.5, 20.0), (4.0, 20.0), (4.0, 15.5)]);
             line((5.5, 12.0), (18.5, 12.0));
         }
-        UiIcon::Devices => {
-            painter.rect_stroke(Rect::from_min_max(pt(3.0, 5.5), pt(15.5, 15.0)), CornerRadius::same(1), st, StrokeKind::Middle);
-            line((7.0, 18.5), (12.0, 18.5));
-            painter.rect_stroke(Rect::from_min_max(pt(15.5, 9.5), pt(21.0, 19.5)), CornerRadius::same(1), st, StrokeKind::Middle);
-        }
         UiIcon::Broadcast => {
             let center = pt(12.0, 12.0);
             painter.circle_filled(center, (1.8 * s).max(1.3), color);
@@ -297,9 +286,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
         UiIcon::Check => {
             poly(&[(5.0, 12.5), (9.8, 17.3), (19.0, 7.2)]);
         }
-        UiIcon::Stop => {
-            painter.rect_filled(Rect::from_min_max(pt(6.5, 6.5), pt(17.5, 17.5)), CornerRadius::same(2), color);
-        }
         UiIcon::Trash => {
             line((4.5, 7.0), (19.5, 7.0));
             poly(&[(9.0, 7.0), (9.0, 4.5), (15.0, 4.5), (15.0, 7.0)]);
@@ -310,10 +296,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
         UiIcon::Close => {
             line((6.5, 6.5), (17.5, 17.5));
             line((17.5, 6.5), (6.5, 17.5));
-        }
-        UiIcon::Back => {
-            line((18.5, 12.0), (5.5, 12.0));
-            poly(&[(11.0, 6.5), (5.5, 12.0), (11.0, 17.5)]);
         }
         UiIcon::Info => {
             painter.circle_stroke(pt(12.0, 12.0), 8.5 * s, st);

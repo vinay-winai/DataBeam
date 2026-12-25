@@ -242,30 +242,6 @@ pub(crate) fn spawn_worker(task: impl FnOnce() + Send + 'static) {
     WorkerPool::global().spawn(task);
 }
 
-pub(crate) struct WorkerJoinHandle<T> {
-    rx: mpsc::Receiver<std::thread::Result<T>>,
-}
-
-impl<T> WorkerJoinHandle<T> {
-    pub(crate) fn join(self) -> std::thread::Result<T> {
-        self.rx
-            .recv()
-            .unwrap_or_else(|_| Err(Box::new("worker channel disconnected")))
-    }
-}
-
-/// Runs a closure on the persistent worker pool and returns a joinable handle.
-pub(crate) fn spawn_worker_join<T: Send + 'static>(
-    task: impl FnOnce() -> T + Send + 'static,
-) -> WorkerJoinHandle<T> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    spawn_worker(move || {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-        let _ = tx.send(outcome);
-    });
-    WorkerJoinHandle { rx }
-}
-
 pub(crate) const SENDME_METADATA_STATUS: &str = "Sender reached. Reading the file list";
 pub(crate) const SLOW_LINK_PROBE_THRESHOLD: Duration = Duration::from_millis(1_000);
 pub(crate) const SLOW_LINK_OBSERVATION_TTL: Duration = Duration::from_secs(180);
@@ -614,18 +590,10 @@ impl ProcessHandle {
 
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
-        // Copy and clear the PID under the lock before signaling so the UI
-        // thread never blocks on Windows `taskkill` while holding the mutex.
-        let pid = self.child_pid.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(pid) = pid {
-            #[cfg(windows)]
-            {
-                let _ = std::thread::Builder::new()
-                    .name("databeam-kill-pid".to_string())
-                    .spawn(move || kill_pid(pid));
-            }
-            #[cfg(not(windows))]
-            {
+        // Hold the PID mutex while signaling so the child owner cannot reap/untrack
+        // and allow Windows to reuse the PID before `taskkill` completes.
+        if let Ok(guard) = self.child_pid.lock() {
+            if let Some(pid) = *guard {
                 kill_pid(pid);
             }
         }

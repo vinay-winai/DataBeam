@@ -617,11 +617,7 @@ impl DataBeamApp {
             sendme_like && !is_send && sendme_r_counter.is_some();
         let sendme_sender_request_line =
             sendme_like && is_send && is_sendme_sender_request_line(line);
-        if is_cli_progress_line(line) || sendme_raw_progress_line || sendme_sender_request_line {
-            if !(self.selected_tool == SelectedTool::Croc && croc_counter_any.is_some()) {
-                self.latest_cli_progress_line = Some(compact_cli_progress_line(line));
-            }
-        }
+        let _ = (sendme_raw_progress_line, sendme_sender_request_line);
         if self.selected_tool == SelectedTool::Croc && parse_croc_direction(line).is_some() {
             self.enter_transferring_phase(true, false);
         }
@@ -2235,7 +2231,6 @@ impl DataBeamApp {
                                 self.sendme_route = None;
                                 self.croc_status_detail = "";
                                 self.transfer_speed_bps = None;
-                                self.transfer_speed_samples.clear();
                                 self.transfer_done_bytes = None;
                                 self.sendme_had_transfer = false;
                                 self.sendme_waiting_after_cycle = false;

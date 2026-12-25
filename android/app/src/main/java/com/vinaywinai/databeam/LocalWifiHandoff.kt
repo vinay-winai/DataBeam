@@ -405,12 +405,12 @@ object LocalWifiHandoff {
                 } else {
                     joined = true
                     joinedInfo = info
+                    // Bind inside the lock so leaveHotspot() cannot clear and then be overwritten.
+                    runCatching { cm.bindProcessToNetwork(network) }
                     true
                 }
             }
             if (!active) return
-            // Bind transfer sockets to the local-only hotspot even when cellular stays default.
-            runCatching { cm.bindProcessToNetwork(network) }
             // Go subprocesses (libcroc.so) do not inherit bindProcessToNetwork fwmark, so forward
             // Croc's control and data ports (9009..9013) from loopback via this bound Network.
             val proxyResult = startLoopbackProxy(gen, network, info.hostIp)
@@ -432,10 +432,17 @@ object LocalWifiHandoff {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (!settled.compareAndSet(false, true)) return
-                if (synchronized(lock) { gen != joinGeneration }) return
                 val lp = runCatching { cm.getLinkProperties(network) }.getOrNull()
                 Log.d("LocalWifiHandoff", "onAvailable iface=${lp?.interfaceName} addrs=${lp?.linkAddresses?.size ?: 0}")
-                runCatching { cm.bindProcessToNetwork(network) }
+                val active = synchronized(lock) {
+                    if (gen != joinGeneration) {
+                        false
+                    } else {
+                        runCatching { cm.bindProcessToNetwork(network) }
+                        true
+                    }
+                }
+                if (!active) return
                 if (hasUsableAddress(lp)) {
                     proxyExecutor.execute { notifyReady(network, lp) }
                 } else {
@@ -572,7 +579,7 @@ object LocalWifiHandoff {
             }
             runCatching { client.getInputStream().copyTo(connected.getOutputStream()) }
             runCatching { connected.shutdownOutput() }
-            runCatching { copyDown.get(15, java.util.concurrent.TimeUnit.SECONDS) }
+            runCatching { copyDown.get() }
         } catch (e: Exception) {
             Log.w("LocalWifiHandoff", "proxy dial $hostIp:$port failed: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
@@ -615,6 +622,9 @@ object LocalWifiHandoff {
         val cb = clientCallback
         clientConnectivityManager = null
         clientCallback = null
+        if (cm != null) {
+            runCatching { cm.bindProcessToNetwork(null) }
+        }
         return HotspotTeardown(cm, cb, prevServers, prevSockets)
     }
 
@@ -624,9 +634,8 @@ object LocalWifiHandoff {
         if (state.servers.isNotEmpty()) {
             Log.d("LocalWifiHandoff", "leaveHotspot closed proxy ports=${state.servers.size} sockets=${state.sockets.size}")
         }
-        if (state.cm != null) {
-            runCatching { state.cm.bindProcessToNetwork(null) }
-            if (state.cb != null) runCatching { state.cm.unregisterNetworkCallback(state.cb) }
+        if (state.cm != null && state.cb != null) {
+            runCatching { state.cm.unregisterNetworkCallback(state.cb) }
         }
     }
 

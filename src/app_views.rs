@@ -45,7 +45,6 @@ impl DataBeamApp {
                         ui.set_style(style);
 
                         let transfer_running = self.transfer_state == TransferState::Running;
-                        let mut home_button_height = ui.spacing().interact_size.y;
                         for (label, icon, view) in &[
                             ("Home", UiIcon::Home, AppView::Home),
                             ("Send", UiIcon::Send, AppView::Send),
@@ -97,9 +96,6 @@ impl DataBeamApp {
                                     ink,
                                 );
                             }
-                            if *view == AppView::Home {
-                                home_button_height = rect.height();
-                            }
                             if enabled && resp.clicked() && self.view != *view {
                                 self.view = *view;
                                 if !transfer_running {
@@ -111,7 +107,6 @@ impl DataBeamApp {
                             }
                         }
 
-                        let _ = home_button_height;
                         let header_icon_size = 28.0;
                         let history_active = self.view == AppView::History;
                         if icon_button(

@@ -83,9 +83,7 @@ fn install_target(
             .ok_or_else(|| "Run the installed DataBeam.app to update it.".into()),
         PackageKind::LinuxAppImage => appimage.map(Path::to_path_buf)
             .ok_or_else(|| "Could not locate the running AppImage.".into()),
-        PackageKind::LinuxDeb if executable != Path::new("/usr/bin/databeam") =>
-            Err("Automatic DEB updates require an installed /usr/bin/databeam. Use the AppImage for portable updates.".into()),
-        _ => Ok(executable.to_path_buf()),
+        PackageKind::WindowsExe => Ok(executable.to_path_buf()),
     }
 }
 
@@ -97,11 +95,9 @@ pub(super) fn prepare(update: &AvailableUpdate) -> Result<PreparedUpdate, String
         .map_err(|error| error.to_string())?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".databeam-update-");
-    let directory = if update.kind == PackageKind::LinuxDeb {
-        builder.tempdir()
-    } else {
-        builder.tempdir_in(target.parent().ok_or("Missing application folder")?)
-    }.map_err(|error| format!("Cannot stage update beside the app: {error}. Move DataBeam to a writable application folder and retry."))?;
+    let directory = builder
+        .tempdir_in(target.parent().ok_or("Missing application folder")?)
+        .map_err(|error| format!("Cannot stage update beside the app: {error}. Move DataBeam to a writable application folder and retry."))?;
     let workspace = directory
         .path()
         .canonicalize()
@@ -239,6 +235,7 @@ fn verify_mac_architecture(executable: &Path, arch: &str) -> Result<(), String> 
     )
 }
 
+#[cfg(target_os = "macos")]
 fn run(program: &str, args: &[&Path]) -> Result<(), String> {
     let output = crate::backend::new_hidden_command(program)
         .args(args)
@@ -265,12 +262,9 @@ fn validate_plan(plan: &InstallPlan) -> Result<(), String> {
         || plan.target.file_name().is_none()
         || plan.payload.parent() != Some(plan.workspace.as_path())
         || plan.target.starts_with(&plan.workspace)
-        || (plan.kind != PackageKind::LinuxDeb && plan.workspace.parent() != plan.target.parent())
+        || plan.workspace.parent() != plan.target.parent()
     {
         return Err("Invalid update installation paths".into());
-    }
-    if plan.kind == PackageKind::LinuxDeb && plan.target != Path::new("/usr/bin/databeam") {
-        return Err("Invalid DEB installation target".into());
     }
     if plan
         .payload
@@ -415,18 +409,7 @@ pub(super) fn apply(config: &Path) -> Result<(), String> {
         if plan.kind == PackageKind::MacDmg {
             verify_mac_bundle(&plan.payload, &plan.version)?;
         }
-        if plan.kind == PackageKind::LinuxDeb {
-            run(
-                "pkexec",
-                &[
-                    Path::new("/usr/bin/dpkg"),
-                    Path::new("--install"),
-                    &plan.payload,
-                ],
-            )
-        } else {
-            replace(&plan.target, &plan.payload, &backup)
-        }
+        replace(&plan.target, &plan.payload, &backup)
     })();
     match installed {
         Err(error) => {
@@ -462,10 +445,8 @@ pub(super) fn apply(config: &Path) -> Result<(), String> {
                 Err("The updated app did not finish starting".to_string())
             });
             if let Err(error) = result {
-                if plan.kind != PackageKind::LinuxDeb {
-                    rename_retry(&plan.target, &plan.workspace.join("failed"))?;
-                    rename_retry(&backup, &plan.target)?;
-                }
+                rename_retry(&plan.target, &plan.workspace.join("failed"))?;
+                rename_retry(&backup, &plan.target)?;
                 report_result(&plan, format!("Update restart failed: {error}. The previous portable app was restored where possible."))?;
                 launch_app(&plan, config)?;
             }
@@ -554,7 +535,7 @@ pub(super) fn acknowledge_restart(config: &Path) -> Result<String, String> {
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with(".databeam-update-"))
         || plan.target.starts_with(&plan.workspace)
-        || (plan.kind != PackageKind::LinuxDeb && plan.workspace.parent() != plan.target.parent())
+        || plan.workspace.parent() != plan.target.parent()
     {
         return Err("Invalid update cleanup directory".into());
     }
@@ -648,12 +629,6 @@ mod tests {
             .unwrap(),
             Path::new("/home/user/DataBeam.AppImage")
         );
-        assert!(install_target(
-            PackageKind::LinuxDeb,
-            Path::new("/home/user/databeam"),
-            None
-        )
-        .is_err());
     }
 
     #[test]

@@ -1003,8 +1003,7 @@ class TransferService : Service() {
         return if(wait){
             runCatching{checkpointExecutor.submit(task).get()}.getOrDefault(false)
         } else {
-            checkpointExecutor.execute{task.call()}
-            true
+            runCatching{checkpointExecutor.execute{task.call()}}.isSuccess
         }
     }
 

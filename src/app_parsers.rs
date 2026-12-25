@@ -699,38 +699,6 @@ pub(crate) fn is_sendme_sender_request_line(line: &str) -> bool {
         && parse_payload_progress(trimmed).is_some()
 }
 
-pub(crate) fn is_cli_progress_line(line: &str) -> bool {
-    (backend::contains_ascii_case_insensitive(line, b"download")
-        || backend::contains_ascii_case_insensitive(line, b"upload"))
-        && line.contains('/')
-        && (line.contains("B/s")
-            || line.contains("iB/s")
-            || line.contains("KB/s")
-            || line.contains("MB/s")
-            || line.contains("GB/s"))
-}
-
-pub(crate) fn compact_cli_progress_line(line: &str) -> String {
-    let trimmed = line.trim();
-    if let Some(idx) = trimmed.rfind("[3/4]") {
-        return trimmed[idx..].trim().to_string();
-    }
-    if let Some(idx) = trimmed.rfind("[4/4]") {
-        return trimmed[idx..].trim().to_string();
-    }
-    if trimmed.chars().count() > 220 {
-        return trimmed
-            .chars()
-            .rev()
-            .take(220)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-    }
-    trimmed.to_string()
-}
-
 pub(crate) fn parse_payload_progress(line: &str) -> Option<(u64, u64)> {
     let words: Vec<&str> = line.split_whitespace().collect();
 

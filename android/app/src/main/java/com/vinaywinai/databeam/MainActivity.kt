@@ -280,6 +280,13 @@ class MainActivity:ComponentActivity() {
         updateBackgroundStatus()
         if(notificationsAllowed() && !cleanupScanned)showStorageCleanup(false)
     }
+    internal val legacyStoragePermission=registerForActivityResult(ActivityResultContracts.RequestPermission()){granted->
+        if(granted){
+            runCatching{launch("receive")}.onFailure{alert(it.message ?: "Could not start download")}
+        }else{
+            showTopToast("Storage permission is needed to save to Downloads.")
+        }
+    }
     internal var onLocalWifiPermissionGranted:(()->Unit)?=null
     internal var onLocalWifiPermissionDenied:(()->Unit)?=null
     internal val localWifiPermission=registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){results->
@@ -1724,7 +1731,7 @@ class MainActivity:ComponentActivity() {
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
         var entered=""
         if(action=="receive") {
-            if(Build.VERSION.SDK_INT<=28 && AppSettings.folder(this).isEmpty() && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)!=android.content.pm.PackageManager.PERMISSION_GRANTED){requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),22);return}
+            if(Build.VERSION.SDK_INT<=28 && AppSettings.folder(this).isEmpty() && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)!=android.content.pm.PackageManager.PERMISSION_GRANTED){legacyStoragePermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);return}
             entered=code.text.toString().trim()
             if(selectedMode()=="EasySendMe"){
                 entered=QrSharing.newEasySendMeCode(entered)

@@ -305,6 +305,10 @@ pub fn restore_previous(session: &LocalWifiSession) {
             .filter(|s| !s.is_empty() && *s != session.hotspot_ssid)
         {
             let _ = run_cmd("nmcli", &["connection", "up", "id", prev]);
+        } else if session.profile_name.is_empty() {
+            // Wi-Fi started disconnected and the hotspot reused a saved profile:
+            // disconnect without deleting the user's profile.
+            let _ = run_cmd("nmcli", &["connection", "down", "id", &session.hotspot_ssid]);
         }
     }
 

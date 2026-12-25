@@ -1068,28 +1068,19 @@ impl DataBeamApp {
         self.eazysendme_code_ticket_map.retain(|_, entry| entry.timestamp == 0 || entry.timestamp > seconds);
         let mut kept: std::collections::HashSet<_> = self.eazysendme_code_ticket_map.values()
             .filter_map(|entry| native_ticket_to_hex_hash(&entry.ticket)).collect();
+        if let Some(history) = Self::croc_history_path() {
+            croc_history::clear_expired(&history, seconds);
+            kept.extend(croc_history::entries(&history).iter().filter_map(|entry|
+                entry.ticket.as_deref().and_then(native_ticket_to_hex_hash)));
+        }
+        if let Some(send_dir) = Self::send_history_path() {
+            croc_history::clear_expired_sends(&send_dir, seconds);
+        }
+        blob_cleanup::clear_expired(self.sendme_blob_scan_roots(), &kept, cutoff);
+        self.invalidate_history_cache();
         if present != self.eazysendme_code_ticket_map.len() {
             self.mark_settings_dirty();
         }
-        let history_path = Self::croc_history_path();
-        let send_dir = Self::send_history_path();
-        let scan_roots = self.sendme_blob_scan_roots();
-        let run_cleanup = move || {
-            if let Some(history) = &history_path {
-                croc_history::clear_expired(history, seconds);
-                kept.extend(croc_history::entries(history).iter().filter_map(|entry|
-                    entry.ticket.as_deref().and_then(native_ticket_to_hex_hash)));
-            }
-            if let Some(dir) = &send_dir {
-                croc_history::clear_expired_sends(dir, seconds);
-            }
-            blob_cleanup::clear_expired(scan_roots, &kept, cutoff);
-        };
-        #[cfg(test)]
-        run_cleanup();
-        #[cfg(not(test))]
-        backend::spawn_worker(run_cleanup);
-        self.invalidate_history_cache();
     }
 
     pub(crate) fn apply_blob_cleanup_scan(&mut self, scan: blob_cleanup::Scan) {
@@ -1602,8 +1593,6 @@ impl DataBeamApp {
         self.croc_has_live_rate = false;
         self.croc_has_overall_progress = false;
         self.croc_verifying = false;
-        self.transfer_speed_samples.clear();
-        self.latest_cli_progress_line = None;
         self.croc_file_progress = None;
         self.croc_bar_file = None;
         self.croc_bar_done = 0;
