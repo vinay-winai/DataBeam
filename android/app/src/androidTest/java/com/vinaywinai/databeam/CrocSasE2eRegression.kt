@@ -51,7 +51,7 @@ object CrocSasE2eRegression {
                 }
                 main {
                     navigationButton(activity!!, "history").performClick()
-                    activity.callMain("showCrocResume", JSONObject::class.java to entry, String::class.java to null)
+                    (activity as MainActivity).showCrocResume(entry, null)
                 }
                 runner.waitForIdleSync()
                 main {
@@ -85,7 +85,7 @@ object CrocSasE2eRegression {
                     navigationButton(activity!!, "history").performClick()
                     val historyList = field("historyList") as ViewGroup
                     check(historyList.childCount > 0) { "History UI list did not render saved Croc entry" }
-                    activity.callMain("showCrocResume", JSONObject::class.java to entry, String::class.java to null)
+                    (activity as MainActivity).showCrocResume(entry, null)
                 }
                 runner.waitForIdleSync()
                 main {

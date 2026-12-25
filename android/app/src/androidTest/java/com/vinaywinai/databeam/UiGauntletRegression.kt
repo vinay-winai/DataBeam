@@ -88,7 +88,7 @@ object UiGauntletRegression {
             }
             runner.waitForIdleSync()
             main {
-                check(find(root()) { it.contentDescription == "Transfers, collapsed" }!!.performClick())
+                check(find(root()) { it.contentDescription == "Transfers & routing, collapsed" }!!.performClick())
             }
             runner.waitForIdleSync()
             main {
@@ -115,7 +115,7 @@ object UiGauntletRegression {
             main {
                 AppSettings.applySettingsProfile(c, SettingsProfile.PRO)
                 navigationButton(activity!!, "settings").performClick()
-                check(find(root()) { it.contentDescription == "Relays, collapsed" }!!.performClick())
+                check(find(root()) { it.contentDescription == "Relays & diagnostics, collapsed" }!!.performClick())
             }
             runner.waitForIdleSync()
             main {
@@ -168,26 +168,26 @@ object UiGauntletRegression {
             AppSettings.setEngineEnabled(c, "EasySendMe", true)
             main {
                 navigationButton(activity!!, "send").performClick()
-                activity!!.callMain("refreshEngines", String::class.java to "Croc")
+                (activity as MainActivity).refreshEngines("Croc")
                 activity!!.selectEngineForTest("Croc")
-                invoke("updatePanels")
+                (activity as MainActivity).updatePanels()
             }
             runner.waitForIdleSync()
             main {
                 val badge = field("sendRelayBadge") as TextView
                 val offBtn = field("sendRelayOff") as Button
                 check(badge.visibility == View.VISIBLE && badge.text.toString() == "Custom relay active: 10.0.0.5:9109") {
-                    "Unexpected Croc custom relay badge: vis=${badge.visibility} text='${badge.text}' mode=${activity!!.callMain("selectedMode")} relay='${AppSettings.relay(c)}' browser=${field("browserSend")}"
+                    "Unexpected Croc custom relay badge: vis=${badge.visibility} text='${badge.text}' mode=${(activity as MainActivity).selectedMode()} relay='${AppSettings.relay(c)}' browser=${field("browserSend")}"
                 }
                 check(offBtn.visibility == View.VISIBLE && offBtn.isEnabled) { "Expected Turn off custom relay enabled when idle" }
                 TransferService.setBusyForTests(true)
                 try {
-                    invoke("updatePanels")
+                    (activity as MainActivity).updatePanels()
                     check(!offBtn.isEnabled) { "Turn off custom relay must be disabled mid-transfer" }
                 } finally {
                     TransferService.setBusyForTests(false)
                 }
-                invoke("updatePanels")
+                (activity as MainActivity).updatePanels()
                 activity!!.selectEngineForTest("EasySendMe")
             }
             runner.waitForIdleSync()
@@ -229,7 +229,7 @@ object UiGauntletRegression {
                     .put("status", "running")
                     .put("crocSasPrompt", JSONObject().put("w0", "amber").put("w1", "falcon").put("session", "abcdef1234567890"))
                 TransferService.saveState(c, sasState, sync = true)
-                main { invoke("render") }
+                main { (activity as MainActivity).render() }
                 runner.waitForIdleSync()
                 main {
                     val dlg = field("crocSasDialog") as AlertDialog
@@ -259,7 +259,7 @@ object UiGauntletRegression {
                                 .put("updatedAt", System.currentTimeMillis()),
                         )
                     TransferService.saveState(c, partialState, sync = true)
-                    main { invoke("render") }
+                    main { (activity as MainActivity).render() }
                     runner.waitForIdleSync()
                     main {
                         val dlg = field("crocPartialDialog") as AlertDialog
@@ -293,7 +293,7 @@ object UiGauntletRegression {
                     .put("status", "running")
                     .put("crocReview", reviewToken)
                 TransferService.saveState(c, reviewState, sync = true)
-                main { invoke("render") }
+                main { (activity as MainActivity).render() }
                 runner.waitForIdleSync()
                 main {
                     val dlg = field("crocReviewDialog") as AlertDialog
@@ -315,7 +315,7 @@ object UiGauntletRegression {
                     .put("status", "running")
                     .put("slowRelayCrocHint", true)
                 TransferService.saveState(c, slowState, sync = true)
-                main { invoke("render") }
+                main { (activity as MainActivity).render() }
                 runner.waitForIdleSync()
                 main {
                     val dlg = field("slowRelayDialog") as AlertDialog
@@ -338,7 +338,7 @@ object UiGauntletRegression {
                 .put("status", "interrupted")
             TransferService.saveState(c, resumeEntry, sync = true)
             main {
-                activity!!.callMain("showCrocResume", JSONObject::class.java to resumeEntry, String::class.java to null)
+                (activity as MainActivity).showCrocResume(resumeEntry, null)
             }
             runner.waitForIdleSync()
             main {
@@ -365,7 +365,7 @@ object UiGauntletRegression {
             )
             main {
                 navigationButton(activity!!, "transfer").performClick()
-                invoke("render")
+                (activity as MainActivity).render()
                 val headerText = (field("headerVpnBadge") as TextView).text.toString()
                 val peerBadge = field("peerVpnBadge") as TextView
                 check(!headerText.contains("Local & Peer VPN") && !headerText.contains("Peer VPN")) {

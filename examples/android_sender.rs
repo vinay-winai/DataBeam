@@ -1,4 +1,10 @@
 //! Exercise the real desktop one-shot sender against an Android receiver.
+#[allow(dead_code)]
+mod app_update {
+    pub(crate) fn has_internet_route() -> bool {
+        true
+    }
+}
 #[allow(dead_code, unused_imports)]
 #[path = "../src/croc_relays.rs"]
 mod croc_relays;

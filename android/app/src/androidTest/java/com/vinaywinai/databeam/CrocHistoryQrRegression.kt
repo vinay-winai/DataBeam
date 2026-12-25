@@ -27,7 +27,7 @@ internal object CrocHistoryQrRegression {
             ),true)
             try {
                 runner.runOnMain {
-                    activity.callMain("showCrocResume", JSONObject::class.java to JSONObject().put("id",id).put("code","original-croc-code"), String::class.java to null)
+                    (activity as MainActivity).showCrocResume(JSONObject().put("id",id).put("code","original-croc-code"), null)
                     val dialog=activity.mainField("crocHistoryDialog") as AlertDialog
                     check(dialog.window!!.decorView.findButton("Scan QR")!!.performClick())
                 }
@@ -36,11 +36,11 @@ internal object CrocHistoryQrRegression {
                     check((activity.mainField("crocHistoryInput") as EditText).text.toString()=="updated-croc-code")
                     (activity.mainField("crocHistoryDialog") as AlertDialog).dismiss()
                     activity.callMain("acceptScannedCode", String::class.java to "updated-croc-code-esm")
-                    check(activity.callMain("selectedMode")=="EasySendMe")
+                    check((activity as MainActivity).selectedMode()=="EasySendMe")
                     activity.callMain("acceptScannedCode", String::class.java to "updated-croc-codeesm")
-                    check(activity.callMain("selectedMode")=="Croc")
+                    check(activity.selectedMode()=="Croc")
                     activity.callMain("acceptScannedCode", String::class.java to "updated-croc-code")
-                    check(activity.callMain("selectedMode")=="Croc")
+                    check(activity.selectedMode()=="Croc")
                 }
             }finally{runner.removeMonitor(monitor)}
             check(TransferService.state(context).optString("id")==prior)

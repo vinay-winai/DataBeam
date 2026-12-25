@@ -88,7 +88,7 @@ object GuideBadgeRegression {
                     val vpnBadge=field("headerVpnBadge") as View
                     val title=field("pageTitle") as View
                     val help=field("troubleshootButton") as View
-                    val quick=field("quickActionsRow") as View
+                    val quick=field("quickEdgeHandle") as View
                     val rUpdate=rect(updateBadge);val rVpn=rect(vpnBadge)
                     val rTitle=rect(title);val rHelp=rect(help);val rQuick=rect(quick)
                     check(rUpdate.width()>40 && rUpdate.height()>20){"Update badge collapsed: $rUpdate"}

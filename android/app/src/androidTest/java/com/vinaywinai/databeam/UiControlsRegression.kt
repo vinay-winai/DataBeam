@@ -43,19 +43,24 @@ object UiControlsRegression {
             runner.waitForIdleSync()
             main {
                 fun quick(id:Int){
-                    (field("quickActions") as Button).performClick()
+                    (field("quickEdgeHandle") as View).performClick()
                     val drawer=field("quickPanel") as Dialog
-                    check((drawer.window!!.attributes.gravity and Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK)==Gravity.START)
+                    check((drawer.window!!.attributes.gravity and Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK)==Gravity.END)
                     val title=mapOf(1 to "Send text",2 to "Broadcast",3 to "Send to browser",4 to "EasySendMe").getValue(id)
-                    check(find(drawer.window!!.decorView){it is Button && it.text==title}!!.performClick())
+                    check(find(drawer.window!!.decorView){it is TextView && it.text==title}!!.let{((it.parent as? View)?.parent as? View) ?: it}.performClick())
+                }
+                fun primaryColor():Int?{
+                    val bg=(field("primary") as Button).background
+                    val shape=(if(bg is android.graphics.drawable.RippleDrawable)bg.getDrawable(0) else bg) as? android.graphics.drawable.GradientDrawable
+                    return shape?.color?.defaultColor
                 }
                 quick(1)
                 check((field("mode") as Spinner).selectedItem=="Croc" && (field("message") as View).visibility==View.VISIBLE)
-                check((field("primary") as Button).background.let{it as android.graphics.drawable.GradientDrawable}.color?.defaultColor==android.graphics.Color.rgb(87,214,36))
+                check(primaryColor()==android.graphics.Color.rgb(87,214,36))
                 check((field("sendPanel") as View).visibility==View.VISIBLE)
                 quick(2)
                 check((field("mode") as Spinner).selectedItem=="Sendme" && (field("broadcastChoice") as CheckBox).isChecked)
-                check((field("primary") as Button).background.let{it as android.graphics.drawable.GradientDrawable}.color?.defaultColor==android.graphics.Color.rgb(11,131,230))
+                check(primaryColor()==android.graphics.Color.rgb(11,131,230))
                 navigationButton(activity,"receive").performClick()
                 check((field("receivePanel") as View).visibility==View.VISIBLE)
                 check((field("primary") as Button).text=="Start download")
@@ -69,9 +74,8 @@ object UiControlsRegression {
                 check((field("sendCodeRow") as View).visibility==View.GONE && (field("sendCodeActions") as View).visibility==View.GONE)
                 (field("filesChoice") as Button).performClick()
                 quick(4)
-                val selectedMode=MainActivity::class.java.getDeclaredMethod("selectedMode").apply{isAccessible=true}
-                check(selectedMode.invoke(activity)=="EasySendMe")
-                check((field("primary") as Button).background.let{it as android.graphics.drawable.GradientDrawable}.color?.defaultColor==android.graphics.Color.rgb(214,66,36))
+                check((activity as MainActivity).selectedMode()=="EasySendMe")
+                check(primaryColor()==android.graphics.Color.rgb(214,66,36))
                 quick(1)
                 check((field("browserGuidance") as View).visibility==View.GONE)
                 navigationButton(activity,"transfer").performClick()
@@ -131,27 +135,27 @@ object UiControlsRegression {
                 val panel=field("settingsPanel") as LinearLayout
                 check(panel.visibility==View.VISIBLE){"Settings did not open inline"}
                 val topView=panel.getChildAt(0)
-                check(topView is Button && topView.text.toString()=="How to use DataBeam"){"How to use DataBeam button missing from top of Settings"}
+                check(find(topView){it is Button && it.text.toString()=="How to use DataBeam"}!=null){"How to use DataBeam button missing from top of Settings"}
                 check(find(settingsRoot()){it.contentDescription?.startsWith("Version ")==true}!=null){"Version missing from Settings"}
                 check(settingsScroll().scrollY==0){"Settings scrolled with all sections collapsed"}
-                for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
+                for(description in listOf("Transfers & routing, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, collapsed")){
                     check(find(settingsRoot()){it.contentDescription==description}!=null){"Settings did not start collapsed: $description"}
                 }
-                check(header("Transfers, collapsed")!!.performClick())
-                for(description in listOf("Transfers, expanded","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
+                check(header("Transfers & routing, collapsed")!!.performClick())
+                for(description in listOf("Transfers & routing, expanded","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, collapsed")){
                     check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected single Transfers section open: $description"}
                 }
                 check(header("Files and storage, collapsed")!!.performClick())
-                for(description in listOf("Transfers, collapsed","Files and storage, expanded","Background transfers, collapsed","Relays, collapsed")){
+                for(description in listOf("Transfers & routing, collapsed","Files and storage, expanded","Background transfers, collapsed","Relays & diagnostics, collapsed")){
                     check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected only Files and storage open: $description"}
                 }
-                check(header("Relays, collapsed")!!.performClick())
-                for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, expanded")){
+                check(header("Relays & diagnostics, collapsed")!!.performClick())
+                for(description in listOf("Transfers & routing, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, expanded")){
                     check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected only Relays open: $description"}
                 }
                 check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}==null){"Add custom relay should be hidden in Casual profile"}
                 (field("settingsProfileSwitch") as Switch).isChecked=true
-                check(header("Relays, expanded")!=null){"Relays section should stay expanded after switching to Pro"}
+                check(header("Relays & diagnostics, expanded")!=null){"Relays section should stay expanded after switching to Pro"}
                 check(find(settingsRoot()){it is RadioButton && it.text.toString()=="None (Auto public relays)"}!=null){"None relay radio missing"}
                 check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}!=null){"Add custom relay button missing"}
             }
@@ -177,7 +181,7 @@ object UiControlsRegression {
             Thread.sleep(250)
             main {
                 val root=settingsRoot()
-                for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
+                for(description in listOf("Transfers & routing, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, collapsed")){
                     check(find(root){it.contentDescription==description}!=null){"Settings did not retract $description when leaving"}
                 }
                 check(settingsScroll().scrollY==0){"Settings did not reopen at the top when retracted"}
@@ -192,11 +196,12 @@ object UiControlsRegression {
                 check(find(settingsRoot()){it is Button && it.text=="Reset to defaults"}!!.performClick())
             }
             fun waitClickable(text:String):android.view.accessibility.AccessibilityNodeInfo {
-                val end=System.currentTimeMillis()+3000
+                val end=System.currentTimeMillis()+5000
                 while(System.currentTimeMillis()<end){
-                    val hit=runner.uiAutomation.rootInActiveWindow
-                        ?.findAccessibilityNodeInfosByText(text)
-                        ?.firstOrNull{it.text?.toString()?.equals(text,ignoreCase=true)==true && it.isClickable}
+                    val hit=runner.uiAutomation.windows
+                        .mapNotNull{it.root}
+                        .flatMap{it.findAccessibilityNodeInfosByText(text).orEmpty()}
+                        .firstOrNull{it.text?.toString()?.equals(text,ignoreCase=true)==true && it.isClickable}
                     if(hit!=null)return hit
                     Thread.sleep(50)
                 }
@@ -212,7 +217,7 @@ object UiControlsRegression {
                 check(!AppSettings.isProProfile(c)){"Default settings profile should be Casual"}
                 check("preserve-this-recent-code" in AppSettings.recent(c,"Croc","receive"))
                 val root=settingsRoot()
-                for(description in listOf("Transfers, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays, collapsed")){
+                for(description in listOf("Transfers & routing, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, collapsed")){
                     check(find(root){it.contentDescription==description}!=null){"Reset did not restore collapsed section state: $description"}
                 }
                 val spinner=field("mode") as Spinner
@@ -336,7 +341,7 @@ object UiControlsRegression {
             check(phrase(firstSession.optString("code"),3)){"Generated code did not use the desktop word list"}
             main {
                 check(!(field("mode") as View).isEnabled)
-                check(!(field("quickActions") as View).isEnabled)
+                check(!(field("quickEdgeHandle") as View).isEnabled)
                 check(!(field("message") as View).isEnabled)
                 check(!(field("sendCode") as View).isEnabled)
                 check(navigationButton(activity,"receive").isEnabled)
@@ -408,7 +413,7 @@ object UiControlsRegression {
             stopped.put("sourceNames",org.json.JSONArray().put(firstName).put("missing-$nonce.bin"))
             TransferService.saveState(c,stopped,sync=true)
             main {
-                invoke("render")
+                (activity as MainActivity).render()
                 (field("resend") as Button).performClick()
                 check((field("sources") as List<*>)==listOf(first)){"Resend lost the available part of the selection"}
             }
@@ -423,7 +428,7 @@ object UiControlsRegression {
                 check((field("sources") as List<*>).isEmpty()){"Clear all retained the selected file"}
                 check((field("verifySasReceiveChoice") as CheckBox).isChecked){"Receive 2FA should stay checked until completion"}
                 TransferService.saveState(c,JSONObject().put("id","sas-recv-complete-$nonce").put("action","receive").put("mode","Croc").put("status","complete"),sync=true)
-                invoke("render")
+                (activity as MainActivity).render()
                 check(!(field("verifySasReceiveChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"receive")){"Completed receive did not uncheck Receive 2FA"}
                 (field("verifySasSendChoice") as CheckBox).isChecked=true
                 check(AppSettings.verifySas(c,"send"))
@@ -435,34 +440,32 @@ object UiControlsRegression {
                     val messageBox=field("message") as EditText
                     check(messageBox.backgroundTintList==null){"Multiline message input must not be tinted with accent color"}
                     TransferService.saveState(c,JSONObject().put("id","empty-code-prep-$nonce").put("action","send").put("mode","Croc").put("status","running").put("code",""),sync=true)
-                    invoke("render")
+                    (activity as MainActivity).render()
                     check((field("ticket") as View).visibility==View.GONE && sharingRow.visibility==View.GONE){"Empty sharing code slot or share buttons remained visible before code generation"}
                     TransferService.saveState(c,JSONObject().put("id","browser-link-on-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",true).put("code","amber-river-cloud"),sync=true)
-                    invoke("render")
+                    (activity as MainActivity).render()
                     check(sharingRow.visibility==View.VISIBLE && copyCodeButton.visibility==View.GONE && copyLinkButton.visibility==View.VISIBLE){"Copy code/Copy link visibility wrong for Croc Send to browser"}
                     val displayed=(field("ticket") as TextView).text.toString()
                     check(displayed.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Expected browser link in place of raw code, got: $displayed"}
-                    val browserUrl=MainActivity::class.java.getDeclaredMethod("browserShareUrl",JSONObject::class.java).apply{isAccessible=true}.invoke(activity,TransferService.state(c)) as String
+                    val browserUrl=(activity as MainActivity).browserShareUrl(TransferService.state(c))
                     check(browserUrl.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Unexpected Copy link URL: $browserUrl"}
                     TransferService.saveState(c,JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud"),sync=true)
-                    invoke("render")
+                    (activity as MainActivity).render()
                     check(sharingRow.visibility==View.VISIBLE && (field("ticket") as View).visibility==View.VISIBLE && copyCodeButton.visibility==View.VISIBLE && copyLinkButton.visibility==View.GONE){"Copy code/Copy link visibility wrong for regular Croc send"}
                 } finally {
                     TransferService.setBusyForTests(false)
                 }
                 TransferService.saveState(c,JSONObject().put("id","sas-send-complete-$nonce").put("action","send").put("mode","Croc").put("status","complete"),sync=true)
-                invoke("render")
+                (activity as MainActivity).render()
                 check(!(field("verifySasSendChoice") as CheckBox).isChecked && !AppSettings.verifySas(c,"send")){"Completed send did not uncheck Send 2FA"}
-                val selectMode=MainActivity::class.java.getDeclaredMethod("selectMode",String::class.java).apply{isAccessible=true}
-                val selectedMode=MainActivity::class.java.getDeclaredMethod("selectedMode").apply{isAccessible=true}
                 navigationButton(activity,"receive").performClick()
-                selectMode.invoke(activity,"Sendme")
+                (activity as MainActivity).selectMode("Sendme")
                 (field("verifySasReceiveChoice") as CheckBox).isChecked=true
                 (field("code") as EditText).setText("https://getcroc.com/?code=norm-link-1234")
                 invoke("normalizeInput")
-                check(selectedMode.invoke(activity)=="Croc"){"Pasted Croc link did not normalize from Sendme to Croc"}
+                check(activity.selectedMode()=="Croc"){"Pasted Croc link did not normalize from Sendme to Croc"}
                 check((field("code") as EditText).text.toString()=="norm-link-1234"){"Pasted Croc link did not extract code"}
-                check(MainActivity.shouldConfirmSas("receive",selectedMode.invoke(activity) as String,false,false,(field("verifySasReceiveChoice") as CheckBox).isChecked)){"Normalized Croc link bypassed Receive 2FA"}
+                check(MainActivity.shouldConfirmSas("receive",activity.selectedMode(),false,false,(field("verifySasReceiveChoice") as CheckBox).isChecked)){"Normalized Croc link bypassed Receive 2FA"}
                 (field("code") as EditText).setText("")
                 (field("verifySasReceiveChoice") as CheckBox).isChecked=false
                 AppSettings.setConnectionDelayMode(c,ConnectionDelayMode.AUTO)
@@ -477,7 +480,7 @@ object UiControlsRegression {
                 check(AppSettings.autoThirtySecRemaining(c,"send")==0){"Changing ConnectionDelayMode did not clear auto-30s escalation"}
                 AppSettings.setConnectionDelayMode(c,ConnectionDelayMode.AUTO)
                 navigationButton(activity,"send").performClick()
-                selectMode.invoke(activity,"Croc")
+                activity.selectMode("Croc")
                 (field("textChoice") as Button).performClick()
                 val lengthy=(1..25).joinToString("\n"){"Line $it of lengthy Croc message payload"}
                 (field("message") as EditText).setText(lengthy)
@@ -492,7 +495,7 @@ object UiControlsRegression {
                 msg.scrollTo(0,0)
                 msg.setText("draft-secret-$nonce")
                 navigationButton(activity,"receive").performClick()
-                MainActivity::class.java.getDeclaredMethod("selectMode",String::class.java).apply{isAccessible=true}.invoke(activity,"Croc")
+                (activity as MainActivity).selectMode("Croc")
                 (field("code") as EditText).setText("1234-test-code")
                 (field("primary") as Button).performClick()
             }

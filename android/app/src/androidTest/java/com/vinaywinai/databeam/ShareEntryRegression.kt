@@ -135,7 +135,7 @@ object ShareEntryRegression {
             AppSettings.setEngineEnabled(context,"Croc",false)
             activity=openViaAlias(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text))
             runner.runOnMainSync{
-                check(activity.callMain("selectedMode")=="Croc"){"Hidden Croc was not activated for text share"}
+                check((activity as MainActivity).selectedMode()=="Croc"){"Hidden Croc was not activated for text share"}
                 check(field(activity,"sendKind")=="text")
                 check((field(activity,"message") as EditText).text.toString()==text)
                 check((field(activity,"primary") as Button).text=="Share text")

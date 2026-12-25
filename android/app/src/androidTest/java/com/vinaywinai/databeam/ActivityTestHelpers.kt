@@ -50,11 +50,11 @@ internal fun Activity?.callMain(name: String, vararg typedArgs: Pair<Class<*>, A
         .invoke(this, *typedArgs.map { it.second }.toTypedArray())
 
 internal fun Activity?.renderMain() {
-    callMain("render")
+    (this as MainActivity).render()
 }
 
 internal fun Activity.selectEngineForTest(mode: String) {
-    callMain("selectMode", String::class.java to mode)
+    (this as MainActivity).selectMode(mode)
 }
 
 internal fun navigationButton(activity: Activity?, page: String): Button {

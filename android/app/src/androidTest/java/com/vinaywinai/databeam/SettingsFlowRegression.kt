@@ -23,27 +23,30 @@ object SettingsFlowRegression {
         fun closeSettings(){main{navigationButton(activity,"send").performClick()}}
         fun quickActions():List<String>{
             var labels=emptyList<String>()
-            fun buttons(view:View):List<String> = when(view){
-                is Button->listOf(view.text.toString()).filter{it!="×"}
-                is android.view.ViewGroup->(0 until view.childCount).flatMap{buttons(view.getChildAt(it))}
-                else->emptyList()
+            fun titles(view:View):List<String> {
+                if(view is LinearLayout && view.isClickable && view.childCount>=2){
+                    val copy=view.getChildAt(1) as? LinearLayout
+                    val title=copy?.getChildAt(0) as? TextView
+                    if(title!=null)return listOf(title.text.toString())
+                }
+                return if(view is android.view.ViewGroup)(0 until view.childCount).flatMap{titles(view.getChildAt(it))} else emptyList()
             }
             main{
                 navigationButton(activity,"send").performClick()
-                invoke("showQuickActions")
+                (activity as MainActivity).showQuickActions()
                 val drawer=field("quickPanel") as Dialog
-                labels=buttons(drawer.window!!.decorView)
+                labels=titles(drawer.window!!.decorView)
                 drawer.dismiss()
             }
             return labels
         }
-        fun render(s:JSONObject){TransferService.saveState(c,s,sync=true);main{invoke("render")}}
+        fun render(s:JSONObject){TransferService.saveState(c,s,sync=true);main{(activity as MainActivity).render()}}
         fun screenshot(name:String){r.saveScreenshot(c.cacheDir,name)}
         fun shell(command:String)=android.os.ParcelFileDescriptor.AutoCloseInputStream(r.uiAutomation.executeShellCommand(command)).bufferedReader().use{it.readText()}
         fun resumed():Triple<String,String,String>{
             val dump=shell("dumpsys activity activities")
             val line=dump.lineSequence().firstOrNull{it.contains("topResumedActivity=ActivityRecord")}
-                ?:dump.lineSequence().first{it.contains("mResumedActivity: ActivityRecord") || it.contains("mResumedActivity=ActivityRecord")}
+                ?:dump.lineSequence().first{it.contains("ResumedActivity:") && it.contains("ActivityRecord")}
             val m=Regex("ActivityRecord\\{(\\S+) u\\d+ (\\S+) t(\\d+)").find(line) ?: error(line)
             return Triple(m.groupValues[1],m.groupValues[2],m.groupValues[3])
         }
@@ -54,8 +57,8 @@ object SettingsFlowRegression {
             r.waitForIdleSync()
             check(modeNames()==listOf("EasySendMe"))
             val ticket=args.getString("ticket")!!;check(NativeBridge.hash(ticket).isNotEmpty())
-            val allQuickActions=listOf("Send text","EasySendMe","Broadcast","Send to browser")
-            check(quickActions()==listOf("Croc relay")+allQuickActions)
+            val allQuickActions=listOf("Send text","Send to browser","EasySendMe","Broadcast","Show pairing QR","Scan QR or enter code")
+            check(quickActions()==listOf("Send files")+allQuickActions)
             main{
                 val scan=MainActivity::class.java.getDeclaredMethod("acceptScannedCode",String::class.java).apply{isAccessible=true}
                 scan.invoke(activity,ticket)
@@ -77,12 +80,12 @@ object SettingsFlowRegression {
                 (field("easySendMeEngineToggle") as Switch).isChecked=false
                 check((field("easySendMeEngineToggle") as Switch).isChecked)
             }
-            check(modeNames()==listOf("EasySendMe"));closeSettings();check(quickActions()==listOf("Croc relay")+allQuickActions)
+            check(modeNames()==listOf("EasySendMe"));closeSettings();check(quickActions()==listOf("Send files")+allQuickActions)
             main{
                 check((field("quickBack") as View).visibility==View.GONE)
-                invoke("showQuickActions")
+                (activity as MainActivity).showQuickActions()
                 val drawer=field("quickPanel") as Dialog
-                check(drawer.window!!.decorView.findButton("Croc relay")!!.performClick())
+                check(drawer.window!!.decorView.findView{it is TextView && it.text=="Send files"}!!.let{((it.parent as? View)?.parent as? View) ?: it}.performClick())
                 check((field("mode") as Spinner).selectedItem=="Croc")
                 check(field("quickCrocRelayKeepLan")==true)
                 check((field("quickBack") as View).visibility==View.VISIBLE)
@@ -103,7 +106,7 @@ object SettingsFlowRegression {
             render(JSONObject().put("id",UUID.randomUUID().toString()).put("mode","Sendme").put("action","receive").put("status","paused").put("ticket",ticket))
             main{navigationButton(activity,"transfer").performClick();check((field("transferPanel") as View).visibility==View.VISIBLE)}
             settingsOpen();main{(field("sendmeEngineToggle") as Switch).isChecked=true};closeSettings()
-            check(modeNames()==listOf("Croc","Sendme","EasySendMe"));check(quickActions()==listOf("Send text","EasySendMe","Broadcast","Send to browser"))
+            check(modeNames()==listOf("Croc","Sendme","EasySendMe"));check(quickActions()==allQuickActions)
             for(mode in listOf("Sendme","EasySendMe")){
                 render(JSONObject().put("id",UUID.randomUUID().toString()).put("mode",mode).put("action","receive").put("status","paused").put("ticket",ticket).put("code","same-short-code"))
                 main{
@@ -126,11 +129,10 @@ object SettingsFlowRegression {
             }
             if(args.getString("visibility_only")!="true"){
                 // Settings and the completed card use the same folder method.
-                val method=MainActivity::class.java.getDeclaredMethod("openDownloadFolder",String::class.java,String::class.java).apply{isAccessible=true}
-                main{method.invoke(activity,AppSettings.folder(c),"")};Thread.sleep(1200)
+                main{(activity as MainActivity).openDownloadFolder(AppSettings.folder(c),"")};Thread.sleep(1200)
                 val first=resumed();check(!first.second.startsWith(c.packageName+"/"))
                 main{(c.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).appTasks.first{it.taskInfo.taskId==activity!!.taskId}.moveToFront()}
-                Thread.sleep(600);main{method.invoke(activity,AppSettings.folder(c),"")};Thread.sleep(1000)
+                Thread.sleep(600);main{(activity as MainActivity).openDownloadFolder(AppSettings.folder(c),"")};Thread.sleep(1000)
                 val second=resumed();check(first.second==second.second)
                 if(first==second)out.putString("folder_reused",second.second+" task "+second.third)
                 else {

@@ -112,7 +112,7 @@ class SmokeInstrumentation:Instrumentation(){
             lastSasKey=promptKey
             sendStatus(1,Bundle().apply{putString("sas_prompt",prompt.toString());putInt("sas_count",sasAnswered)})
             runOnMainSync{
-                MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)
+                (activity as MainActivity).render()
                 val dialog=MainActivity::class.java.getDeclaredField("crocSasDialog").apply{isAccessible=true}
                     .get(activity) as android.app.AlertDialog
                 val button=if(config.getString("sasDecision")=="confirm")android.content.DialogInterface.BUTTON_POSITIVE
@@ -125,7 +125,7 @@ class SmokeInstrumentation:Instrumentation(){
     if(!partialAnswered && s.has("crocPartialPrompt") && config.optString("partialDecision").isNotEmpty()){
         sendStatus(1,Bundle().apply{putString("partial_prompt",s.getJSONObject("crocPartialPrompt").toString())})
         runOnMainSync{
-            MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)
+            (activity as MainActivity).render()
             val dialog=MainActivity::class.java.getDeclaredField("crocPartialDialog").apply{isAccessible=true}
                 .get(activity) as android.app.AlertDialog
             val button=when(config.getString("partialDecision")){
@@ -151,7 +151,7 @@ class SmokeInstrumentation:Instrumentation(){
         val review=CrocBatchReview.read(c,s.getString("id"),s.getString("crocReview")) ?: error("Missing Croc review")
         sendStatus(1,Bundle().apply{putString("revision_review",review.toString())})
         runOnMainSync{
-            MainActivity::class.java.getDeclaredMethod("render").apply{isAccessible=true}.invoke(activity)
+            (activity as MainActivity).render()
             val dialog=MainActivity::class.java.getDeclaredField("crocReviewDialog").apply{isAccessible=true}
                 .get(activity) as android.app.AlertDialog
             val button=if(config.getString("reviewDecision")=="apply")android.content.DialogInterface.BUTTON_POSITIVE

@@ -214,14 +214,20 @@ def main() -> int:
             tap(settings_btn)
             # Scroll to top if a lower section caused Settings to open at the bottom.
             snodes = dump_nodes()
-            transfers_hdr = find_node(snodes, lambda n: n["desc"].startswith("Transfers,"))
+            transfers_hdr = find_node(snodes, lambda n: n["desc"].startswith("Transfers & routing,"))
+            for _ in range(3):
+                if transfers_hdr:
+                    break
+                scroll_down()
+                snodes = dump_nodes()
+                transfers_hdr = find_node(snodes, lambda n: n["desc"].startswith("Transfers & routing,"))
             for _ in range(3):
                 if transfers_hdr:
                     break
                 scroll_up()
                 snodes = dump_nodes()
-                transfers_hdr = find_node(snodes, lambda n: n["desc"].startswith("Transfers,"))
-            if transfers_hdr and transfers_hdr["desc"] == "Transfers, collapsed":
+                transfers_hdr = find_node(snodes, lambda n: n["desc"].startswith("Transfers & routing,"))
+            if transfers_hdr and transfers_hdr["desc"] == "Transfers & routing, collapsed":
                 tap(transfers_hdr)
                 snodes = dump_nodes()
             found_routing = False
@@ -248,11 +254,11 @@ def main() -> int:
             for _ in range(3):
                 scroll_up()
             snodes = dump_nodes()
-            transfers_open = find_node(snodes, lambda n: n["desc"].startswith("Transfers, expanded"))
+            transfers_open = find_node(snodes, lambda n: n["desc"].startswith("Transfers & routing, expanded"))
             if transfers_open:
                 tap(transfers_open)
                 snodes = dump_nodes()
-            relays_hdr = find_node(snodes, lambda n: n["desc"] == "Relays, collapsed")
+            relays_hdr = find_node(snodes, lambda n: n["desc"] == "Relays & diagnostics, collapsed")
             if relays_hdr:
                 tap(relays_hdr)
             found_relays = False
@@ -275,7 +281,7 @@ def main() -> int:
             for _ in range(3):
                 scroll_up()
             snodes = dump_nodes()
-            relays_open = find_node(snodes, lambda n: n["desc"].startswith("Relays, expanded"))
+            relays_open = find_node(snodes, lambda n: n["desc"].startswith("Relays & diagnostics, expanded"))
             if relays_open:
                 tap(relays_open)
             send_tab = find_node(dump_nodes(), lambda n: n["text"].strip().lower() == "send" and n["clickable"])
