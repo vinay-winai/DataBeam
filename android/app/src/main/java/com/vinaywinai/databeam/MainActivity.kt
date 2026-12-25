@@ -421,6 +421,7 @@ class MainActivity:ComponentActivity() {
         tone: ButtonTone = ButtonTone.SECONDARY,
         size: ButtonSize = ButtonSize.STANDARD,
         iconRes: Int? = null,
+        singleLine: Boolean = true,
         action: () -> Unit,
     ): Button = Button(this).apply {
         this.text = text
@@ -453,11 +454,13 @@ class MainActivity:ComponentActivity() {
         // Re-apply padding after replacing background because setBackground() resets
         // view padding from the drawable's own padding (0 left/right on InsetDrawable).
         setPadding(dp(padXDp), insetY, dp(padXDp), insetY)
-        maxLines = 1
-        ellipsize = null
+        if (singleLine) {
+            maxLines = 1
+            ellipsize = null
+        }
         val params = when (size) {
             ButtonSize.HERO -> LinearLayout.LayoutParams(-1, dp(heightDp)).apply { topMargin = dp(8) }
-            else -> LinearLayout.LayoutParams(-2, dp(maxOf(heightDp, ThemeTokens.MIN_TOUCH_TARGET_DP))).apply {
+            else -> LinearLayout.LayoutParams(-2, if (singleLine) dp(maxOf(heightDp, ThemeTokens.MIN_TOUCH_TARGET_DP)) else -2).apply {
                 if (parent.orientation == LinearLayout.HORIZONTAL) marginEnd = dp(8) else topMargin = dp(4)
             }
         }

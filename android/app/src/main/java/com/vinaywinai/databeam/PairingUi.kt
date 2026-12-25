@@ -633,6 +633,35 @@ private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<T
     return items
 }
 
+private fun MainActivity.addDisambiguatedPeerName(row: LinearLayout, fullName: String, marginEndDp: Int = 8) {
+    val suffixStart = fullName.lastIndexOf(" (")
+    val hasSuffix = suffixStart > 0 && fullName.endsWith(")") && fullName.length - suffixStart == 7
+    val baseName = if (hasSuffix) fullName.substring(0, suffixStart) else fullName
+    val suffix = if (hasSuffix) fullName.substring(suffixStart) else ""
+    val nameGroup = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+    nameGroup.addView(TextView(this).apply {
+        text = baseName
+        textSize = 14f
+        setTextColor(ThemeTokens.textPrimary)
+        setTypeface(typeface, Typeface.BOLD)
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+    }, LinearLayout.LayoutParams(0, -2, 1f))
+    if (hasSuffix) {
+        nameGroup.addView(TextView(this).apply {
+            text = suffix
+            textSize = 14f
+            setTextColor(ThemeTokens.textSecondary)
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+        }, LinearLayout.LayoutParams(-2, -2))
+    }
+    row.addView(nameGroup, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(marginEndDp) })
+}
+
 internal fun MainActivity.refreshPairingSendBar() {
     if (!hasPairingSendBar()) return
     val cfg = PairingStore.load(this)
@@ -662,14 +691,7 @@ internal fun MainActivity.refreshPairingSendBar() {
             imageTintList = tintOf(ThemeTokens.textSecondary)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) })
-        row.addView(TextView(this).apply {
-            text = displayName
-            textSize = 14f
-            setTextColor(ThemeTokens.textPrimary)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        addDisambiguatedPeerName(row, displayName)
         if (badgeText.isNotEmpty()) {
             val st = ThemeTokens.tone(badgeTone)
             row.addView(TextView(this).apply {
@@ -946,7 +968,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
     }
     val modes = PairingStore.DiscoveryMode.entries
-    actionButton(container, "Discovery · ${cfg.discoveryMode.label}", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_devices) {
+    actionButton(container, "Discovery · ${cfg.discoveryMode.label}", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_devices, singleLine = false) {
         AlertDialog.Builder(this)
             .setTitle("Discovery mode")
             .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), modes.indexOf(cfg.discoveryMode)) { d, idx ->
@@ -1036,13 +1058,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         }
         val dotView = View(this).apply { background = statusDotDrawable(dotColor) }
         titleRow.addView(dotView, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
-        titleRow.addView(TextView(this).apply {
-            text = displayName
-            textSize = 14f; setTextColor(ink)
-            setTypeface(typeface, Typeface.BOLD)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        addDisambiguatedPeerName(titleRow, displayName)
         val statusBadge = TextView(this).apply {
             textSize = 10.5f
             setTypeface(typeface, Typeface.BOLD)

@@ -246,7 +246,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         errorFallback:String="Could not save $title",onSelect:(T)->Unit,
     ):Button{
         lateinit var btn:Button
-        btn=actionButton(parent,"",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD){
+        btn=actionButton(parent,"",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,singleLine=false){
             val list=items()
             AlertDialog.Builder(this).setTitle(title)
                 .setSingleChoiceItems(list.map(labelOf).toTypedArray(),currentIndex(list)){dialog,index->
