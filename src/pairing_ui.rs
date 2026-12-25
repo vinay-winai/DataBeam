@@ -541,8 +541,15 @@ impl DataBeamApp {
                     }
                     return;
                 }
+                let needs_hotspot_join = prompt.local_wifi.as_ref().is_some_and(|w| {
+                    self.pairing
+                        .active_local_wifi
+                        .as_ref()
+                        .is_none_or(|s| s.hotspot_ssid != w.ssid || s.host_ip != w.host_ip)
+                });
                 let can_auto = auto_accept
                     && paired
+                    && !needs_hotspot_join
                     && !self.pairing.local_wifi_connecting
                     && self.transfer_state != TransferState::Running
                     && !(engine == OfferEngine::Croc && uses_custom_relay);
@@ -1072,6 +1079,12 @@ impl DataBeamApp {
         let (mut accept, mut decline, mut join_wifi) = (false, false, false);
         let title = if prompt.paired { "Incoming transfer" } else { "Incoming LAN transfer (unpaired)" };
         let wifi_opt = prompt.paired.then(|| prompt.local_wifi.clone()).flatten();
+        let needs_hotspot_join = wifi_opt.as_ref().is_some_and(|w| {
+            self.pairing
+                .active_local_wifi
+                .as_ref()
+                .is_none_or(|s| s.hotspot_ssid != w.ssid || s.host_ip != w.host_ip)
+        });
         let connecting_wifi = self.pairing.local_wifi_connecting;
         egui::Window::new(title)
             .collapsible(false)
@@ -1091,26 +1104,32 @@ impl DataBeamApp {
                 if prompt.engine == OfferEngine::Croc && prompt.uses_custom_relay {
                     ui.label(RichText::new("Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting.").size(11.0).color(p.warning_text));
                 }
-                if let Some(wifi) = wifi_opt.as_ref() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("Direct Wi-Fi available ({}). Joining temporarily pauses regular Wi-Fi.", wifi.ssid))
-                            .size(11.0)
-                            .color(SENDME_COLOR),
-                    );
+                if needs_hotspot_join {
+                    if let Some(wifi) = wifi_opt.as_ref() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Direct Wi-Fi available ({}). Joining temporarily pauses regular Wi-Fi.", wifi.ssid))
+                                .size(11.0)
+                                .color(SENDME_COLOR),
+                        );
+                    }
                 }
                 ui.add_space(8.0);
                 let busy = self.transfer_state == TransferState::Running || connecting_wifi;
-                if wifi_opt.is_some() {
+                if needs_hotspot_join {
                     let lbl = if connecting_wifi { "Joining direct Wi-Fi..." } else { "Join direct Wi-Fi" };
-                    if ui.add_enabled_ui(!busy, |ui| widgets::tone_button(ui, lbl, Some(widgets::UiIcon::Broadcast), theme::SemanticTone::Info, widgets::ButtonSize::Standard)).inner.clicked() {
+                    if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, lbl, SENDME_COLOR, Vec2::new(ui.available_width(), 34.0))).inner.clicked() {
                         join_wifi = true;
                     }
                     ui.add_space(6.0);
                 }
                 ui.horizontal(|ui| {
                     if widgets::ghost_button(ui, "Decline").clicked() { decline = true; }
-                    if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, "Accept", SENDME_COLOR, Vec2::new(112.0, 32.0))).inner.clicked() { accept = true; }
+                    if needs_hotspot_join {
+                        if ui.add_enabled_ui(!busy, |ui| widgets::tone_button(ui, "Accept without hotspot", None, theme::SemanticTone::Secondary, widgets::ButtonSize::Standard)).inner.clicked() { accept = true; }
+                    } else if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, "Accept", SENDME_COLOR, Vec2::new(112.0, 32.0))).inner.clicked() {
+                        accept = true;
+                    }
                 });
                 if self.transfer_state == TransferState::Running {
                     ui.label(RichText::new("Finish or stop the active transfer before accepting.").size(10.5).color(p.text_muted));

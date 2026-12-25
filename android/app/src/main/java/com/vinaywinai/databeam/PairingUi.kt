@@ -369,8 +369,10 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             val paired = ev.optBoolean("paired")
             val autoAccept = ev.optBoolean("auto_accept")
             val customRelay = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
+            val localWifi = if (paired) LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi")) else null
+            val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
             val totalBytes = ev.optLong("total_bytes")
-            val canAuto = paired && autoAccept && !customRelay && !TransferService.isBusy() &&
+            val canAuto = paired && autoAccept && !customRelay && !needsHotspotJoin && !TransferService.isBusy() &&
                 !configurationLocked() && hasEnoughFreeSpace(totalBytes)
             val didAuto = canAuto && acceptIncomingOffer(ev, auto = true)
             if (autoAccept) {
@@ -534,7 +536,8 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         }
         var joinBtnRef: Button? = null
         var acceptBtnRef: Button? = null
-        if (localWifi != null) {
+        val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
+        if (needsHotspotJoin) {
             body.addView(TextView(this).apply {
                 text = "Direct Wi-Fi available (${localWifi.ssid}). Joining pauses regular Wi-Fi during this transfer."
                 textSize = 12.5f
@@ -542,7 +545,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = cardSurface(ThemeTokens.tone(MainActivity.ButtonTone.INFO).fill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-            joinBtnRef = actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
+            joinBtnRef = actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.PRIMARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
                 val startJoin = {
                     joinBtnRef?.apply {
                         isEnabled = false
@@ -618,15 +621,28 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
             applyTone(MainActivity.ButtonTone.GHOST)
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
         }
-        acceptBtnRef = button(actions, "Accept", emphasized = true) {
-            if (acceptIncomingOffer(ev, auto = false)) {
-                accepted = true
-                recordAcceptedOffer(ev)
-                pairingState.incomingQueue.removeAll { it === ev }
-                d.dismiss()
+        acceptBtnRef = if (needsHotspotJoin) {
+            actionButton(actions, "Accept without hotspot", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD) {
+                if (acceptIncomingOffer(ev, auto = false)) {
+                    accepted = true
+                    recordAcceptedOffer(ev)
+                    pairingState.incomingQueue.removeAll { it === ev }
+                    d.dismiss()
+                }
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
             }
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        } else {
+            button(actions, "Accept", emphasized = true) {
+                if (acceptIncomingOffer(ev, auto = false)) {
+                    accepted = true
+                    recordAcceptedOffer(ev)
+                    pairingState.incomingQueue.removeAll { it === ev }
+                    d.dismiss()
+                }
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+            }
         }
     }
     pairingState.incomingDialog = dialog

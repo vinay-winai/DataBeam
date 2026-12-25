@@ -110,6 +110,9 @@ object LocalWifiHandoff {
 
     fun isJoined(): Boolean = synchronized(lock) { joined }
 
+    fun isJoinedTo(info: Info): Boolean =
+        synchronized(lock) { joined && joinedInfo?.ssid == info.ssid && joinedInfo?.hostIp == info.hostIp }
+
     fun joinedHostIp(): String? = synchronized(lock) { if (joined) joinedInfo?.hostIp else null }
 
     /** Loopback relay endpoint forwarded over the bound hotspot `Network` (Go children lack `fwmark`). */
