@@ -130,7 +130,8 @@ internal fun MainActivity.refreshPairingSnapshot(force: Boolean = false) {
 internal fun MainActivity.pollPairing() {
     if (!pairingState.initialized) return
     val now = SystemClock.elapsedRealtime()
-    if (now - pairingState.lastLanRefreshMs >= 10_000L) {
+    val lanRefreshIntervalMs = if (pairingState.lanDiscovery?.isReady == false) 1_000L else 10_000L
+    if (now - pairingState.lastLanRefreshMs >= lanRefreshIntervalMs) {
         pairingState.lastLanRefreshMs = now
         val cfg = PairingStore.load(this)
         if (cfg.discoveryMode == PairingStore.DiscoveryMode.OFF) {

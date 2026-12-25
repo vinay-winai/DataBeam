@@ -11,10 +11,17 @@ import android.os.Looper
 import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
 
 /**
  * Android LAN discovery and advertisement using [NsdManager] (zero Location permissions).
@@ -31,7 +38,13 @@ class LanDiscovery(private val context: Context) {
         private const val STATIC_PEER_REFRESH_MS = 300_000L
         private const val MAX_SERVICE_INFO_CALLBACKS = 32
         private const val MAX_RESOLVE_RETRIES = 3
+        private const val UDP_BEACON_PORT = 41729
+        private const val UDP_BEACON_INTERVAL_MS = 5_000L
+        private const val UDP_STALE_MS = 15_000L
+        private const val MAX_UDP_PACKET_BYTES = 2048
+        private const val MAX_UDP_PEERS = 128
         private val RESOLVE_RETRY_DELAYS_MS = longArrayOf(500L, 1_500L, 3_000L)
+        private val UDP_ID_REGEX = Regex("^db-[0-9a-f]{8}$")
     }
 
     private data class ResolvedLanPeer(val ipsJson: String, val port: Int, val txtJson: String)
@@ -53,22 +66,48 @@ class LanDiscovery(private val context: Context) {
     private val instanceName = buildInstanceName()
 
     @Volatile private var active = false
+    @Volatile var isReady: Boolean = false
+        private set
     private var activeDiscoveryListener: NsdManager.DiscoveryListener? = null
+    private var pendingStopDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var activeRegListener: NsdManager.RegistrationListener? = null
     private var registeredName: String? = null
     private var lastAdSignature = ""
     private var lastRediscoverAtMs = 0L
     private var resolving = false
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
+    private val udpLock = Any()
+    private var udpGen = 0L
+    private var udpSocket: DatagramSocket? = null
+    private var udpAdPayload: ByteArray? = null
+    private var udpLastSentMs = 0L
+    private val udpLastSeenMs = mutableMapOf<String, Long>()
+    private val udpSendExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "databeam-lan-udp-tx").apply { isDaemon = true }
+    }
 
     private fun newDiscoveryListener(): NsdManager.DiscoveryListener =
         object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {}
+            override fun onDiscoveryStarted(regType: String) {
+                val oldToStop = synchronized(this@LanDiscovery) {
+                    if (activeDiscoveryListener === this) {
+                        pendingStopDiscoveryListener.also { pendingStopDiscoveryListener = null }
+                    } else {
+                        null
+                    }
+                }
+                if (oldToStop != null) {
+                    runCatching { nsd?.stopServiceDiscovery(oldToStop) }
+                }
+            }
 
             override fun onDiscoveryStopped(serviceType: String) {
                 synchronized(this@LanDiscovery) {
                     if (activeDiscoveryListener === this) {
                         activeDiscoveryListener = null
+                    }
+                    if (pendingStopDiscoveryListener === this) {
+                        pendingStopDiscoveryListener = null
                     }
                 }
             }
@@ -76,7 +115,8 @@ class LanDiscovery(private val context: Context) {
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 synchronized(this@LanDiscovery) {
                     if (activeDiscoveryListener === this) {
-                        activeDiscoveryListener = null
+                        activeDiscoveryListener = pendingStopDiscoveryListener
+                        pendingStopDiscoveryListener = null
                     }
                 }
             }
@@ -85,6 +125,9 @@ class LanDiscovery(private val context: Context) {
                 synchronized(this@LanDiscovery) {
                     if (activeDiscoveryListener === this) {
                         activeDiscoveryListener = null
+                    }
+                    if (pendingStopDiscoveryListener === this) {
+                        pendingStopDiscoveryListener = null
                     }
                 }
             }
@@ -172,15 +215,25 @@ class LanDiscovery(private val context: Context) {
         val port = ad.optInt("port")
         val txt = ad.optJSONObject("txt") ?: JSONObject()
         if (!shouldAdvertise || port <= 0) {
+            isReady = false
+            stopUdpBeacon(removePeers = true)
             unregisterIfNeeded(manager)
             return
         }
+        isReady = true
         val sortedKeys = buildList {
             val it = txt.keys()
             while (it.hasNext()) add(it.next())
             sort()
         }
         val sig = "$port|" + sortedKeys.joinToString("&") { "$it=${txt.optString(it)}" }
+        val payloadBytes = JSONObject().apply {
+            put("v", 1)
+            put("id", instanceName)
+            put("port", port)
+            put("txt", txt)
+        }.toString().toByteArray(StandardCharsets.UTF_8)
+        updateUdpBeacon(payloadBytes, sigChanged = sig != lastAdSignature)
         if (sig == lastAdSignature && activeRegListener != null) return
         unregisterIfNeeded(manager)
         val info = NsdServiceInfo().apply {
@@ -206,11 +259,18 @@ class LanDiscovery(private val context: Context) {
     @Synchronized
     fun stop() {
         active = false
+        isReady = false
+        stopUdpBeacon(removePeers = false)
         nsd?.let { manager ->
             val oldDisc = activeDiscoveryListener
+            val oldPending = pendingStopDiscoveryListener
             activeDiscoveryListener = null
+            pendingStopDiscoveryListener = null
             if (oldDisc != null) {
                 runCatching { manager.stopServiceDiscovery(oldDisc) }
+            }
+            if (oldPending != null && oldPending !== oldDisc) {
+                runCatching { manager.stopServiceDiscovery(oldPending) }
             }
             unregisterIfNeeded(manager)
         }
@@ -221,22 +281,227 @@ class LanDiscovery(private val context: Context) {
         lastRediscoverAtMs = 0L
         resolving = false
         releaseMulticastLock()
-        runCatching { NativeBridge.pairingClearLanPeers() }
+        synchronized(pendingRemovals) {
+            runCatching { NativeBridge.pairingClearLanPeers() }
+        }
     }
 
     private fun restartDiscoveryLocked(manager: NsdManager, nowMs: Long) {
+        // Start the replacement listener before stopping the old one so MdnsSocketProvider's
+        // refcount stays >= 1 and Android does not destroy the socket and cache every cycle.
         val oldDisc = activeDiscoveryListener
-        activeDiscoveryListener = null
-        if (oldDisc != null) {
-            runCatching { manager.stopServiceDiscovery(oldDisc) }
-        }
-        lastRediscoverAtMs = nowMs
+        val stalePending = pendingStopDiscoveryListener
         val listener = newDiscoveryListener()
+        pendingStopDiscoveryListener = oldDisc
         activeDiscoveryListener = listener
-        runCatching { manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener) }
-            .onFailure {
-                if (activeDiscoveryListener === listener) activeDiscoveryListener = null
+        lastRediscoverAtMs = nowMs
+        val started = runCatching {
+            manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        }.isSuccess
+        if (!started) {
+            activeDiscoveryListener = oldDisc
+            pendingStopDiscoveryListener = stalePending
+            return
+        }
+        if (stalePending != null && stalePending !== oldDisc) {
+            runCatching { manager.stopServiceDiscovery(stalePending) }
+        }
+    }
+
+    private fun updateUdpBeacon(payload: ByteArray, sigChanged: Boolean) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val socketToUse: DatagramSocket?
+        val shouldSendNow: Boolean
+        synchronized(udpLock) {
+            udpAdPayload = payload
+            var sock = udpSocket
+            if (sock == null || sock.isClosed) {
+                sock = startUdpBeaconLocked()
             }
+            socketToUse = sock
+            shouldSendNow = sock != null && (sigChanged || nowMs - udpLastSentMs >= UDP_BEACON_INTERVAL_MS)
+            if (shouldSendNow) udpLastSentMs = nowMs
+        }
+        if (shouldSendNow && socketToUse != null) {
+            sendUdpBeaconAsync(socketToUse, payload)
+        }
+    }
+
+    private fun startUdpBeaconLocked(): DatagramSocket? {
+        val sock = runCatching {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                soTimeout = 1_000
+                bind(InetSocketAddress("0.0.0.0", UDP_BEACON_PORT))
+            }
+        }.getOrNull() ?: return null
+        val gen = ++udpGen
+        udpSocket = sock
+        udpLastSentMs = 0L
+        udpLastSeenMs.clear()
+        Thread({ runUdpBeaconLoop(gen, sock) }, "databeam-lan-udp-rx").apply {
+            isDaemon = true
+            start()
+        }
+        return sock
+    }
+
+    private fun stopUdpBeacon(removePeers: Boolean) {
+        val toClose: DatagramSocket?
+        val staleKeys: List<String>
+        synchronized(udpLock) {
+            udpGen++
+            udpAdPayload = null
+            udpLastSentMs = 0L
+            toClose = udpSocket
+            udpSocket = null
+            staleKeys = if (removePeers) udpLastSeenMs.keys.toList() else emptyList()
+            udpLastSeenMs.clear()
+        }
+        if (toClose != null) runCatching { toClose.close() }
+        if (staleKeys.isNotEmpty()) {
+            synchronized(pendingRemovals) {
+                for (k in staleKeys) {
+                    runCatching { NativeBridge.pairingRemoveLanPeer(k) }
+                }
+            }
+        }
+    }
+
+    private fun runUdpBeaconLoop(gen: Long, sock: DatagramSocket) {
+        val buf = ByteArray(MAX_UDP_PACKET_BYTES)
+        try {
+            while (active && synchronized(udpLock) { udpGen == gen && !sock.isClosed }) {
+                val nowMs = SystemClock.elapsedRealtime()
+                val sendPayload = synchronized(udpLock) {
+                    val p = udpAdPayload
+                    if (p != null && udpGen == gen && nowMs - udpLastSentMs >= UDP_BEACON_INTERVAL_MS) {
+                        udpLastSentMs = nowMs
+                        p
+                    } else {
+                        null
+                    }
+                }
+                if (sendPayload != null) {
+                    sendUdpBeacon(sock, sendPayload)
+                }
+                try {
+                    val packet = DatagramPacket(buf, buf.size)
+                    sock.receive(packet)
+                    handleUdpBeaconPacket(gen, packet, buf)
+                } catch (_: SocketTimeoutException) {
+                    // Normal periodic tick to drive beacon send and stale expiry.
+                } catch (_: Exception) {
+                    break
+                }
+                pruneStaleUdpPeers(gen, SystemClock.elapsedRealtime())
+            }
+        } finally {
+            runCatching { sock.close() }
+            synchronized(udpLock) {
+                if (udpGen == gen && udpSocket === sock) {
+                    udpSocket = null
+                }
+            }
+        }
+    }
+
+    private fun handleUdpBeaconPacket(gen: Long, packet: DatagramPacket, buf: ByteArray) {
+        if (!active || packet.length <= 0 || packet.length > MAX_UDP_PACKET_BYTES) return
+        val addr = packet.address as? Inet4Address ?: return
+        if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) return
+        val senderIp = addr.hostAddress?.takeIf { it.isNotBlank() } ?: return
+        val ownIps = ownNonLoopbackIps()
+        if (ownIps.isNotEmpty() && senderIp.lowercase() in ownIps) return
+        val json = runCatching {
+            JSONObject(String(buf, packet.offset, packet.length, StandardCharsets.UTF_8))
+        }.getOrNull() ?: return
+        if (json.optInt("v") != 1) return
+        val id = json.optString("id")
+        if (id == instanceName || !UDP_ID_REGEX.matches(id)) return
+        val port = json.optInt("port")
+        if (port !in 1..65535) return
+        val txt = json.optJSONObject("txt") ?: return
+        if (txt.optString("v") != "1" || txt.optString("e").length != 64) return
+        val key = "udp-$id"
+        val nowMs = SystemClock.elapsedRealtime()
+        var replyPayload: ByteArray? = null
+        var allowed = false
+        val ipsJson = JSONArray().put(senderIp).toString()
+        val txtJson = txt.toString()
+        synchronized(pendingRemovals) {
+            if (active) {
+                synchronized(udpLock) {
+                    if (udpGen == gen) {
+                        val isNew = key !in udpLastSeenMs
+                        if (isNew && udpLastSeenMs.size >= MAX_UDP_PEERS) {
+                            val evictedKey = udpLastSeenMs.minByOrNull { it.value }?.key
+                            if (evictedKey != null) {
+                                udpLastSeenMs.remove(evictedKey)
+                                runCatching { NativeBridge.pairingRemoveLanPeer(evictedKey) }
+                            }
+                        }
+                        udpLastSeenMs[key] = nowMs
+                        if (isNew && udpAdPayload != null && nowMs - udpLastSentMs >= 1_000L) {
+                            udpLastSentMs = nowMs
+                            replyPayload = udpAdPayload
+                        }
+                        runCatching { NativeBridge.pairingUpdateLanPeer(key, ipsJson, port, txtJson) }
+                        allowed = true
+                    }
+                }
+            }
+        }
+        if (allowed) {
+            val reply = replyPayload
+            val sock = synchronized(udpLock) { if (udpGen == gen) udpSocket else null }
+            if (reply != null && sock != null) {
+                sendUdpBeaconAsync(sock, reply)
+            }
+        }
+    }
+
+    private fun pruneStaleUdpPeers(gen: Long, nowMs: Long) {
+        synchronized(pendingRemovals) {
+            synchronized(udpLock) {
+                if (udpGen != gen) return
+                val expired = udpLastSeenMs.entries.filter { nowMs - it.value >= UDP_STALE_MS }.map { it.key }
+                for (k in expired) {
+                    udpLastSeenMs.remove(k)
+                    runCatching { NativeBridge.pairingRemoveLanPeer(k) }
+                }
+            }
+        }
+    }
+
+    private fun sendUdpBeaconAsync(sock: DatagramSocket, payload: ByteArray) {
+        runCatching {
+            udpSendExecutor.execute { sendUdpBeacon(sock, payload) }
+        }
+    }
+
+    private fun sendUdpBeacon(sock: DatagramSocket, payload: ByteArray) {
+        if (sock.isClosed || payload.size > MAX_UDP_PACKET_BYTES) return
+        val targets = mutableSetOf<InetAddress>()
+        runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
+        runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ia in iface.interfaceAddresses) {
+                    val bcast = ia.broadcast as? Inet4Address ?: continue
+                    if (!bcast.isLoopbackAddress && !bcast.isAnyLocalAddress) {
+                        targets.add(bcast)
+                    }
+                }
+            }
+        }
+        for (target in targets) {
+            runCatching {
+                sock.send(DatagramPacket(payload, payload.size, target, UDP_BEACON_PORT))
+            }
+        }
     }
 
     @Synchronized

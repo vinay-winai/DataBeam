@@ -36,10 +36,6 @@ Audited in `7bf8015`:
 3. `waitForDERP` + `ping` retry (`tailcat.go`) — wait for DERP ready on server start and retry client ping; clean, PR-ready.
 4. **Separate / flag before PRing:** `clampTailcatConnMTU` (`tailcat.go`) — uses `reflect` + `unsafe.Pointer` to read unexported `ep` on `*gonet.TCPConn`; keep separate from clean Batch 3 PRs in case upstream rejects `unsafe` access to gVisor internals.
 
-## Minor Test Follow-Up (DataBeam Local)
-
-- `TestObservePathSerializesReplayWithConcurrentUpdates` (`src/tailcattransport/bundle_supported.go`): CodeRabbit flagged that it passes if `seen` is empty — assert `len(seen) > 0` next time `patches/` is touched.
-
 ## DataBeam-Only Patches (Do Not PR Upstream)
 
 - `DATABEAM_*` telemetry, SAS gate/resume token, and VPN wait env hooks (`databeam_preparation.go`, `databeam_transfer.go`, `sas.go`, `databeam_vpn.go`)
