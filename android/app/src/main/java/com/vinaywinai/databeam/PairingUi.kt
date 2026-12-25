@@ -597,8 +597,8 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 accepted = true
                 recordAcceptedOffer(ev)
                 pairingState.incomingQueue.removeAll { it === ev }
+                d.dismiss()
             }
-            d.dismiss()
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }

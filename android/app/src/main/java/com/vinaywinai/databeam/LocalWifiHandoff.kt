@@ -39,6 +39,7 @@ object LocalWifiHandoff {
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var activeHostInfo: Info? = null
     private var hostGeneration = 0L
+    private var hostStartupSettled = false
     private var clientCallback: ConnectivityManager.NetworkCallback? = null
     private var clientConnectivityManager: ConnectivityManager? = null
     private var joined = false
@@ -218,6 +219,7 @@ object LocalWifiHandoff {
                 mainHandler.post { onReady(existing) }
                 return
             }
+            hostStartupSettled = false
             ++hostGeneration
         }
         val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -252,16 +254,31 @@ object LocalWifiHandoff {
                 }
 
                 override fun onStopped() {
-                    synchronized(lock) {
+                    val notifyError = synchronized(lock) {
                         if (gen == hostGeneration) {
+                            val pending = !hostStartupSettled
+                            hostStartupSettled = true
                             hostGeneration++
                             reservation = null
                             activeHostInfo = null
+                            pending
+                        } else {
+                            false
                         }
+                    }
+                    if (notifyError) {
+                        mainHandler.post { onError("Direct Wi-Fi hotspot stopped before it was ready.") }
                     }
                 }
 
                 override fun onFailed(reason: Int) {
+                    val stale = synchronized(lock) {
+                        if (gen != hostGeneration) true else {
+                            hostStartupSettled = true
+                            false
+                        }
+                    }
+                    if (stale) return
                     val msg = when (reason) {
                         ERROR_TETHERING_DISALLOWED -> "Direct hotspot is disallowed by device policy."
                         ERROR_INCOMPATIBLE_MODE -> "Turn off mobile hotspot / Wi-Fi Direct and try again."
@@ -298,6 +315,7 @@ object LocalWifiHandoff {
                 if (gen != hostGeneration) {
                     false
                 } else {
+                    hostStartupSettled = true
                     activeHostInfo = info
                     true
                 }
@@ -317,6 +335,7 @@ object LocalWifiHandoff {
 
     fun stopHost() {
         val old = synchronized(lock) {
+            hostStartupSettled = true
             hostGeneration++
             activeHostInfo = null
             reservation.also { reservation = null }

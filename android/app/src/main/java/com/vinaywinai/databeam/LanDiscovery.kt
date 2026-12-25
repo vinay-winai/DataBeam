@@ -28,12 +28,19 @@ class LanDiscovery(private val context: Context) {
         private const val LOST_DEBOUNCE_MS = 12_000L
         private const val PERIODIC_REDISCOVER_MS = 45_000L
         private const val LOSS_REDISCOVER_COOLDOWN_MS = 25_000L
+        private const val STATIC_PEER_REFRESH_MS = 300_000L
         private const val MAX_SERVICE_INFO_CALLBACKS = 32
         private const val MAX_RESOLVE_RETRIES = 3
         private val RESOLVE_RETRY_DELAYS_MS = longArrayOf(500L, 1_500L, 3_000L)
     }
 
-    private data class ServiceCallbackEntry(val network: Network?, val callback: Any)
+    private data class ResolvedLanPeer(val ipsJson: String, val port: Int, val txtJson: String)
+    private data class ServiceCallbackEntry(
+        val network: Network?,
+        val callback: Any,
+        var lastPayload: ResolvedLanPeer? = null,
+        var lastUpdatedMs: Long = 0L,
+    )
 
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -295,10 +302,21 @@ class LanDiscovery(private val context: Context) {
                     }
                 }
             }
+            var refreshCallback: Any? = null
+            var refreshPayload: ResolvedLanPeer? = null
+            val nowMs = SystemClock.elapsedRealtime()
             val shouldRegister = synchronized(serviceInfoCallbacks) {
                 val existing = serviceInfoCallbacks[name]
                 when {
-                    existing != null && existing.network == targetNetwork -> false
+                    existing != null && existing.network == targetNetwork -> {
+                        val payload = existing.lastPayload
+                        if (payload != null && nowMs - existing.lastUpdatedMs >= STATIC_PEER_REFRESH_MS) {
+                            existing.lastUpdatedMs = nowMs
+                            refreshCallback = existing.callback
+                            refreshPayload = payload
+                        }
+                        false
+                    }
                     existing != null -> {
                         replaced = existing.callback
                         serviceInfoCallbacks[name] = ServiceCallbackEntry(targetNetwork, cb)
@@ -315,7 +333,21 @@ class LanDiscovery(private val context: Context) {
                 }
             }
             if (!shouldRegister) {
-                if (fallbackToResolve) enqueueResolve(serviceInfo)
+                val payload = refreshPayload
+                val expectedCb = refreshCallback
+                if (fallbackToResolve) {
+                    enqueueResolve(serviceInfo)
+                } else if (payload != null && expectedCb != null) {
+                    synchronized(pendingRemovals) {
+                        val stillOwned = active && synchronized(serviceInfoCallbacks) {
+                            serviceInfoCallbacks[name]?.callback === expectedCb
+                        }
+                        if (stillOwned) {
+                            pendingRemovals.remove(name)?.let(mainHandler::removeCallbacks)
+                            NativeBridge.pairingUpdateLanPeer(name, payload.ipsJson, payload.port, payload.txtJson)
+                        }
+                    }
+                }
                 return
             }
             replaced?.let { old ->
@@ -539,10 +571,19 @@ class LanDiscovery(private val context: Context) {
         for ((k, v) in serviceInfo.attributes) {
             if (v != null) txt.put(k, String(v, StandardCharsets.UTF_8))
         }
+        val ipsJson = ips.toString()
+        val txtJson = txt.toString()
+        val nowMs = SystemClock.elapsedRealtime()
         synchronized(pendingRemovals) {
             if (!active) return
             pendingRemovals.remove(name)?.let(mainHandler::removeCallbacks)
-            NativeBridge.pairingUpdateLanPeer(name, ips.toString(), port, txt.toString())
+            synchronized(serviceInfoCallbacks) {
+                serviceInfoCallbacks[name]?.let { entry ->
+                    entry.lastPayload = ResolvedLanPeer(ipsJson, port, txtJson)
+                    entry.lastUpdatedMs = nowMs
+                }
+            }
+            NativeBridge.pairingUpdateLanPeer(name, ipsJson, port, txtJson)
         }
     }
 
