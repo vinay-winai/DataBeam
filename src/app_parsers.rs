@@ -34,7 +34,11 @@ pub(crate) fn unsupported_croc_link_feature(raw: &str) -> Option<String> {
         let Some((k, v)) = pair.split_once('=') else { continue };
         if k.eq_ignore_ascii_case("pake") {
             let val_lower = v.trim().to_ascii_lowercase();
-            if !val_lower.is_empty() && val_lower != "auto" && val_lower != "spake2" {
+            if !val_lower.is_empty()
+                && val_lower != "auto"
+                && val_lower != "spake2"
+                && val_lower != "pq"
+            {
                 return Some(format!("Croc transfer feature pake={val_lower} is not yet supported."));
             }
         }
@@ -68,6 +72,7 @@ pub(crate) struct ParsedCrocReceiveInput {
     pub(crate) code: String,
     pub(crate) relay: Option<String>,
     pub(crate) peer_vpn: bool,
+    pub(crate) pake_mode: Option<String>,
 }
 
 pub(crate) fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
@@ -86,6 +91,7 @@ pub(crate) fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
         code: trimmed.to_string(),
         relay: None,
         peer_vpn: false,
+        pake_mode: None,
     };
     let Some(rest) = after_scheme else {
         return plain();
@@ -107,6 +113,7 @@ pub(crate) fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
     let mut code = None;
     let mut relay = None;
     let mut peer_vpn = false;
+    let mut pake_mode = None;
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
@@ -120,6 +127,9 @@ pub(crate) fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
         } else if key.eq_ignore_ascii_case("vpn") {
             let vlower = val.trim().to_ascii_lowercase();
             peer_vpn = vlower == "1" || vlower == "true";
+        } else if key.eq_ignore_ascii_case("pake") {
+            let vlower = val.trim().to_ascii_lowercase();
+            pake_mode = matches!(vlower.as_str(), "pq" | "spake2").then_some(vlower);
         }
     }
     if let Some(code) = code {
@@ -127,6 +137,7 @@ pub(crate) fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
             code,
             relay,
             peer_vpn,
+            pake_mode,
         }
     } else {
         plain()

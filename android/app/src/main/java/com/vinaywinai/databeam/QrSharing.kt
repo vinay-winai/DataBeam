@@ -6,7 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 
 object QrSharing {
-    data class Payload(val value:String,val sendme:Boolean,val crocLink:Boolean=false,val easySendMe:Boolean=false,val peerVpn:Boolean=false)
+    data class Payload(val value:String,val sendme:Boolean,val crocLink:Boolean=false,val easySendMe:Boolean=false,val peerVpn:Boolean=false,val pakeMode:String="")
     fun easySendMeCode(text:String):String? {
         val value=text.trim()
         if(!value.endsWith("-esm",ignoreCase=true))return null
@@ -127,12 +127,13 @@ object QrSharing {
                 }
             }
             val pakeOption=queryParam(rawQuery,"pake")?.trim()?.lowercase()
-            if(!pakeOption.isNullOrEmpty() && pakeOption !in listOf("auto","spake2")) {
+            if(!pakeOption.isNullOrEmpty() && pakeOption !in listOf("auto","spake2","pq")) {
                 error("Croc transfer feature pake=$pakeOption is not yet supported.")
             }
+            val pakeMode=if(pakeOption in listOf("spake2","pq")) pakeOption.orEmpty() else ""
             val peerVpn=queryParam(rawQuery,"vpn")?.trim()?.lowercase() in listOf("1","true")
             require(value.isNotBlank() && value.length>=7 && !value.any{it=='\n' || it=='\r' || it=='\u0000'}){"Invalid Croc sharing code"}
-            return Payload(value,false,true,peerVpn=peerVpn)
+            return Payload(value,false,true,peerVpn=peerVpn,pakeMode=pakeMode)
         }
         require(!text.contains("://") && text.length>=7 && !text.any{it.isWhitespace() || it=='\u0000'}){"This QR is not a sharing code or Sendme ticket"}
         return Payload(text,text.startsWith("blob"))

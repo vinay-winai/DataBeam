@@ -404,6 +404,10 @@ impl DataBeamApp {
                         {
                             return;
                         }
+                        if let Some(reason) = unsupported_croc_link_feature(&self.history_code) {
+                            self.show_toast(reason, WARNING);
+                            return;
+                        }
                         let parsed = parse_croc_receive_input(&self.history_code);
                         let code = parsed.code;
                         if !entry.ready_to_save && has_easy_sendme_wire_suffix(&code) {
@@ -453,6 +457,7 @@ impl DataBeamApp {
                                 allow_peer_vpn_wait,
                                 relay: resume_relay,
                                 relay_password: resume_relay_password,
+                                pake_mode: parsed.pake_mode,
                                 alternate_relay_wait: Some(alternate_wait),
                                 reconnect_timeout: Some(wait_duration),
                                 network_watch: Some(self.croc_network_watch(true)),

@@ -1748,6 +1748,11 @@ pub(super) fn spawn_croc_receive(
             if opts.no_local {
                 cmd.arg("--no-local");
             }
+            if let Some(mode) = opts.pake_mode.as_deref() {
+                if matches!(mode, "pq" | "spake2") {
+                    cmd.args(["--pake", mode]);
+                }
+            }
             if let Some(directory) = ticket_directory.as_ref() {
                 cmd.current_dir(directory.path());
             } else if let Some(directory) = &app_directory {

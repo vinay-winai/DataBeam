@@ -208,11 +208,13 @@ fn croc_browser_qr_payload_prepends_getcroc_url_only_for_browser_send() {
         "blobticket123"
     );
     assert!(super::desktop_qr_image(&expected_amber, 5).is_ok());
-    assert_eq!(
-        super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=pq").as_deref(),
-        Some("Croc transfer feature pake=pq is not yet supported.")
-    );
+    assert_eq!(super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=pq"), None);
+    assert_eq!(super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=spake2"), None);
     assert_eq!(super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=auto"), None);
+    assert_eq!(
+        super::unsupported_croc_link_feature("https://getcroc.com/?code=goodboy&pake=unknown").as_deref(),
+        Some("Croc transfer feature pake=unknown is not yet supported.")
+    );
     assert_eq!(super::unsupported_croc_link_feature("amber-river-cloud"), None);
 }
 
@@ -4095,7 +4097,7 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
     );
 
     let parsed = super::parse_croc_receive_input(
-        "https://getcroc.com/?code=custom%2B123&relay=3.getcroc.com%3A9009&vpn=1",
+        "https://getcroc.com/?code=custom%2B123&relay=3.getcroc.com%3A9009&vpn=1&pake=pq",
     );
     assert_eq!(
         parsed,
@@ -4103,7 +4105,16 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
             code: "custom+123".into(),
             relay: Some("3.getcroc.com:9009".into()),
             peer_vpn: true,
+            pake_mode: Some("pq".into()),
         }
+    );
+    assert_eq!(
+        super::parse_croc_receive_input("https://getcroc.com/?code=custom123&pake=auto").pake_mode,
+        None
+    );
+    assert_eq!(
+        super::parse_croc_receive_input("https://getcroc.com/?code=custom123&pake=spake2").pake_mode.as_deref(),
+        Some("spake2")
     );
     let plain = super::parse_croc_receive_input("1234-amber-river-cloud-esm");
     assert_eq!(
@@ -4112,6 +4123,7 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
             code: "1234-amber-river-cloud-esm".into(),
             relay: None,
             peer_vpn: false,
+            pake_mode: None,
         }
     );
     let blob = super::parse_croc_receive_input("blobafake1234");

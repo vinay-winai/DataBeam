@@ -1219,6 +1219,8 @@ class TransferService : Service() {
             if(directHotspotRelay!=null) args.add("--no-local")
             args.addAll(listOf("--out",output.absolutePath))
             if(c.optString("mode")=="Croc") {
+                val pakeMode=c.optString("pakeMode")
+                if(pakeMode=="pq" || pakeMode=="spake2") args.addAll(listOf("--pake",pakeMode))
                 val original=c.optString("receiveCode",code)
                 require(original==code || crocReceipt(c).isFile){"Use the original Croc code to resume this transfer."}
                 c.put("receiveCode",original);synchronized(this){state.put("receiveCode",original)};persist()

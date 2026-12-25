@@ -387,6 +387,8 @@ internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean): Bo
     val engine = ev.optString("engine")
     val secret = ev.optString("secret_value")
     scannedPeerVpnCode = if (engine == "croc" && ev.optBoolean("peer_vpn")) secret else ""
+    scannedPakeCode = ""
+    scannedPakeMode = ""
     selectMode(engineLabel(engine))
     selectTab("receive")
     code.setText(secret)

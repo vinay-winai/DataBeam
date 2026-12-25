@@ -49,9 +49,13 @@ class QrSharingTest {
             "https://getcroc.com/?code=amber-river-cloud&relay=1.getcroc.com%3A9009&pake=pq",
             "crocapp://receive?code=amber-river-cloud&pake=pq",
         )) {
-            val err = runCatching { QrSharing.parse(pqLink) }.exceptionOrNull()?.message.orEmpty()
-            assertTrue(pqLink, err.contains("pake=pq") && err.contains("not yet supported"))
+            assertEquals(pqLink, "pq", QrSharing.parse(pqLink).pakeMode)
         }
+        assertEquals("spake2", QrSharing.parse("https://getcroc.com/?code=goodboy&pake=spake2").pakeMode)
+        assertEquals("", QrSharing.parse("https://getcroc.com/?code=goodboy&pake=auto").pakeMode)
+        assertEquals("", parsed.pakeMode)
+        val err = runCatching { QrSharing.parse("https://getcroc.com/?code=goodboy&pake=unknown") }.exceptionOrNull()?.message.orEmpty()
+        assertTrue(err.contains("pake=unknown") && err.contains("not yet supported"))
     }
     @Test fun dashBeamReceiveTicketLinkExtractsSendmeTicket() {
         val ticket="blobacnapbsj2m6et54djhzluy76ucccswh"

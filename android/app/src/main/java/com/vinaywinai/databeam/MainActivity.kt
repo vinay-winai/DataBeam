@@ -92,6 +92,8 @@ class MainActivity:ComponentActivity() {
     private var vpnCallbackRegistered=false
     private var lastKnownVpnActive:Boolean?=null
     internal var scannedPeerVpnCode=""
+    internal var scannedPakeCode=""
+    internal var scannedPakeMode=""
     private var lastScanLaunchAtMs=0L
     private val vpnNetworkCallback=object:ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network:Network) { NetworkStatus.clearSlowPath(); runOnUiThread { if(!isDestroyed) updateVpnBadges() } }
@@ -1181,6 +1183,8 @@ class MainActivity:ComponentActivity() {
         if(tab=="settings")showSettings() else selectTab(tab)
         lockConfiguration(configurationLocked())
         savedInstanceState?.getString("scannedPeerVpnCode")?.let{scannedPeerVpnCode=it}
+        savedInstanceState?.getString("scannedPakeCode")?.let{scannedPakeCode=it}
+        savedInstanceState?.getString("scannedPakeMode")?.let{scannedPakeMode=it}
         savedInstanceState?.getString("pendingCrocRestartId")?.let{pendingCrocRestartId=it}
         savedInstanceState?.getString("crocHistoryId")?.let{id->
             if(!TransferService.isBusy())TransferCleanup.crocReceiveHistory(this).firstOrNull{it.optString("id")==id}?.let{
@@ -1480,10 +1484,16 @@ class MainActivity:ComponentActivity() {
         val value=raw.trim()
         if(NativeBridge.hash(value).isNotEmpty()){
             scannedPeerVpnCode=""
+            scannedPakeCode="";scannedPakeMode=""
             selectMode("Sendme");selectTab("receive");code.setText(value);return
         }
         val parsed=QrSharing.parse(raw)
         scannedPeerVpnCode=if(parsed.crocLink && parsed.peerVpn) parsed.value else ""
+        if(parsed.crocLink && parsed.pakeMode.isNotEmpty()){
+            scannedPakeCode=parsed.value;scannedPakeMode=parsed.pakeMode
+        } else {
+            scannedPakeCode="";scannedPakeMode=""
+        }
         selectMode(when {
             parsed.easySendMe->"EasySendMe"
             parsed.sendme || NativeBridge.hash(parsed.value).isNotEmpty()->"Sendme"
@@ -1663,11 +1673,16 @@ class MainActivity:ComponentActivity() {
     }
     private fun normalizeInput(){
         val value=code.text.toString().trim()
-        if(NativeBridge.hash(value).isNotEmpty()){scannedPeerVpnCode="";selectMode("Sendme");code.setText(value);return}
-        QrSharing.easySendMeCode(value)?.let{wireCode->scannedPeerVpnCode="";selectMode("EasySendMe");code.setText(wireCode);return}
+        if(NativeBridge.hash(value).isNotEmpty()){scannedPeerVpnCode="";scannedPakeCode="";scannedPakeMode="";selectMode("Sendme");code.setText(value);return}
+        QrSharing.easySendMeCode(value)?.let{wireCode->scannedPeerVpnCode="";scannedPakeCode="";scannedPakeMode="";selectMode("EasySendMe");code.setText(wireCode);return}
         if(QrSharing.looksLikeLink(value)){
             val parsed=QrSharing.parse(value)
             scannedPeerVpnCode=if(parsed.crocLink && parsed.peerVpn) parsed.value else ""
+            if(parsed.crocLink && parsed.pakeMode.isNotEmpty()){
+                scannedPakeCode=parsed.value;scannedPakeMode=parsed.pakeMode
+            } else {
+                scannedPakeCode="";scannedPakeMode=""
+            }
             when{parsed.sendme->selectMode("Sendme");parsed.crocLink->selectMode("Croc")}
             code.setText(parsed.value)
         }
@@ -1694,7 +1709,7 @@ class MainActivity:ComponentActivity() {
         return QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay,localVpn)
             .also{cachedBrowserUrlKey=key;cachedBrowserUrl=it}
     }
-    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimeKeys",ArrayList(shareAttachmentMimes.keys));out.putStringArrayList("shareAttachmentMimeValues",ArrayList(shareAttachmentMimes.values.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimeKeys",ArrayList(shareAttachmentMimes.keys));out.putStringArrayList("shareAttachmentMimeValues",ArrayList(shareAttachmentMimes.values.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("scannedPakeCode",scannedPakeCode);out.putString("scannedPakeMode",scannedPakeMode);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
     internal fun launch(action:String) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
@@ -1764,6 +1779,10 @@ class MainActivity:ComponentActivity() {
         if(action=="receive" && selectedMode()=="Croc" && scannedPeerVpnCode.isNotEmpty() && scannedPeerVpnCode==entered){
             c.put("peerVpnDetected",true)
             scannedPeerVpnCode=""
+        }
+        if(action=="receive" && selectedMode()=="Croc" && scannedPakeMode.isNotEmpty() && scannedPakeCode==entered){
+            c.put("pakeMode",scannedPakeMode)
+            scannedPakeCode="";scannedPakeMode=""
         }
         if(action=="receive") require(code.text.isNotBlank()){"Enter a code or ticket"}
         if(action=="receive")c.remove("payloadNames")

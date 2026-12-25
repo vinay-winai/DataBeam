@@ -2929,6 +2929,7 @@ impl DataBeamApp {
                                 relay,
                                 relay_password,
                                 no_local,
+                                pake_mode: parsed.pake_mode,
                                 alternate_relay_wait: Some(alternate_wait),
                                 reconnect_timeout: Some(wait_duration),
                                 network_watch: Some(self.croc_network_watch(true)),
