@@ -28,15 +28,19 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     sendmeEngineToggle=null;crocEngineToggle=null;easySendMeEngineToggle=null;defaultEngineButton=null
     val panel=settingsPanel
     panel.removeAllViews()
-    button(panel,"How to use DataBeam",styled=false){
+    val topLinksRow=LinearLayout(this).apply{
+        orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+        panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
+    }
+    actionButton(topLinksRow,"How to use DataBeam",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_globe){
         openExternalUrl(MainActivity.HOW_TO_USE_URL,"Could not open how-to guide")
-    }.apply{(layoutParams as? LinearLayout.LayoutParams)?.bottomMargin=dp(8)}
+    }
     var resettingDefaults=false
     val profileCard=LinearLayout(this).apply{
         orientation=LinearLayout.VERTICAL
-        setPadding(dp(12),dp(10),dp(12),dp(10))
-        background=cardSurface(Color.rgb(25,29,36),radiusDp=12)
-        panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
+        setPadding(dp(14),dp(10),dp(14),dp(10))
+        background=cardSurface(ThemeTokens.bgCard,radiusDp=ThemeTokens.CARD_RADIUS_DP)
+        panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
     }
     val profileHeader=LinearLayout(this).apply{
         orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
@@ -108,12 +112,12 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         val header=Button(this).apply{
             stateListAnimator=null;elevation=0f;translationZ=0f
             isAllCaps=false;gravity=Gravity.START or Gravity.CENTER_VERTICAL
-            setTextColor(ink);setPadding(dp(12),0,dp(12),0)
-            background=rippleRounded(Color.rgb(25,29,36),radiusDp=12,strokeColor=Color.rgb(48,56,70))
+            setTextColor(ThemeTokens.textPrimary);setPadding(dp(14),0,dp(14),0)
+            background=rippleRounded(ThemeTokens.bgCard,radiusDp=ThemeTokens.CARD_RADIUS_DP,strokeColor=ThemeTokens.borderSubtle)
             panel.addView(this,LinearLayout.LayoutParams(-1,dp(46)).apply{topMargin=dp(8)})
         }
         val body=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;setPadding(dp(8),dp(4),dp(8),dp(8))
+            orientation=LinearLayout.VERTICAL;setPadding(dp(10),dp(6),dp(10),dp(10))
             panel.addView(this)
         }
         fun expand(expanded:Boolean){
@@ -125,7 +129,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         val initiallyExpanded=if(focusSection!=null)id==focusSection else AppSettings.settingsSectionExpanded(this,id)
         if(focusSection!=null && id==focusSection)AppSettings.setSettingsSectionExpanded(this,id,true)
         expand(initiallyExpanded)
-        if(id!="transfers" && initiallyExpanded)hasExpandedLowerSection=true
+        if(id!="pairing" && initiallyExpanded)hasExpandedLowerSection=true
         header.setOnClickListener{
             val expanded=body.visibility!=View.VISIBLE
             if(expanded){
@@ -135,11 +139,84 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             }
             expand(expanded)
             AppSettings.setSettingsSectionExpanded(this,id,expanded)
-            if(id!="transfers" && expanded)scrollToBottom()
+            if(id!="pairing" && expanded)scrollToBottom()
         }
         return body
     }
-    val transfers=section("transfers","Transfers")
+    fun groupHeading(title:String){
+        TextView(this).apply{
+            text=title;textSize=11f;setTextColor(ThemeTokens.textMuted)
+            setTypeface(typeface,android.graphics.Typeface.BOLD)
+            setPadding(dp(4),dp(14),0,dp(2))
+            panel.addView(this)
+        }
+    }
+    val pairing=section("pairing","Paired devices")
+    renderPairingSettingsSection(pairing)
+
+    val storage=section("storage","Files and storage")
+    label(storage,"Download folder",topPad=8)
+    val locationRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}
+    settingsFolder=TextView(this).apply{text=AppSettings.folderLabel(this@showSettings);setTextColor(accent);setPadding(0,dp(10),dp(8),dp(8));locationRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))}
+    actionButton(locationRow,"Open",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_folder){openDownloadFolder(AppSettings.folder(this@showSettings))}.apply{
+        contentDescription="Open download folder"
+        (layoutParams as LinearLayout.LayoutParams).marginEnd=0
+    }
+    val folderActions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}
+    settingsConfiguration.add(actionButton(folderActions,"Change folder…",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
+    settingsConfiguration.add(actionButton(folderActions,"Use default",MainActivity.ButtonTone.GHOST,MainActivity.ButtonSize.SMALL){AppSettings.setFolder(this,null);updateSaveLocation()})
+    label(storage,"Folder changes apply to new transfers.").textSize=12f
+    settingsFolderWarning=label(storage,"").apply{textSize=12f;visibility=View.GONE}
+    updateSaveLocation()
+    fun settingSwitch(parent:LinearLayout,title:String,checked:Boolean,onChanged:(Boolean)->Unit)=
+        settingsConfiguration.add(Switch(this).apply{
+            text=title;isChecked=checked;setTextColor(ink);parent.addView(this)
+            setOnCheckedChangeListener{_,value->onChanged(value)}
+        })
+    settingSwitch(storage,"Always unwrap payload after download",AppSettings.unwrapPayload(this)){
+        AppSettings.setUnwrapPayload(this,it)
+    }
+    label(storage,"Save verified files and folders directly in the download folder.").textSize=12f
+    label(storage,"Auto-clear history and partials").textSize=13f
+    val cleanupOptions=listOf(0,7,30)
+    settingsConfiguration.add(Spinner(this).apply{
+        adapter=spinnerAdapter(listOf("Off","After 1 week","After 1 month"))
+        setSelection(cleanupOptions.indexOf(AppSettings.cleanupDays(this@showSettings)))
+        onItemSelected{pos->
+            if(!configurationLocked() && cleanupOptions[pos]!=AppSettings.cleanupDays(this@showSettings)){
+                AppSettings.setCleanupDays(this@showSettings,cleanupOptions[pos])
+            }
+        }
+        storage.addView(this)
+    })
+    label(storage,"Saved files are kept.").textSize=12f
+    settingSwitch(storage,"Cap transfer history (20 send, 20 receive)",AppSettings.historyCapEnabled(this)){checked->
+        if(resettingDefaults || configurationLocked())return@settingSwitch
+        AppSettings.setHistoryCapEnabled(this,checked)
+        if(checked)runAsyncUi({TransferCleanup.capHistory(applicationContext)}){refreshHistoryPanel(true)}
+    }
+    label(storage,"Keeps the 20 most recent send and 20 most recent receive entries.").textSize=12f
+    settingsConfiguration.add(actionButton(storage,"Review and clean storage",MainActivity.ButtonTone.WARNING,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_trash){showStorageCleanup(true)})
+
+    val background=section("background","Background transfers")
+    settingsBackground=label(background,"").apply{setTextColor(accent)}
+    val bgActions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;background.addView(this)}
+    batteryButton=actionButton(bgActions,"Battery settings",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD){
+        startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
+    }
+    if(!unrestricted())label(background,"Open Battery and choose Unrestricted.").textSize=12f
+    notificationsButton=actionButton(bgActions,"Notifications",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD){
+        val manager=getSystemService(NotificationManager::class.java)
+        val channel=manager.getNotificationChannel(TransferService.CHANNEL)
+        val intent=if(manager.areNotificationsEnabled() && channel?.importance==NotificationManager.IMPORTANCE_NONE)
+            Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_CHANNEL_ID,TransferService.CHANNEL)
+        else Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        startActivity(intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName))
+    }
+    updateBackgroundStatus()
+
+    groupHeading("ADVANCED")
+    val transfers=section("transfers","Transfers & routing")
     var updatingEngines=false
     fun toggle(engine:String)=Switch(this).apply{
         text="Show $engine in the engine picker";isChecked=AppSettings.engineEnabled(this@showSettings,engine);setTextColor(ink);transfers.addView(this)
@@ -169,7 +246,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         errorFallback:String="Could not save $title",onSelect:(T)->Unit,
     ):Button{
         lateinit var btn:Button
-        btn=button(parent,"",styled=false){
+        btn=actionButton(parent,"",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD){
             val list=items()
             AlertDialog.Builder(this).setTitle(title)
                 .setSingleChoiceItems(list.map(labelOf).toTypedArray(),currentIndex(list)){dialog,index->
@@ -184,11 +261,6 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         settingsConfiguration.add(btn)
         return btn
     }
-    fun settingSwitch(parent:LinearLayout,title:String,checked:Boolean,onChanged:(Boolean)->Unit)=
-        settingsConfiguration.add(Switch(this).apply{
-            text=title;isChecked=checked;setTextColor(ink);parent.addView(this)
-            setOnCheckedChangeListener{_,value->onChanged(value)}
-        })
     defaultEngineButton=singleChoiceSettingButton(
         transfers,"Default engine",{AppSettings.modes(this)},{it},{it.indexOf(AppSettings.defaultEngine(this))},
         errorFallback="Could not save the default engine",{AppSettings.setDefaultEngine(this,it)},
@@ -206,66 +278,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     }
     label(transfers,"Applies to individually selected files. Folder contents are kept.").textSize=12f
 
-    val pairing=section("pairing","Paired devices")
-    renderPairingSettingsSection(pairing)
-
-    val storage=section("storage","Files and storage")
-    label(storage,"Download folder",topPad=8)
-    val locationRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}
-    settingsFolder=TextView(this).apply{text=AppSettings.folderLabel(this@showSettings);setTextColor(accent);setPadding(0,dp(10),dp(8),dp(8));locationRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))}
-    Button(this).apply{
-        text="Open";isAllCaps=false;contentDescription="Open download folder"
-        locationRow.addView(this,LinearLayout.LayoutParams(-2,dp(48)))
-        setSafeClick("Could not open this folder"){openDownloadFolder(AppSettings.folder(this@showSettings))}
-    }
-    settingsConfiguration.add(button(storage,"Change folder…",styled=false){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
-    settingsConfiguration.add(button(storage,"Use Downloads / DataBeam",styled=false){AppSettings.setFolder(this,null);updateSaveLocation()})
-    label(storage,"Folder changes apply to new transfers.").textSize=12f
-    settingsFolderWarning=label(storage,"").apply{textSize=12f;visibility=View.GONE}
-    updateSaveLocation()
-    settingSwitch(storage,"Always unwrap payload after download",AppSettings.unwrapPayload(this)){
-        AppSettings.setUnwrapPayload(this,it)
-    }
-    label(storage,"Save verified files and folders directly in the download folder.").textSize=12f
-    label(storage,"Auto-clear history and partials").textSize=13f
-    val cleanupOptions=listOf(0,7,30)
-    settingsConfiguration.add(Spinner(this).apply{
-        adapter=spinnerAdapter(listOf("Off","After 1 week","After 1 month"))
-        setSelection(cleanupOptions.indexOf(AppSettings.cleanupDays(this@showSettings)))
-        onItemSelected{pos->
-            if(!configurationLocked() && cleanupOptions[pos]!=AppSettings.cleanupDays(this@showSettings)){
-                AppSettings.setCleanupDays(this@showSettings,cleanupOptions[pos])
-            }
-        }
-        storage.addView(this)
-    })
-    label(storage,"Saved files are kept.").textSize=12f
-    settingSwitch(storage,"Cap transfer history (20 send, 20 receive)",AppSettings.historyCapEnabled(this)){checked->
-        if(resettingDefaults || configurationLocked())return@settingSwitch
-        AppSettings.setHistoryCapEnabled(this,checked)
-        if(checked)runAsyncUi({TransferCleanup.capHistory(applicationContext)}){refreshHistoryPanel(true)}
-    }
-    label(storage,"Keeps the 20 most recent send and 20 most recent receive entries.").textSize=12f
-    settingsConfiguration.add(button(storage,"Review and clean transfer storage",styled=false){showStorageCleanup(true)})
-
-    val background=section("background","Background transfers")
-    settingsBackground=label(background,"").apply{setTextColor(accent)}
-    batteryButton=button(background,"Battery settings",styled=false){
-        // Application details is supported across vendors; Samsung exposes Battery here.
-        startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
-    }
-    if(!unrestricted())label(background,"Open Battery and choose Unrestricted.").textSize=12f
-    notificationsButton=button(background,"Notifications",styled=false){
-        val manager=getSystemService(NotificationManager::class.java)
-        val channel=manager.getNotificationChannel(TransferService.CHANNEL)
-        val intent=if(manager.areNotificationsEnabled() && channel?.importance==NotificationManager.IMPORTANCE_NONE)
-            Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_CHANNEL_ID,TransferService.CHANNEL)
-        else Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-        startActivity(intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName))
-    }
-    updateBackgroundStatus()
-
-    val relays=section("relays","Relays")
+    val relays=section("relays","Relays & diagnostics")
     val customRelaysHeader=label(relays,"Custom Croc relays").apply{textSize=14f;setTypeface(typeface,android.graphics.Typeface.BOLD)}
     val customRelaysContainer=LinearLayout(this).apply{
         orientation=LinearLayout.VERTICAL
@@ -449,13 +462,13 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 }
             }
             val btnRow=LinearLayout(this).apply{
-                orientation=LinearLayout.HORIZONTAL
+                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
                 customRelaysContainer.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(4)})
             }
-            val checkOne=button(btnRow,if(checkingCustomRelayId==entry.id)"Checking…" else "Check",styled=false){
+            val checkOne=actionButton(btnRow,if(checkingCustomRelayId==entry.id)"Checking…" else "Check",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL){
                 val host=RelayDns.parseEndpoint(entry.endpoint)?.first ?: entry.endpoint
                 val allowOffline=NetworkStatus.isPrivateOrLocalRelayHost(host) || RelayDns.isLoopbackEndpoint(entry.endpoint)
-                if(!allowOffline && !ensureOnlineForAction())return@button
+                if(!allowOffline && !ensureOnlineForAction())return@actionButton
                 checkingCustomRelayId=entry.id
                 customRelayHealth.remove(entry.id)
                 renderCustomRelaysList()
@@ -470,18 +483,18 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                         renderCustomRelaysList()
                     }
                 }.start()
-            }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
-            val editBtn=button(btnRow,"Edit",styled=false){openCustomRelayEditor(entry)}.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(4)}}
-            val delBtn=button(btnRow,"Delete",styled=false){
+            }
+            val editBtn=actionButton(btnRow,"Edit",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.SMALL){openCustomRelayEditor(entry)}
+            val delBtn=actionButton(btnRow,"Delete",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.LINK){
                 AppSettings.deleteCustomRelay(this@showSettings,entry.id)
                 customRelayHealth.remove(entry.id)
                 if(checkingCustomRelayId==entry.id)checkingCustomRelayId=null
                 renderCustomRelaysList()
                 updatePanels()
-            }.apply{layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
+            }
             dynamicRelaySettingsViews.addAll(listOf(checkOne,editBtn,delBtn))
         }
-        val addRelay=button(customRelaysContainer,"+ Add custom relay",styled=false){openCustomRelayEditor(null)}
+        val addRelay=actionButton(customRelaysContainer,"+ Add custom relay",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.SMALL){openCustomRelayEditor(null)}
         dynamicRelaySettingsViews.add(addRelay)
         settingsConfiguration.addAll(dynamicRelaySettingsViews)
         for(v in dynamicRelaySettingsViews){
@@ -498,7 +511,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     }
     renderCustomRelaysList()
     val results=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
-    val check=button(relays,"Check Croc public relays",styled=false){}
+    val check=actionButton(relays,"Check Croc public relays",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){}
     check.setOnClickListener{
         if(!ensureOnlineForAction())return@setOnClickListener
         check.isEnabled=false;results.visibility=View.VISIBLE;results.text="Checking Croc public relays…"
@@ -526,7 +539,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         }.start()
     }
     val sendmeResults=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
-    val checkSendme=button(relays,"Check Sendme public relay",styled=false){}
+    val checkSendme=actionButton(relays,"Check Sendme public relay",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){}
     checkSendme.setOnClickListener{
         if(!ensureOnlineForAction())return@setOnClickListener
         checkSendme.isEnabled=false;sendmeResults.visibility=View.VISIBLE;sendmeResults.text="Connecting to a Sendme public relay…"
@@ -543,10 +556,15 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             }
         }.start()
     }
-    button(panel,"Privacy policy",styled=false){
+    val footerRow=LinearLayout(this).apply{
+        orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+        panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
+    }
+    actionButton(footerRow,"Privacy policy",MainActivity.ButtonTone.LINK,MainActivity.ButtonSize.LINK){
         openExternalUrl(MainActivity.PRIVACY_POLICY_URL,"Could not open privacy policy")
-    }.apply{(layoutParams as? LinearLayout.LayoutParams)?.topMargin=dp(12)}
-    settingsConfiguration.add(button(panel,"Reset to defaults",styled=false){
+    }
+    footerRow.addView(View(this),LinearLayout.LayoutParams(0,0,1f))
+    settingsConfiguration.add(actionButton(footerRow,"Reset to defaults",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_trash){
         require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
         AlertDialog.Builder(this).setTitle("Reset settings?")
             .setMessage("Restores default preferences, deletes saved custom Croc relays, and clears 2FA checkboxes. Transfer history, saved files, and partial downloads are kept.")

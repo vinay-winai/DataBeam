@@ -14,17 +14,20 @@ impl DataBeamApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
-        section_header_icon(ui, UiIcon::Settings, "Settings");
-        if ui
-            .button("How to use DataBeam")
-            .on_hover_text("Open guide on choosing engines, 2FA, resume, and tips")
-            .clicked()
-            && self.ensure_online_for_action()
-        {
-            if let Err(error) = open::that(HOW_TO_USE_URL) {
-                self.show_toast(format!("Could not open how-to guide: {error}"), ERROR);
-            }
-        }
+        ui.horizontal(|ui| {
+            section_header_icon(ui, UiIcon::Settings, "Settings");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if tone_button(ui, "How to use DataBeam", Some(UiIcon::Help), SemanticTone::Info, ButtonSize::Small)
+                    .on_hover_text("Open guide on choosing engines, 2FA, resume, and tips")
+                    .clicked()
+                    && self.ensure_online_for_action()
+                {
+                    if let Err(error) = open::that(HOW_TO_USE_URL) {
+                        self.show_toast(format!("Could not open how-to guide: {error}"), ERROR);
+                    }
+                }
+            });
+        });
         ui.add_space(6.0);
         card_frame(ui, |ui| {
                 egui::CollapsingHeader::new("Appearance").default_open(true).show(ui, |ui| {
@@ -44,6 +47,82 @@ impl DataBeamApp {
                         self.mark_settings_dirty();
                     }
                 });
+                self.show_pairing_settings_section(ui, ctx);
+                egui::CollapsingHeader::new("Files and storage").show(ui, |ui| {
+                    ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                        if Self::settings_checkbox(
+                            ui,
+                            &mut self.always_unwrap,
+                            "Always unwrap payload after download",
+                            "Save verified files and folders directly in the receive location. Keep both items when their names match.",
+                        ) {
+                            self.mark_settings_dirty();
+                        }
+                        let previous = self.transfer_cleanup_days;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Auto-clear transfer history and partials");
+                            egui::ComboBox::from_id_salt("transfer_cleanup_age")
+                                .selected_text(match self.transfer_cleanup_days {
+                                    7 => "After 1 week", 30 => "After 1 month", _ => "Off",
+                                }).show_ui(ui, |ui| {
+                                    for (days, label) in [(0, "Off"), (7, "After 1 week"), (30, "After 1 month")] {
+                                        ui.selectable_value(&mut self.transfer_cleanup_days, days, label);
+                                    }
+                                });
+                        });
+                        ui.label(RichText::new("Removes old history and inactive partial data. Saved files are kept.").size(11.0).color(p.text_muted));
+                        if self.transfer_cleanup_days != previous {
+                            self.last_transfer_cleanup = None;
+                            self.mark_settings_dirty();
+                        }
+                        if Self::settings_checkbox(
+                            ui,
+                            &mut self.transfer_history_cap,
+                            "Cap transfer history (20 send, 20 receive)",
+                            "Automatically keeps only the 20 most recent send and 20 most recent receive entries.",
+                        ) {
+                            self.mark_settings_dirty();
+                            if self.transfer_history_cap {
+                                self.apply_transfer_history_cap();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    self.show_sendme_blob_dir_setup(
+                        ui,
+                        self.transfer_state == TransferState::Running,
+                    );
+                });
+                egui::CollapsingHeader::new("Window and tray").show(ui, |ui| {
+                    // NOTE: checkbox edits a LOCAL copy on purpose. Binding `&mut
+                    // self.minimize_to_tray` directly would flip the field before
+                    // `set_minimize_to_tray` runs, making its changed-guard always
+                    // true and silently skipping init/drop/persist.
+                    let mut tray_toggle = self.minimize_to_tray;
+                    if ui
+                        .checkbox(&mut tray_toggle, "Keep running in system tray when closed")
+                        .changed()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.set_minimize_to_tray(&ctx, tray_toggle);
+                    }
+                    #[cfg(all(windows, debug_assertions))]
+                    {
+                        let mut debug_toggle = self.tray_debug_log;
+                        if ui
+                            .checkbox(&mut debug_toggle, "Tray debug log (temp file)")
+                            .on_hover_text("Writes tray events to databeam-tray-debug.log in the temp dir")
+                            .changed()
+                        {
+                            self.tray_debug_log = debug_toggle;
+                            tray::set_debug_enabled(debug_toggle);
+                            self.mark_settings_dirty();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("ADVANCED").size(10.5).strong().color(p.text_muted));
                 egui::CollapsingHeader::new("Transfers").default_open(true).show(ui, |ui| {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
                         if Self::settings_enum_combo(
@@ -85,80 +164,6 @@ impl DataBeamApp {
                         }
                     });
                 });
-                self.show_pairing_settings_section(ui, ctx);
-                egui::CollapsingHeader::new("Files and storage").show(ui, |ui| {
-                    ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
-                        if Self::settings_checkbox(
-                            ui,
-                            &mut self.always_unwrap,
-                            "Always unwrap payload after download",
-                            "Save verified files and folders directly in the receive location. Keep both items when their names match.",
-                        ) {
-                            self.mark_settings_dirty();
-                        }
-                        let previous = self.transfer_cleanup_days;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Auto-clear transfer history and partials");
-                            egui::ComboBox::from_id_salt("transfer_cleanup_age")
-                                .selected_text(match self.transfer_cleanup_days {
-                                    7 => "After 1 week", 30 => "After 1 month", _ => "Off",
-                                }).show_ui(ui, |ui| {
-                                    for (days, label) in [(0, "Off"), (7, "After 1 week"), (30, "After 1 month")] {
-                                        ui.selectable_value(&mut self.transfer_cleanup_days, days, label);
-                                    }
-                                });
-                        });
-                        ui.label(RichText::new("Removes old history and inactive partial data. Saved files are kept.").size(11.0).color(p.text_muted));
-                        if self.transfer_cleanup_days != previous {
-                            self.last_transfer_cleanup = None;
-                            self.mark_settings_dirty();
-                        }
-        if Self::settings_checkbox(
-            ui,
-            &mut self.transfer_history_cap,
-            "Cap transfer history (20 send, 20 receive)",
-            "Automatically keeps only the 20 most recent send and 20 most recent receive entries.",
-        ) {
-            self.mark_settings_dirty();
-            if self.transfer_history_cap {
-                self.apply_transfer_history_cap();
-            }
-        }
-                        ui.label(RichText::new("Keeps the 20 most recent send and 20 most recent receive entries.").size(11.0).color(p.text_muted));
-                    });
-                    ui.add_space(6.0);
-                    self.show_sendme_blob_dir_setup(
-                        ui,
-                        self.transfer_state == TransferState::Running,
-                    );
-                });
-                egui::CollapsingHeader::new("Window and tray").show(ui, |ui| {
-                    // NOTE: checkbox edits a LOCAL copy on purpose. Binding `&mut
-                    // self.minimize_to_tray` directly would flip the field before
-                    // `set_minimize_to_tray` runs, making its changed-guard always
-                    // true and silently skipping init/drop/persist.
-                    let mut tray_toggle = self.minimize_to_tray;
-                    if ui
-                        .checkbox(&mut tray_toggle, "Keep running in system tray when closed")
-                        .changed()
-                    {
-                        let ctx = ui.ctx().clone();
-                        self.set_minimize_to_tray(&ctx, tray_toggle);
-                    }
-                    #[cfg(all(windows, debug_assertions))]
-                    {
-                        let mut debug_toggle = self.tray_debug_log;
-                        if ui
-                            .checkbox(&mut debug_toggle, "Tray debug log (temp file)")
-                            .on_hover_text("Writes tray events to databeam-tray-debug.log in the temp dir")
-                            .changed()
-                        {
-                            self.tray_debug_log = debug_toggle;
-                            tray::set_debug_enabled(debug_toggle);
-                            self.mark_settings_dirty();
-                        }
-                    }
-                });
                 egui::CollapsingHeader::new("Relays").show(ui, |ui| {
                     ui.label("Custom Croc relays");
                     if ui
@@ -197,10 +202,16 @@ impl DataBeamApp {
                             ui.label(RichText::new(format!("({tag})")).size(11.0).color(tag_color));
                             let this_checking = checking_id.as_deref() == Some(relay.id.as_str());
                             if ui
-                                .add_enabled(
-                                    checking_id.is_none(),
-                                    egui::Button::new(if this_checking { "Checking…" } else { "Check" }).small(),
-                                )
+                                .add_enabled_ui(checking_id.is_none(), |ui| {
+                                    tone_button(
+                                        ui,
+                                        if this_checking { "Checking…" } else { "Check" },
+                                        None,
+                                        SemanticTone::Info,
+                                        ButtonSize::Small,
+                                    )
+                                })
+                                .inner
                                 .clicked()
                             {
                                 let allow_offline = is_private_or_local_host(&relay.endpoint)
@@ -214,10 +225,10 @@ impl DataBeamApp {
                                     ctx.request_repaint();
                                 }
                             }
-                            if ui.small_button("Edit").clicked() {
+                            if tone_button(ui, "Edit", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
                                 self.open_custom_croc_relay_editor(Some(relay));
                             }
-                            if ui.small_button("Delete").clicked() {
+                            if link_button(ui, "Delete", SemanticTone::Destructive).clicked() {
                                 self.delete_saved_custom_croc_relay(&relay.id);
                             }
                         });
@@ -231,7 +242,7 @@ impl DataBeamApp {
                         }
                     }
                     if !self.croc_relay_editor_open {
-                        if ui.button("+ Add custom relay").clicked() {
+                        if tone_button(ui, "+ Add custom relay", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
                             self.open_custom_croc_relay_editor(None);
                         }
                     } else {
@@ -252,7 +263,7 @@ impl DataBeamApp {
                                         .hint_text("host:port")
                                         .desired_width(210.0),
                                 );
-                                if ui.small_button("How to use").clicked() {
+                                if link_button(ui, "How to use", SemanticTone::Info).clicked() {
                                     self.croc_relay_help_open = !self.croc_relay_help_open;
                                 }
                             });
@@ -270,7 +281,7 @@ impl DataBeamApp {
                                 } else {
                                     "Show"
                                 };
-                                if ui.small_button(toggle_label).clicked() {
+                                if tone_button(ui, toggle_label, None, SemanticTone::Ghost, ButtonSize::Small).clicked() {
                                     self.croc_relay_draft_show_password = !self.croc_relay_draft_show_password;
                                 }
                             });
@@ -285,10 +296,16 @@ impl DataBeamApp {
                             ui.horizontal(|ui| {
                                 let verifying = self.croc_relay_verify_job.is_some();
                                 if ui
-                                    .add_enabled(
-                                        !verifying,
-                                        egui::Button::new(if verifying { "Verifying…" } else { "Save" }),
-                                    )
+                                    .add_enabled_ui(!verifying, |ui| {
+                                        tone_button(
+                                            ui,
+                                            if verifying { "Verifying…" } else { "Save" },
+                                            Some(UiIcon::Check),
+                                            SemanticTone::Primary,
+                                            ButtonSize::Small,
+                                        )
+                                    })
+                                    .inner
                                     .clicked()
                                 {
                                     if let Err(err) = self.start_custom_croc_relay_verification() {
@@ -299,7 +316,7 @@ impl DataBeamApp {
                                     ui.spinner();
                                     ui.label("Verifying relay password…");
                                 }
-                                if ui.button("Cancel").clicked() {
+                                if tone_button(ui, "Cancel", None, SemanticTone::Ghost, ButtonSize::Small).clicked() {
                                     self.close_custom_croc_relay_editor();
                                 }
                             });
@@ -325,7 +342,9 @@ impl DataBeamApp {
                     );
                     ui.separator();
                     ui.label(RichText::new("Checks reachability from this device.").size(11.0).color(p.text_muted));
-                    if ui.add_enabled(self.croc_relay_check_rx.is_none(), egui::Button::new("Check Croc public relays")).clicked()
+                    if ui.add_enabled_ui(self.croc_relay_check_rx.is_none(), |ui| {
+                        tone_button(ui, "Check Croc public relays", Some(UiIcon::Globe), SemanticTone::Info, ButtonSize::Small)
+                    }).inner.clicked()
                         && self.ensure_online_for_action()
                     {
                         self.croc_relay_results.clear(); self.croc_relay_check_error = None;
@@ -344,7 +363,9 @@ impl DataBeamApp {
                         ui.label(RichText::new("No Croc public relay reachable. Use Sendme instead.").size(11.0).color(p.warning_text));
                     }
                     if let Some(error) = &self.croc_relay_check_error { ui.label(RichText::new(error).size(11.0).color(p.warning_text)); }
-                    if ui.add_enabled(self.sendme_relay_check_rx.is_none(), egui::Button::new("Check Sendme public relay")).clicked()
+                    if ui.add_enabled_ui(self.sendme_relay_check_rx.is_none(), |ui| {
+                        tone_button(ui, "Check Sendme public relay", Some(UiIcon::Globe), SemanticTone::Info, ButtonSize::Small)
+                    }).inner.clicked()
                         && self.ensure_online_for_action()
                     {
                         self.sendme_relay_result = None;
@@ -368,10 +389,9 @@ impl DataBeamApp {
                         }
                         ui.horizontal(|ui| {
                             let checking = self.croc_update_phase != CrocUpdatePhase::Idle;
-                            let btn = ui.add_enabled(
-                                !checking,
-                                egui::Button::new("↻ Check croc update now"),
-                            );
+                            let btn = ui.add_enabled_ui(!checking, |ui| {
+                                tone_button(ui, "Check croc update now", Some(UiIcon::Globe), SemanticTone::Info, ButtonSize::Small)
+                            }).inner;
                             if btn.clicked() && self.ensure_online_for_action() {
                                 self.croc_update_startup_check_done = true;
                                 self.start_croc_update_check(ctx);
