@@ -724,7 +724,7 @@ impl DataBeamApp {
             if self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan {
                 let rem = self.pairing.snapshot.as_ref().map(|s| s.everyone_remaining_secs).unwrap_or(0);
                 ui.label(RichText::new(format!(
-                    "Unpaired LAN devices always require Accept/Decline. Auto-reverts to Paired only in {}:{:02}.",
+                    "Unpaired LAN devices always require Accept/Decline. Use only around trusted people; avoid on public Wi-Fi. Auto-reverts to Paired only in {}:{:02}.",
                     rem / 60, rem % 60
                 )).size(10.5).color(p.warning_text));
             }

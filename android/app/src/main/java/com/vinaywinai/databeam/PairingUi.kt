@@ -1117,7 +1117,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     }
     if (cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN) {
         val rem = pairingState.snapshot.optLong("everyone_remaining_secs")
-        label(container, "Unpaired devices always require Accept/Decline. Auto-reverts in ${rem / 60}:%02d.".format(rem % 60), size = 12f)
+        label(container, "Unpaired devices always require Accept/Decline. Use only around trusted people; avoid on public Wi-Fi. Auto-reverts in ${rem / 60}:%02d.".format(rem % 60), size = 12f)
             .setTextColor(ThemeTokens.warningText)
     }
     container.addView(Switch(this).apply {
@@ -1339,6 +1339,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             contentDescription = "Direct Wi-Fi hotspot"
             hotspotCard.addView(this, LinearLayout.LayoutParams(-2, -2))
         }
+        val staApConcurrent = LocalWifiHandoff.supportsConcurrentStaAp(this)
         fun applyHotspotUi(checked: Boolean, starting: Boolean) {
             updatingSwitch = true
             hotspotSwitch.isChecked = checked
@@ -1348,6 +1349,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             hotspotSubtitle.text = when {
                 starting -> "Starting hotspot…"
                 checked -> "Ready — pick a proximate device below to send"
+                !staApConcurrent -> "May drop Wi-Fi before sending to unpaired devices"
                 else -> "Optional faster link for proximate devices"
             }
             updatingSwitch = false

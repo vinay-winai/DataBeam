@@ -208,6 +208,12 @@ object LocalWifiHandoff {
         return knownMatch.firstOrNull() ?: newIfaceMatch.firstOrNull()
     }
 
+    fun supportsConcurrentStaAp(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
+        val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return false
+        return wifi.isStaApConcurrencySupported
+    }
+
     fun startHost(
         ctx: Context,
         onReady: (Info) -> Unit,
