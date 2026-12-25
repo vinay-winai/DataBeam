@@ -995,6 +995,19 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     pairingState.settingsPeerStatusViews.clear()
     val nameCounts = peerNameCounts(cfg.peers)
     val peerCount = cfg.peers.length()
+    val anyPinned = (0 until peerCount).any { cfg.peers.optJSONObject(it)?.optBoolean("pinned") == true }
+    if (cfg.wanEnabled && (isPro || anyPinned || peerCount > 10)) {
+        label(container, "Pin keeps a device in the 10 active remote slots.", size = 11.5f)
+            .setTextColor(ThemeTokens.textMuted)
+    }
+    val autoThumbTint = android.content.res.ColorStateList(
+        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+        intArrayOf(Color.rgb(116, 232, 155), Color.rgb(168, 178, 194)),
+    )
+    val autoTrackTint = android.content.res.ColorStateList(
+        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+        intArrayOf(Color.rgb(46, 125, 74), Color.rgb(58, 66, 82)),
+    )
     for (i in 0 until peerCount) {
         val peer = cfg.peers.optJSONObject(i) ?: continue
         val pid = peer.optString("id")
@@ -1007,14 +1020,14 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         val onWan = cfg.wanEnabled && pid in wanSlotIds
         val cardBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             background = cardSurface(ThemeTokens.bgCard, radiusDp = 12)
-            container.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            container.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         }
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            cardBox.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+            cardBox.addView(this, LinearLayout.LayoutParams(-1, -2))
         }
         val dotColor = when {
             onLan -> Color.rgb(87, 214, 36)
@@ -1045,38 +1058,32 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
-        val autoRow = LinearLayout(this).apply {
+        val controlsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            cardBox.addView(this, LinearLayout.LayoutParams(-1, -2))
+            cardBox.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
         }
-        val autoText = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            autoRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        }
-        autoText.addView(TextView(this).apply {
-            text = "Auto-accept incoming files"
+        controlsRow.addView(TextView(this).apply {
+            text = "Auto-accept"
             textSize = 13f
-            setTextColor(ThemeTokens.textPrimary)
-        })
-        autoText.addView(TextView(this).apply {
-            text = if (isAuto) "Accepts automatically from this device" else "Off — asks before receiving"
-            textSize = 11.5f
-            setTextColor(ThemeTokens.textMuted)
-        })
-        autoRow.addView(Switch(this).apply {
+            setTextColor(if (isAuto) Color.rgb(116, 232, 155) else ThemeTokens.textSecondary)
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+        controlsRow.addView(Switch(this).apply {
             isChecked = isAuto
+            thumbTintList = autoThumbTint
+            trackTintList = autoTrackTint
             contentDescription = "Auto-accept incoming files from $displayName"
             setOnCheckedChangeListener { _, checked ->
                 PairingStore.updatePeerPolicy(this@renderPairingSettingsSection, pid, if (checked) "auto_accept" else "ask")
                 syncPairingConfig()
                 showSettings("pairing")
             }
-        })
+        }, LinearLayout.LayoutParams(-2, -2))
+        controlsRow.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
         if (cfg.wanEnabled && (isPro || pinned || peerCount > 10)) {
             actionButton(
-                cardBox,
-                if (pinned) "Pinned for remote" else "Pin for remote",
+                controlsRow,
+                if (pinned) "Pinned" else "Pin",
                 if (pinned) MainActivity.ButtonTone.INFO else MainActivity.ButtonTone.GHOST,
                 MainActivity.ButtonSize.SMALL,
                 iconRes = R.drawable.ic_pin,
@@ -1086,12 +1093,9 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
                 } else {
                     syncPairingConfig(); showSettings("pairing")
                 }
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
             }
-            cardBox.addView(TextView(this).apply {
-                text = "Keeps this device in the 10 active remote slots when more than 10 devices are paired."
-                textSize = 11f
-                setTextColor(ThemeTokens.textMuted)
-            }, LinearLayout.LayoutParams(-1, -2))
         }
     }
     actionButton(container, "Reset all pairings", MainActivity.ButtonTone.DESTRUCTIVE, MainActivity.ButtonSize.SMALL, iconRes = R.drawable.ic_trash) {
