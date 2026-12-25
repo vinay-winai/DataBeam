@@ -16,6 +16,20 @@ pub struct LocalWifiSession {
     pub hotspot_ssid: String,
     pub profile_name: String,
     pub previous_ssid: Option<String>,
+    pub host_ip: String,
+}
+
+pub fn format_host_port(host_ip: &str, port: u16) -> String {
+    let trimmed = host_ip
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_ip.trim());
+    if trimmed.contains(':') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
@@ -181,6 +195,7 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
                 hotspot_ssid: info.ssid,
                 profile_name,
                 previous_ssid: prev.filter(|s| !s.is_empty()),
+                host_ip: info.host_ip,
             };
             restore_previous(&session);
             return Err("Timed out waiting to associate with direct Wi-Fi.".into());
@@ -189,6 +204,7 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
             hotspot_ssid: info.ssid.clone(),
             profile_name,
             previous_ssid: prev.filter(|s| s != &info.ssid),
+            host_ip: info.host_ip.clone(),
         });
     }
 
@@ -206,6 +222,7 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
             hotspot_ssid: info.ssid.clone(),
             profile_name: info.ssid.clone(),
             previous_ssid: prev.filter(|s| s != &info.ssid),
+            host_ip: info.host_ip.clone(),
         });
     }
 
@@ -223,6 +240,7 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
             hotspot_ssid: info.ssid.clone(),
             profile_name: info.ssid.clone(),
             previous_ssid: prev.filter(|s| s != &info.ssid),
+            host_ip: info.host_ip.clone(),
         });
     }
 
@@ -304,5 +322,12 @@ mod tests {
 
         let mac = "Current Wi-Fi Network: Studio\n";
         assert_eq!(parse_networksetup_current_ssid(mac).as_deref(), Some("Studio"));
+    }
+
+    #[test]
+    fn formats_direct_hotspot_relay_host_port() {
+        assert_eq!(format_host_port("10.171.151.215", 9009), "10.171.151.215:9009");
+        assert_eq!(format_host_port("fe80::1", 9009), "[fe80::1]:9009");
+        assert_eq!(format_host_port("[fe80::1]", 9009), "[fe80::1]:9009");
     }
 }

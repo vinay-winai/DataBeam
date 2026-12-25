@@ -97,11 +97,11 @@ internal fun MainActivity.initPairing() {
     }
 }
 
-internal fun MainActivity.syncPairingConfig() {
+internal fun MainActivity.syncPairingConfig(forceRediscover: Boolean = false) {
     if (PairingStore.load(this).loadBlocked) return
     initPairing()
     runCatching { NativeBridge.pairingConfigure(PairingStore.toNativeConfigJson(this)) }
-    pairingState.lanDiscovery?.startOrRefresh()
+    pairingState.lanDiscovery?.startOrRefresh(forceRediscover = forceRediscover)
     refreshPairingSnapshot(force = true)
     refreshPairingSendBar()
 }
@@ -284,7 +284,7 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
                 alert("Could not save paired device because pairing storage could not be decrypted.")
                 return
             }
-            syncPairingConfig()
+            syncPairingConfig(forceRediscover = true)
             Toast.makeText(this, "Paired with ${peer.optString("name")}", Toast.LENGTH_LONG).show()
             if (tab == "settings") showSettings("pairing")
         }
@@ -447,7 +447,7 @@ private fun MainActivity.showPairedSheet(
     dialog.window?.apply {
         setBackgroundDrawableResource(android.R.color.transparent)
         setGravity(Gravity.BOTTOM)
-        setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        setLayout(minOf(dp(560), resources.displayMetrics.widthPixels), ViewGroup.LayoutParams.WRAP_CONTENT)
     }
     dialog.show()
     return dialog
@@ -477,6 +477,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         val badge = if (paired) "Paired" else "Unpaired LAN"
     pairingState.displayedIncomingOffer = ev
     val title = if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)"
+    var accepted = false
     val dialog = showPairedSheet(title, cancelable = false) { body, d ->
         body.addView(TextView(this).apply {
             text = "From: ${ev.optString("peer_name")} ($badge)\nEngine: ${engineLabel(ev.optString("engine"))}\nPayload: ${ev.optString("summary")}$sizeText"
@@ -509,8 +510,12 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = cardSurface(ThemeTokens.tone(MainActivity.ButtonTone.INFO).fill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-            actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
+            lateinit var joinBtn: TextView
+            joinBtn = actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
                 val startJoin = {
+                    joinBtn.isEnabled = false
+                    joinBtn.alpha = 0.6f
+                    joinBtn.text = "Connecting to direct Wi-Fi…"
                     Toast.makeText(this, "Connecting to ${localWifi.ssid}…", Toast.LENGTH_SHORT).show()
                     LocalWifiHandoff.joinHotspot(
                         this,
@@ -521,14 +526,21 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                                 return@joinHotspot
                             }
                             if (acceptIncomingOffer(ev, auto = false)) {
+                                accepted = true
                                 recordAcceptedOffer(ev)
                                 pairingState.incomingQueue.removeAll { it === ev }
                                 d.dismiss()
                             } else {
                                 LocalWifiHandoff.leaveHotspot()
+                                joinBtn.isEnabled = true
+                                joinBtn.alpha = 1f
+                                joinBtn.text = "Join direct Wi-Fi"
                             }
                         },
                         onError = { err ->
+                            joinBtn.isEnabled = true
+                            joinBtn.alpha = 1f
+                            joinBtn.text = "Join direct Wi-Fi"
                             Toast.makeText(this, "$err You can still tap Accept.", Toast.LENGTH_LONG).show()
                         },
                     )
@@ -559,6 +571,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         }
         button(actions, "Accept", emphasized = true) {
             if (acceptIncomingOffer(ev, auto = false)) {
+                accepted = true
                 recordAcceptedOffer(ev)
                 pairingState.incomingQueue.removeAll { it === ev }
             }
@@ -570,7 +583,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
     pairingState.incomingDialog = dialog
     dialog.setOnDismissListener {
         if (pairingState.incomingDialog === dialog) {
-            if (!TransferService.isBusy()) LocalWifiHandoff.leaveHotspot()
+            if (!accepted && !TransferService.isBusy()) LocalWifiHandoff.leaveHotspot()
             pairingState.incomingDialog = null
             pairingState.displayedIncomingOffer = null
             pairingState.incomingExpiresView = null

@@ -2898,9 +2898,17 @@ impl DataBeamApp {
         match self.selected_tool {
             SelectedTool::Croc => {
                 let parsed = croc_input.unwrap_or_else(|| parse_croc_receive_input(&self.receive_code));
-                let (relay, relay_password) = match croc_relay_config {
-                    Some((ep, pass)) => (Some(ep), pass),
-                    None => (parsed.relay, None),
+                let (relay, relay_password, no_local) = match croc_relay_config {
+                    Some((ep, pass)) => (Some(ep), pass, false),
+                    None => {
+                        let hotspot_relay = self
+                            .pairing
+                            .active_local_wifi
+                            .as_ref()
+                            .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
+                        let is_hotspot = hotspot_relay.is_some();
+                        (hotspot_relay.or(parsed.relay), None, is_hotspot)
+                    }
                 };
                 let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                 let result = Self::croc_history_path()
@@ -2920,6 +2928,7 @@ impl DataBeamApp {
                                 allow_peer_vpn_wait,
                                 relay,
                                 relay_password,
+                                no_local,
                                 alternate_relay_wait: Some(alternate_wait),
                                 reconnect_timeout: Some(wait_duration),
                                 network_watch: Some(self.croc_network_watch(true)),

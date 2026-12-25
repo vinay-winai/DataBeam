@@ -42,4 +42,24 @@ class LocalWifiHandoffTest {
         assertFalse(LocalWifiHandoff.isValidOfferInfo("ok", "secret-pass-99", "8.8.8.8"))
         assertNull(LocalWifiHandoff.fromOfferJson(json.put("host_ip", "127.0.0.1")))
     }
+
+    @Test
+    fun recognizesOemSoftApInterfacesAndExcludesClientWlan0() {
+        assertTrue(LocalWifiHandoff.isHotspotInterfaceName("wlan1"))
+        assertTrue(LocalWifiHandoff.isHotspotInterfaceName("wlan2"))
+        assertTrue(LocalWifiHandoff.isHotspotInterfaceName("swlan0"))
+        assertTrue(LocalWifiHandoff.isHotspotInterfaceName("ap0"))
+        assertTrue(LocalWifiHandoff.isHotspotInterfaceName("softap0"))
+        assertTrue(LocalWifiHandoff.isHotspotInterfaceName("p2p-wlan0-0"))
+        assertFalse(LocalWifiHandoff.isHotspotInterfaceName("wlan0"))
+        assertFalse(LocalWifiHandoff.isHotspotInterfaceName("tun1"))
+        assertFalse(LocalWifiHandoff.isHotspotInterfaceName("rmnet_data0"))
+    }
+
+    @Test
+    fun formatsDirectHotspotRelayForIpv4AndIpv6() {
+        assertEquals("10.171.151.215:9009", LocalWifiHandoff.formatHostPort("10.171.151.215"))
+        assertEquals("[fe80::1]:9009", LocalWifiHandoff.formatHostPort("fe80::1"))
+        assertEquals("[fe80::1]:9009", LocalWifiHandoff.formatHostPort("[fe80::1]"))
+    }
 }

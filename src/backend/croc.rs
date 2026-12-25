@@ -1745,6 +1745,9 @@ pub(super) fn spawn_croc_receive(
                     allow_peer_vpn_wait: opts.allow_peer_vpn_wait,
                 },
             );
+            if opts.no_local {
+                cmd.arg("--no-local");
+            }
             if let Some(directory) = ticket_directory.as_ref() {
                 cmd.current_dir(directory.path());
             } else if let Some(directory) = &app_directory {

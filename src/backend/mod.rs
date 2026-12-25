@@ -565,6 +565,7 @@ pub struct CrocReceiveOptions {
     pub relay_password: Option<String>,
     pub easy_sendme: bool,
     pub relay: Option<String>,
+    pub no_local: bool,
     pub alternate_relay_wait: Option<Duration>,
     pub reconnect_timeout: Option<Duration>,
     pub network_watch: Option<CrocNetworkWatch>,

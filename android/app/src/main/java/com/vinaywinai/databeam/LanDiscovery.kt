@@ -134,7 +134,7 @@ class LanDiscovery(private val context: Context) {
         }
 
     @Synchronized
-    fun startOrRefresh() {
+    fun startOrRefresh(forceRediscover: Boolean = false) {
         val manager = nsd ?: return
         val adRaw = runCatching { NativeBridge.pairingLanAdInfo() }.getOrNull().orEmpty()
         val ad = if (adRaw.isNotBlank() && adRaw != "null") runCatching { JSONObject(adRaw) }.getOrNull() else null
@@ -144,6 +144,13 @@ class LanDiscovery(private val context: Context) {
         }
         active = true
         acquireMulticastLock()
+        if (forceRediscover) {
+            val oldDisc = activeDiscoveryListener
+            activeDiscoveryListener = null
+            if (oldDisc != null) {
+                runCatching { manager.stopServiceDiscovery(oldDisc) }
+            }
+        }
         if (activeDiscoveryListener == null) {
             val listener = newDiscoveryListener()
             activeDiscoveryListener = listener
