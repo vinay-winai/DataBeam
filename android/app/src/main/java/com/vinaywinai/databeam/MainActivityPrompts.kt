@@ -149,7 +149,7 @@ internal fun MainActivity.showQuickActions(){
         sheetAction("EasySendMe","Short code with direct P2P",R.drawable.ic_send){
             runCatching{quickAction(4)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
-        sheetAction("Broadcast","Keep sharing for multiple receivers",R.drawable.ic_devices){
+        sheetAction("Broadcast","Keep sharing for multiple receivers",R.drawable.ic_broadcast){
             runCatching{quickAction(2)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
     }

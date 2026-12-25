@@ -139,7 +139,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
             if(metaList.isNotEmpty()){
                 addView(TextView(this@refreshHistoryPanel).apply{
                     text=metaList.joinToString(" · ");textSize=12f
-                    setTextColor(if(complete)accent else Color.rgb(180,180,180))
+                    setTextColor(ThemeTokens.textMuted)
                     setPadding(0,dp(2),0,0)
                 })
             }
@@ -157,15 +157,16 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                     gravity=Gravity.CENTER_VERTICAL
                     setPadding(0,dp(8),0,0)
                 }
-                fun itemButton(label:String,action:()->Unit)=Button(this@refreshHistoryPanel).apply{
+                fun itemButton(label:String,tone:MainActivity.ButtonTone=MainActivity.ButtonTone.SECONDARY,action:()->Unit)=Button(this@refreshHistoryPanel).apply{
+                    val st=ThemeTokens.tone(tone)
                     stateListAnimator=null;elevation=0f;translationZ=0f
-                    text=label;isAllCaps=false;textSize=13f;setTextColor(ink);isEnabled=!busy
-                    background=rippleRounded(Color.rgb(34,40,51),radiusDp=10,strokeColor=Color.rgb(54,62,78));setPadding(dp(12),0,dp(12),0)
+                    text=label;isAllCaps=false;textSize=12.5f;setTextColor(st.ink);isEnabled=!busy
+                    background=rippleRounded(st.fill,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=st.stroke);setPadding(dp(12),0,dp(12),0)
                     minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
-                    actionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(38)).apply{marginEnd=dp(8)})
+                    actionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(34)).apply{marginEnd=dp(8)})
                     setSafeClick(action=action)
                 }
-                if(isText && complete)itemButton("Copy"){
+                if(isText && complete)itemButton("Copy",MainActivity.ButtonTone.SUCCESS){
                     val id=entry.optString("id")
                     runAsyncUi({TransferCleanup.readReceivedText(this@refreshHistoryPanel,id)}){outcome->
                         val text=outcome.getOrNull()
@@ -173,11 +174,11 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                         else alert("Saved text is no longer available")
                     }
                 }
-                if(canUnwrap)itemButton("Unwrap"){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}
+                if(canUnwrap)itemButton("Unwrap",MainActivity.ButtonTone.SECONDARY){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}
                 if(historyDirection=="send"){
-                    itemButton("Clear"){confirmRemoveSendHistory(entry){refreshHistoryPanel(true)}}
+                    itemButton("Clear",MainActivity.ButtonTone.DESTRUCTIVE){confirmRemoveSendHistory(entry){refreshHistoryPanel(true)}}
                 }else{
-                    itemButton("Clear"){confirmRemoveCrocHistory(entry,complete){refreshHistoryPanel(true)}}
+                    itemButton("Clear",MainActivity.ButtonTone.DESTRUCTIVE){confirmRemoveCrocHistory(entry,complete){refreshHistoryPanel(true)}}
                 }
                 actionsRow.addView(View(this@refreshHistoryPanel),LinearLayout.LayoutParams(0,0,1f))
                 actionsRow.addView(TextView(this@refreshHistoryPanel).apply{

@@ -186,7 +186,7 @@ impl DataBeamApp {
     pub(crate) fn show_header_tools(&mut self, ui: &mut egui::Ui, engine: &str, color: Color32) {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.spacing_mut().button_padding.x = 7.0;
-        let settings_width = 26.0;
+        let settings_width = 28.0;
         let gap = ui.spacing().item_spacing.x;
         let space = ui.available_size_before_wrap().x - status_badge_width(ui, engine)
             - settings_width - 2.0 * gap;
@@ -200,7 +200,7 @@ impl DataBeamApp {
             UiIcon::Settings,
             if settings_active { SemanticTone::Info } else { SemanticTone::Ghost },
             "Settings",
-            26.0,
+            settings_width,
         );
         if settings_resp.clicked() {
             if !settings_active {
@@ -469,18 +469,28 @@ impl DataBeamApp {
                         .color(p.text_muted),
                 );
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let total_gap = 8.0;
-                    let hero_w = (ui.available_width() - total_gap - 120.0).max(160.0);
-                    ui.allocate_ui(Vec2::new(hero_w, 42.0), |ui| {
-                        if tone_button(ui, "Send", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Hero).clicked() {
-                            self.view = AppView::Send;
+                let total_gap = 8.0;
+                let recv_w = 104.0;
+                let hero_w = (ui.available_width() - total_gap - recv_w).clamp(150.0, 320.0);
+                let group_w = hero_w + total_gap + recv_w;
+                let pad_x = ((ui.available_width() - group_w) * 0.5).max(0.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 42.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if pad_x > 0.0 {
+                            ui.add_space(pad_x);
                         }
-                    });
-                    if tone_button(ui, "Receive", Some(UiIcon::Receive), SemanticTone::Info, ButtonSize::Standard).clicked() {
-                        self.view = AppView::Receive;
-                    }
-                });
+                        ui.allocate_ui(Vec2::new(hero_w, 42.0), |ui| {
+                            if tone_button(ui, "Send", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Hero).clicked() {
+                                self.view = AppView::Send;
+                            }
+                        });
+                        if tone_button(ui, "Receive", Some(UiIcon::Receive), SemanticTone::Info, ButtonSize::Standard).clicked() {
+                            self.view = AppView::Receive;
+                        }
+                    },
+                );
                 ui.add_space(2.0);
             });
         });
@@ -592,7 +602,7 @@ impl DataBeamApp {
                 self.view = AppView::Send;
             }
             if ui.add_enabled_ui(!locked && sendme_available, |ui| {
-                tone_button(ui, "Sendme Broadcast", Some(UiIcon::Devices), SemanticTone::Secondary, ButtonSize::Small)
+                tone_button(ui, "Sendme Broadcast", Some(UiIcon::Broadcast), SemanticTone::Secondary, ButtonSize::Small)
             }).inner.clicked() {
                 self.switch_tool(SelectedTool::Sendme);
                 self.sendme_one_shot = false;

@@ -16,8 +16,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -50,7 +52,9 @@ internal class PairingSessionState {
     var hostDialog: Dialog? = null
     var hostStatusView: TextView? = null
     var hostQrView: ImageView? = null
+    var hostQrLoading: View? = null
     var hostCopyButton: Button? = null
+    var hostQrPollRunnable: Runnable? = null
     var hostSessionId = ""
     var hostQrCode = ""
     var joinDialog: AlertDialog? = null
@@ -226,14 +230,20 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             val qr = ev.optString("qr_code")
             if (sid == pairingState.hostSessionId && qr.isNotEmpty()) {
                 pairingState.hostQrCode = qr
+                pairingState.hostQrPollRunnable?.let { r -> pairingState.hostQrView?.removeCallbacks(r) }
+                pairingState.hostQrPollRunnable = null
                 pairingState.hostStatusView?.text = "Scan this QR on your other device, or copy the pairing code (expires in 3 min, single use)."
-                pairingState.hostCopyButton?.visibility = View.VISIBLE
+                pairingState.hostCopyButton?.apply {
+                    isEnabled = true
+                    alpha = 1f
+                }
                 runCatching {
                     val matrix = QrSharing.matrix(qr)
                     val pixels = IntArray(matrix.width * matrix.height) { i ->
                         if (matrix[i % matrix.width, i / matrix.width]) Color.BLACK else Color.WHITE
                     }
                     val bmp = Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
+                    pairingState.hostQrLoading?.visibility = View.GONE
                     pairingState.hostQrView?.setImageBitmap(bmp)
                     pairingState.hostQrView?.visibility = View.VISIBLE
                 }
@@ -632,7 +642,50 @@ internal fun MainActivity.refreshPairingSendBar() {
     if (!show) return
     pairingSendList.removeAllViews()
     for ((kind, id, label) in items) {
-        button(pairingSendList, label, styled = false) { queueSendToDevice(kind, id, label) }
+        val (displayName, badgeText, badgeTone) = when {
+            label.endsWith(" (LAN)") -> Triple(label.removeSuffix(" (LAN)"), "LAN", MainActivity.ButtonTone.SUCCESS)
+            label.endsWith(" (Unpaired LAN)") -> Triple(label.removeSuffix(" (Unpaired LAN)"), "UNPAIRED", MainActivity.ButtonTone.WARNING)
+            label.endsWith(" (WAN)") -> Triple(label.removeSuffix(" (WAN)"), "WAN", MainActivity.ButtonTone.INFO)
+            else -> Triple(label, "", MainActivity.ButtonTone.SECONDARY)
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rippleRounded(ThemeTokens.bgCardHover, radiusDp = ThemeTokens.BUTTON_RADIUS_DP, strokeColor = ThemeTokens.borderSubtle)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { queueSendToDevice(kind, id, label) }
+        }
+        row.addView(android.widget.ImageView(this).apply {
+            setImageResource(R.drawable.ic_devices)
+            imageTintList = tintOf(ThemeTokens.textSecondary)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) })
+        row.addView(TextView(this).apply {
+            text = displayName
+            textSize = 14f
+            setTextColor(ThemeTokens.textPrimary)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        if (badgeText.isNotEmpty()) {
+            val st = ThemeTokens.tone(badgeTone)
+            row.addView(TextView(this).apply {
+                text = badgeText
+                textSize = 10.5f
+                setTextColor(st.ink)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(st.fill)
+                    cornerRadius = dp(ThemeTokens.PILL_RADIUS_DP).toFloat()
+                    if (st.stroke != null) setStroke(dp(1), st.stroke)
+                }
+            })
+        }
+        pairingSendList.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
     }
 }
 
@@ -669,31 +722,57 @@ internal fun MainActivity.openPairHostDialog() {
     }
     pairingState.hostSessionId = sid
     pairingState.hostQrCode = ""
+    pairingState.hostQrPollRunnable?.let { r -> pairingState.hostQrView?.removeCallbacks(r) }
+    pairingState.hostQrPollRunnable = null
     pairingState.hostDialog?.dismiss()
-    pairingState.hostDialog = showPairedSheet("Pair new device", onCancel = { NativeBridge.pairingCancel() }) { sheet, d ->
+    var qrViewRef: ImageView? = null
+    val dialog = showPairedSheet("Pair new device", onCancel = { NativeBridge.pairingCancel() }) { sheet, d ->
         val statusView = TextView(this).apply {
             text = "Preparing one-time pairing QR…"
             textSize = 13.5f
+            minLines = 2
             setTextColor(Color.rgb(196, 204, 218))
             sheet.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         }
-        val qrView = ImageView(this).apply {
-            adjustViewBounds = true
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            setBackgroundColor(Color.WHITE)
-            visibility = View.GONE
+        val qrFrame = FrameLayout(this).apply {
+            background = cardSurface(ThemeTokens.bgInput, radiusDp = ThemeTokens.BUTTON_RADIUS_DP)
             sheet.addView(this, LinearLayout.LayoutParams(dp(250), dp(250)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
                 bottomMargin = dp(12)
             })
         }
+        val qrLoading = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(ProgressBar(this@openPairHostDialog), LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                bottomMargin = dp(10)
+            })
+            addView(TextView(this@openPairHostDialog).apply {
+                text = "Generating QR…"
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setTextColor(ThemeTokens.textMuted)
+            }, LinearLayout.LayoutParams(-2, -2))
+            qrFrame.addView(this, FrameLayout.LayoutParams(-1, -1))
+        }
+        val qrView = ImageView(this).apply {
+            adjustViewBounds = true
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setBackgroundColor(Color.WHITE)
+            visibility = View.INVISIBLE
+            qrFrame.addView(this, FrameLayout.LayoutParams(-1, -1))
+        }
+        qrViewRef = qrView
         val copyBtn = button(sheet, "Copy pairing code") {
             if (pairingState.hostQrCode.isNotEmpty()) {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("DataBeam pairing", pairingState.hostQrCode))
                 Toast.makeText(this, "Pairing code copied", Toast.LENGTH_SHORT).show()
             }
-        }.apply { visibility = View.GONE }
+        }.apply {
+            isEnabled = false
+            alpha = 0.45f
+        }
         button(sheet, "Scan QR or enter code") {
             NativeBridge.pairingCancel()
             d.dismiss()
@@ -705,8 +784,46 @@ internal fun MainActivity.openPairHostDialog() {
         }.apply { applyTone(MainActivity.ButtonTone.GHOST) }
         pairingState.hostStatusView = statusView
         pairingState.hostQrView = qrView
+        pairingState.hostQrLoading = qrLoading
         pairingState.hostCopyButton = copyBtn
     }
+    pairingState.hostDialog = dialog
+    dialog.setOnDismissListener {
+        if (pairingState.hostDialog === dialog) {
+            pairingState.hostQrPollRunnable?.let { r -> pairingState.hostQrView?.removeCallbacks(r) }
+            pairingState.hostQrPollRunnable = null
+            pairingState.hostStatusView = null
+            pairingState.hostQrView = null
+            pairingState.hostQrLoading = null
+            pairingState.hostCopyButton = null
+            pairingState.hostDialog = null
+        }
+    }
+    var fastPollsLeft = 80
+    val fastPoll = object : Runnable {
+        override fun run() {
+            if (
+                isFinishing || isDestroyed ||
+                pairingState.hostDialog !== dialog ||
+                !dialog.isShowing ||
+                pairingState.hostSessionId != sid ||
+                pairingState.hostQrCode.isNotEmpty() ||
+                fastPollsLeft <= 0
+            ) {
+                if (pairingState.hostQrPollRunnable === this) pairingState.hostQrPollRunnable = null
+                return
+            }
+            fastPollsLeft -= 1
+            runCatching { pollPairing() }
+            if (pairingState.hostQrCode.isEmpty() && dialog.isShowing && pairingState.hostDialog === dialog) {
+                qrViewRef?.postDelayed(this, 60L)
+            } else if (pairingState.hostQrPollRunnable === this) {
+                pairingState.hostQrPollRunnable = null
+            }
+        }
+    }
+    pairingState.hostQrPollRunnable = fastPoll
+    qrViewRef?.postDelayed(fastPoll, 40L)
 }
 
 internal fun MainActivity.openPairJoinDialog(prefill: String? = null) {
@@ -972,7 +1089,13 @@ internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
 }
 
 internal fun MainActivity.clearPairingDialogs() {
+    pairingState.hostQrPollRunnable?.let { r -> pairingState.hostQrView?.removeCallbacks(r) }
+    pairingState.hostQrPollRunnable = null
     pairingState.hostDialog?.dismiss(); pairingState.hostDialog = null
+    pairingState.hostStatusView = null
+    pairingState.hostQrView = null
+    pairingState.hostQrLoading = null
+    pairingState.hostCopyButton = null
     pairingState.joinDialog?.dismiss(); pairingState.joinDialog = null
     pairingState.joinConfirmDialog?.dismiss(); pairingState.joinConfirmDialog = null
     pairingState.incomingDialog?.dismiss(); pairingState.incomingDialog = null

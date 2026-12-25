@@ -123,7 +123,7 @@ impl DataBeamApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(RichText::new("ADVANCED").size(10.5).strong().color(p.text_muted));
-                egui::CollapsingHeader::new("Transfers").default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new("Transfers").default_open(false).show(ui, |ui| {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
                         if Self::settings_enum_combo(
                             ui,

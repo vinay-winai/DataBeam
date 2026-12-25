@@ -442,12 +442,16 @@ class MainActivity:ComponentActivity() {
         textSize = textSp.toFloat()
         minHeight = dp(ThemeTokens.MIN_TOUCH_TARGET_DP)
         minimumHeight = dp(ThemeTokens.MIN_TOUCH_TARGET_DP)
-        setPadding(dp(padXDp), 0, dp(padXDp), 0)
         val insetY = dp(((ThemeTokens.MIN_TOUCH_TARGET_DP - heightDp).coerceAtLeast(0)) / 2)
         applyTone(tone, radiusDp = radiusDp, iconRes = iconRes, iconSizeDp = iconDp)
         if (insetY > 0 && background != null) {
             background = android.graphics.drawable.InsetDrawable(background, 0, insetY, 0, insetY)
         }
+        // Re-apply padding after replacing background because setBackground() resets
+        // view padding from the drawable's own padding (0 left/right on InsetDrawable).
+        setPadding(dp(padXDp), insetY, dp(padXDp), insetY)
+        maxLines = 1
+        ellipsize = null
         val params = when (size) {
             ButtonSize.HERO -> LinearLayout.LayoutParams(-1, dp(heightDp)).apply { topMargin = dp(8) }
             else -> LinearLayout.LayoutParams(-2, dp(maxOf(heightDp, ThemeTokens.MIN_TOUCH_TARGET_DP))).apply {
@@ -735,20 +739,17 @@ class MainActivity:ComponentActivity() {
             isClickable=true;isFocusable=true
             elevation=dp(6).toFloat()
             val tabShape=android.graphics.drawable.GradientDrawable().apply{
-                setColor(ThemeTokens.bgCardHover)
-                setStroke(dp(1),ThemeTokens.borderSubtle)
-                val r=dp(14).toFloat()
+                setColor(Color.argb(215,28,34,44))
+                val r=dp(10).toFloat()
                 cornerRadii=floatArrayOf(r,r,0f,0f,0f,0f,r,r)
             }
-            val pill=LinearLayout(this@MainActivity).apply{
-                orientation=LinearLayout.HORIZONTAL
-                gravity=Gravity.CENTER
+            val pill=FrameLayout(this@MainActivity).apply{
                 background=android.graphics.drawable.RippleDrawable(
                     android.content.res.ColorStateList.valueOf(Color.argb(46,255,255,255)),
                     tabShape,
                     android.graphics.drawable.GradientDrawable().apply{
                         setColor(Color.WHITE)
-                        val r=dp(14).toFloat()
+                        val r=dp(10).toFloat()
                         cornerRadii=floatArrayOf(r,r,0f,0f,0f,0f,r,r)
                     },
                 )
@@ -759,18 +760,15 @@ class MainActivity:ComponentActivity() {
                     cornerRadius=dp(2).toFloat()
                 }
             }
-            pill.addView(quickEdgeBar,LinearLayout.LayoutParams(dp(3),dp(24)).apply{marginEnd=dp(2)})
-            pill.addView(ImageView(this@MainActivity).apply{
-                setImageResource(R.drawable.ic_back)
-                imageTintList=tintOf(ThemeTokens.textSecondary)
-                scaleType=ImageView.ScaleType.CENTER_INSIDE
-                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            },LinearLayout.LayoutParams(dp(12),dp(16)))
-            addView(pill,FrameLayout.LayoutParams(dp(22),dp(58),Gravity.END or Gravity.CENTER_VERTICAL))
+            pill.addView(quickEdgeBar,FrameLayout.LayoutParams(dp(3),dp(34),Gravity.CENTER))
+            addView(pill,FrameLayout.LayoutParams(dp(12),dp(64),Gravity.END or Gravity.CENTER_VERTICAL))
             setSafeClick{showQuickActions()}
-            root.addView(this,FrameLayout.LayoutParams(dp(44),dp(68),Gravity.END or Gravity.TOP).apply{
-                topMargin=dp(92)
-            })
+            root.addView(this,FrameLayout.LayoutParams(dp(44),dp(84),Gravity.END or Gravity.CENTER_VERTICAL))
+            if (Build.VERSION.SDK_INT >= 29) {
+                addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                    v.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, v.width, v.height))
+                }
+            }
         }
         headerVpnRow=LinearLayout(this).apply{
             orientation=LinearLayout.HORIZONTAL
@@ -899,7 +897,11 @@ class MainActivity:ComponentActivity() {
                         false
                     }
                 }
-                else{setSingleLine();gravity=Gravity.CENTER_VERTICAL}
+                else{
+                    setSingleLine();gravity=Gravity.CENTER_VERTICAL
+                    background=cardSurface(ThemeTokens.bgInput,radiusDp=ThemeTokens.INPUT_RADIUS_DP)
+                    setPadding(dp(12),0,dp(12),0)
+                }
             }
             box.addView(field,LinearLayout.LayoutParams(0,if(multiline)-2 else dp(52),1f))
             val clear=clearInputButton(box,clearDescription,if(multiline)Gravity.TOP else Gravity.CENTER_VERTICAL,action)
@@ -1420,11 +1422,13 @@ class MainActivity:ComponentActivity() {
             if (insetY > 0 && btn.background != null) {
                 btn.background = android.graphics.drawable.InsetDrawable(btn.background, 0, insetY, 0, insetY)
             }
+            btn.setPadding(dp(14), insetY, dp(14), insetY)
         }
         openReceived.applyTone(ButtonTone.SUCCESS, iconRes = R.drawable.ic_folder, iconSizeDp = 18)
         if (insetY > 0 && openReceived.background != null) {
             openReceived.background = android.graphics.drawable.InsetDrawable(openReceived.background, 0, insetY, 0, insetY)
         }
+        openReceived.setPadding(dp(14), insetY, dp(14), insetY)
     }
     private fun updateAccent(mode:String){
         val color=engineAccent(mode)
@@ -1487,7 +1491,7 @@ class MainActivity:ComponentActivity() {
         }
         engineDescription.text=EngineOptions.summary(selected)
         receiveInputTitle.text=if(selected=="Sendme")"Enter the sender’s ticket" else "Enter the sender’s code"
-        code.hint=if(selected=="Sendme")"Paste a Sendme ticket" else "Paste a $selected code"
+        code.hint=if(selected=="Sendme")"Paste a Sendme ticket" else "Paste ${if(selected=="EasySendMe")"an" else "a"} $selected code"
         broadcastChoice.visibility=if(selected=="Sendme")View.VISIBLE else View.GONE
         val sasVisible=selected in listOf("Croc","EasySendMe")
         verifySasSendChoice.visibility=if(sasVisible && !(selected=="Croc" && browserSend))View.VISIBLE else View.GONE

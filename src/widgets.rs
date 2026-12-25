@@ -115,6 +115,7 @@ pub enum UiIcon {
     Qr,
     Scan,
     Devices,
+    Broadcast,
     History,
     Settings,
     Help,
@@ -132,7 +133,7 @@ pub enum UiIcon {
 
 #[cfg(test)]
 impl UiIcon {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Home,
         Self::Send,
         Self::Receive,
@@ -142,6 +143,7 @@ impl UiIcon {
         Self::Qr,
         Self::Scan,
         Self::Devices,
+        Self::Broadcast,
         Self::History,
         Self::Settings,
         Self::Help,
@@ -219,6 +221,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             painter.rect_stroke(Rect::from_min_max(pt(3.0, 5.5), pt(15.5, 15.0)), CornerRadius::same(1), st, StrokeKind::Middle);
             line((7.0, 18.5), (12.0, 18.5));
             painter.rect_stroke(Rect::from_min_max(pt(15.5, 9.5), pt(21.0, 19.5)), CornerRadius::same(1), st, StrokeKind::Middle);
+        }
+        UiIcon::Broadcast => {
+            let center = pt(12.0, 12.0);
+            painter.circle_filled(center, (1.8 * s).max(1.3), color);
+            for (radius, half_arc) in [(5.0 * s, 0.8_f32), (8.6 * s, 0.85_f32)] {
+                for base in [0.0_f32, std::f32::consts::PI] {
+                    let pts: Vec<_> = (0..=10)
+                        .map(|i| {
+                            let a = base - half_arc + (i as f32 / 10.0) * (half_arc * 2.0);
+                            center + Vec2::new(a.cos(), a.sin()) * radius
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(pts, st));
+                }
+            }
         }
         UiIcon::History => {
             let center = pt(12.0, 12.0);
