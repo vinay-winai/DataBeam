@@ -129,12 +129,13 @@ pub enum UiIcon {
     Warning,
     Globe,
     Pin,
+    Bolt,
     More,
 }
 
 #[cfg(test)]
 impl UiIcon {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Home,
         Self::Send,
         Self::Receive,
@@ -158,6 +159,7 @@ impl UiIcon {
         Self::Warning,
         Self::Globe,
         Self::Pin,
+        Self::Bolt,
         Self::More,
     ];
 }
@@ -183,8 +185,9 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             poly(&[(10.0, 20.0), (10.0, 14.2), (14.0, 14.2), (14.0, 20.0)]);
         }
         UiIcon::Send => {
-            line((12.0, 19.0), (12.0, 5.0));
-            poly(&[(6.5, 10.5), (12.0, 5.0), (17.5, 10.5)]);
+            line((12.0, 16.0), (12.0, 5.0));
+            poly(&[(7.0, 10.0), (12.0, 5.0), (17.0, 10.0)]);
+            poly(&[(5.0, 18.0), (5.0, 20.0), (19.0, 20.0), (19.0, 18.0)]);
         }
         UiIcon::Receive => {
             line((12.0, 5.0), (12.0, 16.0));
@@ -251,12 +254,23 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             poly(&[(12.0, 7.8), (12.0, 12.2), (15.2, 14.0)]);
         }
         UiIcon::Settings => {
-            painter.circle_stroke(pt(12.0, 12.0), 3.2 * s, st);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                let dir = Vec2::new(a.cos(), a.sin());
-                painter.line_segment([pt(12.0, 12.0) + dir * (6.2 * s), pt(12.0, 12.0) + dir * (8.6 * s)], st);
+            // Continuous 8-tooth gear cog outline so it reads as Settings instead of a sun.
+            let c = pt(12.0, 12.0);
+            let outer = 8.9 * s;
+            let inner = 6.7 * s;
+            let teeth = 8usize;
+            let mut pts = Vec::with_capacity(teeth * 4 + 1);
+            for i in 0..teeth {
+                let base = i as f32 * (std::f32::consts::TAU / teeth as f32) - std::f32::consts::FRAC_PI_2;
+                let step = std::f32::consts::TAU / teeth as f32;
+                for (frac, r) in [(0.16, inner), (0.30, outer), (0.70, outer), (0.84, inner)] {
+                    let a = base + step * frac;
+                    pts.push(c + Vec2::new(a.cos(), a.sin()) * r);
+                }
             }
+            pts.push(pts[0]);
+            painter.add(egui::Shape::line(pts, st));
+            painter.circle_stroke(c, 3.0 * s, st);
         }
         UiIcon::Help => {
             painter.circle_stroke(pt(12.0, 12.0), 8.5 * s, st);
@@ -301,7 +315,24 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
         UiIcon::Globe => {
             painter.circle_stroke(pt(12.0, 12.0), 8.2 * s, st);
             line((3.8, 12.0), (20.2, 12.0));
-            painter.circle_stroke(pt(12.0, 12.0), 4.0 * s, st);
+            line((12.0, 3.8), (12.0, 20.2));
+            let mut pts = Vec::with_capacity(25);
+            for i in 0..=24 {
+                let a = i as f32 * (std::f32::consts::TAU / 24.0);
+                pts.push(pt(12.0 + a.cos() * 3.8, 12.0 + a.sin() * 8.2));
+            }
+            painter.add(egui::Shape::line(pts, st));
+        }
+        UiIcon::Bolt => {
+            poly(&[
+                (13.2, 3.0),
+                (5.8, 13.0),
+                (11.6, 13.0),
+                (10.8, 21.0),
+                (18.2, 11.0),
+                (12.4, 11.0),
+                (13.2, 3.0),
+            ]);
         }
         UiIcon::Pin => {
             line((8.5, 4.0), (15.5, 4.0));
@@ -323,6 +354,55 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             }
         }
     }
+}
+
+pub fn tone_button_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    icon: Option<UiIcon>,
+    tone: SemanticTone,
+    size: ButtonSize,
+) -> egui::Response {
+    if !enabled {
+        // Avoid nested add_enabled_ui inside horizontal_wrapped so wrapping measures directly.
+        let p = Palette::for_ui(ui);
+        let tc = p.tone(tone);
+        let (height, font_size, pad_x, icon_size, radius) = match size {
+            ButtonSize::Hero => (42.0, 13.5, 20.0, 16.0, BUTTON_ROUNDING),
+            ButtonSize::Standard => (33.0, 12.5, 14.0, 15.0, BUTTON_ROUNDING),
+            ButtonSize::Small => (27.0, 11.5, 11.0, 13.0, PILL_ROUNDING),
+            ButtonSize::Icon | ButtonSize::Link => (27.0, 11.5, 11.0, 13.0, PILL_ROUNDING),
+        };
+        let galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            FontId::new(font_size, FontFamily::Proportional),
+            p.text_muted,
+        );
+        let gap = if icon.is_some() { 6.0 } else { 0.0 };
+        let icon_w = if icon.is_some() { icon_size } else { 0.0 };
+        let width = pad_x * 2.0 + icon_w + gap + galley.size().x;
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, false, label));
+        if ui.is_rect_visible(rect) {
+            if tc.fill != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, radius, darken(tc.fill, 14));
+            }
+            if tc.has_border {
+                ui.painter().rect_stroke(rect, radius, Stroke::new(1.0_f32, tc.border), StrokeKind::Inside);
+            }
+            let content_w = icon_w + gap + galley.size().x;
+            let mut x = rect.center().x - content_w * 0.5;
+            if let Some(ic) = icon {
+                let ir = Rect::from_center_size(Pos2::new(x + icon_size * 0.5, rect.center().y), Vec2::splat(icon_size));
+                paint_icon(ui.painter(), ir, ic, p.text_muted);
+                x += icon_size + gap;
+            }
+            ui.painter().galley(Pos2::new(x, rect.center().y - galley.size().y * 0.5), galley, p.text_muted);
+        }
+        return response;
+    }
+    tone_button(ui, label, icon, tone, size)
 }
 
 pub fn tone_button(
@@ -628,36 +708,6 @@ pub fn status_badge_width(ui: &egui::Ui, text: &str) -> f32 {
         .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), Color32::BLACK)
         .size()
         .x + 14.0
-}
-
-pub fn history_button(ui: &mut egui::Ui, height: f32, selected: bool) -> egui::Response {
-    let p = Palette::for_ui(ui);
-    let button = ui.add_sized(
-        Vec2::new(28.0, height),
-        egui::Button::new("").selected(selected),
-    );
-    button.widget_info(|| egui::WidgetInfo::labeled(
-        egui::WidgetType::Button, true, "Transfer history",
-    ));
-    let center = button.rect.center();
-    let stroke = Stroke::new(1.4_f32, if selected { Color32::BLACK } else { p.text_secondary });
-    let points: Vec<_> = (0..=16)
-        .map(|step| {
-            let angle = std::f32::consts::PI + step as f32 * std::f32::consts::TAU * (5.0 / 96.0);
-            center + Vec2::new(angle.cos(), angle.sin()) * 5.4
-        })
-        .collect();
-    let tip = points[0];
-    ui.painter().add(egui::Shape::line(points, stroke));
-    ui.painter().add(egui::Shape::line(
-        vec![tip + Vec2::new(-2.0, -2.4), tip, tip + Vec2::new(2.3, -2.3)],
-        stroke,
-    ));
-    ui.painter().add(egui::Shape::line(
-        vec![center + Vec2::new(0.0, -3.1), center, center + Vec2::new(2.5, 1.6)],
-        stroke,
-    ));
-    button.on_hover_text("Transfer history")
 }
 
 pub fn status_badge(ui: &mut egui::Ui, text: &str, color: Color32) {

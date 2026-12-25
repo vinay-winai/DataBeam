@@ -695,6 +695,11 @@ impl DataBeamApp {
                 let mut peer_changed = false;
 
                 let peer_count = self.pairing.store.peers.len();
+                let any_pinned = self.pairing.store.peers.iter().any(|peer| peer.pinned);
+                if self.pairing.store.wan_enabled && (any_pinned || peer_count > MAX_WAN_LISTENER_SLOTS) {
+                    ui.label(RichText::new("Pin keeps a device in the 10 active remote slots.").size(10.5).color(p.text_muted));
+                    ui.add_space(2.0);
+                }
                 let name_counts = peer_name_counts(&self.pairing.store.peers);
                 for peer in &mut self.pairing.store.peers {
                     let on_lan = self.pairing.snapshot.as_ref().is_some_and(|s| {
@@ -702,41 +707,58 @@ impl DataBeamApp {
                     });
                     let on_wan_slot = self.pairing.store.wan_enabled && wan_slot_ids.contains(&peer.id);
                     let display_name = disambiguated_peer_name(&peer.name, &peer.id, &name_counts);
+                    let (badge_label, badge_tone) = if on_lan {
+                        ("LAN", theme::SemanticTone::Success)
+                    } else if on_wan_slot {
+                        ("Remote", theme::SemanticTone::Info)
+                    } else {
+                        ("Nearby", theme::SemanticTone::Secondary)
+                    };
+                    let dot = if on_lan { p.success_text } else if on_wan_slot { SENDME_COLOR } else { p.text_muted };
                     ui.group(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let dot = if on_lan { p.success_text } else if on_wan_slot { SENDME_COLOR } else { p.text_muted };
+                        ui.horizontal(|ui| {
                             paint_status_dot(ui, dot);
                             ui.strong(display_name);
-                            let lbl = if on_lan { "LAN" } else if on_wan_slot { "Remote" } else { "Nearby" };
-                            ui.label(RichText::new(lbl).size(10.5).color(p.text_muted));
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Incoming:").size(11.0).color(p.text_muted));
-                            let prev_pol = peer.policy;
-                            egui::ComboBox::from_id_salt(("pair_policy", &peer.id))
-                                .selected_text(match peer.policy { PeerPolicy::Ask => "Ask before accepting", PeerPolicy::AutoAccept => "Auto-accept" })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut peer.policy, PeerPolicy::Ask, "Ask before accepting");
-                                    ui.selectable_value(&mut peer.policy, PeerPolicy::AutoAccept, "Auto-accept");
+                            let tc = p.tone(badge_tone);
+                            egui::Frame::NONE
+                                .fill(tc.fill)
+                                .stroke(egui::Stroke::new(1.0_f32, tc.border))
+                                .corner_radius(PILL_ROUNDING)
+                                .inner_margin(egui::Margin::symmetric(7, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(badge_label).size(10.0).strong().color(tc.text));
                                 });
-                            if prev_pol != peer.policy { peer_changed = true; }
-                            if self.pairing.store.wan_enabled && (peer.pinned || peer_count > MAX_WAN_LISTENER_SLOTS) {
-                                let label = if peer.pinned { "Pinned for remote" } else { "Pin for remote" };
-                                let tone = if peer.pinned { theme::SemanticTone::Info } else { theme::SemanticTone::Ghost };
-                                if widgets::tone_button(ui, label, Some(widgets::UiIcon::Pin), tone, widgets::ButtonSize::Small)
-                                    .on_hover_text("Keeps this device in the 10 active remote slots when more than 10 devices are paired.")
-                                    .clicked()
-                                {
-                                    if !peer.pinned && pinned_count >= MAX_WAN_LISTENER_SLOTS {
-                                        self.pairing.status_note = Some(format!("Maximum {MAX_WAN_LISTENER_SLOTS} pinned remote devices reached."));
-                                    } else {
-                                        peer.pinned = !peer.pinned;
-                                        peer_changed = true;
-                                    }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if widgets::tone_button(ui, "Unpair", Some(widgets::UiIcon::Trash), theme::SemanticTone::Destructive, widgets::ButtonSize::Small).clicked() {
+                                    revoke_id = Some(peer.id.clone());
                                 }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let is_auto = peer.policy == PeerPolicy::AutoAccept;
+                            let auto_tone = if is_auto { theme::SemanticTone::Success } else { theme::SemanticTone::Ghost };
+                            let auto_icon = is_auto.then_some(widgets::UiIcon::Check);
+                            if widgets::tone_button(ui, "Auto-accept", auto_icon, auto_tone, widgets::ButtonSize::Small)
+                                .on_hover_text(if is_auto { "On: accepts incoming files automatically" } else { "Off: asks before receiving files" })
+                                .clicked()
+                            {
+                                peer.policy = if is_auto { PeerPolicy::Ask } else { PeerPolicy::AutoAccept };
+                                peer_changed = true;
                             }
-                            if widgets::tone_button(ui, "Unpair", Some(widgets::UiIcon::Trash), theme::SemanticTone::Destructive, widgets::ButtonSize::Small).clicked() {
-                                revoke_id = Some(peer.id.clone());
+                            if self.pairing.store.wan_enabled && (peer.pinned || peer_count > MAX_WAN_LISTENER_SLOTS) {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let label = if peer.pinned { "Pinned" } else { "Pin" };
+                                    let tone = if peer.pinned { theme::SemanticTone::Info } else { theme::SemanticTone::Ghost };
+                                    if widgets::tone_button(ui, label, Some(widgets::UiIcon::Pin), tone, widgets::ButtonSize::Small).clicked() {
+                                        if !peer.pinned && pinned_count >= MAX_WAN_LISTENER_SLOTS {
+                                            self.pairing.status_note = Some(format!("Maximum {MAX_WAN_LISTENER_SLOTS} pinned remote devices reached."));
+                                        } else {
+                                            peer.pinned = !peer.pinned;
+                                            peer_changed = true;
+                                        }
+                                    }
+                                });
                             }
                         });
                     });

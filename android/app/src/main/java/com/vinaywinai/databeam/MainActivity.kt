@@ -883,7 +883,7 @@ class MainActivity:ComponentActivity() {
                 val lp=LinearLayout.LayoutParams(dp(42),dp(42)).apply{
                     this.gravity=gravity
                     marginEnd=dp(4)
-                    if((gravity and Gravity.TOP)!=0)topMargin=dp(4)
+                    if(gravity==Gravity.TOP)topMargin=dp(4)
                 }
                 parent.addView(this,lp)
                 setSafeClick(action=action)
@@ -891,6 +891,7 @@ class MainActivity:ComponentActivity() {
         fun fieldWithClear(parent:LinearLayout,hint:String,clearDescription:String,multiline:Boolean=false,action:()->Unit):Triple<LinearLayout,EditText,ImageButton>{
             val box=LinearLayout(this).apply{
                 orientation=LinearLayout.HORIZONTAL
+                isBaselineAligned=false
                 gravity=if(multiline)Gravity.TOP else Gravity.CENTER_VERTICAL
                 background=cardSurface(ThemeTokens.bgInput,radiusDp=ThemeTokens.INPUT_RADIUS_DP)
                 parent.addView(this,LinearLayout.LayoutParams(-1,-2))

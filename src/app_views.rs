@@ -33,8 +33,23 @@ impl DataBeamApp {
                     let accent = engine_color;
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.spacing_mut().button_padding.x = 7.0;
-                    let (brand_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-                    paint_icon(ui.painter(), brand_rect, UiIcon::Send, accent);
+                    let (brand_rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 26.0), egui::Sense::hover());
+                    let bc = brand_rect.center();
+                    let br = 9.5_f32;
+                    let brand_stroke = egui::Stroke::new(2.0_f32, accent);
+                    ui.painter().circle_stroke(bc, br, brand_stroke);
+                    ui.painter().line_segment(
+                        [bc + Vec2::new(-4.0, 4.0), bc + Vec2::new(4.0, -4.0)],
+                        brand_stroke,
+                    );
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            bc + Vec2::new(-0.2, -4.0),
+                            bc + Vec2::new(4.0, -4.0),
+                            bc + Vec2::new(4.0, 0.2),
+                        ],
+                        brand_stroke,
+                    ));
 
                     ui.scope(|ui| {
                         let mut style = (*ui.style()).as_ref().clone();
@@ -113,7 +128,16 @@ impl DataBeamApp {
                             }
                         }
 
-                        if history_button(ui, home_button_height, self.view == AppView::History).clicked() {
+                        let _ = home_button_height;
+                        let header_icon_size = 28.0;
+                        let history_active = self.view == AppView::History;
+                        if icon_button(
+                            ui,
+                            UiIcon::History,
+                            if history_active { SemanticTone::Info } else { SemanticTone::Secondary },
+                            "Transfer history",
+                            header_icon_size,
+                        ).clicked() {
                             if self.view != AppView::History {
                                 self.history_return_view = match self.view {
                                     AppView::Settings => self.settings_return_view,
@@ -138,13 +162,13 @@ impl DataBeamApp {
                         let troubleshoot_button = icon_button(
                             ui,
                             UiIcon::Help,
-                            SemanticTone::Ghost,
+                            SemanticTone::Secondary,
                             if unread_news {
                                 "New troubleshooting guide or release news"
                             } else {
                                 "Open troubleshooting guide and release news"
                             },
-                            home_button_height,
+                            header_icon_size,
                         );
                         if unread_news {
                             notification_dot(ui, &troubleshoot_button);
@@ -198,7 +222,7 @@ impl DataBeamApp {
         let settings_resp = icon_button(
             ui,
             UiIcon::Settings,
-            if settings_active { SemanticTone::Info } else { SemanticTone::Ghost },
+            if settings_active { SemanticTone::Info } else { SemanticTone::Secondary },
             "Settings",
             settings_width,
         );
@@ -561,20 +585,20 @@ impl DataBeamApp {
         }
 
         ui.add_space(12.0);
-        section_header_icon(ui, UiIcon::More, "Quick Actions");
+        section_header_icon(ui, UiIcon::Bolt, "Quick actions");
         ui.add_space(6.0);
 
         let croc_available = croc_status.is_some_and(|status| status.available);
         let sendme_available = sendme_status.is_some_and(|status| status.available);
+        ui.label(RichText::new("SEND").size(10.5).strong().color(p.text_muted));
+        ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             for (label, icon, text_mode) in [
                 ("Croc files", UiIcon::File, false),
                 ("Croc text", UiIcon::Text, true),
             ] {
-                if ui.add_enabled_ui(!locked && croc_available, |ui| {
-                    tone_button(ui, label, Some(icon), SemanticTone::Secondary, ButtonSize::Small)
-                }).inner.clicked() {
+                if tone_button_enabled(ui, !locked && croc_available, label, Some(icon), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                     if self.selected_tool != SelectedTool::Croc || self.croc_browser_send || self.croc_text_mode != text_mode {
                         self.clear_send_sas_resume_token();
                     }
@@ -584,9 +608,7 @@ impl DataBeamApp {
                     self.view = AppView::Send;
                 }
             }
-            if ui.add_enabled_ui(!locked && croc_available, |ui| {
-                tone_button(ui, "Send to browser", Some(UiIcon::Globe), SemanticTone::Info, ButtonSize::Small)
-            }).inner.clicked() {
+            if tone_button_enabled(ui, !locked && croc_available, "Send to browser", Some(UiIcon::Globe), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                 self.clear_send_sas_resume_token();
                 self.switch_tool(SelectedTool::Croc);
                 self.reset_transfer();
@@ -594,16 +616,15 @@ impl DataBeamApp {
                 self.croc_browser_send = true;
                 self.view = AppView::Send;
             }
-            if ui.add_enabled_ui(!locked && croc_available && sendme_available, |ui| {
-                tone_button(ui, "EasySendMe", Some(UiIcon::Send), SemanticTone::Secondary, ButtonSize::Small)
-            }).inner.on_hover_text("Send files with a short code").clicked() {
+            if tone_button_enabled(ui, !locked && croc_available && sendme_available, "EasySendMe", Some(UiIcon::Send), SemanticTone::Secondary, ButtonSize::Small)
+                .on_hover_text("Send files with a short code")
+                .clicked()
+            {
                 self.switch_tool(SelectedTool::EazySendme);
                 self.reset_transfer();
                 self.view = AppView::Send;
             }
-            if ui.add_enabled_ui(!locked && sendme_available, |ui| {
-                tone_button(ui, "Sendme Broadcast", Some(UiIcon::Broadcast), SemanticTone::Secondary, ButtonSize::Small)
-            }).inner.clicked() {
+            if tone_button_enabled(ui, !locked && sendme_available, "Broadcast", Some(UiIcon::Broadcast), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                 self.switch_tool(SelectedTool::Sendme);
                 self.sendme_one_shot = false;
                 self.mark_settings_dirty();
@@ -611,14 +632,16 @@ impl DataBeamApp {
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        ui.label(RichText::new("DEVICES").size(10.5).strong().color(p.text_muted));
+        ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-            if tone_button(ui, "Show pairing QR", Some(UiIcon::Qr), SemanticTone::Info, ButtonSize::Standard).clicked() {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            if tone_button(ui, "Show pairing QR", Some(UiIcon::Qr), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                 let ctx = ui.ctx().clone();
                 self.start_host_modal(&ctx);
             }
-            if tone_button(ui, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Ghost, ButtonSize::Standard).clicked() {
+            if tone_button(ui, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                 self.open_pairing_join_modal();
             }
         });
