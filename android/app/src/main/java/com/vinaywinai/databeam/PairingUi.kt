@@ -559,7 +559,8 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = cardSurface(ThemeTokens.tone(MainActivity.ButtonTone.INFO).fill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-            joinBtnRef = actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.PRIMARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
+            val joinInk = ThemeTokens.tone(MainActivity.ButtonTone.PRIMARY).ink
+            joinBtnRef = actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.PRIMARY, MainActivity.ButtonSize.STANDARD) {
                 val startJoin = {
                     joinBtnRef?.apply {
                         isEnabled = false
@@ -589,7 +590,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                                 joinBtnRef?.apply {
                                     isEnabled = true
                                     alpha = 1f
-                                    text = "Join direct Wi-Fi"
+                                    setCenteredIconText(R.drawable.ic_broadcast, "Join direct Wi-Fi", joinInk, dp(18))
                                 }
                                 acceptBtnRef?.apply {
                                     isEnabled = true
@@ -601,7 +602,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                             joinBtnRef?.apply {
                                 isEnabled = true
                                 alpha = 1f
-                                text = "Join direct Wi-Fi"
+                                setCenteredIconText(R.drawable.ic_broadcast, "Join direct Wi-Fi", joinInk, dp(18))
                             }
                             acceptBtnRef?.apply {
                                 isEnabled = true
@@ -618,6 +619,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                     localWifiPermission.launch(LocalWifiHandoff.requiredHostPermissions())
                 }
             }.apply {
+                setCenteredIconText(R.drawable.ic_broadcast, "Join direct Wi-Fi", joinInk, dp(18))
                 (layoutParams as LinearLayout.LayoutParams).apply {
                     width = LinearLayout.LayoutParams.MATCH_PARENT
                     marginEnd = 0
@@ -1460,6 +1462,40 @@ internal fun MainActivity.showDiscoveryModePicker(onChanged: (() -> Unit)? = nul
         }
         .setNegativeButton("Cancel", null)
         .show()
+}
+
+private fun Button.setCenteredIconText(iconRes: Int, label: String, color: Int, sizePx: Int) {
+    val d = context.getDrawable(iconRes)?.mutate()
+    if (d == null) {
+        text = label
+        return
+    }
+    d.setTint(color)
+    d.setBounds(0, 0, sizePx, sizePx)
+    val span = object : android.text.style.ImageSpan(d) {
+        override fun draw(
+            canvas: android.graphics.Canvas,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            x: Float,
+            top: Int,
+            y: Int,
+            bottom: Int,
+            paint: android.graphics.Paint,
+        ) {
+            val fm = paint.fontMetricsInt
+            val transY = y + (fm.descent + fm.ascent - d.bounds.height()) / 2
+            canvas.save()
+            canvas.translate(x, transY.toFloat())
+            d.draw(canvas)
+            canvas.restore()
+        }
+    }
+    text = android.text.SpannableString("  $label").apply {
+        setSpan(span, 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+    contentDescription = label
 }
 
 internal fun MainActivity.clearPairingDialogs() {
