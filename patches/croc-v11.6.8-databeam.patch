@@ -1,5 +1,5 @@
 diff --git a/src/cli/cli.go b/src/cli/cli.go
-index 30a960b..7dad36c 100644
+index ef0a6d70df1118a936f09d52d41ebf351b4adfce..638777fee6a650008a65772502422bf961181158 100644
 --- a/src/cli/cli.go
 +++ b/src/cli/cli.go
 @@ -2,6 +2,7 @@ package cli
@@ -10,8 +10,8 @@ index 30a960b..7dad36c 100644
  	"encoding/json"
  	"errors"
  	"fmt"
-@@ -694,11 +695,13 @@ func send(c *cli.Context) (err error) {
- 		RelayPorts:        ports,
+@@ -794,11 +795,13 @@ func loadSendOptions(c *cli.Context, transport croc.TransportMode) (croc.Options
+ 		IgnoreStdin:       c.Bool("ignore-stdin"),
  		Ask:               c.Bool("ask"),
  		Confirm:           c.Bool("confirm"),
 -		VerifySAS:         newSASTerminalVerifier(os.Stderr),
@@ -26,7 +26,7 @@ index 30a960b..7dad36c 100644
  		NoCompress:        c.Bool("no-compress"),
  		Overwrite:         c.Bool("overwrite"),
  		Rename:            c.Bool("rename"),
-@@ -763,6 +766,22 @@ func send(c *cli.Context) (err error) {
+@@ -937,6 +940,22 @@ func send(c *cli.Context) (err error) {
  				log.Error(e)
  			}
  		}()
@@ -49,7 +49,7 @@ index 30a960b..7dad36c 100644
  	} else if c.String("text") != "" {
  		fnames, err = makeTempFileWithString(c.String("text"))
  		if err != nil {
-@@ -1007,6 +1026,25 @@ func saveConfig(c *cli.Context, crocOptions croc.Options) {
+@@ -1146,8 +1165,30 @@ func saveConfig(c *cli.Context, crocOptions croc.Options) {
  	}
  }
  
@@ -73,18 +73,14 @@ index 30a960b..7dad36c 100644
 +}
 +
  func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, remembered croc.Options) {
- 	// update anything that isn't explicitly Globally set
- 	if !c.IsSet("yes") {
-@@ -1044,7 +1082,7 @@ func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, rememb
- 	if !c.IsSet("ask") {
- 		options.Ask = remembered.Ask
+ 	applyRememberedCommonOptions(c, options, &remembered)
++	if !c.IsSet("confirm") && os.Getenv("DATABEAM_CROC_SAS_GATE") == "1" {
++		options.Confirm = false
++	}
+ 	if options.SharedSecret == "" {
+ 		options.SharedSecret = remembered.SharedSecret
  	}
--	if !c.IsSet("confirm") {
-+	if !c.IsSet("confirm") && os.Getenv("DATABEAM_CROC_SAS_GATE") != "1" {
- 		options.Confirm = remembered.Confirm
- 	}
- 	if !c.IsSet("quiet") {
-@@ -1073,7 +1111,9 @@ func receive(c *cli.Context) (err error) {
+@@ -1184,7 +1225,9 @@ func receive(c *cli.Context) (err error) {
  		Stdout:            c.Bool("stdout"),
  		Ask:               c.Bool("ask"),
  		Confirm:           c.Bool("confirm"),
@@ -96,7 +92,7 @@ index 30a960b..7dad36c 100644
  		OnlyLocal:         c.Bool("local"),
  		IP:                c.String("ip"),
 diff --git a/src/cli/sas.go b/src/cli/sas.go
-index d2141df..1d0082e 100644
+index d2141df018e09e72e6170ec790aa4650badffede..1d0082e892072b0888de06879a11c6ac061b8358 100644
 --- a/src/cli/sas.go
 +++ b/src/cli/sas.go
 @@ -2,6 +2,7 @@ package cli
@@ -134,7 +130,7 @@ index d2141df..1d0082e 100644
  	answer = strings.ToLower(strings.TrimSpace(answer))
  	return answer == "y" || answer == "yes"
 diff --git a/src/comm/comm.go b/src/comm/comm.go
-index 370acb3..c448c80 100644
+index cf0478ea1fa6b72e8568ce232ba18b6332d82343..ecb380a6f71eae06bd0b4728590564a3d524249a 100644
 --- a/src/comm/comm.go
 +++ b/src/comm/comm.go
 @@ -38,8 +38,18 @@ const messageBodyReadTimeout = 10 * time.Minute
@@ -157,7 +153,7 @@ index 370acb3..c448c80 100644
 +	c.writeMu.Unlock()
  }
  
- // NewConnection gets a new comm to a tcp address
+ // ProxyURL selects SOCKS5 before HTTP and supplies a scheme for bare addresses.
 @@ -202,11 +212,42 @@ func (c *Comm) Write(b []byte) (n int, err error) {
  }
  
@@ -274,7 +270,7 @@ index 370acb3..c448c80 100644
  func (c *Comm) Send(message []byte) (err error) {
  	_, err = c.Write(message)
 diff --git a/src/comm/comm_test.go b/src/comm/comm_test.go
-index 0d02700..2cb7828 100644
+index c271ce1d6dd72c27f7fde64a43e631f530a9269c..5fa7990414b4fc26882df728c7c0fe8f5151f9cb 100644
 --- a/src/comm/comm_test.go
 +++ b/src/comm/comm_test.go
 @@ -5,6 +5,7 @@ import (
@@ -285,7 +281,7 @@ index 0d02700..2cb7828 100644
  	"io"
  	"net"
  	"testing"
-@@ -303,3 +304,75 @@ func benchmarkFrameWriter(b *testing.B, payloadSize int, write func(net.Conn) er
+@@ -321,3 +322,75 @@ func benchmarkFrameWriter(b *testing.B, payloadSize int, write func(net.Conn) er
  		b.Fatal(err)
  	}
  }
@@ -363,17 +359,17 @@ index 0d02700..2cb7828 100644
 +}
 diff --git a/src/croc/.gitignore b/src/croc/.gitignore
 new file mode 100644
-index 0000000..7a694c9
+index 0000000000000000000000000000000000000000..7a694c9699a986b9adf1f6cb8a18a6e923e47ed9
 --- /dev/null
 +++ b/src/croc/.gitignore
 @@ -0,0 +1 @@
 +LICENSE
 \ No newline at end of file
 diff --git a/src/croc/bundle.go b/src/croc/bundle.go
-index 662bf02..46099a0 100644
+index 424adea269395150a1bc275aa5f520167175ba5d..31fb200e8b3617f556b262ed308b9dc274a3c14c 100644
 --- a/src/croc/bundle.go
 +++ b/src/croc/bundle.go
-@@ -648,6 +648,7 @@ func (c *Client) finishReceivedBundle(unit *bundleReceiveUnit) error {
+@@ -646,6 +646,7 @@ func (c *Client) finishReceivedBundle(unit *bundleReceiveUnit) error {
  // All verification precedes any publication. Staged files are private, and
  // every cleanup path leaves already-published members in place.
  func (c *Client) verifyAndCommitBundle(spool *os.File) (result error) {
@@ -381,7 +377,7 @@ index 662bf02..46099a0 100644
  	started := time.Now()
  	s := c.bundleState()
  	payloadHash := xxhash.New()
-@@ -810,6 +811,10 @@ func recheckBundleDestination(root *receivefs.Root, file FileInfo) error {
+@@ -802,6 +803,10 @@ func recheckBundleDestination(root *receivefs.Root, file FileInfo) error {
  }
  
  func (c *Client) newBundleProgress(indices []int, offsets []int64) func(int64, int) {
@@ -392,7 +388,7 @@ index 662bf02..46099a0 100644
  	// Render only original names and sizes. The payload ID and temporary filename
  	// never become visible in normal output, including sender progress.
  	var mu sync.Mutex
-@@ -826,8 +831,17 @@ func (c *Client) newBundleProgress(indices []int, offsets []int64) func(int64, i
+@@ -818,8 +823,17 @@ func (c *Client) newBundleProgress(indices []int, offsets []int64) func(int64, i
  	return func(position int64, length int) {
  		mu.Lock()
  		defer mu.Unlock()
@@ -412,7 +408,7 @@ index 662bf02..46099a0 100644
  		for current < last && done[current] == sizes[current] {
  			current++
 diff --git a/src/croc/client_state.go b/src/croc/client_state.go
-index 8e96b79..a07b1c5 100644
+index 8e96b796c502038851ff39233711661e23bada6c..a07b1c5e978c9718c9e5812e6064ce6a13dce531 100644
 --- a/src/croc/client_state.go
 +++ b/src/croc/client_state.go
 @@ -102,6 +102,7 @@ func (c *Client) installRelayDataConnection(index int, connection *comm.Comm) bo
@@ -424,10 +420,10 @@ index 8e96b79..a07b1c5 100644
  	defer c.connectionsMu.Unlock()
  	if c.selectedDataTransport.Load() == selectedTransportTailcat {
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 46904a0..fbd223d 100644
+index bc2cfd6f6ccfd270f4c3529bb0ddbee9e4f28d3a..e9d26ef2a0e84adfee516e26806ad0c4dcfad112 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -79,12 +79,20 @@ const (
+@@ -78,12 +78,20 @@ const (
  	ReconnectVersion                   = 1
  	maxReconnectAttempts               = 10
  	reconnectCandidateHandshakeTimeout = 2 * time.Second
@@ -449,7 +445,7 @@ index 46904a0..fbd223d 100644
  }
  
  // Debug toggles debug mode
-@@ -152,6 +160,11 @@ type Options struct {
+@@ -154,6 +162,11 @@ type Options struct {
  	// stdin. It runs on a croc goroutine and must return when ctx ends. An
  	// error other than ctx's counts as no.
  	Prompt func(ctx context.Context, q Question) (bool, error) `json:"-"`
@@ -461,7 +457,7 @@ index 46904a0..fbd223d 100644
  }
  
  // TransportMode controls how a sender selects the file-data connection after
-@@ -263,6 +276,8 @@ type Client struct {
+@@ -270,6 +283,8 @@ type Client struct {
  	peerSAS                    bool
  	sasVerified                bool
  	sasPending                 bool
@@ -470,7 +466,7 @@ index 46904a0..fbd223d 100644
  	nextReconnectRoom          string
  	relayControlAddress        string
  	relayCapability            string
-@@ -319,6 +334,12 @@ type Client struct {
+@@ -322,6 +337,12 @@ type Client struct {
  	sourceSnapshots          []os.FileInfo
  	remainingPreparationOnce sync.Once
  	preparationErr           atomic.Value
@@ -483,7 +479,7 @@ index 46904a0..fbd223d 100644
  	exactHashMu              sync.Mutex
  	exactHashPending         int
  	exactHashLocal           []byte
-@@ -406,8 +427,8 @@ const (
+@@ -415,8 +436,8 @@ const (
  	implicitTailcatReadyFeature = "implicit-tailcat-ready-v1"
  	selectedTransportUnset      = 0
  	selectedTransportRelay      = 2
@@ -494,7 +490,7 @@ index 46904a0..fbd223d 100644
  	// Keep in sync with web/src/protocol/types.ts maxTextTransferBytes.
  	maxTextTransferBytes = 1 << 20
  )
-@@ -515,6 +536,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
+@@ -527,6 +548,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
  	c.senderRouteReady = make(chan struct{})
  	c.externalIPReady = make(chan struct{})
  	c.stop = newStop(context.Background())
@@ -504,7 +500,7 @@ index 46904a0..fbd223d 100644
  	return
  }
  
-@@ -839,13 +863,73 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
+@@ -863,13 +887,73 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
  	return nil
  }
  
@@ -578,7 +574,7 @@ index 46904a0..fbd223d 100644
  			log.Debugf("reconnect attempt %d after %s", attempt, delay)
  			timer := time.NewTimer(delay)
  			select {
-@@ -859,10 +943,17 @@ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) e
+@@ -883,10 +967,17 @@ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) e
  			}
  		}
  		if err := connectAttempt(attempt); err != nil {
@@ -599,7 +595,7 @@ index 46904a0..fbd223d 100644
  		} else {
  			lastErr = c.transfer()
  		}
-@@ -876,13 +967,15 @@ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) e
+@@ -900,13 +991,15 @@ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) e
  		if !c.canRetryTransfer(lastErr, attempt) {
  			return lastErr
  		}
@@ -621,7 +617,7 @@ index 46904a0..fbd223d 100644
  		c.closeAttempt()
  	}
  	return fmt.Errorf("transfer disconnected after %d reconnect attempts: %w", maxReconnectAttempts, lastErr)
-@@ -1374,6 +1467,9 @@ func exactPathExcluded(exclusions []string, candidate string) bool {
+@@ -1401,6 +1494,9 @@ func exactPathExcluded(exclusions []string, candidate string) bool {
  }
  
  func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
@@ -631,7 +627,7 @@ index 46904a0..fbd223d 100644
  	c.FilesToTransfer = filesInfo
  	c.sourceSnapshots = make([]os.FileInfo, len(filesInfo))
  	totalFilesSize := int64(0)
-@@ -1452,6 +1548,9 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
+@@ -1479,6 +1575,9 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
  	} else {
  		fmt.Fprintf(output, "\rSending %s (%s)\n", fname, utils.ByteCountDecimal(totalFilesSize))
  	}
@@ -641,7 +637,7 @@ index 46904a0..fbd223d 100644
  	return
  }
  
-@@ -1605,12 +1704,12 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
+@@ -1632,12 +1731,12 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
  		c.Options.RelayPorts = []string{c.Options.RelayPorts[0]}
  	}
  	c.markSenderRouteReady()
@@ -656,11 +652,16 @@ index 46904a0..fbd223d 100644
  }
  
  func (c *Client) senderWaitForHandshake(conn *comm.Comm) error {
-@@ -1743,9 +1842,17 @@ func (c *Client) senderWaitForHandshake(conn *comm.Comm) error {
+@@ -1770,13 +1869,21 @@ func (c *Client) senderWaitForHandshake(conn *comm.Comm) error {
  // that will next be used for compressed transfer messages. An actual read error
  // makes the connection unusable and must abort the transfer.
  func receiveControlFrame(conn *comm.Comm) ([]byte, error) {
+-	return receiveControlFrameWithBudget(conn, localProbeResponseTimeout)
 +	return receiveControlFrameWithTimeouts(conn, localProbeResponseTimeout, localProbeReadTimeout)
+ }
+ 
+ func receiveControlFrameWithBudget(conn *comm.Comm, responseBudget time.Duration) ([]byte, error) {
++	return receiveControlFrameWithTimeouts(conn, responseBudget, localProbeReadTimeout)
 +}
 +
 +// receiveControlFrameWithTimeouts reads the next non-keepalive control frame.
@@ -669,14 +670,14 @@ index 46904a0..fbd223d 100644
 +// times out at readTimeout.
 +func receiveControlFrameWithTimeouts(conn *comm.Comm, responseTimeout, readTimeout time.Duration) ([]byte, error) {
  	started := time.Now()
--	budget := started.Add(localProbeResponseTimeout)
+-	budget := started.Add(responseBudget)
 -	deadline := started.Add(localProbeReadTimeout)
 +	budget := started.Add(responseTimeout)
 +	deadline := started.Add(readTimeout)
  	for {
  		data, err := conn.ReceiveWithDeadline(deadline)
  		if err != nil {
-@@ -1753,6 +1860,9 @@ func receiveControlFrame(conn *comm.Comm) ([]byte, error) {
+@@ -1784,6 +1891,9 @@ func receiveControlFrameWithBudget(conn *comm.Comm, responseBudget time.Duration
  		}
  		if bytes.Equal(data, []byte{1}) {
  			log.Trace("got ping")
@@ -686,7 +687,7 @@ index 46904a0..fbd223d 100644
  			continue
  		}
  		if time.Now().After(budget) {
-@@ -1772,7 +1882,38 @@ func isFatalSenderRouteError(err error) bool {
+@@ -1803,7 +1913,38 @@ func isFatalSenderRouteError(err error) bool {
  		strings.Contains(errString, "message authentication failed")
  }
  
@@ -725,7 +726,7 @@ index 46904a0..fbd223d 100644
  	wait := c.senderRouteWaitOverride
  	if wait <= 0 {
  		wait = defaultAlternateSenderRouteTimeout
-@@ -1784,15 +1925,15 @@ func (c *Client) waitForAlternateSenderRoute(errchan <-chan error, originalErr e
+@@ -1815,15 +1956,15 @@ func (c *Client) waitForAlternateSenderRoute(errchan <-chan error, originalErr e
  	case <-c.senderRouteReady:
  		select {
  		case err := <-errchan:
@@ -744,7 +745,7 @@ index 46904a0..fbd223d 100644
  	case <-c.stop.ctx.Done():
  		return c.stop.ctx.Err()
  	}
-@@ -1805,6 +1946,73 @@ func (c *Client) lookupLocalIPs() ([]string, error) {
+@@ -1836,6 +1977,73 @@ func (c *Client) lookupLocalIPs() ([]string, error) {
  	return utils.GetLocalIPs()
  }
  
@@ -818,7 +819,7 @@ index 46904a0..fbd223d 100644
  func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
  	room := c.nextReconnectRoom
  	if room == "" {
-@@ -1814,26 +2022,58 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
+@@ -1845,26 +2053,58 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
  	if len(candidates) == 0 {
  		return fmt.Errorf("missing relay control address")
  	}
@@ -880,7 +881,7 @@ index 46904a0..fbd223d 100644
  			reconnectErrors = append(reconnectErrors, fmt.Sprintf("%s: %v", address, err))
  			continue
  		}
-@@ -1847,6 +2087,12 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
+@@ -1878,6 +2118,12 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
  		c.ExternalIP = ipaddr
  		return nil
  	}
@@ -893,7 +894,7 @@ index 46904a0..fbd223d 100644
  	return fmt.Errorf("could not reconnect to any relay: %s", strings.Join(reconnectErrors, "; "))
  }
  
-@@ -1861,6 +2107,7 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
+@@ -1892,6 +2138,7 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
  	}); err != nil {
  		return err
  	}
@@ -901,7 +902,7 @@ index 46904a0..fbd223d 100644
  	log.Debug("exchanged reconnect header message")
  	c.setReceiveStatus(receiveStatusWaitingForSender)
  	return nil
-@@ -1978,12 +2225,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -2041,12 +2288,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  			}
  			log.Debug("exchanged header message")
  			c.markSenderRouteReady()
@@ -916,7 +917,7 @@ index 46904a0..fbd223d 100644
  		}()
  	} else {
  		c.markExternalIPReady()
-@@ -2002,17 +2249,17 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -2065,17 +2312,17 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  	} else {
  		log.Debugf("error from errchan: %v", c.redactError(err))
  		if strings.Contains(err.Error(), "could not secure channel") {
@@ -937,7 +938,7 @@ index 46904a0..fbd223d 100644
  }
  
  func showReceiveCommandQrCode(command string) {
-@@ -2279,39 +2526,19 @@ func (c *Client) Receive() (err error) {
+@@ -2262,39 +2509,19 @@ func (c *Client) Receive() (err error) {
  		if len(ips) > 1 {
  			port := ips[0]
  			ips = ips[1:]
@@ -989,7 +990,7 @@ index 46904a0..fbd223d 100644
  				log.Debugf("local connection established to %s", serverTry)
  				log.Debugf("banner: %s", banner2)
  				// reset to the local port
-@@ -2321,7 +2548,6 @@ func (c *Client) Receive() (err error) {
+@@ -2304,7 +2531,6 @@ func (c *Client) Receive() (err error) {
  				c.ExternalIP = externalIP
  				c.connection(0).Close()
  				c.setConnection(0, conn)
@@ -997,15 +998,7 @@ index 46904a0..fbd223d 100644
  			}
  		}
  	}
-@@ -2409,13 +2635,23 @@ func (c *Client) transfer() (err error) {
- 			Version:  pakekey.ProtocolVersion,
- 			Bytes:    c.pakeInitiator,
- 			Bytes2:   []byte(c.Options.Curve),
--			Features: c.pakeFeatures(),
-+			Features: withDataBeamPeerVpnFeature(c.pakeFeatures()),
- 		})
- 		if err != nil {
- 			return
+@@ -2392,6 +2618,16 @@ func (c *Client) transfer() (err error) {
  		}
  	}
  
@@ -1022,7 +1015,7 @@ index 46904a0..fbd223d 100644
  	type controlResult struct {
  		data []byte
  		err  error
-@@ -2471,6 +2707,12 @@ controlLoop:
+@@ -2447,6 +2683,12 @@ controlLoop:
  				break controlLoop
  			}
  			continue
@@ -1035,7 +1028,7 @@ index 46904a0..fbd223d 100644
  		case <-attempt.ctx.Done():
  			err = context.Cause(attempt.ctx)
  			break controlLoop
-@@ -2499,10 +2741,16 @@ controlLoop:
+@@ -2475,10 +2717,16 @@ controlLoop:
  			case reportedErr := <-attempt.errc:
  				err = reportedErr
  			default:
@@ -1055,7 +1048,7 @@ index 46904a0..fbd223d 100644
  				}
  			}
  			break
-@@ -2511,6 +2759,12 @@ controlLoop:
+@@ -2487,6 +2735,12 @@ controlLoop:
  			log.Trace("got ping")
  			continue
  		}
@@ -1068,15 +1061,7 @@ index 46904a0..fbd223d 100644
  		done, err = c.processMessage(data, attempt)
  		if err != nil {
  			log.Debugf("failed to process transfer frame (%d bytes)", len(data))
-@@ -2899,6 +3153,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
- 	if m.Version != pakekey.ProtocolVersion {
- 		return incompatiblePakeVersionError{got: m.Version}
- 	}
-+	c.recordPeerVpnFromFeatures(m.Features)
- 	c.peerSAS = supportsFeature(m.Features, sas.Feature)
- 	c.tailcat.peerCapable = supportsFeature(m.Features, tailcatFeature)
- 	c.tailcat.peerRequired = supportsFeature(m.Features, tailcatRequiredFeature)
-@@ -2955,7 +3210,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
+@@ -2929,7 +3183,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
  			Version:  pakekey.ProtocolVersion,
  			Bytes:    c.pakeResponder,
  			Bytes2:   salt,
@@ -1085,7 +1070,7 @@ index 46904a0..fbd223d 100644
  		})
  		if err != nil {
  			return pakeHandshakeError{err: err}
-@@ -3161,6 +3416,9 @@ func (c *Client) finishDataTransportActivation() error {
+@@ -3139,6 +3393,9 @@ func (c *Client) finishDataTransportActivation() error {
  		return nil
  	}
  	log.Debug("peer endpoint metadata will use existing transfer messages")
@@ -1095,7 +1080,7 @@ index 46904a0..fbd223d 100644
  	c.updateLifecycle(func(state *transferLifecycle) { state.ChannelSecured = true })
  	c.markStartup("transport-ready")
  	if !c.Options.IsSender {
-@@ -3186,6 +3444,9 @@ func (c *Client) processExternalIP(m message.Message) (done bool, err error) {
+@@ -3164,6 +3421,9 @@ func (c *Client) processExternalIP(m message.Message) (done bool, err error) {
  	}
  	c.ExternalIPConnected = preferredPeerIP(c.ExternalIPConnected, m.Message)
  	log.Debug("peer endpoint metadata exchange completed")
@@ -1105,7 +1090,7 @@ index 46904a0..fbd223d 100644
  	c.updateLifecycle(func(state *transferLifecycle) { state.ChannelSecured = true })
  	c.markStartup("transport-ready")
  	if !c.Options.IsSender {
-@@ -3229,6 +3490,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
+@@ -3207,6 +3467,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
  	case message.TypeBundleRequest, message.TypeBundleOffer, message.TypeBundleReady, message.TypeBundleDone, message.TypeBundleClosed:
  		err = bundleVisibleError(c.processBundleMessage(m, attempt))
  	case message.TypeFinished:
@@ -1113,7 +1098,7 @@ index 46904a0..fbd223d 100644
  		err = message.Send(c.connection(0), c.Key, message.Message{
  			Type: message.TypeFinished,
  		})
-@@ -3481,6 +3743,7 @@ func (c *Client) recipientInitializeFile() (err error) {
+@@ -3462,6 +3723,7 @@ func (c *Client) recipientInitializeFile() (err error) {
  
  func (c *Client) recipientGetFileReady(finished bool) (err error) {
  	if finished {
@@ -1121,7 +1106,7 @@ index 46904a0..fbd223d 100644
  		// TODO: do the last finishing stuff
  		log.Debug("finished")
  		err = message.Send(c.connection(0), c.Key, message.Message{
-@@ -3800,6 +4063,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+@@ -3771,6 +4033,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
  }
  
  func (c *Client) setBar() {
@@ -1129,7 +1114,7 @@ index 46904a0..fbd223d 100644
  	description := fmt.Sprintf("%-*s", c.longestFilename, c.FilesToTransfer[c.FilesToTransferCurrentNum].Name)
  	folder, _ := filepath.Split(c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderRemote)
  	if folder == "./" {
-@@ -3817,6 +4081,13 @@ func (c *Client) setBar() {
+@@ -3788,6 +4051,13 @@ func (c *Client) setBar() {
  		c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
  		models.TCP_BUFFER_SIZE/2,
  	)
@@ -1143,7 +1128,7 @@ index 46904a0..fbd223d 100644
  	if byteToDo > 0 {
  		bytesDone := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size - byteToDo
  		log.Debug(byteToDo)
-@@ -3946,6 +4217,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+@@ -3917,6 +4187,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
  			return
  		}
  		c.TotalSent += int64(len(data[8:]))
@@ -1151,7 +1136,7 @@ index 46904a0..fbd223d 100644
  		c.TotalChunksTransferred++
  		finished := c.TotalChunksTransferred == c.CurrentFileChunkCount ||
  			c.TotalSent == c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
-@@ -3955,6 +4227,11 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+@@ -3926,6 +4197,11 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
  		c.receiveMutex.Unlock()
  
  		c.addProgress(int64(len(data[8:])))
@@ -1163,7 +1148,7 @@ index 46904a0..fbd223d 100644
  		if finished {
  			log.Debug("finished receiving!")
  			if err = receiveFile.Close(); err != nil {
-@@ -4021,6 +4298,7 @@ func chunkFits(size int64, position uint64, payloadLength int) error {
+@@ -3992,6 +4268,7 @@ func chunkFits(size int64, position uint64, payloadLength int) error {
  }
  
  func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *requestedChunkQueue, attempt *transferAttemptState) {
@@ -1171,7 +1156,7 @@ index 46904a0..fbd223d 100644
  	defer func() {
  		if r := recover(); r != nil {
  			attempt.report(fmt.Errorf("send data panic: %v", r))
-@@ -4098,6 +4376,11 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
+@@ -4069,6 +4346,11 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
  				queue.progress(readingPos, n)
  			} else {
  				c.addProgress(int64(n))
@@ -1184,7 +1169,7 @@ index 46904a0..fbd223d 100644
  			c.mutex.Lock()
  			c.TotalSent += int64(n)
 diff --git a/src/croc/ctx.go b/src/croc/ctx.go
-index 67089a2..81013c8 100644
+index 67089a236e5a70a7d494d07ba00519f92b84ad0c..81013c8d854cdf9db207e0c08c8836d86c34455e 100644
 --- a/src/croc/ctx.go
 +++ b/src/croc/ctx.go
 @@ -3,13 +3,16 @@ package croc
@@ -1231,7 +1216,7 @@ index 67089a2..81013c8 100644
  			c.closeAttempt()
 diff --git a/src/croc/databeam_compatibility_test.go b/src/croc/databeam_compatibility_test.go
 new file mode 100644
-index 0000000..db66ede
+index 0000000000000000000000000000000000000000..db66ede841d3df23626c708f51ecf26442e83735
 --- /dev/null
 +++ b/src/croc/databeam_compatibility_test.go
 @@ -0,0 +1,190 @@
@@ -1427,7 +1412,7 @@ index 0000000..db66ede
 +}
 diff --git a/src/croc/databeam_local_probe_test.go b/src/croc/databeam_local_probe_test.go
 new file mode 100644
-index 0000000..208427a
+index 0000000000000000000000000000000000000000..208427afbb7ec0c6c00e204f406c3923b1aaf146
 --- /dev/null
 +++ b/src/croc/databeam_local_probe_test.go
 @@ -0,0 +1,54 @@
@@ -1487,7 +1472,7 @@ index 0000000..208427a
 +}
 diff --git a/src/croc/databeam_preparation.go b/src/croc/databeam_preparation.go
 new file mode 100644
-index 0000000..966602d
+index 0000000000000000000000000000000000000000..966602d9c25213cff764a768f428be3aca990350
 --- /dev/null
 +++ b/src/croc/databeam_preparation.go
 @@ -0,0 +1,154 @@
@@ -1647,7 +1632,7 @@ index 0000000..966602d
 +}
 diff --git a/src/croc/databeam_preparation_test.go b/src/croc/databeam_preparation_test.go
 new file mode 100644
-index 0000000..ca2cd97
+index 0000000000000000000000000000000000000000..ca2cd979e9d55284e8115b20cf3b40a980e62c2a
 --- /dev/null
 +++ b/src/croc/databeam_preparation_test.go
 @@ -0,0 +1,154 @@
@@ -1807,7 +1792,7 @@ index 0000000..ca2cd97
 +}
 diff --git a/src/croc/databeam_route_display_test.go b/src/croc/databeam_route_display_test.go
 new file mode 100644
-index 0000000..bb03391
+index 0000000000000000000000000000000000000000..bb033912a86e48045f08ceb12b8426f8c9ff9ff4
 --- /dev/null
 +++ b/src/croc/databeam_route_display_test.go
 @@ -0,0 +1,23 @@
@@ -1836,7 +1821,7 @@ index 0000000..bb03391
 +}
 diff --git a/src/croc/databeam_sas_test.go b/src/croc/databeam_sas_test.go
 new file mode 100644
-index 0000000..695cd69
+index 0000000000000000000000000000000000000000..695cd69cac0c509ce9b0099df59a3e20e4dee936
 --- /dev/null
 +++ b/src/croc/databeam_sas_test.go
 @@ -0,0 +1,137 @@
@@ -1979,7 +1964,7 @@ index 0000000..695cd69
 +}
 diff --git a/src/croc/databeam_transfer.go b/src/croc/databeam_transfer.go
 new file mode 100644
-index 0000000..cafc9f5
+index 0000000000000000000000000000000000000000..cafc9f52ae5e310fb50efd071717b34461510d66
 --- /dev/null
 +++ b/src/croc/databeam_transfer.go
 @@ -0,0 +1,200 @@
@@ -2185,7 +2170,7 @@ index 0000000..cafc9f5
 +}
 diff --git a/src/croc/databeam_transfer_test.go b/src/croc/databeam_transfer_test.go
 new file mode 100644
-index 0000000..9846ed6
+index 0000000000000000000000000000000000000000..9846ed6ba09c6411d26bd9c388fd8d68857e97b9
 --- /dev/null
 +++ b/src/croc/databeam_transfer_test.go
 @@ -0,0 +1,228 @@
@@ -2419,7 +2404,7 @@ index 0000000..9846ed6
 +}
 diff --git a/src/croc/databeam_vpn.go b/src/croc/databeam_vpn.go
 new file mode 100644
-index 0000000..507271d
+index 0000000000000000000000000000000000000000..507271d3c0ac9c5e63ee22d5df95c47618be93a8
 --- /dev/null
 +++ b/src/croc/databeam_vpn.go
 @@ -0,0 +1,45 @@
@@ -2470,7 +2455,7 @@ index 0000000..507271d
 +}
 diff --git a/src/croc/databeam_vpn_test.go b/src/croc/databeam_vpn_test.go
 new file mode 100644
-index 0000000..51c3807
+index 0000000000000000000000000000000000000000..51c380746e2b81e8438574621e388bb2e46b19a6
 --- /dev/null
 +++ b/src/croc/databeam_vpn_test.go
 @@ -0,0 +1,124 @@
@@ -2599,7 +2584,7 @@ index 0000000..51c3807
 +	}
 +}
 diff --git a/src/croc/file_preparation.go b/src/croc/file_preparation.go
-index 8de8a0d..e64d52e 100644
+index 8de8a0d7ddddda643eca1dffdbe819ae9ce6bfa7..e64d52edfc234d0493b7eb3c04f9b1e7b9dcfb3b 100644
 --- a/src/croc/file_preparation.go
 +++ b/src/croc/file_preparation.go
 @@ -3,6 +3,7 @@ package croc
@@ -2635,12 +2620,51 @@ index 8de8a0d..e64d52e 100644
  	log.Debugf("hashed %s to %x using %s", fullPath, hash, algorithm)
  	return nil
  }
+diff --git a/src/croc/pq.go b/src/croc/pq.go
+index f6f44e05b216afd897b9a6d67f19012faa3166a7..8997df18c98b13e47faffa4b4300457aa885dafd 100644
+--- a/src/croc/pq.go
++++ b/src/croc/pq.go
+@@ -59,6 +59,7 @@ func pqFrame(m message.Message) pakekey.PQFrame {
+ 	return pakekey.PQFrame{Version: m.Version, Step: m.Num, Suite: m.Message, Nonce: m.Bytes2, Payload: m.Bytes, Features: m.Features}
+ }
+ func (c *Client) recordPeerFeatures(features []string) {
++	c.recordPeerVpnFromFeatures(features)
+ 	c.peerSAS = supportsFeature(features, sas.Feature)
+ 	c.tailcat.peerCapable = supportsFeature(features, tailcatFeature)
+ 	c.tailcat.peerRequired = supportsFeature(features, tailcatRequiredFeature)
+@@ -76,7 +77,7 @@ func (c *Client) startPeerPake() error {
+ 	if c.transferPakeMode() == pakekey.ModePQ {
+ 		var first pakekey.PQFrame
+ 		var err error
+-		c.pqInitiator, first, err = pakekey.StartPQ([]byte(c.pakePassphrase), pakekey.PurposeTransfer, c.Options.RoomName, c.pakeFeatures())
++		c.pqInitiator, first, err = pakekey.StartPQ([]byte(c.pakePassphrase), pakekey.PurposeTransfer, c.Options.RoomName, withDataBeamPeerVpnFeature(c.pakeFeatures()))
+ 		if err != nil {
+ 			return pakeHandshakeError{err: err}
+ 		}
+@@ -85,7 +86,7 @@ func (c *Client) startPeerPake() error {
+ 	}
+ 	c.pakeInitiator = append([]byte(nil), c.Pake.Bytes()...)
+ 	c.pakeCurve = c.Options.Curve
+-	offer := message.Message{Type: message.TypePAKE, Version: pakekey.ProtocolVersion, Bytes: c.pakeInitiator, Bytes2: []byte(c.Options.Curve), Features: c.pakeFeatures()}
++	offer := message.Message{Type: message.TypePAKE, Version: pakekey.ProtocolVersion, Bytes: c.pakeInitiator, Bytes2: []byte(c.Options.Curve), Features: withDataBeamPeerVpnFeature(c.pakeFeatures())}
+ 	if c.Options.PAKE != pakekey.ModeSPAKE2 {
+ 		var err error
+ 		c.pakeUpgradeBinding, err = pakekey.PQUpgradeFeature(pqFrame(offer))
+@@ -114,7 +115,7 @@ func (c *Client) processMessagePQ(m message.Message) error {
+ 			if err := pakekey.ValidatePQUpgrade(m.Features, c.pakeUpgradeBinding); err != nil {
+ 				return pakeHandshakeError{err: err}
+ 			}
+-			state, second, err := pakekey.RespondPQ([]byte(c.pakePassphrase), pakekey.PurposeTransfer, c.Options.RoomName, pqFrame(m), c.pakeFeatures())
++			state, second, err := pakekey.RespondPQ([]byte(c.pakePassphrase), pakekey.PurposeTransfer, c.Options.RoomName, pqFrame(m), withDataBeamPeerVpnFeature(c.pakeFeatures()))
+ 			if err != nil {
+ 				return pakeHandshakeError{err: err}
+ 			}
 diff --git a/src/croc/receive_preflight.go b/src/croc/receive_preflight.go
-index 9d5b51f..74602e4 100644
+index e8a20e4d08172dae0789f48893abcc4d610b5870..d9e68944c17f5d670e15908348d7a1c434ef3179 100644
 --- a/src/croc/receive_preflight.go
 +++ b/src/croc/receive_preflight.go
-@@ -43,6 +43,7 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
- 	}
+@@ -39,6 +39,7 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
+ 	exists := err == nil
  	matches := false
  	if exists && file.Size > 0 && file.Symlink == "" && stat.Mode().IsRegular() && stat.Size() == file.Size {
 +		c.dataBeamVerifying()
@@ -2648,10 +2672,10 @@ index 9d5b51f..74602e4 100644
  		if err != nil {
  			return receiveDecision{}, fmt.Errorf("hash existing destination %q: %w", destination, err)
 diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
-index 2c3e529..428ff6c 100644
+index 2be19e2b1b524d813335ab269eb456f00a3cca14..0c0195f361de1cc029bec66db2cc4cdeec3920e0 100644
 --- a/src/croc/relay_dial.go
 +++ b/src/croc/relay_dial.go
-@@ -114,7 +114,7 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
+@@ -152,7 +152,7 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
  }
  
  func (c *Client) connectRelayControlContext(ctx context.Context, addresses ...string) (relayControlResult, error) {
@@ -2661,7 +2685,7 @@ index 2c3e529..428ff6c 100644
  		return relayControlResult{}, err
  	}
 diff --git a/src/croc/sas.go b/src/croc/sas.go
-index aab3573..dd61ff1 100644
+index aab3573984505df5478f249c2a72bf7a45115333..dd61ff1b1b4a8413d86e4bfd0123b5634424a545 100644
 --- a/src/croc/sas.go
 +++ b/src/croc/sas.go
 @@ -4,9 +4,11 @@ import (
@@ -2801,10 +2825,10 @@ index aab3573..dd61ff1 100644
  	s.close()
  	return c.activateSecureChannel(a)
 diff --git a/src/croc/terminal_display.go b/src/croc/terminal_display.go
-index c8e11a0..fa3a526 100644
+index 0e75042a831b99307b1e6888522d22189ac62a35..5b21dd20397554ec06600356eb6ed46f7819840f 100644
 --- a/src/croc/terminal_display.go
 +++ b/src/croc/terminal_display.go
-@@ -42,11 +42,17 @@ func clearReceiveStatus(output io.Writer, width int) {
+@@ -44,11 +44,17 @@ func clearReceiveStatus(output io.Writer, width int) {
  
  func (c *Client) setReceiveStatus(status string) {
  	output, _ := termui.Output(os.Stderr)
@@ -2824,7 +2848,7 @@ index c8e11a0..fa3a526 100644
  	}
  	output, _ := termui.Output(os.Stderr)
 diff --git a/src/croc/terminal_display_test.go b/src/croc/terminal_display_test.go
-index aece073..ec4bf05 100644
+index 2ec67e7528e80813036699b6ff2a00b733e65a3e..8d5cb33724f9a6d51df6a214068bf0b31b00edf9 100644
 --- a/src/croc/terminal_display_test.go
 +++ b/src/croc/terminal_display_test.go
 @@ -1,6 +1,7 @@
@@ -2835,7 +2859,7 @@ index aece073..ec4bf05 100644
  	"strings"
  	"testing"
  )
-@@ -115,3 +116,37 @@ func TestReceiveStatusReplacesAndClearsTerminalLine(t *testing.T) {
+@@ -157,3 +158,37 @@ func TestReceiveStatusReplacesAndClearsTerminalLine(t *testing.T) {
  		t.Fatalf("receive status output = %q; want %q", got, want)
  	}
  }
@@ -2874,10 +2898,10 @@ index aece073..ec4bf05 100644
 +	}
 +}
 diff --git a/src/message/message.go b/src/message/message.go
-index 5360a78..d32c4dd 100644
+index 5c4d006d0d89389a8ef77ac879ced33ed7ae088e..48966dc5f73107f96e41006c27a056d1a14a933c 100644
 --- a/src/message/message.go
 +++ b/src/message/message.go
-@@ -74,6 +74,7 @@ type Message struct {
+@@ -75,6 +75,7 @@ type Message struct {
  	Message  string   `json:"m,omitempty"`
  	Bytes    []byte   `json:"b,omitempty"`
  	Bytes2   []byte   `json:"b2,omitempty"`
@@ -2886,29 +2910,10 @@ index 5360a78..d32c4dd 100644
  	Features []string `json:"f,omitempty"`
  }
 diff --git a/src/tcp/tcp.go b/src/tcp/tcp.go
-index 7d3b3a9..de3bfe6 100644
+index 6cd0ab2b714dc273f7529e98e9cb7200f1685e03..3d8a3029ed28320658d62f6919f7d023007fc141 100644
 --- a/src/tcp/tcp.go
 +++ b/src/tcp/tcp.go
-@@ -362,14 +362,15 @@ func (s *server) serve(listener net.Listener) error {
- 					s.rooms.Unlock()
- 					break
- 				}
--				if roomData.first != nil {
--					errSend := roomData.first.Send([]byte{1})
-+				firstConn := roomData.first
-+				s.rooms.Unlock()
-+				if firstConn != nil {
-+					errSend := firstConn.SendWithTimeout([]byte{1}, 5*time.Second)
- 					if errSend != nil {
- 						log.Debug(errSend)
- 						deleteIt = true
- 					}
- 				}
--				s.rooms.Unlock()
- 				if deleteIt {
- 					s.deleteRoom(room)
- 					break
-@@ -519,6 +520,13 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
+@@ -520,6 +520,13 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
  		if sendErr := send(enc); sendErr != nil {
  			return handshakeResult{}, fmt.Errorf("send error: %w", sendErr)
  		}
@@ -2922,7 +2927,7 @@ index 7d3b3a9..de3bfe6 100644
  		return handshakeResult{}, passwordErr
  	}
  
-@@ -528,11 +536,11 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
+@@ -529,11 +536,11 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
  	// after this bounded wait and then send the room as before.
  	var earlyRoom []byte
  	if s.fastAdmission != nil && s.banner != "" {
@@ -2936,7 +2941,7 @@ index 7d3b3a9..de3bfe6 100644
  		if err != nil {
  			if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
  				return handshakeResult{}, err
-@@ -891,20 +899,62 @@ func ConnectToTCPServerControl(address, password, room string, timelimit ...time
+@@ -893,20 +900,62 @@ func ConnectToTCPServerControl(address, password, room string, timelimit ...time
  
  // ConnectToTCPServerControlContext joins a control room and closes the
  // connection if the caller cancels during dialing or relay authentication.
@@ -3005,7 +3010,7 @@ index 7d3b3a9..de3bfe6 100644
  		c.Close()
  		c = nil
  		log.Debug(err)
-@@ -927,10 +977,16 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+@@ -929,10 +978,16 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
  		if len(timelimit) > 0 {
  			timeout = timelimit[0]
  		}
@@ -3025,7 +3030,7 @@ index 7d3b3a9..de3bfe6 100644
  			var request []byte
  			request, err = encodeFastAdmissionRequest(capability, room)
  			if err == nil {
-@@ -940,17 +996,23 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+@@ -942,17 +997,23 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
  				var confirmation []byte
  				confirmation, err = c.Receive()
  				if err == nil && bytes.Equal(confirmation, []byte("ok")) {
@@ -3051,7 +3056,7 @@ index 7d3b3a9..de3bfe6 100644
  					c.Close()
  					return nil, "", "", false, errors.New("relay room full")
  				}
-@@ -958,6 +1020,7 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
+@@ -960,6 +1021,7 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
  			stopClose()
  			c.Close()
  		}
@@ -3059,7 +3064,7 @@ index 7d3b3a9..de3bfe6 100644
  		log.Debug("fast relay admission unavailable; retrying legacy handshake")
  	}
  	c, banner, ipaddr, _, err = ConnectToTCPServerControlContext(ctx, address, password, room, timelimit...)
-@@ -975,6 +1038,11 @@ func HandshakeTCPServer(c *comm.Comm, password, room string) (banner string, ipa
+@@ -977,6 +1039,11 @@ func HandshakeTCPServer(c *comm.Comm, password, room string) (banner string, ipa
  // HandshakeTCPServerCapability is HandshakeTCPServer plus the optional opaque
  // data-port capability advertised by an upgraded relay.
  func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner string, ipaddr string, capability string, err error) {
@@ -3071,7 +3076,7 @@ index 7d3b3a9..de3bfe6 100644
  	defer func() { err = redact.Error(err, password, room) }()
  
  	// get PAKE connection with server to establish strong key to transfer info
-@@ -1027,26 +1095,26 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
+@@ -1029,26 +1096,26 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
  		return
  	}
  
@@ -3112,7 +3117,7 @@ index 7d3b3a9..de3bfe6 100644
  		log.Debug(err)
  		return
  	}
-@@ -1070,6 +1138,12 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
+@@ -1072,6 +1139,12 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
  	if len(parts) > 2 {
  		capability = parts[2]
  	}
@@ -3126,7 +3131,7 @@ index 7d3b3a9..de3bfe6 100644
  	enc, err = c.Receive()
  	if err != nil {
 diff --git a/src/tcp/tcp_test.go b/src/tcp/tcp_test.go
-index 68d2957..f9762e1 100644
+index c7fbee22285729ec78b9f32b91ae891ce2bc8a9c..fd8fe715ca2eb06d70607b87099d4d3531498ede 100644
 --- a/src/tcp/tcp_test.go
 +++ b/src/tcp/tcp_test.go
 @@ -12,8 +12,10 @@ import (
@@ -3140,7 +3145,7 @@ index 68d2957..f9762e1 100644
  	"github.com/stretchr/testify/assert"
  	"github.com/stretchr/testify/require"
  )
-@@ -1028,3 +1030,102 @@ func TestDualStackRelayBridgesIPv4AndIPv6(t *testing.T) {
+@@ -1025,3 +1027,102 @@ func TestDualStackRelayBridgesIPv4AndIPv6(t *testing.T) {
  	}
  	assert.Equal(t, want, got)
  }
@@ -3244,7 +3249,7 @@ index 68d2957..f9762e1 100644
 +	assert.Contains(t, badErr.Error(), "bad password")
 +}
 diff --git a/src/utils/ctx.go b/src/utils/ctx.go
-index 447167d..d1a9045 100644
+index 447167df8d1990f60ca16383096738bacfc55f79..d1a9045b444d13a9588209d9d37c8fd64452bd38 100644
 --- a/src/utils/ctx.go
 +++ b/src/utils/ctx.go
 @@ -27,13 +27,23 @@ var imoHashV2Domain = []byte("croc-imohash-v2\x00")
@@ -3286,7 +3291,7 @@ index 447167d..d1a9045 100644
  }
 diff --git a/src/utils/databeam_progress_test.go b/src/utils/databeam_progress_test.go
 new file mode 100644
-index 0000000..17f9cb5
+index 0000000000000000000000000000000000000000..17f9cb56646691d372075631cc647425e526e116
 --- /dev/null
 +++ b/src/utils/databeam_progress_test.go
 @@ -0,0 +1,35 @@

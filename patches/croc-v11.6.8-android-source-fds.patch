@@ -1,5 +1,5 @@
 diff --git a/src/croc/bundle.go b/src/croc/bundle.go
-index 9e771f9..903ced8 100644
+index ac6d19945acc2ea561a8c1dae651e8eb8661971f..e48f1459e5ee423ce8408ff1936a46a0e301e9c5 100644
 --- a/src/croc/bundle.go
 +++ b/src/croc/bundle.go
 @@ -24,6 +24,7 @@ import (
@@ -10,7 +10,7 @@ index 9e771f9..903ced8 100644
  )
  
  // Keep private spool/staging names out of ordinary error output while retaining
-@@ -429,7 +430,7 @@ func (c *Client) prepareBundle(request bundle.Request) (bundle.Offer, error) {
+@@ -427,7 +428,7 @@ func (c *Client) prepareBundle(request bundle.Request) (bundle.Offer, error) {
  			return bundle.Offer{}, err
  		}
  		info := c.FilesToTransfer[index]
@@ -19,7 +19,7 @@ index 9e771f9..903ced8 100644
  		if openErr != nil {
  			return bundle.Offer{}, openErr
  		}
-@@ -443,7 +444,7 @@ func (c *Client) prepareBundle(request bundle.Request) (bundle.Offer, error) {
+@@ -441,7 +442,7 @@ func (c *Client) prepareBundle(request bundle.Request) (bundle.Offer, error) {
  			return bundle.Offer{}, errors.New("bundle source changed before copy")
  		}
  		memberHash := xxhash.New()
@@ -29,10 +29,10 @@ index 9e771f9..903ced8 100644
  		after, statErr := file.Stat()
  		closeErr := file.Close()
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index e7d41a9..430f13a 100644
+index f4383c2ddacc76c4f7889f252ba984eef746cba3..3fd2d3b1198555d4876a51bbcb6458816e0864d0 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -1568,7 +1568,7 @@ const compressionSampleSize = 256 << 10
+@@ -1594,7 +1594,7 @@ const compressionSampleSize = 256 << 10
  // same sample budget spread across five windows, so a quiet intro or a header
  // does not select compression for an otherwise incompressible media file.
  func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []byte) {
@@ -41,7 +41,7 @@ index e7d41a9..430f13a 100644
  	if err != nil {
  		return true, compressedOutput
  	}
-@@ -1595,7 +1595,7 @@ func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []b
+@@ -1621,7 +1621,7 @@ func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []b
  		}
  		return compressible > windows/2, compressedOutput
  	}
@@ -50,7 +50,7 @@ index e7d41a9..430f13a 100644
  	if err != nil && err != io.EOF {
  		return true, compressedOutput
  	}
-@@ -4069,7 +4069,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+@@ -4062,7 +4062,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
  		if err = c.validateSourceUnchanged(c.FilesToTransferCurrentNum); err != nil {
  			return err
  		}
@@ -60,7 +60,7 @@ index e7d41a9..430f13a 100644
  		if err != nil {
  			return
 diff --git a/src/utils/ctx.go b/src/utils/ctx.go
-index 43f2919..b5158dd 100644
+index 43f29192e1f879f180e0fc4718740e40423df795..b5158ddcb046ab3e571a98536ea1a98e332b23d7 100644
 --- a/src/utils/ctx.go
 +++ b/src/utils/ctx.go
 @@ -119,7 +119,7 @@ func HashFileCtx(ctx context.Context, fname string, algorithm string, showProgre
@@ -73,7 +73,7 @@ index 43f2919..b5158dd 100644
  		return nil, err
  	}
 diff --git a/src/utils/databeam_source_adapter.go b/src/utils/databeam_source_adapter.go
-index 2ba2cae..e4ac8ea 100644
+index 2ba2caea4c31338c7b600b9a389472bb125cfcbb..e4ac8eaa583e0b27f1fc0bff67aba3aa0e09adfc 100644
 --- a/src/utils/databeam_source_adapter.go
 +++ b/src/utils/databeam_source_adapter.go
 @@ -1,34 +1,60 @@
@@ -166,7 +166,7 @@ index 2ba2cae..e4ac8ea 100644
  }
 diff --git a/src/utils/databeam_source_fd_android.go b/src/utils/databeam_source_fd_android.go
 new file mode 100644
-index 0000000..2ab8c70
+index 0000000000000000000000000000000000000000..2ab8c7000a056aad17a69a5f322847323ad0c630
 --- /dev/null
 +++ b/src/utils/databeam_source_fd_android.go
 @@ -0,0 +1,70 @@
@@ -242,7 +242,7 @@ index 0000000..2ab8c70
 +}
 diff --git a/src/utils/databeam_source_fd_other.go b/src/utils/databeam_source_fd_other.go
 new file mode 100644
-index 0000000..2105848
+index 0000000000000000000000000000000000000000..c95e333735953d91375d00eb487fd31c80d42114
 --- /dev/null
 +++ b/src/utils/databeam_source_fd_other.go
 @@ -0,0 +1,9 @@

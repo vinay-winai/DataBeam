@@ -1,5 +1,5 @@
 diff --git a/src/croc/databeam_managed_receive.go b/src/croc/databeam_managed_receive.go
-index a67be1e..adf891d 100644
+index a67be1e53f6db3e3c19dc64e2fbf58768fe1572b..adf891d1184dd77889d223cd56f2a8f25f5f7948 100644
 --- a/src/croc/databeam_managed_receive.go
 +++ b/src/croc/databeam_managed_receive.go
 @@ -15,6 +15,8 @@ import (
@@ -114,7 +114,7 @@ index a67be1e..adf891d 100644
  	for _, item := range r.Entries {
 diff --git a/src/croc/databeam_revision.go b/src/croc/databeam_revision.go
 new file mode 100644
-index 0000000..e0aaa19
+index 0000000000000000000000000000000000000000..e0aaa19b9273e78058e7827656343b199fc70499
 --- /dev/null
 +++ b/src/croc/databeam_revision.go
 @@ -0,0 +1,464 @@
@@ -584,7 +584,7 @@ index 0000000..e0aaa19
 +}
 diff --git a/src/croc/databeam_revision_test.go b/src/croc/databeam_revision_test.go
 new file mode 100644
-index 0000000..03055cb
+index 0000000000000000000000000000000000000000..03055cbd3c9efad83a4e744c54e5c3d0af26aea4
 --- /dev/null
 +++ b/src/croc/databeam_revision_test.go
 @@ -0,0 +1,303 @@
@@ -892,7 +892,7 @@ index 0000000..03055cb
 +	})
 +}
 diff --git a/src/receivefs/root.go b/src/receivefs/root.go
-index bc0b05a..16b3fb6 100644
+index 70e714afda763f10d184795b889b9fb8e7381ab3..f890945bf41400744426a2fb612311364b3a123b 100644
 --- a/src/receivefs/root.go
 +++ b/src/receivefs/root.go
 @@ -39,6 +39,10 @@ func OpenRoot(name string) (*Root, error) {

@@ -1,8 +1,8 @@
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index f10741b..40f0689 100644
+index e9d26ef2a0e84adfee516e26806ad0c4dcfad112..608c1049ede4ed9713e6af33764cdac3be7d64c6 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -2526,12 +2526,15 @@ func (c *Client) Receive() (err error) {
+@@ -2509,12 +2509,15 @@ func (c *Client) Receive() (err error) {
  		if len(ips) > 1 {
  			port := ips[0]
  			ips = ips[1:]
@@ -23,7 +23,7 @@ index f10741b..40f0689 100644
  				func(addr string, errConn error) {
 diff --git a/src/croc/databeam_android_local_route.go b/src/croc/databeam_android_local_route.go
 new file mode 100644
-index 0000000..43f464a
+index 0000000000000000000000000000000000000000..3475e0720e893c71bff7a2e66741717a76fa969d
 --- /dev/null
 +++ b/src/croc/databeam_android_local_route.go
 @@ -0,0 +1,110 @@
@@ -139,7 +139,7 @@ index 0000000..43f464a
 +}
 diff --git a/src/croc/databeam_android_local_route_test.go b/src/croc/databeam_android_local_route_test.go
 new file mode 100644
-index 0000000..115fdcb
+index 0000000000000000000000000000000000000000..d30e12ad4feb43382648788c60ac56c4a9e6e873
 --- /dev/null
 +++ b/src/croc/databeam_android_local_route_test.go
 @@ -0,0 +1,117 @@
@@ -261,10 +261,10 @@ index 0000000..115fdcb
 + }
 +}
 diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
-index 428ff6c..e789ffa 100644
+index 0c0195f361de1cc029bec66db2cc4cdeec3920e0..10899e4d88ef621b53a3680d6e0e454ddcaab191 100644
 --- a/src/croc/relay_dial.go
 +++ b/src/croc/relay_dial.go
-@@ -114,10 +114,18 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
+@@ -152,10 +152,18 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
  }
  
  func (c *Client) connectRelayControlContext(ctx context.Context, addresses ...string) (relayControlResult, error) {
@@ -283,7 +283,8 @@ index 428ff6c..e789ffa 100644
  	stopClose := context.AfterFunc(ctx, connection.Close)
  	banner, externalIP, capability, err := tcp.HandshakeTCPServerCapability(connection, c.Options.RelayPassword, c.Options.RoomName)
  	closeStopped := stopClose()
-@@ -216,7 +224,7 @@ func (c *Client) connectReceiverRelayControl(publicAddresses ...string) (relayCo
+@@ -253,7 +261,7 @@ func (c *Client) connectReceiverRelayControl(publicAddresses ...string) (relayCo
+ 			}
  			localPending = true
  			go func() {
 -				result, err := c.connectRelayControlContext(routeCtx, addresses...)
@@ -291,4 +292,3 @@ index 428ff6c..e789ffa 100644
  				attempt := receiverRelayAttempt{result: result, local: true, err: err}
  				select {
  				case attempts <- attempt:
- 				case <-routeCtx.Done():

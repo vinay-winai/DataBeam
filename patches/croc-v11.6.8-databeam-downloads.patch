@@ -1,8 +1,8 @@
 diff --git a/src/croc/bundle.go b/src/croc/bundle.go
-index 46099a0..9e771f9 100644
+index 31fb200e8b3617f556b262ed308b9dc274a3c14c..ac6d19945acc2ea561a8c1dae651e8eb8661971f 100644
 --- a/src/croc/bundle.go
 +++ b/src/croc/bundle.go
-@@ -798,6 +798,10 @@ func prepareBundleStage(root *receivefs.Root, name string, info FileInfo) error
+@@ -790,6 +790,10 @@ func prepareBundleStage(root *receivefs.Root, name string, info FileInfo) error
  
  func recheckBundleDestination(root *receivefs.Root, file FileInfo) error {
  	destination := path.Join(file.FolderRemote, file.Name)
@@ -14,7 +14,7 @@ index 46099a0..9e771f9 100644
  		return err
  	}
 diff --git a/src/croc/databeam_managed_receive.go b/src/croc/databeam_managed_receive.go
-index 9d1337b..a67be1e 100644
+index 9d1337beb23c35e352f34586461252229036248e..a67be1e53f6db3e3c19dc64e2fbf58768fe1572b 100644
 --- a/src/croc/databeam_managed_receive.go
 +++ b/src/croc/databeam_managed_receive.go
 @@ -1,17 +1,20 @@
@@ -88,10 +88,10 @@ index 9d1337b..a67be1e 100644
  }
  
 diff --git a/src/croc/receive_preflight.go b/src/croc/receive_preflight.go
-index 74602e4..5bc4eaf 100644
+index d9e68944c17f5d670e15908348d7a1c434ef3179..c1ccf126a8259ca66baed8368f2a94988444aa65 100644
 --- a/src/croc/receive_preflight.go
 +++ b/src/croc/receive_preflight.go
-@@ -115,7 +115,8 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
+@@ -111,7 +111,8 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
  		}
  		c.receiveChoices[index] = true
  	}
@@ -103,7 +103,7 @@ index 74602e4..5bc4eaf 100644
  func (c *Client) unusedReceiveName(root *receivefs.Root, index int) (string, error) {
 diff --git a/src/receivefs/open_nofollow_other.go b/src/receivefs/open_nofollow_other.go
 new file mode 100644
-index 0000000..c4b5c56
+index 0000000000000000000000000000000000000000..c4b5c56a4a09194ca6cb070c9602022587195f58
 --- /dev/null
 +++ b/src/receivefs/open_nofollow_other.go
 @@ -0,0 +1,12 @@
@@ -121,7 +121,7 @@ index 0000000..c4b5c56
 +}
 diff --git a/src/receivefs/open_nofollow_unix.go b/src/receivefs/open_nofollow_unix.go
 new file mode 100644
-index 0000000..3d4d94b
+index 0000000000000000000000000000000000000000..3d4d94bc6563adedbff5ec2fa93a5f4056587da2
 --- /dev/null
 +++ b/src/receivefs/open_nofollow_unix.go
 @@ -0,0 +1,13 @@
@@ -139,7 +139,7 @@ index 0000000..3d4d94b
 +	return os.OpenFile(path, flag|syscall.O_NOFOLLOW, perm)
 +}
 diff --git a/src/receivefs/root.go b/src/receivefs/root.go
-index 2feb14c..bc0b05a 100644
+index 08b9b8544c6e454161fcff229644a343cc77d70c..70e714afda763f10d184795b889b9fb8e7381ab3 100644
 --- a/src/receivefs/root.go
 +++ b/src/receivefs/root.go
 @@ -5,6 +5,7 @@ import (
@@ -280,9 +280,9 @@ index 2feb14c..bc0b05a 100644
  	clean, err := native(name, false)
  	if err != nil {
  		return err
-@@ -146,6 +231,32 @@ func (r *Root) Rename(oldName, newName string) error {
- // that appeared after preflight. Link supplies an atomic no-replace operation;
- // both names remain scoped to the receive root.
+@@ -145,6 +230,32 @@ func (r *Root) Rename(oldName, newName string) error {
+ // PublishNew publishes a staged regular file without replacing a destination
+ // that appeared after preflight. Both names remain scoped to the receive root.
  func (r *Root) PublishNew(staged, destination string) error {
 +	if physical, info, err := r.managedPath(destination); physical != "" || err != nil {
 +		if err != nil {
@@ -313,7 +313,7 @@ index 2feb14c..bc0b05a 100644
  	oldClean, err := native(staged, false)
  	if err != nil {
  		return err
-@@ -193,6 +304,12 @@ func (r *Root) Symlink(target, name string) error {
+@@ -192,6 +303,12 @@ func (r *Root) Symlink(target, name string) error {
  }
  
  func (r *Root) Chtimes(name string, atime, mtime time.Time) error {
@@ -327,7 +327,7 @@ index 2feb14c..bc0b05a 100644
  	if err != nil {
  		return err
 diff --git a/src/receivefs/root_test.go b/src/receivefs/root_test.go
-index 6be2697..ce66712 100644
+index 6be26979e69edb4a86655e0f1f0d1757b9cd138a..ce667123fcf51997990f48659b1fe05cd23a849f 100644
 --- a/src/receivefs/root_test.go
 +++ b/src/receivefs/root_test.go
 @@ -48,6 +48,80 @@ func TestPublishNewRefusesLateConflict(t *testing.T) {
