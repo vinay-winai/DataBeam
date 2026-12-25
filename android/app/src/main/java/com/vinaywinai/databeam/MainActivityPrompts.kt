@@ -250,6 +250,7 @@ internal fun MainActivity.showUpdateDialog(update:AppUpdateInfo){
     val openPlayStore={
         if(ensureOnlineForAction()){
             val market=Intent(Intent.ACTION_VIEW,Uri.parse(AppUpdateChecker.PLAY_STORE_MARKET_URI))
+                .setPackage("com.android.vending")
             runCatching{startActivity(market)}.onFailure{
                 openExternalUrl(AppUpdateChecker.PLAY_STORE_URL,"Could not open Play Store")
             }
