@@ -109,7 +109,7 @@ Fresh **v1.4.0** captures (Dark theme by default; Light theme shown in Desktop s
 
 | Settings (`Transfers` & `Relays`) |
 | --- |
-| <a href="docs/screenshots/v1.4.0/desktop/15_settings_transfers_relays.jpg"><img src="docs/screenshots/v1.4.0/desktop/15_settings_transfers_relays.jpg" alt="Desktop Transfers and Relays Checks" width="380"></a><br>Expanded `Transfers` and `Relays` showing custom loopback relay, 9 public Croc relays, ESM relay (IP masked), and Sendme relay all `Reachable`. |
+| <a href="docs/screenshots/v1.4.0/desktop/15_settings_transfers_relays.jpg"><img src="docs/screenshots/v1.4.0/desktop/15_settings_transfers_relays.jpg" alt="Desktop Transfers and Relays Checks" width="380"></a><br>Expanded `Transfers` and `Relays` showing custom loopback relay, 9 public Croc relays, public ESM relay, and Sendme relay all `Reachable`. |
 
 ### Mobile (`Android`, phone & tablet)
 
