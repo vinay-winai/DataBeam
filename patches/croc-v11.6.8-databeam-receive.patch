@@ -29,7 +29,7 @@ index 638777fee6a650008a65772502422bf961181158..61ca66d27e341c09131036eb40198e42
  		Overwrite:         c.Bool("overwrite"),
  		Rename:            c.Bool("rename"),
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 608c1049ede4ed9713e6af33764cdac3be7d64c6..e2490b9e8c83837d419c60e2ff57c529d7499664 100644
+index 82f54fb184511ca92717c7e4553512264cc0a186..2b29f229ca032978d19cebf76f0d04e70f6ac9c2 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
 @@ -327,6 +327,7 @@ type Client struct {
@@ -74,7 +74,7 @@ index 608c1049ede4ed9713e6af33764cdac3be7d64c6..e2490b9e8c83837d419c60e2ff57c529
  
  	// declined is set on the receiver when the user refuses to overwrite
  	// or resume the file, so nothing was written for it.
-@@ -2953,6 +2955,9 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
+@@ -2982,6 +2984,9 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
  		return true, err
  	}
  	c.Options.SendingText = senderInfo.SendingText
@@ -84,7 +84,7 @@ index 608c1049ede4ed9713e6af33764cdac3be7d64c6..e2490b9e8c83837d419c60e2ff57c529
  	c.TotalNumberOfContents = 0
  	if c.FilesToTransfer != nil {
  		for _, file := range c.FilesToTransfer {
-@@ -3726,6 +3731,9 @@ func (c *Client) recipientInitializeFile() (err error) {
+@@ -3755,6 +3760,9 @@ func (c *Client) recipientInitializeFile() (err error) {
  
  func (c *Client) recipientGetFileReady(finished bool) (err error) {
  	if finished {

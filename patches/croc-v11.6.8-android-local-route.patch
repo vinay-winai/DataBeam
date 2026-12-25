@@ -1,8 +1,8 @@
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index e9d26ef2a0e84adfee516e26806ad0c4dcfad112..608c1049ede4ed9713e6af33764cdac3be7d64c6 100644
+index 86d3969afa60519c94bb2ee6c2c9dd0604ce0c19..82f54fb184511ca92717c7e4553512264cc0a186 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -2509,12 +2509,15 @@ func (c *Client) Receive() (err error) {
+@@ -2538,12 +2538,15 @@ func (c *Client) Receive() (err error) {
  		if len(ips) > 1 {
  			port := ips[0]
  			ips = ips[1:]

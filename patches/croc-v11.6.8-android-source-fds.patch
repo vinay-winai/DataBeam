@@ -29,10 +29,10 @@ index ac6d19945acc2ea561a8c1dae651e8eb8661971f..e48f1459e5ee423ce8408ff1936a46a0
  		after, statErr := file.Stat()
  		closeErr := file.Close()
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index f4383c2ddacc76c4f7889f252ba984eef746cba3..3fd2d3b1198555d4876a51bbcb6458816e0864d0 100644
+index 6003c3628f2cb2a5607849828bc5408fb1c82cac..5992311322ca8d9f5d512c1e948a4414fb91212e 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -1594,7 +1594,7 @@ const compressionSampleSize = 256 << 10
+@@ -1623,7 +1623,7 @@ const compressionSampleSize = 256 << 10
  // same sample budget spread across five windows, so a quiet intro or a header
  // does not select compression for an otherwise incompressible media file.
  func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []byte) {
@@ -41,7 +41,7 @@ index f4383c2ddacc76c4f7889f252ba984eef746cba3..3fd2d3b1198555d4876a51bbcb645881
  	if err != nil {
  		return true, compressedOutput
  	}
-@@ -1621,7 +1621,7 @@ func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []b
+@@ -1650,7 +1650,7 @@ func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []b
  		}
  		return compressible > windows/2, compressedOutput
  	}
@@ -50,7 +50,7 @@ index f4383c2ddacc76c4f7889f252ba984eef746cba3..3fd2d3b1198555d4876a51bbcb645881
  	if err != nil && err != io.EOF {
  		return true, compressedOutput
  	}
-@@ -4062,7 +4062,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+@@ -4091,7 +4091,7 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
  		if err = c.validateSourceUnchanged(c.FilesToTransferCurrentNum); err != nil {
  			return err
  		}

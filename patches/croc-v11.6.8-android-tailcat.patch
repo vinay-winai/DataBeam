@@ -608,7 +608,7 @@ index 61ca66d27e341c09131036eb40198e42d95cb005..a36d24d0a7895f21b6f85d531894f55c
  	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
  		crocOptions.RelayAddress6 = ""
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index e2490b9e8c83837d419c60e2ff57c529d7499664..962b016870181cbd00533dbc3f769351e3b5c45b 100644
+index 2b29f229ca032978d19cebf76f0d04e70f6ac9c2..d854b5336e59de6b1c791c3b1c43d740bbb6a1c4 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
 @@ -146,6 +146,7 @@ type Options struct {
@@ -668,7 +668,7 @@ index e2490b9e8c83837d419c60e2ff57c529d7499664..962b016870181cbd00533dbc3f769351
  	c.tailcat.terminal.Store(false)
  	c.CurrentFileChunkRanges = nil
  	c.CurrentFileChunkCount = 0
-@@ -2269,6 +2268,7 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
+@@ -2298,6 +2297,7 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
  			}
  			log.Debugf("banner: %s", route.banner)
  			log.Debugf("connection established: %+v", route.connection)
@@ -676,7 +676,7 @@ index e2490b9e8c83837d419c60e2ff57c529d7499664..962b016870181cbd00533dbc3f769351
  			stopClose := context.AfterFunc(c.stop.ctx, route.connection.Close)
  			defer stopClose()
  			defer route.connection.Close()
-@@ -2487,6 +2487,9 @@ func (c *Client) Receive() (err error) {
+@@ -2516,6 +2516,9 @@ func (c *Client) Receive() (err error) {
  	c.setRelayControlRoute(route.address, route.capability, usingLocal || isIPset)
  	log.Debugf("receiver connection established: %+v", c.connection(0))
  	log.Debugf("banner: %s", route.banner)
@@ -686,7 +686,7 @@ index e2490b9e8c83837d419c60e2ff57c529d7499664..962b016870181cbd00533dbc3f769351
  	banner := route.banner
  
  	if c.Options.TestFlag {
-@@ -2587,6 +2590,7 @@ func (c *Client) transfer() (err error) {
+@@ -2616,6 +2619,7 @@ func (c *Client) transfer() (err error) {
  		sasDecisions:   make(chan sasDecision, 1),
  	}
  	defer attempt.sas.close()
@@ -694,7 +694,7 @@ index e2490b9e8c83837d419c60e2ff57c529d7499664..962b016870181cbd00533dbc3f769351
  	attempt.bundles.attempt = attempt
  	c.bundles.active = &attempt.bundles
  	defer func() {
-@@ -3301,7 +3305,7 @@ func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err e
+@@ -3330,7 +3334,7 @@ func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err e
  	return c.finishDataTransportActivation()
  }
  
@@ -703,7 +703,7 @@ index e2490b9e8c83837d419c60e2ff57c529d7499664..962b016870181cbd00533dbc3f769351
  	var wg sync.WaitGroup
  	relayControlAddress, relayCapability := c.currentRelayControlRoute()
  	if relayControlAddress == "" {
-@@ -3327,7 +3331,7 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
+@@ -3356,7 +3360,7 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
  			server := net.JoinHostPort(relayHost, c.Options.RelayPorts[j])
  			log.Debugf("connecting to %s", server)
  			dataConn, _, _, fast, connErr := tcp.ConnectToTCPServerWithCapabilityContext(
@@ -712,7 +712,7 @@ index e2490b9e8c83837d419c60e2ff57c529d7499664..962b016870181cbd00533dbc3f769351
  				server,
  				c.Options.RelayPassword,
  				fmt.Sprintf("%s-%d", c.Options.RoomName, j),
-@@ -3337,6 +3341,18 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
+@@ -3366,6 +3370,18 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
  				errc <- connErr
  				return
  			}
@@ -731,7 +731,7 @@ index e2490b9e8c83837d419c60e2ff57c529d7499664..962b016870181cbd00533dbc3f769351
  			attempt.dataMu.Lock()
  			if attempt.dataClosed {
  				attempt.dataMu.Unlock()
-@@ -3394,6 +3410,13 @@ func (c *Client) sendExternalIP() error {
+@@ -3423,6 +3439,13 @@ func (c *Client) sendExternalIP() error {
  }
  
  func (c *Client) finishDataTransportActivation() error {
@@ -1885,7 +1885,7 @@ index a82bdcff7af912b4ba9b401330dfa1ca7b920856..ff938bccf7c3e8cf087bd1bc1c997054
  	}
  }
 diff --git a/src/tailcattransport/bundle_supported.go b/src/tailcattransport/bundle_supported.go
-index 20ea53913bf9f7764bb8c48a8479e4f5a08c4437..5b78e69b7992195221b0fefb1788dc43d2b2ec10 100644
+index 20ea53913bf9f7764bb8c48a8479e4f5a08c4437..0598d9205fbfda4a0a4c22b51642a527571c827c 100644
 --- a/src/tailcattransport/bundle_supported.go
 +++ b/src/tailcattransport/bundle_supported.go
 @@ -5,6 +5,7 @@ package tailcattransport
@@ -1907,13 +1907,14 @@ index 20ea53913bf9f7764bb8c48a8479e4f5a08c4437..5b78e69b7992195221b0fefb1788dc43
  type sharedOwner struct {
  	closeOnce sync.Once
  	closeErr  error
-@@ -22,15 +27,55 @@ type sharedOwner struct {
+@@ -22,27 +27,74 @@ type sharedOwner struct {
  }
  
  type pathTracker struct {
 -	mu     sync.Mutex
 -	path   string
 -	events PathEvent
++	notifyMu sync.Mutex
 +	mu       sync.Mutex
 +	path     string
 +	events   PathEvent
@@ -1966,7 +1967,12 @@ index 20ea53913bf9f7764bb8c48a8479e4f5a08c4437..5b78e69b7992195221b0fefb1788dc43
  func (p *pathTracker) set(path string) {
  	if p == nil || path == "" {
  		return
-@@ -41,8 +86,12 @@ func (p *pathTracker) set(path string) {
+ 	}
++	p.notifyMu.Lock()
++	defer p.notifyMu.Unlock()
+ 	p.mu.Lock()
+ 	if path == p.path {
+ 		p.mu.Unlock()
  		return
  	}
  	p.path = path
@@ -1979,13 +1985,15 @@ index 20ea53913bf9f7764bb8c48a8479e4f5a08c4437..5b78e69b7992195221b0fefb1788dc43
  	if events != nil {
  		events("path=" + path)
  	}
-@@ -126,6 +175,18 @@ func (b *Bundle) Connections() []net.Conn {
+@@ -126,6 +178,20 @@ func (b *Bundle) Connections() []net.Conn {
  	return append([]net.Conn(nil), b.connections...)
  }
  
 +// ObservePath installs a callback for the current and subsequent paths. The
 +// callback must not call back into the bundle. Pass nil to detach it.
 +func (b *Bundle) ObservePath(observer PathEvent) {
++	b.path.notifyMu.Lock()
++	defer b.path.notifyMu.Unlock()
 +	b.path.mu.Lock()
 +	b.path.observer = observer
 +	current := b.path.path
@@ -2123,10 +2131,18 @@ index ad6d67d0467b382f5ea460aed9c1d9bfd15f8398..136babfdbcc52f91d2bb159c6fecb976
  	return newBundle(connections, started, owner, client.Status, path), nil
  }
 diff --git a/src/tailcattransport/transport_test.go b/src/tailcattransport/transport_test.go
-index 51cda0506921a2a1bbfe00ae6b41bb95de1a8915..7c2040293b6038911df9ce38ec30e15466184dd2 100644
+index 51cda0506921a2a1bbfe00ae6b41bb95de1a8915..b81decbcf9bb70ef088982abdcd86afc09634304 100644
 --- a/src/tailcattransport/transport_test.go
 +++ b/src/tailcattransport/transport_test.go
-@@ -190,3 +190,55 @@ func TestExpectedCloseRecognition(t *testing.T) {
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"net"
+ 	"strings"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -190,3 +191,81 @@ func TestExpectedCloseRecognition(t *testing.T) {
  		t.Fatal("unexpected error recognized as a clean close")
  	}
  }
@@ -2180,6 +2196,32 @@ index 51cda0506921a2a1bbfe00ae6b41bb95de1a8915..7c2040293b6038911df9ce38ec30e154
 +	joined := strings.Join(events, "\n")
 +	if !strings.Contains(joined, "diag: accept stalled stream=1/2 port=40000") || !strings.Contains(joined, "trace: magicsock: via=derp region=17") {
 +		t.Fatalf("missing expected diag lines in:\n%s", joined)
++	}
++}
++
++func TestObservePathSerializesReplayWithConcurrentUpdates(t *testing.T) {
++	for range 200 {
++		tracker := newPathTracker(nil)
++		tracker.set("derp")
++		b := &Bundle{path: tracker}
++		var seen []string
++		var mu sync.Mutex
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			b.ObservePath(func(path string) {
++				mu.Lock()
++				seen = append(seen, path)
++				mu.Unlock()
++			})
++		}()
++		tracker.set("direct")
++		<-done
++		mu.Lock()
++		if len(seen) > 0 && seen[len(seen)-1] != "direct" {
++			t.Fatalf("stale path emitted last: %v", seen)
++		}
++		mu.Unlock()
 +	}
 +}
 diff --git a/src/tailcattransport/transport_unsupported.go b/src/tailcattransport/transport_unsupported.go

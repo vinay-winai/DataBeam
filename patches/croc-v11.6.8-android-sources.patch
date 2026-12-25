@@ -1,8 +1,8 @@
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 962b016870181cbd00533dbc3f769351e3b5c45b..f4383c2ddacc76c4f7889f252ba984eef746cba3 100644
+index d854b5336e59de6b1c791c3b1c43d740bbb6a1c4..6003c3628f2cb2a5607849828bc5408fb1c82cac 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -1315,7 +1315,7 @@ func GetFilesInfoWithExactExclusionsContext(ctx context.Context, fnames []string
+@@ -1344,7 +1344,7 @@ func GetFilesInfoWithExactExclusionsContext(ctx context.Context, fnames []string
  		if err = ctx.Err(); err != nil {
  			return
  		}
@@ -11,7 +11,7 @@ index 962b016870181cbd00533dbc3f769351e3b5c45b..f4383c2ddacc76c4f7889f252ba984ee
  
  		if errStat != nil {
  			err = errStat
-@@ -1379,6 +1379,12 @@ func GetFilesInfoWithExactExclusionsContext(ctx context.Context, fnames []string
+@@ -1408,6 +1408,12 @@ func GetFilesInfoWithExactExclusionsContext(ctx context.Context, fnames []string
  					if err != nil {
  						return err
  					}
