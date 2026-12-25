@@ -712,7 +712,7 @@ impl PairingManager {
                 .into_iter()
                 .collect();
             let mut paired_lan_by_id: HashMap<String, DiscoveredLanPeer> = HashMap::new();
-            let mut unpaired_lan_peers = Vec::new();
+            let mut unpaired_lan_by_eid: HashMap<String, DiscoveredLanPeer> = HashMap::new();
             for (key, entry) in &inner.lan_peers {
                 let matched = match_lan_peer_by_tags(&inner.peers, &entry.tags, now);
                 if let Some(peer) = matched {
@@ -735,19 +735,31 @@ impl PairingManager {
                         paired_lan_by_id.insert(peer.id.clone(), candidate);
                     }
                 } else if mode == DiscoveryMode::EveryoneOnLan && entry.unpaired_accepting {
-                    unpaired_lan_peers.push(DiscoveredLanPeer {
+                    let eid_hex = hex_encode(entry.endpoint_id.as_bytes());
+                    let candidate = DiscoveredLanPeer {
                         key: key.clone(),
                         paired_peer_id: None,
                         display_name: entry.unpaired_name.clone().unwrap_or_else(|| "Nearby device".into()),
-                        endpoint_id_hex: hex_encode(entry.endpoint_id.as_bytes()),
+                        endpoint_id_hex: eid_hex.clone(),
                         addrs: entry.addrs.iter().map(|a| a.to_string()).collect(),
                         unpaired_accepting: true,
                         last_seen_secs: entry.last_seen_secs,
-                    });
+                    };
+                    let replace = unpaired_lan_by_eid
+                        .get(&eid_hex)
+                        .is_none_or(|prev| {
+                            (candidate.last_seen_secs, candidate.key.as_str())
+                                >= (prev.last_seen_secs, prev.key.as_str())
+                        });
+                    if replace {
+                        unpaired_lan_by_eid.insert(eid_hex, candidate);
+                    }
                 }
             }
-            let mut lan_peers: Vec<DiscoveredLanPeer> =
-                paired_lan_by_id.into_values().chain(unpaired_lan_peers).collect();
+            let mut lan_peers: Vec<DiscoveredLanPeer> = paired_lan_by_id
+                .into_values()
+                .chain(unpaired_lan_by_eid.into_values())
+                .collect();
             lan_peers.sort_by(|a, b| {
                 b.paired_peer_id
                     .is_some()
@@ -2419,6 +2431,39 @@ mod tests {
         assert_eq!(snap.lan_peers[0].paired_peer_id.as_deref(), Some("peer-dup"));
         assert_eq!(snap.lan_peers[0].key, "db-new");
         assert_eq!(snap.lan_peers[0].endpoint_id_hex, hex_encode(new_sk.public().as_bytes()));
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn snapshot_deduplicates_unpaired_lan_peers_and_keeps_newest() {
+        let now = unix_now_secs();
+        let mgr = PairingManager::new(
+            "Node".into(),
+            DiscoveryMode::EveryoneOnLan,
+            Some(now + 600),
+            false,
+            vec![],
+        )
+        .unwrap();
+        let ip = [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30))];
+        let sk = SecretKey::generate();
+        let mut txt = HashMap::new();
+        txt.insert("v".into(), "1".into());
+        txt.insert("m".into(), "e".into());
+        txt.insert("n".into(), "SM-M336BU".into());
+        txt.insert("e".into(), hex_encode(sk.public().as_bytes()));
+        mgr.update_lan_peer_from_txt("nsd:old", &ip, 1111, &txt);
+        mgr.update_lan_peer_from_txt("udp:new", &ip, 2222, &txt);
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            inner.lan_peers.get_mut("nsd:old").unwrap().last_seen_secs = now.saturating_sub(15);
+            inner.lan_peers.get_mut("udp:new").unwrap().last_seen_secs = now;
+        }
+        let snap = mgr.snapshot();
+        assert_eq!(snap.lan_peers.len(), 1);
+        assert_eq!(snap.lan_peers[0].paired_peer_id, None);
+        assert_eq!(snap.lan_peers[0].key, "udp:new");
+        assert_eq!(snap.lan_peers[0].display_name, "SM-M336BU");
         mgr.shutdown();
     }
 }
