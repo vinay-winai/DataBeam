@@ -416,11 +416,14 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             saveButton.isEnabled=false;saveButton.text="Verifying…"
             endpointInput.isEnabled=false;passwordInput.isEnabled=false;showPass.isEnabled=false;howToUse.isEnabled=false
             errorLabel.visibility=View.GONE
+            val cancelled=java.util.concurrent.atomic.AtomicBoolean(false)
+            dlg.setOnDismissListener{cancelled.set(true)}
             Thread{
                 val verified=RelayRecovery.verifyCustomRelayPassword(
                     endpoint,password,
                     File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,
                     cacheDir,filesDir,
+                    stopped={cancelled.get() || isFinishing || isDestroyed},
                 )
                 runOnUiThread{
                     if(isDestroyed || !dlg.isShowing)return@runOnUiThread

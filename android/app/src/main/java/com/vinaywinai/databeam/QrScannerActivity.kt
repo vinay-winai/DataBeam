@@ -320,7 +320,9 @@ class QrScannerActivity:ComponentActivity() {
     }
 
     private fun analyse(image:ImageProxy){
-        if(finished.get() || !processing.compareAndSet(false,true)){image.close();return}
+        if(finished.get()){image.close();return}
+        val nowMs=android.os.SystemClock.elapsedRealtime()
+        if(nowMs-lastDecodeAttemptMs<100L || !processing.compareAndSet(false,true)){image.close();return}
         try {
             val plane=image.planes.firstOrNull() ?: return
             val width=image.width
@@ -351,8 +353,6 @@ class QrScannerActivity:ComponentActivity() {
                 }
             }
             if(isLikelyDarkOrFlatFrame(lumaScratch,width,height))return
-            val nowMs=android.os.SystemClock.elapsedRealtime()
-            if(nowMs-lastDecodeAttemptMs<100L)return
             lastDecodeAttemptMs=nowMs
             val value=decodeYuv(lumaScratch,width,height,frameCounter.getAndIncrement())
             if(value!=null && finished.compareAndSet(false,true)) {

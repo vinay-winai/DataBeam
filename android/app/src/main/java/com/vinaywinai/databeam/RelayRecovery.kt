@@ -23,7 +23,6 @@ object RelayRecovery {
     private const val PREFS_NAME = "croc-relays"
     private const val KEY_MANIFEST = "manifest"
     private const val KEY_CHECKED_AT_WALL_MS = "checked_at_wall_ms"
-    private const val KEY_RETRY_AFTER_MS = "retry_after_ms"
     private const val KEY_RETRY_AFTER_WALL_MS = "retry_after_wall_ms"
     private const val DEFAULT_REVISION = 4L
     internal const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
@@ -480,7 +479,13 @@ object RelayRecovery {
         return RelayPasswordVerification.COULD_NOT_VERIFY
     }
 
-    internal fun relayPasswordVerifyError(verdict: RelayPasswordVerification, output: String, exited: Boolean, password: String): String =
+    internal fun relayPasswordVerifyError(
+        verdict: RelayPasswordVerification,
+        output: String,
+        exited: Boolean,
+        password: String,
+        timeoutMs: Long = RELAY_PASSWORD_VERIFY_TIMEOUT_MS,
+    ): String =
         when (verdict) {
             RelayPasswordVerification.VERIFIED -> ""
             RelayPasswordVerification.BAD_PASSWORD ->
@@ -489,7 +494,8 @@ object RelayRecovery {
                 "This appears to be a relay data port, not the control port. Enter the relay control port (the first relay port, e.g. :9009), not a data port."
             RelayPasswordVerification.COULD_NOT_VERIFY -> {
                 if (!exited) {
-                    "Could not verify the relay password within 20 seconds. Check the address and network, then try again."
+                    val secs = (timeoutMs / 1000L).coerceAtLeast(1L)
+                    "Could not verify the relay password within $secs seconds. Check the address and network, then try again."
                 } else {
                     var tail = output.lines().lastOrNull { it.isNotBlank() }?.trim().orEmpty()
                     if (password.isNotEmpty()) tail = tail.replace(password, "•••")
@@ -510,6 +516,7 @@ object RelayRecovery {
         workDir: File,
         homeDir: File,
         timeoutMs: Long = RELAY_PASSWORD_VERIFY_TIMEOUT_MS,
+        stopped: () -> Boolean = { false },
     ): Result<Unit> {
         val validated = validateCustomRelayEndpoint(rawEndpoint)
         if (validated.isFailure) return Result.failure(validated.exceptionOrNull()!!)
@@ -554,29 +561,43 @@ object RelayRecovery {
             } catch (err: Exception) {
                 return Result.failure(IllegalArgumentException("Could not verify the relay password: ${err.message ?: "could not start Croc"}"))
             }
-            val chunks = java.util.concurrent.LinkedBlockingQueue<String>()
+            val chunks = java.util.concurrent.LinkedBlockingQueue<String>(64)
             val reader = Thread {
                 try {
                     val buffer = ByteArray(4096)
                     while (true) {
                         val count = process.inputStream.read(buffer)
                         if (count <= 0) break
-                        chunks.offer(String(buffer, 0, count, Charsets.UTF_8))
+                        if (!chunks.offer(String(buffer, 0, count, Charsets.UTF_8))) {
+                            chunks.poll()
+                            chunks.offer(String(buffer, 0, count, Charsets.UTF_8))
+                        }
                     }
                 } catch (_: Exception) {
                 }
             }
             reader.isDaemon = true
             reader.start()
+            val maxOutputChars = 64 * 1024
             val output = StringBuilder()
+            var seenBadPassword = false
+            var seenWaiting = false
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
             var exited = false
-            while (System.nanoTime() < deadline) {
+            while (System.nanoTime() < deadline && !stopped()) {
                 val chunk = chunks.poll(100, TimeUnit.MILLISECONDS)
-                if (chunk != null) output.append(chunk)
-                val lowerOutput = output.toString().lowercase()
-                if ("bad password" in lowerOutput) break
-                if ("waiting for sender" in lowerOutput && process.isAlive) break
+                if (chunk != null) {
+                    val overlap = output.substring((output.length - 32).coerceAtLeast(0))
+                    output.append(chunk)
+                    if (output.length > maxOutputChars) {
+                        output.delete(0, output.length - maxOutputChars)
+                    }
+                    val scanLower = (overlap + chunk).lowercase()
+                    if ("bad password" in scanLower) seenBadPassword = true
+                    if ("waiting for sender" in scanLower) seenWaiting = true
+                }
+                if (seenBadPassword) break
+                if (seenWaiting && process.isAlive) break
                 if (!process.isAlive) {
                     exited = true
                     break
@@ -584,10 +605,13 @@ object RelayRecovery {
             }
             if (!exited) exited = !process.isAlive
             // Drain whatever the reader already produced before classifying.
-            Thread.sleep(100)
+            if (!seenBadPassword) Thread.sleep(100)
             while (true) {
                 val chunk = chunks.poll() ?: break
                 output.append(chunk)
+                if (output.length > maxOutputChars) {
+                    output.delete(0, output.length - maxOutputChars)
+                }
             }
             val text = output.toString()
             val verdict = classifyRelayPasswordProbe(text, exited)
@@ -596,10 +620,13 @@ object RelayRecovery {
                 if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly()
             }
             reader.join(1_000)
+            if (stopped()) {
+                return Result.failure(IllegalArgumentException("Relay password verification cancelled."))
+            }
             return if (verdict == RelayPasswordVerification.VERIFIED) {
                 Result.success(Unit)
             } else {
-                Result.failure(IllegalArgumentException(relayPasswordVerifyError(verdict, text, exited, password)))
+                Result.failure(IllegalArgumentException(relayPasswordVerifyError(verdict, text, exited, password, timeoutMs)))
             }
         } catch (err: Exception) {
             return Result.failure(IllegalArgumentException("Could not verify the relay password: ${err.message ?: "verification failed"}"))
@@ -1016,7 +1043,6 @@ object RelayRecovery {
             .putString(KEY_MANIFEST, rawToPersist)
             .putLong(KEY_CHECKED_AT_WALL_MS, nowWallMs)
             .putLong(KEY_RETRY_AFTER_WALL_MS, 0L)
-            .putLong(KEY_RETRY_AFTER_MS, 0L)
             .apply()
         changed
     }

@@ -479,6 +479,12 @@ object TransferCleanup {
             runCatching{
                 c.cacheDir.listFiles { _, name -> name.startsWith("croc-") }?.forEach { it.delete() }
             }
+            runCatching{
+                val staleCutoff = System.currentTimeMillis() - 5L * 60L * 1000L
+                File(c.cacheDir,"start-config").listFiles { _, name -> name.endsWith(".json") }
+                    ?.filter { it.lastModified() < staleCutoff }
+                    ?.forEach { it.delete() }
+            }
             TransferService.clearState(c,sync=true)
             AppSettings.clearForCompatBreak(c)
             writeEpoch()

@@ -47,7 +47,10 @@ object LocalWifiHandoff {
     private var joinGeneration = 0L
     private var proxyServers: List<ServerSocket> = emptyList()
     private val activeBridgeSockets = mutableSetOf<Socket>()
-    private val proxyExecutor = Executors.newCachedThreadPool()
+    private var pendingFallbackRunnable: Runnable? = null
+    private val proxyExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "databeam-wifi-proxy").apply { isDaemon = true }
+    }
 
     private enum class ProxyStartResult { READY, STALE, FAILED }
 
@@ -113,7 +116,6 @@ object LocalWifiHandoff {
     fun isJoinedTo(info: Info): Boolean =
         synchronized(lock) { joined && joinedInfo?.ssid == info.ssid && joinedInfo?.hostIp == info.hostIp }
 
-    fun joinedHostIp(): String? = synchronized(lock) { if (joined) joinedInfo?.hostIp else null }
 
     /** Loopback relay endpoint forwarded over the bound hotspot `Network` (Go children lack `fwmark`). */
     fun joinedRelayEndpoint(): String? = synchronized(lock) {
@@ -209,7 +211,7 @@ object LocalWifiHandoff {
     }
 
     fun supportsConcurrentStaAp(ctx: Context): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
         val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return false
         return wifi.isStaApConcurrencySupported
     }
@@ -435,20 +437,33 @@ object LocalWifiHandoff {
                 Log.d("LocalWifiHandoff", "onAvailable iface=${lp?.interfaceName} addrs=${lp?.linkAddresses?.size ?: 0}")
                 runCatching { cm.bindProcessToNetwork(network) }
                 if (hasUsableAddress(lp)) {
-                    notifyReady(network, lp)
+                    proxyExecutor.execute { notifyReady(network, lp) }
                 } else {
                     // Fallback if link properties arrive slightly later or OEM omits IPv4 change event.
-                    mainHandler.postDelayed({
-                        val latest = runCatching { cm.getLinkProperties(network) }.getOrNull()
-                        notifyReady(network, latest)
-                    }, 3_500L)
+                    val fallback = Runnable {
+                        proxyExecutor.execute {
+                            val latest = runCatching { cm.getLinkProperties(network) }.getOrNull()
+                            notifyReady(network, latest)
+                        }
+                    }
+                    synchronized(lock) {
+                        if (gen == joinGeneration) {
+                            pendingFallbackRunnable?.let(mainHandler::removeCallbacks)
+                            pendingFallbackRunnable = fallback
+                            mainHandler.postDelayed(fallback, 3_500L)
+                        }
+                    }
                 }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 if (!settled.get() || readyNotified.get()) return
                 if (hasUsableAddress(linkProperties)) {
-                    notifyReady(network, linkProperties)
+                    synchronized(lock) {
+                        pendingFallbackRunnable?.let(mainHandler::removeCallbacks)
+                        pendingFallbackRunnable = null
+                    }
+                    proxyExecutor.execute { notifyReady(network, linkProperties) }
                 }
             }
 
@@ -532,7 +547,13 @@ object LocalWifiHandoff {
             return
         }
         try {
-            val connected = network.socketFactory.createSocket(hostIp, port)
+            val connected = network.socketFactory.createSocket()
+            try {
+                connected.connect(java.net.InetSocketAddress(hostIp, port), 5_000)
+            } catch (e: Exception) {
+                runCatching { connected.close() }
+                throw e
+            }
             val registeredRemote = synchronized(lock) {
                 if (gen != joinGeneration) false else {
                     remote = connected
@@ -551,7 +572,7 @@ object LocalWifiHandoff {
             }
             runCatching { client.getInputStream().copyTo(connected.getOutputStream()) }
             runCatching { connected.shutdownOutput() }
-            runCatching { copyDown.get() }
+            runCatching { copyDown.get(15, java.util.concurrent.TimeUnit.SECONDS) }
         } catch (e: Exception) {
             Log.w("LocalWifiHandoff", "proxy dial $hostIp:$port failed: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
@@ -584,6 +605,8 @@ object LocalWifiHandoff {
         joinGeneration++
         joined = false
         joinedInfo = null
+        pendingFallbackRunnable?.let(mainHandler::removeCallbacks)
+        pendingFallbackRunnable = null
         val prevServers = proxyServers
         proxyServers = emptyList()
         val prevSockets = activeBridgeSockets.toList()

@@ -170,18 +170,6 @@ object Storage {
     fun name(c:Context,u:Uri):String = c.contentResolver.query(u,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {
         if(it.moveToFirst())it.getString(0) else null
     } ?: "shared-file"
-    fun export(c:Context,source:File,tree:Uri) {
-        require(source.isDirectory){"No received files available"}
-        val parent=treeRoot(tree)
-        // A fresh wrapper prevents touching existing files in the selected destination.
-        val wrapper=D.createDocument(c.contentResolver,parent,D.Document.MIME_TYPE_DIR,"DataBeam-${System.currentTimeMillis()}") ?: error("Cannot create destination")
-        source.listFiles()?.forEach{copyOut(c,it,wrapper)}
-    }
-    private fun copyOut(c:Context,f:File,parent:Uri) {
-        val uri=D.createDocument(c.contentResolver,parent,if(f.isDirectory)D.Document.MIME_TYPE_DIR else "application/octet-stream",safe(f.name)) ?: error("Cannot create ${f.name}")
-        if(f.isDirectory) f.listFiles()?.forEach{copyOut(c,it,uri)} else f.inputStream().use{input->(c.contentResolver.openOutputStream(uri,"w") ?: error("Could not open destination for writing")).use{input.copyTo(it, 256 * 1024)}}
-    }
-
     /** Publish completed files automatically; record each URI to make export retries idempotent. */
     fun publishDownloads(c:Context,source:File,published:org.json.JSONObject,stopped:()->Boolean,folder:String="",directories:org.json.JSONObject=org.json.JSONObject(),recordDirectory:(String,String)->Unit={_,_->},wrapper:String="",topLevelNames:org.json.JSONObject?=null,stripWrapper:String="",sourceDigests:MutableMap<String,Pair<Long,ByteArray>>?=null,record:(String,String)->Unit) {
         require(source.isDirectory){"Received files are not ready"}

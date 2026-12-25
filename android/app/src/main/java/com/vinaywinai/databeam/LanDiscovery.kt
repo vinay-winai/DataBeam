@@ -318,15 +318,22 @@ class LanDiscovery(private val context: Context) {
             unregisterIfNeeded(manager)
         }
         clearServiceInfoCallbacks()
-        synchronized(resolveQueue) { resolveQueue.clear() }
+        synchronized(resolveQueue) {
+            resolveQueue.clear()
+            resolving = false
+        }
         clearPendingRemovals()
         clearResolveRetries()
         lastRediscoverAtMs = 0L
-        resolving = false
         releaseMulticastLock()
         synchronized(pendingRemovals) {
             runCatching { NativeBridge.pairingClearLanPeers() }
         }
+    }
+
+    fun close() {
+        stop()
+        udpSendExecutor.shutdownNow()
     }
 
     private fun restartDiscoveryLocked(manager: NsdManager, nowMs: Long) {
@@ -450,13 +457,34 @@ class LanDiscovery(private val context: Context) {
         }
     }
 
+    @Volatile private var cachedOwnIps: Set<String> = emptySet()
+    @Volatile private var cachedOwnIpsAtMs = 0L
+    private fun cachedOwnNonLoopbackIps(nowMs: Long): Set<String> {
+        val age = nowMs - cachedOwnIpsAtMs
+        if (cachedOwnIps.isNotEmpty() && age in 0..15_000L) return cachedOwnIps
+        val fresh = ownNonLoopbackIps()
+        cachedOwnIps = fresh
+        cachedOwnIpsAtMs = nowMs
+        return fresh
+    }
+
+    private fun parseIpv4Literal(ip: String): Inet4Address? {
+        val parts = ip.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (i in 0 until 4) {
+            val v = parts[i].toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            bytes[i] = v.toByte()
+        }
+        return runCatching { InetAddress.getByAddress(bytes) as? Inet4Address }.getOrNull()
+    }
+
     private fun handleUdpBeaconPacket(gen: Long, packet: DatagramPacket, buf: ByteArray) {
         if (!active || packet.length <= 0 || packet.length > MAX_UDP_PACKET_BYTES) return
         val addr = packet.address as? Inet4Address ?: return
         if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) return
         val senderIp = addr.hostAddress?.takeIf { it.isNotBlank() } ?: return
-        val ownIps = ownNonLoopbackIps()
-        if (ownIps.isNotEmpty() && senderIp.lowercase() in ownIps) return
         val json = runCatching {
             JSONObject(String(buf, packet.offset, packet.length, StandardCharsets.UTF_8))
         }.getOrNull() ?: return
@@ -467,8 +495,10 @@ class LanDiscovery(private val context: Context) {
         if (port !in 1..65535) return
         val txt = json.optJSONObject("txt") ?: return
         if (txt.optString("v") != "1" || txt.optString("e").length != 64) return
-        val key = "udp-$id"
         val nowMs = SystemClock.elapsedRealtime()
+        val ownIps = cachedOwnNonLoopbackIps(nowMs)
+        if (ownIps.isNotEmpty() && senderIp.lowercase() in ownIps) return
+        val key = "udp-$id"
         var replyPayload: ByteArray? = null
         var allowed = false
         val ipsJson = JSONArray().put(senderIp).toString()
@@ -566,7 +596,7 @@ class LanDiscovery(private val context: Context) {
         val remembered = synchronized(pairedLanIpsLock) { pairedLanIps.values.toList() }
         for (ip in remembered) {
             if (ip in ownIps) continue
-            val candidate = runCatching { InetAddress.getByName(ip) as? Inet4Address }.getOrNull() ?: continue
+            val candidate = parseIpv4Literal(ip) ?: continue
             if (candidate.isLoopbackAddress || candidate.isAnyLocalAddress || candidate.isMulticastAddress) continue
             if (localSubnets.any { (local, prefix) -> sameIpv4Subnet(local, prefix, candidate) }) {
                 targets.add(candidate)
@@ -857,6 +887,10 @@ class LanDiscovery(private val context: Context) {
         }
     }
 
+    private fun finishResolve() {
+        synchronized(resolveQueue) { resolving = false }
+    }
+
     private fun drainResolveQueue() {
         val next = synchronized(resolveQueue) {
             if (!active || resolving || resolveQueue.isEmpty()) return
@@ -864,25 +898,27 @@ class LanDiscovery(private val context: Context) {
             resolveQueue.removeFirst()
         }
         val manager = nsd ?: run {
-            resolving = false
+            finishResolve()
             return
         }
         val listener = object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                resolving = false
+                finishResolve()
+                if (!active) return
                 scheduleResolveRetry(serviceInfo)
                 drainResolveQueue()
             }
 
             override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                runCatching { handleResolved(serviceInfo) }
-                resolving = false
-                drainResolveQueue()
+                if (active) runCatching { handleResolved(serviceInfo) }
+                finishResolve()
+                if (active) drainResolveQueue()
             }
         }
         @Suppress("DEPRECATION")
         runCatching { manager.resolveService(next, listener) }.onFailure {
-            resolving = false
+            finishResolve()
+            if (!active) return
             scheduleResolveRetry(next)
             drainResolveQueue()
         }

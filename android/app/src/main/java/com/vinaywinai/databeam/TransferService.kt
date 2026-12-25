@@ -370,12 +370,10 @@ class TransferService : Service() {
                 }
             }
             if(busy.get()){
-                // A15: back off while idle-waiting for a peer (events are
-                // rare then); stay at 300 ms while actively transferring.
-                val waiting=synchronized(this@TransferService){
-                    state.optString("phase").startsWith("Waiting")
+                val waitingOrCroc=synchronized(this@TransferService){
+                    state.optString("mode")=="Croc" || state.optString("phase").startsWith("Waiting")
                 }
-                main.postDelayed(this,if(waiting)1000L else 300L)
+                main.postDelayed(this,if(waitingOrCroc)1000L else 300L)
             }
         }
     }
@@ -386,8 +384,12 @@ class TransferService : Service() {
             val child=process
             val pid=crocPid
             if(isPaused && child!=null && pid!=null) {
-                runCatching{android.system.Os.kill(pid,android.system.OsConstants.SIGCONT)}
-                    .onFailure{retainedCrocResumeTimedOut=true;child.destroy()}
+                val resumed=runCatching{android.system.Os.kill(pid,android.system.OsConstants.SIGCONT)}.isSuccess
+                if(!resumed){
+                    retainedCrocResumeTimedOut=true
+                    child.destroy()
+                    return START_NOT_STICKY
+                }
                 val (initialDone,initialFilesDone)=synchronized(this){state.optLong("done") to state.optInt("filesDone")}
                 var waitingSince=SystemClock.elapsedRealtime()
                 retainedCrocResumeWatchdog?.let(main::removeCallbacks)
@@ -609,7 +611,15 @@ class TransferService : Service() {
                         var advertised=false
                         // Share must run concurrently with the short-code ticket exchange.
                         var nativeError: Throwable? = null
-                        val native=Thread { try { runNative(config) } catch(e:Throwable){nativeError=e} }
+                        val native=Thread {
+                            try { runNative(config) }
+                            catch(e:Throwable){nativeError=e}
+                            finally {
+                                if(!sentSuccessfully.get()){
+                                    runCatching{process?.destroy()}
+                                }
+                            }
+                        }
                         native.start()
                         try {
                             while(!advertised && native.isAlive && !stopping.get() && !sentSuccessfully.get()) {
@@ -1978,9 +1988,16 @@ class TransferService : Service() {
         stopSelf()
     }
     override fun onDestroy() {
+        main.removeCallbacks(poll)
         retainedCrocResumeWatchdog?.let(main::removeCallbacks)
+        activeCrocWatchdog?.let(main::removeCallbacks)
+        activeSwitchRelayRunnable?.let(main::removeCallbacks)
+        retainedCrocResumeWatchdog=null
+        activeCrocWatchdog=null
+        activeSwitchRelayRunnable=null
         runCatching{getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)}
         if(busy.get())abortProcessAndLatches()
+        checkpointExecutor.shutdown()
         releaseLocks()
         super.onDestroy()
     }

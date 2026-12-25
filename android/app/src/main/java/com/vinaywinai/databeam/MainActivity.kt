@@ -1924,10 +1924,11 @@ class MainActivity:ComponentActivity() {
         var handoff:File?=null
         try{
             val service=Intent(this,TransferService::class.java).putExtra("sessionId",c.optString("id")).putExtra("mode",c.optString("mode")).putExtra("action",c.optString("action"))
-            if(c.optString("text").length>8192){
-                handoff=File(File(cacheDir,"start-config").apply{mkdirs()},"${UUID.randomUUID()}.json").apply{writeText(c.toString(),Charsets.UTF_8)}
+            val serializedConfig=c.toString()
+            if(serializedConfig.length>8192){
+                handoff=File(File(cacheDir,"start-config").apply{mkdirs()},"${UUID.randomUUID()}.json").apply{writeText(serializedConfig,Charsets.UTF_8)}
                 service.putExtra("configFile",handoff.name)
-            }else service.putExtra("config",c.toString())
+            }else service.putExtra("config",serializedConfig)
             startForegroundService(service);status.text="Starting…"
             hasTransferCard=true
             selectTab("transfer")
@@ -2244,5 +2245,5 @@ class MainActivity:ComponentActivity() {
         }
     }
     override fun onPause(){flushPendingSendCodeSave();handler.removeCallbacks(ticker);super.onPause()}
-    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);clearPairingDialogs();if(!isChangingConfigurations){pairingState.lanDiscovery?.stop();if(pairingState.initialized){runCatching{NativeBridge.pairingSetPaused(true);NativeBridge.pairingCancel()}}};qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
+    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);handler.removeCallbacks(hideDialogTopToast);activeDialogToastView=null;clearPairingDialogs();if(!isChangingConfigurations){pairingState.lanDiscovery?.close();if(pairingState.initialized){runCatching{NativeBridge.pairingSetPaused(true);NativeBridge.pairingCancel()}}}else{pairingState.lanDiscovery?.close()};qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
 }

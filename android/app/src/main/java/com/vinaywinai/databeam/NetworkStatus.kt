@@ -14,7 +14,6 @@ import javax.net.ssl.HttpsURLConnection
 
 object NetworkStatus {
     internal val SLOW_PATH_PROBE_THRESHOLD_NS = TimeUnit.SECONDS.toNanos(1)
-    internal val SLOW_SENDME_PROBE_THRESHOLD_NS = TimeUnit.SECONDS.toNanos(2)
     internal val SLOW_PATH_TTL_NS = TimeUnit.SECONDS.toNanos(180)
     private val lastSlowPathNs = AtomicReference<Long?>(null)
 

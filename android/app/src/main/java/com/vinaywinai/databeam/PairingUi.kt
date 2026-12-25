@@ -45,6 +45,7 @@ internal class PairingSessionState {
     var initialized = false
     var lanDiscovery: LanDiscovery? = null
     var lastLanRefreshMs = 0L
+    var lanNotReadyBackoffMs = 1_000L
     var lastSnapshotMs = 0L
     var snapshot = JSONObject()
     var lastLanSignature = ""
@@ -153,7 +154,13 @@ internal fun MainActivity.refreshPairingSnapshot(force: Boolean = false) {
 internal fun MainActivity.pollPairing() {
     if (!pairingState.initialized) return
     val now = SystemClock.elapsedRealtime()
-    val lanRefreshIntervalMs = if (pairingState.lanDiscovery?.isReady == false) 1_000L else 10_000L
+    val ready = pairingState.lanDiscovery?.isReady == true
+    val lanRefreshIntervalMs = if (ready) {
+        pairingState.lanNotReadyBackoffMs = 1_000L
+        10_000L
+    } else {
+        pairingState.lanNotReadyBackoffMs
+    }
     if (now - pairingState.lastLanRefreshMs >= lanRefreshIntervalMs) {
         pairingState.lastLanRefreshMs = now
         val cfg = PairingStore.load(this)
@@ -161,6 +168,9 @@ internal fun MainActivity.pollPairing() {
             pairingState.lanDiscovery?.stop()
         } else {
             pairingState.lanDiscovery?.startOrRefresh()
+            if (pairingState.lanDiscovery?.isReady == false) {
+                pairingState.lanNotReadyBackoffMs = (pairingState.lanNotReadyBackoffMs * 2L).coerceAtMost(10_000L)
+            }
         }
     }
     pruneExpiredIncomingOffers(now)
@@ -978,7 +988,7 @@ internal fun MainActivity.openPairHostDialog() {
             fastPollsLeft -= 1
             runCatching { pollPairing() }
             if (pairingState.hostQrCode.isEmpty() && dialog.isShowing && pairingState.hostDialog === dialog) {
-                qrViewRef?.postDelayed(this, 60L)
+                qrViewRef?.postDelayed(this, 150L)
             } else if (pairingState.hostQrPollRunnable === this) {
                 pairingState.hostQrPollRunnable = null
             }
