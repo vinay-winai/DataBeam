@@ -57,7 +57,7 @@ object SettingsFlowRegression {
             r.waitForIdleSync()
             check(modeNames()==listOf("EasySendMe"))
             val ticket=args.getString("ticket")!!;check(NativeBridge.hash(ticket).isNotEmpty())
-            val allQuickActions=listOf("Send text","Send to browser","EasySendMe","Broadcast","Show pairing QR","Scan QR or enter code")
+            val allQuickActions=listOf("Send text","Send to browser","EasySendMe","Broadcast","Show pairing QR","Scan QR or enter code","Discovery mode")
             check(quickActions()==listOf("Send files")+allQuickActions)
             main{
                 val scan=MainActivity::class.java.getDeclaredMethod("acceptScannedCode",String::class.java).apply{isAccessible=true}

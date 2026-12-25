@@ -115,6 +115,7 @@ pub enum UiIcon {
     Qr,
     Scan,
     Broadcast,
+    Radar,
     History,
     Settings,
     Help,
@@ -134,7 +135,7 @@ pub enum UiIcon {
 
 #[cfg(test)]
 impl UiIcon {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Home,
         Self::Send,
         Self::Receive,
@@ -144,6 +145,7 @@ impl UiIcon {
         Self::Qr,
         Self::Scan,
         Self::Broadcast,
+        Self::Radar,
         Self::History,
         Self::Settings,
         Self::Help,
@@ -242,6 +244,25 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
                     painter.add(egui::Shape::line(pts, st));
                 }
             }
+        }
+        UiIcon::Radar => {
+            let center = pt(12.0, 12.0);
+            let outer = 8.8 * s;
+            let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 88);
+            let mut wedge = Vec::with_capacity(14);
+            wedge.push(center);
+            for i in 0..=12 {
+                let a = (-75.0_f32 + i as f32 * 5.0).to_radians();
+                wedge.push(center + Vec2::new(a.cos(), a.sin()) * outer);
+            }
+            painter.add(egui::Shape::convex_polygon(wedge, fill, Stroke::NONE));
+            painter.circle_stroke(center, outer, st);
+            painter.circle_stroke(center, 4.8 * s, Stroke::new((1.15 * s).max(0.85), Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150)));
+            let sweep = (-75.0_f32).to_radians();
+            painter.line_segment([center, center + Vec2::new(sweep.cos(), sweep.sin()) * outer], st);
+            let trail = (-15.0_f32).to_radians();
+            painter.line_segment([center, center + Vec2::new(trail.cos(), trail.sin()) * outer], st);
+            painter.circle_filled(center, (1.8 * s).max(1.3), color);
         }
         UiIcon::History => {
             let center = pt(12.0, 12.0);

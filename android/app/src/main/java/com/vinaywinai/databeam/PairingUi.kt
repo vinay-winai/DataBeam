@@ -1112,22 +1112,21 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     }.apply {
         (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
     }
-    val modes = PairingStore.DiscoveryMode.entries
-    actionButton(container, "Discovery · ${cfg.discoveryMode.label}", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_devices, singleLine = false) {
-        AlertDialog.Builder(this)
-            .setTitle("Discovery mode")
-            .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), modes.indexOf(cfg.discoveryMode)) { d, idx ->
-                PairingStore.saveDiscoveryMode(this, modes[idx])
-                syncPairingConfig()
-                d.dismiss()
-                showSettings("pairing")
-            }.setNegativeButton("Cancel", null).show()
+    val isEveryone = cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN
+    actionButton(
+        container,
+        "Discovery · ${cfg.discoveryMode.label}",
+        if (isEveryone) MainActivity.ButtonTone.WARNING else MainActivity.ButtonTone.SECONDARY,
+        MainActivity.ButtonSize.STANDARD,
+        iconRes = if (isEveryone) R.drawable.ic_radar else R.drawable.ic_devices,
+        singleLine = false,
+    ) {
+        showDiscoveryModePicker { showSettings("pairing") }
     }.apply {
         layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4) }
     }
-    if (cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN) {
-        val rem = pairingState.snapshot.optLong("everyone_remaining_secs")
-        label(container, "Unpaired devices always require Accept/Decline. Use only around trusted people; avoid on public Wi-Fi. Auto-reverts in ${rem / 60}:%02d.".format(rem % 60), size = 12f)
+    if (isEveryone) {
+        label(container, everyoneOnLanWarningText(), size = 12f)
             .setTextColor(ThemeTokens.warningText)
     }
     container.addView(Switch(this).apply {
@@ -1440,6 +1439,27 @@ internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
         dotView.background = statusDotDrawable(dotColor)
         stylePeerStatusBadge(badgeView, onLan, onWan)
     }
+}
+
+internal fun MainActivity.everyoneOnLanWarningText(): String {
+    val rem = pairingState.snapshot.optLong("everyone_remaining_secs")
+    return "Unsafe on public Wi-Fi — use only around trusted people. Unpaired devices always require Accept/Decline. Auto-reverts in ${rem / 60}:%02d.".format(rem % 60)
+}
+
+internal fun MainActivity.showDiscoveryModePicker(onChanged: (() -> Unit)? = null) {
+    val cfg = PairingStore.load(this)
+    val modes = PairingStore.DiscoveryMode.entries
+    AlertDialog.Builder(this)
+        .setTitle("Discovery mode")
+        .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), modes.indexOf(cfg.discoveryMode)) { d, idx ->
+            PairingStore.saveDiscoveryMode(this, modes[idx])
+            syncPairingConfig()
+            refreshPairingSnapshot(force = true)
+            d.dismiss()
+            onChanged?.invoke()
+        }
+        .setNegativeButton("Cancel", null)
+        .show()
 }
 
 internal fun MainActivity.clearPairingDialogs() {

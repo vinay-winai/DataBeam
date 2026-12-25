@@ -157,6 +157,33 @@ internal fun MainActivity.showQuickActions(){
     sectionLabel("DEVICES")
     sheetAction("Show pairing QR","Let another device pair with this phone",R.drawable.ic_qr,MainActivity.ButtonTone.SECONDARY){openPairHostDialog()}
     sheetAction("Scan QR or enter code","Pair with a computer or phone",R.drawable.ic_scan){openPairJoinDialog()}
+    refreshPairingSnapshot(force = true)
+    val discoveryCfg=PairingStore.load(this)
+    val isEveryone=discoveryCfg.discoveryMode==PairingStore.DiscoveryMode.EVERYONE_ON_LAN
+    val discoverySub=when(discoveryCfg.discoveryMode){
+        PairingStore.DiscoveryMode.OFF->"Not visible to nearby devices"
+        PairingStore.DiscoveryMode.PAIRED_ONLY->"Paired only"
+        PairingStore.DiscoveryMode.EVERYONE_ON_LAN->{
+            val rem=pairingState.snapshot.optLong("everyone_remaining_secs")
+            "Everyone on LAN · reverts in ${rem/60}:%02d".format(rem%60)
+        }
+    }
+    sheetAction(
+        "Discovery mode",
+        discoverySub,
+        if(isEveryone)R.drawable.ic_radar else R.drawable.ic_devices,
+        if(isEveryone)MainActivity.ButtonTone.WARNING else MainActivity.ButtonTone.SECONDARY,
+    ){
+        showDiscoveryModePicker{showQuickActions()}
+    }
+    if(isEveryone){
+        panel.addView(TextView(this).apply{
+            text=everyoneOnLanWarningText()
+            textSize=11.5f
+            setTextColor(ThemeTokens.warningText)
+            setPadding(dp(4),dp(6),dp(4),0)
+        })
+    }
 
     dialog.setContentView(ScrollView(this).apply{isFillViewport=true;addView(panel)})
     dialog.setCanceledOnTouchOutside(true)

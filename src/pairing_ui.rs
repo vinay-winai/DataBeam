@@ -713,6 +713,53 @@ impl DataBeamApp {
 
     // ── Settings UI ──────────────────────────────────────────────────
 
+    pub(crate) fn render_discovery_mode_control(&mut self, ui: &mut egui::Ui, compact: bool) {
+        if self.pairing.load_blocked {
+            return;
+        }
+        let p = Palette::for_ui(ui);
+        let prev_mode = self.pairing.store.discovery_mode;
+        let is_everyone = prev_mode == DiscoveryMode::EveryoneOnLan;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if is_everyone {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                widgets::paint_icon(ui.painter(), rect, widgets::UiIcon::Radar, p.warning_text);
+            }
+            let salt = if compact { "quick_discovery_mode" } else { "settings_discovery_mode" };
+            let label = if compact { "Discovery:" } else { "Discovery mode" };
+            ui.label(
+                RichText::new(label)
+                    .size(if compact { 11.5 } else { 12.0 })
+                    .color(if is_everyone { p.warning_text } else { p.text_primary }),
+            );
+            egui::ComboBox::from_id_salt(salt)
+                .selected_text(prev_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in DiscoveryMode::ALL {
+                        ui.selectable_value(&mut self.pairing.store.discovery_mode, mode, mode.label());
+                    }
+                });
+        });
+        if prev_mode != self.pairing.store.discovery_mode {
+            self.pairing.store.everyone_until_secs = (self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan)
+                .then(|| unix_now_secs().saturating_add(EVERYONE_ON_LAN_TTL_SECS));
+            self.persist_pairing_store();
+            self.sync_pairing_manager();
+        }
+        if self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan {
+            let rem = self.pairing.snapshot.as_ref().map(|s| s.everyone_remaining_secs).unwrap_or(0);
+            ui.label(
+                RichText::new(format!(
+                    "Unsafe on public Wi-Fi - use only around trusted people. Unpaired devices always require Accept/Decline. Auto-reverts to Paired only in {}:{:02}.",
+                    rem / 60, rem % 60
+                ))
+                .size(10.5)
+                .color(p.warning_text),
+            );
+        }
+    }
+
     pub(crate) fn show_pairing_settings_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = Palette::for_ui(ui);
         egui::CollapsingHeader::new("Paired devices").default_open(false).show(ui, |ui| {
@@ -731,24 +778,7 @@ impl DataBeamApp {
                 }
             });
 
-            let prev_mode = self.pairing.store.discovery_mode;
-            egui::ComboBox::from_label("Discovery mode").selected_text(prev_mode.label()).show_ui(ui, |ui| {
-                for mode in DiscoveryMode::ALL {
-                    ui.selectable_value(&mut self.pairing.store.discovery_mode, mode, mode.label());
-                }
-            });
-            if prev_mode != self.pairing.store.discovery_mode {
-                self.pairing.store.everyone_until_secs = (self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan)
-                    .then(|| unix_now_secs().saturating_add(EVERYONE_ON_LAN_TTL_SECS));
-                changed = true;
-            }
-            if self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan {
-                let rem = self.pairing.snapshot.as_ref().map(|s| s.everyone_remaining_secs).unwrap_or(0);
-                ui.label(RichText::new(format!(
-                    "Unpaired LAN devices always require Accept/Decline. Use only around trusted people; avoid on public Wi-Fi. Auto-reverts to Paired only in {}:{:02}.",
-                    rem / 60, rem % 60
-                )).size(10.5).color(p.warning_text));
-            }
+            self.render_discovery_mode_control(ui, false);
 
             let prev_wan = self.pairing.store.wan_enabled;
             widgets::checkbox(

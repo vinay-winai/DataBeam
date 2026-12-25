@@ -623,6 +623,8 @@ impl DataBeamApp {
                 self.open_pairing_join_modal();
             }
         });
+        ui.add_space(6.0);
+        self.render_discovery_mode_control(ui, true);
     }
 
     pub(crate) fn show_croc_send_setup(&mut self, ui: &mut egui::Ui, send_locked: bool) {
