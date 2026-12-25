@@ -1264,12 +1264,12 @@ internal fun successSwitchTints(): Pair<android.content.res.ColorStateList, andr
 
 internal fun MainActivity.openActiveOfferPeerPicker() {
     initPairing()
-    val draft = currentOfferDraft(TransferService.state(this)) ?: run {
+    if (currentOfferDraft(TransferService.state(this)) == null) {
         showTopToast("Start sharing first so the code or ticket is ready.", 2_400L)
         return
     }
-    val items = buildOfferTargetItems(PairingStore.load(this))
-    if (items.isEmpty()) {
+    val initialItems = buildOfferTargetItems(PairingStore.load(this))
+    if (initialItems.isEmpty()) {
         showPairedSheet("Send to device") { sheet, d ->
             sheet.addView(TextView(this).apply {
                 text = "No paired or nearby devices found yet."
@@ -1281,8 +1281,36 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
         }
         return
     }
-    val hasPaired = items.any { it.first == "paired" }
+    val hasPaired = initialItems.any { it.first == "paired" }
     showPairedSheet("Send to device") { sheet, d ->
+        lateinit var targetsBox: LinearLayout
+        fun rebuildTargets() {
+            targetsBox.removeAllViews()
+            val items = buildOfferTargetItems(PairingStore.load(this))
+            if (items.isEmpty()) {
+                targetsBox.addView(TextView(this).apply {
+                    text = "No paired or nearby devices found yet."
+                    textSize = 13f
+                    setTextColor(ThemeTokens.textMuted)
+                }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+                return
+            }
+            for ((kind, id, label) in items) {
+                button(targetsBox, label) {
+                    d.dismiss()
+                    val activeDraft = currentOfferDraft(TransferService.state(this)) ?: run {
+                        showTopToast("Start sharing first so the code or ticket is ready.", 2_400L)
+                        return@button
+                    }
+                    val sendDraft = if (kind == "paired") {
+                        activeDraft
+                    } else {
+                        JSONObject(activeDraft.toString()).apply { remove("local_wifi") }
+                    }
+                    dispatchPairingOffer(kind, id, label, sendDraft)
+                }
+            }
+        }
         if (hasPaired || LocalWifiHandoff.isHosting()) {
             val (thumbTint, trackTint) = successSwitchTints()
             var updatingSwitch = false
@@ -1342,7 +1370,10 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
                     LocalWifiHandoff.startHost(
                         this,
                         onReady = {
-                            if (d.isShowing) applyHotspotUi(checked = true, starting = false)
+                            if (d.isShowing) {
+                                applyHotspotUi(checked = true, starting = false)
+                                rebuildTargets()
+                            }
                             showTopToast("Direct Wi-Fi ready. Pick a paired device.", 2_800L)
                         },
                         onError = { err ->
@@ -1368,18 +1399,11 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
                 setTextColor(ThemeTokens.textMuted)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
         }
-        for ((kind, id, label) in items) {
-            button(sheet, label) {
-                d.dismiss()
-                val activeDraft = currentOfferDraft(TransferService.state(this)) ?: draft
-                val sendDraft = if (kind == "paired") {
-                    activeDraft
-                } else {
-                    JSONObject(activeDraft.toString()).apply { remove("local_wifi") }
-                }
-                dispatchPairingOffer(kind, id, label, sendDraft)
-            }
+        targetsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            sheet.addView(this, LinearLayout.LayoutParams(-1, -2))
         }
+        rebuildTargets()
         button(sheet, "Cancel") { d.dismiss() }.apply { applyTone(MainActivity.ButtonTone.GHOST) }
     }
 }
