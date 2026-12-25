@@ -234,17 +234,47 @@ internal fun MainActivity.returnFromQuickAction(){
     selectTab(saved.optString("tab",tab))
 }
 
+internal fun MainActivity.isInstalledFromPlayStore():Boolean=runCatching{
+    val installer=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.R){
+        packageManager.getInstallSourceInfo(packageName).installingPackageName
+    }else{
+        @Suppress("DEPRECATION")
+        packageManager.getInstallerPackageName(packageName)
+    }
+    installer=="com.android.vending"
+}.getOrDefault(false)
+
 internal fun MainActivity.showUpdateDialog(update:AppUpdateInfo){
     val installed=installedVersionName().ifEmpty{"unknown"}
-    updateDialog?.dismiss()
-    updateDialog=AlertDialog.Builder(this)
-        .setTitle("DataBeam v${update.version} available")
-        .setMessage("Installed version: v$installed\n\nIf you installed via Google Play, check Play Store updates. Otherwise download the signed Android APK from GitHub Releases.")
-        .setNegativeButton("Close",null)
-        .setPositiveButton("Open GitHub Releases"){_,_->
-            openExternalUrl(update.url,"Could not open release page")
+    val fromPlay=isInstalledFromPlayStore()
+    val openPlayStore={
+        if(ensureOnlineForAction()){
+            val market=Intent(Intent.ACTION_VIEW,Uri.parse(AppUpdateChecker.PLAY_STORE_MARKET_URI))
+            runCatching{startActivity(market)}.onFailure{
+                openExternalUrl(AppUpdateChecker.PLAY_STORE_URL,"Could not open Play Store")
+            }
         }
-        .show()
+    }
+    updateDialog?.dismiss()
+    val builder=AlertDialog.Builder(this)
+        .setTitle("DataBeam v${update.version} available")
+        .setNegativeButton("Close",null)
+    if(fromPlay){
+        builder
+            .setMessage("Installed version: v$installed\n\nOpen Google Play to check for updates (Play Store rollouts may lag slightly behind GitHub Releases).")
+            .setPositiveButton("Open Play Store"){_,_->openPlayStore()}
+            .setNeutralButton("Open GitHub Releases"){_,_->
+                openExternalUrl(update.url,"Could not open release page")
+            }
+    }else{
+        builder
+            .setMessage("Installed version: v$installed\n\nDownload the signed Android APK from GitHub Releases, or open Google Play if you installed through the Play Store.")
+            .setPositiveButton("Open GitHub Releases"){_,_->
+                openExternalUrl(update.url,"Could not open release page")
+            }
+            .setNeutralButton("Open Play Store"){_,_->openPlayStore()}
+    }
+    updateDialog=builder.show()
 }
 
 internal fun MainActivity.showQr(){

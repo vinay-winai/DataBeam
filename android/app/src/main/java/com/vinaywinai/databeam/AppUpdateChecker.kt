@@ -10,6 +10,8 @@ data class AppUpdateInfo(val version: String, val url: String)
 /** Bounded background check against GitHub Releases (at most once every 3 hours). */
 object AppUpdateChecker {
     const val RELEASES_URL = "https://github.com/vinay-winai/DataBeam/releases/latest"
+    const val PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.vinaywinai.databeam"
+    const val PLAY_STORE_MARKET_URI = "market://details?id=com.vinaywinai.databeam"
     private const val API_URL = "https://api.github.com/repos/vinay-winai/DataBeam/releases/latest"
     private const val ALLOWED_RELEASE_URL_PREFIX = "https://github.com/vinay-winai/DataBeam/releases"
     private const val PREFS_NAME = "app-update"
