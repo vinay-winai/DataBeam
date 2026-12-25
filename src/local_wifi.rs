@@ -1,14 +1,22 @@
 //! Optional temporary Wi-Fi handoff client for paired Android `LocalOnlyHotspot` offers.
 //!
-//! Uses exact argument arrays (no shell interpolation), deletes temporary Windows WLAN XML
-//! profiles immediately after `netsh` consumes them, removes the saved profile on restore,
-//! and never logs Wi-Fi passphrases.
+//! Uses exact argument arrays (no shell interpolation), an app-generated wildcard-free
+//! Windows profile name (never deletes saved profiles by raw SSID), deletes temporary XML
+//! files immediately after `netsh` consumes them, and never logs Wi-Fi passphrases.
 
 use crate::pairing::protocol::{validate_local_wifi_info, LocalWifiInfo};
 use std::process::Command;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Returned by `connect_temporary` so cleanup deletes only DataBeam's own temporary profile.
+#[derive(Debug, Clone)]
+pub struct LocalWifiSession {
+    pub hotspot_ssid: String,
+    pub profile_name: String,
+    pub previous_ssid: Option<String>,
+}
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(program);
@@ -46,13 +54,14 @@ fn escape_xml(input: &str) -> String {
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn build_windows_wlan_profile_xml(ssid: &str, password: &str) -> String {
+fn build_windows_wlan_profile_xml(profile_name: &str, ssid: &str, password: &str) -> String {
+    let profile_xml = escape_xml(profile_name);
     let ssid_xml = escape_xml(ssid);
     let pass_xml = escape_xml(password);
     format!(
         r#"<?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>{ssid_xml}</name>
+  <name>{profile_xml}</name>
   <SSIDConfig>
     <SSID>
       <name>{ssid_xml}</name>
@@ -129,9 +138,9 @@ impl Drop for TempProfileFile {
     }
 }
 
-/// Connects to a paired Android device's temporary `LocalOnlyHotspot` and returns the
-/// previously connected Wi-Fi SSID (if any) so it can be restored when the transfer finishes.
-pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<Option<String>, String> {
+/// Connects to a paired Android device's temporary `LocalOnlyHotspot` and returns a session
+/// handle storing our app-generated profile name and the previous Wi-Fi SSID (if any).
+pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String> {
     let mut info = raw.clone();
     validate_local_wifi_info(&mut info)?;
 
@@ -140,22 +149,47 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<Option<String>, String> 
         let prev = run_cmd("netsh", &["wlan", "show", "interfaces"])
             .ok()
             .and_then(|out| parse_windows_current_ssid(&out));
-        let xml = build_windows_wlan_profile_xml(&info.ssid, &info.password);
-        let temp_path = std::env::temp_dir().join(format!(
-            "databeam-wifi-{}.xml",
-            crate::pairing::identity::generate_random_id_hex()
-        ));
+        let suffix = crate::pairing::identity::generate_random_id_hex();
+        let profile_name = format!("databeam-temp-{}", &suffix[..12]);
+        let xml = build_windows_wlan_profile_xml(&profile_name, &info.ssid, &info.password);
+        let temp_path = std::env::temp_dir().join(format!("{profile_name}.xml"));
         std::fs::write(&temp_path, xml.as_bytes())
             .map_err(|e| format!("Could not write temporary Wi-Fi profile: {e}"))?;
         let _guard = TempProfileFile(temp_path.clone());
         let filename_arg = format!("filename={}", temp_path.to_string_lossy());
         let _ = run_cmd("netsh", &["wlan", "add", "profile", &filename_arg, "user=current"])?;
-        let name_arg = format!("name={}", info.ssid);
-        if let Err(err) = run_cmd("netsh", &["wlan", "connect", &name_arg]) {
+        let name_arg = format!("name={profile_name}");
+        let ssid_arg = format!("ssid={}", info.ssid);
+        if let Err(err) = run_cmd("netsh", &["wlan", "connect", &name_arg, &ssid_arg]) {
             let _ = run_cmd("netsh", &["wlan", "delete", "profile", &name_arg]);
             return Err(format!("Could not join direct Wi-Fi ({err})."));
         }
-        return Ok(prev.filter(|s| s != &info.ssid));
+        // `WlanConnect` can return before association completes; poll briefly for the target SSID.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut associated = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(out) = run_cmd("netsh", &["wlan", "show", "interfaces"]) {
+                if parse_windows_current_ssid(&out).as_deref() == Some(info.ssid.as_str()) {
+                    associated = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        if !associated {
+            let session = LocalWifiSession {
+                hotspot_ssid: info.ssid,
+                profile_name,
+                previous_ssid: prev.filter(|s| !s.is_empty()),
+            };
+            restore_previous(&session);
+            return Err("Timed out waiting to associate with direct Wi-Fi.".into());
+        }
+        return Ok(LocalWifiSession {
+            hotspot_ssid: info.ssid.clone(),
+            profile_name,
+            previous_ssid: prev.filter(|s| s != &info.ssid),
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -168,7 +202,11 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<Option<String>, String> 
             &["dev", "wifi", "connect", &info.ssid, "password", &info.password],
         )
         .map_err(|err| format!("Could not join direct Wi-Fi ({err})."))?;
-        return Ok(prev.filter(|s| s != &info.ssid));
+        return Ok(LocalWifiSession {
+            hotspot_ssid: info.ssid.clone(),
+            profile_name: info.ssid.clone(),
+            previous_ssid: prev.filter(|s| s != &info.ssid),
+        });
     }
 
     #[cfg(target_os = "macos")]
@@ -181,7 +219,11 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<Option<String>, String> 
             &["-setairportnetwork", "en0", &info.ssid, &info.password],
         )
         .map_err(|err| format!("Could not join direct Wi-Fi ({err})."))?;
-        return Ok(prev.filter(|s| s != &info.ssid));
+        return Ok(LocalWifiSession {
+            hotspot_ssid: info.ssid.clone(),
+            profile_name: info.ssid.clone(),
+            previous_ssid: prev.filter(|s| s != &info.ssid),
+        });
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -191,14 +233,18 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<Option<String>, String> 
     }
 }
 
-/// Restores the previous Wi-Fi network (if captured) and removes the temporary hotspot profile.
-pub fn restore_previous(prev_ssid: Option<&str>, hotspot_ssid: &str) {
+/// Restores the previous Wi-Fi network (if captured) and removes only DataBeam's temporary profile.
+pub fn restore_previous(session: &LocalWifiSession) {
     #[cfg(windows)]
     {
-        let name_arg = format!("name={hotspot_ssid}");
+        let name_arg = format!("name={}", session.profile_name);
         let _ = run_cmd("netsh", &["wlan", "disconnect"]);
         let _ = run_cmd("netsh", &["wlan", "delete", "profile", &name_arg]);
-        if let Some(prev) = prev_ssid.filter(|s| !s.is_empty() && *s != hotspot_ssid) {
+        if let Some(prev) = session
+            .previous_ssid
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != session.hotspot_ssid)
+        {
             let prev_arg = format!("name={prev}");
             let _ = run_cmd("netsh", &["wlan", "connect", &prev_arg]);
         }
@@ -206,22 +252,30 @@ pub fn restore_previous(prev_ssid: Option<&str>, hotspot_ssid: &str) {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = run_cmd("nmcli", &["connection", "delete", "id", hotspot_ssid]);
-        if let Some(prev) = prev_ssid.filter(|s| !s.is_empty() && *s != hotspot_ssid) {
+        let _ = run_cmd("nmcli", &["connection", "delete", "id", &session.profile_name]);
+        if let Some(prev) = session
+            .previous_ssid
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != session.hotspot_ssid)
+        {
             let _ = run_cmd("nmcli", &["connection", "up", "id", prev]);
         }
     }
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(prev) = prev_ssid.filter(|s| !s.is_empty() && *s != hotspot_ssid) {
+        if let Some(prev) = session
+            .previous_ssid
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != session.hotspot_ssid)
+        {
             let _ = run_cmd("networksetup", &["-setairportnetwork", "en0", prev]);
         }
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (prev_ssid, hotspot_ssid);
+        let _ = session;
     }
 }
 
@@ -230,12 +284,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xml_escaping_and_profile_generation_stay_safe() {
-        let xml = build_windows_wlan_profile_xml("Phone<AP>&1", "p\"a&s's<word>");
-        assert!(xml.contains("Phone&lt;AP&gt;&amp;1"));
+    fn xml_escaping_and_app_profile_name_stay_safe() {
+        let xml = build_windows_wlan_profile_xml("databeam-temp-abc123", "Phone<AP>*&1", "p\"a&s's<word>");
+        assert!(xml.contains("<name>databeam-temp-abc123</name>"));
+        assert!(xml.contains("Phone&lt;AP&gt;*&amp;1"));
         assert!(xml.contains("p&quot;a&amp;s&apos;s&lt;word&gt;"));
         assert!(xml.contains("<connectionMode>manual</connectionMode>"));
-        assert!(!xml.contains("Phone<AP>&1"));
+        assert!(!xml.contains("Phone<AP>*&1"));
     }
 
     #[test]

@@ -319,7 +319,7 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
         }
         "offer_send_result" -> {
             val label = ev.optString("target_label")
-            val via = if (ev.optBoolean("used_wan")) "WAN" else "LAN"
+            val via = if (ev.optBoolean("used_wan")) "Remote" else "LAN"
             val msg = if (ev.optBoolean("ok")) {
                 if (ev.optString("ack_status") == "auto_accepted") "Offer sent to $label ($via) · auto-accepted"
                 else "Offer sent to $label ($via)"
@@ -510,23 +510,35 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 background = cardSurface(ThemeTokens.tone(MainActivity.ButtonTone.INFO).fill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
             actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
-                Toast.makeText(this, "Connecting to ${localWifi.ssid}…", Toast.LENGTH_SHORT).show()
-                LocalWifiHandoff.joinHotspot(
-                    this,
-                    localWifi,
-                    onConnected = {
-                        if (acceptIncomingOffer(ev, auto = false)) {
-                            recordAcceptedOffer(ev)
-                            pairingState.incomingQueue.removeAll { it === ev }
-                            d.dismiss()
-                        } else {
-                            LocalWifiHandoff.leaveHotspot()
-                        }
-                    },
-                    onError = { err ->
-                        Toast.makeText(this, "$err You can still tap Accept.", Toast.LENGTH_LONG).show()
-                    },
-                )
+                val startJoin = {
+                    Toast.makeText(this, "Connecting to ${localWifi.ssid}…", Toast.LENGTH_SHORT).show()
+                    LocalWifiHandoff.joinHotspot(
+                        this,
+                        localWifi,
+                        onConnected = {
+                            if (pairingState.incomingDialog !== d || pairingState.incomingQueue.none { it === ev }) {
+                                LocalWifiHandoff.leaveHotspot()
+                                return@joinHotspot
+                            }
+                            if (acceptIncomingOffer(ev, auto = false)) {
+                                recordAcceptedOffer(ev)
+                                pairingState.incomingQueue.removeAll { it === ev }
+                                d.dismiss()
+                            } else {
+                                LocalWifiHandoff.leaveHotspot()
+                            }
+                        },
+                        onError = { err ->
+                            Toast.makeText(this, "$err You can still tap Accept.", Toast.LENGTH_LONG).show()
+                        },
+                    )
+                }
+                if (LocalWifiHandoff.hasHostPermission(this)) {
+                    startJoin()
+                } else {
+                    onLocalWifiPermissionGranted = startJoin
+                    localWifiPermission.launch(LocalWifiHandoff.requiredHostPermissions())
+                }
             }.apply {
                 (layoutParams as LinearLayout.LayoutParams).apply {
                     width = LinearLayout.LayoutParams.MATCH_PARENT
@@ -538,6 +550,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         body.addView(actions, LinearLayout.LayoutParams(-1, -2))
         button(actions, "Decline") {
+            LocalWifiHandoff.leaveHotspot()
             pairingState.incomingQueue.removeAll { it === ev }
             d.dismiss()
         }.apply {
@@ -557,6 +570,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
     pairingState.incomingDialog = dialog
     dialog.setOnDismissListener {
         if (pairingState.incomingDialog === dialog) {
+            if (!TransferService.isBusy()) LocalWifiHandoff.leaveHotspot()
             pairingState.incomingDialog = null
             pairingState.displayedIncomingOffer = null
             pairingState.incomingExpiresView = null
@@ -1231,7 +1245,12 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
         for ((kind, id, label) in items) {
             button(sheet, label) {
                 d.dismiss()
-                dispatchPairingOffer(kind, id, label, activeDraft)
+                val sendDraft = if (kind == "paired") {
+                    activeDraft
+                } else {
+                    JSONObject(activeDraft.toString()).apply { remove("local_wifi") }
+                }
+                dispatchPairingOffer(kind, id, label, sendDraft)
             }
         }
         button(sheet, "Cancel") { d.dismiss() }.apply { applyTone(MainActivity.ButtonTone.GHOST) }

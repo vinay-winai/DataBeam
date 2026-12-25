@@ -2772,7 +2772,7 @@ impl DataBeamApp {
         self.refresh_vpn_status();
         let easy_code = easy_sendme_code(&self.receive_code).map(str::to_owned);
         let effective_tool = if easy_code.is_some() { SelectedTool::EazySendme } else { self.selected_tool };
-        let allow_lan_croc = self.allows_offline_lan_croc(effective_tool, false);
+        let allow_lan_croc = self.allows_offline_lan_croc(effective_tool, false) || self.pairing.active_local_wifi.is_some();
         if !self.check_not_updating_and_online(online_verified, allow_lan_croc, effective_tool, is_auto) {
             return;
         }

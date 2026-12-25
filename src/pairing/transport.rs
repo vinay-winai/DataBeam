@@ -1484,7 +1484,9 @@ impl PairingManager {
         let mgr = Arc::clone(self);
         let rid = req_id.clone();
         self.rt().spawn(async move {
-            let offer = match draft_to_offer(draft, &sender_name, 0) {
+            let mut sanitized_draft = draft;
+            sanitized_draft.local_wifi = None;
+            let offer = match draft_to_offer(sanitized_draft, &sender_name, 0) {
                 Ok(o) => o,
                 Err(err) => {
                     mgr.emit(make_offer_result(rid, target_name, false, String::new(), false, Some(err)));
@@ -2010,7 +2012,11 @@ async fn send_offer_over(
     let tls_exporter = export_offer_tls_secret(&conn)?;
     let env = match psk {
         Some(k) => seal_paired_offer(k, &tls_exporter, offer)?.0,
-        None => WireControlEnvelope::Unpaired { offer: offer.clone() },
+        None => {
+            let mut stripped = offer.clone();
+            stripped.local_wifi = None;
+            WireControlEnvelope::Unpaired { offer: stripped }
+        }
     };
     let bytes = serde_json::to_vec(&env).map_err(|e| e.to_string())?;
     write_bounded_frame(&mut send, &bytes).await?;

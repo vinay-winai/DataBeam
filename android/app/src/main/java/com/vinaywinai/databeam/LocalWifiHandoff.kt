@@ -33,15 +33,20 @@ object LocalWifiHandoff {
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var activeHostInfo: Info? = null
+    private var hostGeneration = 0L
     private var clientCallback: ConnectivityManager.NetworkCallback? = null
     private var clientConnectivityManager: ConnectivityManager? = null
+    private var joined = false
+    private var joinGeneration = 0L
 
-    fun requiredHostPermissions(): Array<String> =
-        if (Build.VERSION.SDK_INT >= 33) {
-            arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+    fun requiredHostPermissions(): Array<String> = when {
+        Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+        Build.VERSION.SDK_INT >= 31 -> arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+        )
+        else -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
 
     fun hasHostPermission(ctx: Context): Boolean =
         requiredHostPermissions().all {
@@ -91,6 +96,8 @@ object LocalWifiHandoff {
 
     fun isHosting(): Boolean = synchronized(lock) { activeHostInfo != null }
 
+    fun isJoined(): Boolean = synchronized(lock) { joined }
+
     fun currentInfoJson(): JSONObject? = synchronized(lock) { activeHostInfo?.let(::toOfferJson) }
 
     @Suppress("DEPRECATION")
@@ -108,28 +115,28 @@ object LocalWifiHandoff {
         }
     }
 
+    // Only return addresses belonging to a SoftAP/hotspot interface so we never publish an
+    // unrelated existing WLAN address while the hotspot interface is still coming up.
     private fun findHotspotIpv4(): String? {
-        val preferred = mutableListOf<String>()
-        val fallback = mutableListOf<String>()
         val ifaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
         while (ifaces.hasMoreElements()) {
             val nif = ifaces.nextElement()
             if (!nif.isUp || nif.isLoopback) continue
             val name = nif.name.lowercase()
+            val isHotspotIface = name.startsWith("ap") || name.startsWith("swlan") ||
+                name.startsWith("p2p") || name == "wlan1" || name.startsWith("softap")
             val addrs = nif.inetAddresses
             while (addrs.hasMoreElements()) {
                 val addr = addrs.nextElement()
                 if (addr !is Inet4Address || addr.isLoopbackAddress) continue
                 val ip = addr.hostAddress ?: continue
                 if (!addr.isSiteLocalAddress) continue
-                if (ip.startsWith("192.168.49.") || name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("p2p")) {
-                    preferred.add(ip)
-                } else {
-                    fallback.add(ip)
+                if (ip.startsWith("192.168.49.") || isHotspotIface) {
+                    return ip
                 }
             }
         }
-        return preferred.firstOrNull() ?: fallback.firstOrNull()
+        return null
     }
 
     fun startHost(
@@ -141,11 +148,12 @@ object LocalWifiHandoff {
             onError("Nearby Wi-Fi permission is required to start a direct hotspot.")
             return
         }
-        synchronized(lock) {
+        val gen = synchronized(lock) {
             activeHostInfo?.let { existing ->
                 mainHandler.post { onReady(existing) }
                 return
             }
+            ++hostGeneration
         }
         val wifi = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         if (wifi == null) {
@@ -155,20 +163,35 @@ object LocalWifiHandoff {
         try {
             wifi.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
                 override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
+                    val stale = synchronized(lock) {
+                        if (gen != hostGeneration) {
+                            true
+                        } else {
+                            reservation?.let { runCatching { it.close() } }
+                            reservation = res
+                            false
+                        }
+                    }
+                    if (stale) {
+                        runCatching { res.close() }
+                        return
+                    }
                     val creds = extractCredentials(res)
                     if (creds == null) {
-                        runCatching { res.close() }
+                        stopHost()
                         mainHandler.post { onError("Could not read temporary hotspot credentials.") }
                         return
                     }
-                    // Give the SoftAP interface a moment to acquire its local IPv4 address.
-                    resolveIpAndCommit(res, creds.first, creds.second, attemptsLeft = 10, onReady, onError)
+                    resolveIpAndCommit(gen, res, creds.first, creds.second, attemptsLeft = 12, onReady, onError)
                 }
 
                 override fun onStopped() {
                     synchronized(lock) {
-                        reservation = null
-                        activeHostInfo = null
+                        if (gen == hostGeneration) {
+                            hostGeneration++
+                            reservation = null
+                            activeHostInfo = null
+                        }
                     }
                 }
 
@@ -189,6 +212,7 @@ object LocalWifiHandoff {
     }
 
     private fun resolveIpAndCommit(
+        gen: Long,
         res: WifiManager.LocalOnlyHotspotReservation,
         ssid: String,
         password: String,
@@ -196,29 +220,37 @@ object LocalWifiHandoff {
         onReady: (Info) -> Unit,
         onError: (String) -> Unit,
     ) {
+        if (synchronized(lock) { gen != hostGeneration }) {
+            runCatching { res.close() }
+            return
+        }
         val ip = findHotspotIpv4()
         if (ip != null && isValidOfferInfo(ssid, password, ip)) {
             val info = Info(ssid, password, ip)
-            synchronized(lock) {
-                reservation?.let { runCatching { it.close() } }
-                reservation = res
-                activeHostInfo = info
+            val committed = synchronized(lock) {
+                if (gen != hostGeneration) {
+                    false
+                } else {
+                    activeHostInfo = info
+                    true
+                }
             }
-            onReady(info)
+            if (committed) onReady(info) else runCatching { res.close() }
             return
         }
         if (attemptsLeft <= 0) {
-            runCatching { res.close() }
+            stopHost()
             onError("Direct Wi-Fi started, but no local hotspot IP was assigned.")
             return
         }
         mainHandler.postDelayed({
-            resolveIpAndCommit(res, ssid, password, attemptsLeft - 1, onReady, onError)
+            resolveIpAndCommit(gen, res, ssid, password, attemptsLeft - 1, onReady, onError)
         }, 250L)
     }
 
     fun stopHost() {
         val old = synchronized(lock) {
+            hostGeneration++
             activeHostInfo = null
             reservation.also { reservation = null }
         }
@@ -235,6 +267,10 @@ object LocalWifiHandoff {
             onError("Direct Wi-Fi auto-join requires Android 10 or newer. Connect to ${info.ssid} manually.")
             return
         }
+        if (!hasHostPermission(ctx)) {
+            onError("Nearby Wi-Fi permission is required to join direct Wi-Fi.")
+            return
+        }
         if (!isValidOfferInfo(info.ssid, info.password, info.hostIp)) {
             onError("Direct Wi-Fi offer contains invalid settings.")
             return
@@ -245,6 +281,7 @@ object LocalWifiHandoff {
             onError("Network service unavailable.")
             return
         }
+        val gen = synchronized(lock) { ++joinGeneration }
         val spec = WifiNetworkSpecifier.Builder()
             .setSsid(info.ssid)
             .setWpa2Passphrase(info.password)
@@ -257,15 +294,35 @@ object LocalWifiHandoff {
         val settled = java.util.concurrent.atomic.AtomicBoolean(false)
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (settled.compareAndSet(false, true)) {
-                    mainHandler.post(onConnected)
+                if (!settled.compareAndSet(false, true)) return
+                val active = synchronized(lock) {
+                    if (gen != joinGeneration) {
+                        false
+                    } else {
+                        joined = true
+                        true
+                    }
+                }
+                if (!active) return
+                // Bind transfer sockets to the local-only hotspot even when cellular stays default.
+                runCatching { cm.bindProcessToNetwork(network) }
+                mainHandler.post {
+                    if (synchronized(lock) { gen == joinGeneration }) {
+                        onConnected()
+                    }
                 }
             }
 
             override fun onUnavailable() {
-                if (settled.compareAndSet(false, true)) {
+                if (!settled.compareAndSet(false, true)) return
+                if (synchronized(lock) { gen != joinGeneration }) return
+                leaveHotspot()
+                mainHandler.post { onError("Direct Wi-Fi connection declined or timed out.") }
+            }
+
+            override fun onLost(network: Network) {
+                if (synchronized(lock) { gen == joinGeneration }) {
                     leaveHotspot()
-                    mainHandler.post { onError("Direct Wi-Fi connection declined or timed out.") }
                 }
             }
         }
@@ -283,13 +340,16 @@ object LocalWifiHandoff {
 
     fun leaveHotspot() {
         val (cm, cb) = synchronized(lock) {
+            joinGeneration++
+            joined = false
             val pair = clientConnectivityManager to clientCallback
             clientConnectivityManager = null
             clientCallback = null
             pair
         }
-        if (cm != null && cb != null) {
-            runCatching { cm.unregisterNetworkCallback(cb) }
+        if (cm != null) {
+            runCatching { cm.bindProcessToNetwork(null) }
+            if (cb != null) runCatching { cm.unregisterNetworkCallback(cb) }
         }
     }
 

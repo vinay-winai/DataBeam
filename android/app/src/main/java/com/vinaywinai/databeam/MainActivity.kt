@@ -1362,7 +1362,8 @@ class MainActivity:ComponentActivity() {
             setColor(if(notifications)okInk else warnInk);setSize(dp(8),dp(8))
         }
         batteryButton?.text=if(battery)"Manage" else "Allow"
-        notificationsButton?.text=if(notifications)"Manage" else "Enable"
+        notificationsButton?.visibility=if(notifications)View.GONE else View.VISIBLE
+        notificationsButton?.text="Enable"
         if(::backgroundNotice.isInitialized){
             val showBatteryWarning=false
             backgroundNotice.visibility=if(!showBatteryWarning && notifications)View.GONE else View.VISIBLE
@@ -1665,7 +1666,8 @@ class MainActivity:ComponentActivity() {
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
         if(action=="receive")normalizeInput()
         val effectiveMode=selectedMode()
-        if(!ensureOnlineForMode(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,AppSettings.relay(this)))return
+        val allowOfflineHotspot=action=="receive" && LocalWifiHandoff.isJoined()
+        if(!allowOfflineHotspot && !ensureOnlineForMode(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,AppSettings.relay(this)))return
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
         var entered=""
         if(action=="receive") {
