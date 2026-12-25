@@ -695,8 +695,7 @@ impl DataBeamApp {
                 let mut peer_changed = false;
 
                 let peer_count = self.pairing.store.peers.len();
-                let any_pinned = self.pairing.store.peers.iter().any(|peer| peer.pinned);
-                if self.pairing.store.wan_enabled && (any_pinned || peer_count > MAX_WAN_LISTENER_SLOTS) {
+                if self.pairing.store.wan_enabled && peer_count > 0 {
                     ui.label(RichText::new("Pin keeps a device in the 10 active remote slots.").size(10.5).color(p.text_muted));
                     ui.add_space(2.0);
                 }
@@ -746,7 +745,7 @@ impl DataBeamApp {
                                 peer.policy = if is_auto { PeerPolicy::Ask } else { PeerPolicy::AutoAccept };
                                 peer_changed = true;
                             }
-                            if self.pairing.store.wan_enabled && (peer.pinned || peer_count > MAX_WAN_LISTENER_SLOTS) {
+                            if self.pairing.store.wan_enabled {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let label = if peer.pinned { "Pinned" } else { "Pin" };
                                     let tone = if peer.pinned { theme::SemanticTone::Info } else { theme::SemanticTone::Ghost };

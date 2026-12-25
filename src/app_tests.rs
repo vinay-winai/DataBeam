@@ -4855,7 +4855,7 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
             app.show_engine_info_modal(ui_ctx);
         },
     ));
-    for expected in ["DataBeam", "Engine", "Croc", "Sendme", "Quick Actions", "Croc files", "Croc text", "Send to browser", "EasySendMe", "Sendme Broadcast"] {
+    for expected in ["DataBeam", "Engine", "Croc", "Sendme", "Quick actions", "Croc files", "Croc text", "Send to browser", "EasySendMe", "Broadcast"] {
         assert!(has(&home_labels, expected), "Home missing {expected:?}: {home_labels:?}");
     }
     let (_, info_labels) = click_label_in_ui(&ctx, size, "i", |ui_ctx| {
@@ -4875,7 +4875,7 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
         ("Croc text", SelectedTool::Croc, AppView::Send, false, true, true),
         ("Send to browser", SelectedTool::Croc, AppView::Send, true, false, true),
         ("EasySendMe", SelectedTool::EazySendme, AppView::Send, false, false, true),
-        ("Sendme Broadcast", SelectedTool::Sendme, AppView::Send, false, false, false),
+        ("Broadcast", SelectedTool::Sendme, AppView::Send, false, false, false),
     ] {
         app.view = AppView::Home;
         click_label_in_ui(&ctx, size, action, |ui_ctx| {
@@ -4904,22 +4904,31 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
         "Appearance",
         "Theme",
         "Transfers",
-        "Croc file routing",
-        "Connection wait timeout",
-        "Skip identical files when sending",
-        "Auto-copy Croc code to clipboard",
         "Files and storage",
         "Window and tray",
         "Relays",
     ] {
         assert!(has(&settings_labels, expected), "Settings missing {expected:?}: {settings_labels:?}");
     }
-    // Expand Relays and exercise + Add custom relay -> How to use -> validation errors -> Save -> Edit -> Delete.
+    // Expand Transfers and Relays under ADVANCED.
     let tall_size = egui::vec2(720.0, 1800.0);
     let tall_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, tall_size);
     let render_settings_tall = |a: &mut DataBeamApp, ui_ctx: &egui::Context| {
         egui::CentralPanel::default().show(ui_ctx, |ui| a.show_settings_page(ui, ui_ctx));
     };
+    click_label_in_ui(&ctx, tall_size, "Transfers", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
+    let transfers_labels = extract_test_labels(&ctx.run(
+        egui::RawInput { screen_rect: Some(tall_screen), ..Default::default() },
+        |ui_ctx| render_settings_tall(&mut app, ui_ctx),
+    ));
+    for expected in [
+        "Croc file routing",
+        "Connection wait timeout",
+        "Skip identical files when sending",
+        "Auto-copy Croc code to clipboard",
+    ] {
+        assert!(has(&transfers_labels, expected), "Transfers missing {expected:?}: {transfers_labels:?}");
+    }
     click_label_in_ui(&ctx, tall_size, "Relays", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
     let relay_labels = extract_test_labels(&ctx.run(
         egui::RawInput { screen_rect: Some(tall_screen), ..Default::default() },

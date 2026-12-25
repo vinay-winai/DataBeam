@@ -33,23 +33,6 @@ impl DataBeamApp {
                     let accent = engine_color;
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.spacing_mut().button_padding.x = 7.0;
-                    let (brand_rect, _) = ui.allocate_exact_size(Vec2::new(22.0, 26.0), egui::Sense::hover());
-                    let bc = brand_rect.center();
-                    let br = 9.5_f32;
-                    let brand_stroke = egui::Stroke::new(2.0_f32, accent);
-                    ui.painter().circle_stroke(bc, br, brand_stroke);
-                    ui.painter().line_segment(
-                        [bc + Vec2::new(-4.0, 4.0), bc + Vec2::new(4.0, -4.0)],
-                        brand_stroke,
-                    );
-                    ui.painter().add(egui::Shape::line(
-                        vec![
-                            bc + Vec2::new(-0.2, -4.0),
-                            bc + Vec2::new(4.0, -4.0),
-                            bc + Vec2::new(4.0, 0.2),
-                        ],
-                        brand_stroke,
-                    ));
 
                     ui.scope(|ui| {
                         let mut style = (*ui.style()).as_ref().clone();

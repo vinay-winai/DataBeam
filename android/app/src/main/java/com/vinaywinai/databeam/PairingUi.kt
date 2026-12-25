@@ -1017,8 +1017,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     pairingState.settingsPeerStatusViews.clear()
     val nameCounts = peerNameCounts(cfg.peers)
     val peerCount = cfg.peers.length()
-    val anyPinned = (0 until peerCount).any { cfg.peers.optJSONObject(it)?.optBoolean("pinned") == true }
-    if (cfg.wanEnabled && (isPro || anyPinned || peerCount > 10)) {
+    if (cfg.wanEnabled && peerCount > 0) {
         label(container, "Pin keeps a device in the 10 active remote slots.", size = 11.5f)
             .setTextColor(ThemeTokens.textMuted)
     }
@@ -1096,7 +1095,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             }
         }, LinearLayout.LayoutParams(-2, -2))
         controlsRow.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
-        if (cfg.wanEnabled && (isPro || pinned || peerCount > 10)) {
+        if (cfg.wanEnabled) {
             actionButton(
                 controlsRow,
                 if (pinned) "Pinned" else "Pin",
