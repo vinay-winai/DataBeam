@@ -211,11 +211,20 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             line((5.0, 17.5), (13.0, 17.5));
         }
         UiIcon::Qr => {
-            for (x, y) in [(4.0, 4.0), (14.0, 4.0), (4.0, 14.0)] {
-                painter.rect_stroke(Rect::from_min_max(pt(x, y), pt(x + 6.0, y + 6.0)), CornerRadius::same(1), st, StrokeKind::Middle);
+            for (x, y) in [(3.0, 3.0), (13.5, 3.0), (3.0, 13.5)] {
+                painter.rect_stroke(
+                    Rect::from_min_max(pt(x, y), pt(x + 7.5, y + 7.5)),
+                    CornerRadius::ZERO,
+                    st,
+                    StrokeKind::Inside,
+                );
             }
-            for (x, y) in [(13.0, 13.0), (18.2, 13.0), (13.0, 18.2), (18.2, 18.2)] {
-                painter.rect_filled(Rect::from_min_max(pt(x, y), pt(x + 2.8, y + 2.8)), CornerRadius::ZERO, color);
+            for (x, y) in [(13.5, 13.5), (18.0, 13.5), (13.5, 18.0), (18.0, 18.0)] {
+                painter.rect_filled(
+                    Rect::from_min_max(pt(x, y), pt(x + 3.0, y + 3.0)),
+                    CornerRadius::ZERO,
+                    color,
+                );
             }
         }
         UiIcon::Scan => {
@@ -486,7 +495,16 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response
             ui.painter().rect_stroke(rect, radius, Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
             let knob_x = if on { rect.right() - 9.0 } else { rect.left() + 9.0 };
             let knob_color = if on { Color32::from_rgb(116, 232, 155) } else { p.text_secondary };
-            ui.painter().circle_filled(Pos2::new(knob_x, rect.center().y), 6.2, knob_color);
+            let center = Pos2::new(knob_x, rect.center().y);
+            let r = 6.2_f32;
+            let segs = 36;
+            let pts: Vec<Pos2> = (0..segs)
+                .map(|i| {
+                    let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
+                    Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r)
+                })
+                .collect();
+            ui.painter().add(egui::Shape::convex_polygon(pts, knob_color, Stroke::NONE));
         }
         resp.union(lbl)
     })
