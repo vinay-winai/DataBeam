@@ -78,50 +78,86 @@ internal fun MainActivity.showQuickActions(){
     val dialog=Dialog(this)
     val panel=LinearLayout(this).apply{
         orientation=LinearLayout.VERTICAL
-        setPadding(dp(20),dp(20),dp(20),dp(16))
-        setBackgroundColor(Color.rgb(19,22,29))
-    }
-    val heading=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;panel.addView(this)}
-    heading.addView(TextView(this).apply{text="Quick actions";textSize=20f;setTextColor(ink)},
-        LinearLayout.LayoutParams(0,dp(48),1f))
-    compactSymbolButton(heading,"Close quick actions",20f,ink,28,LinearLayout.LayoutParams(dp(48),dp(48))){dialog.dismiss()}
-    val actions=if(tab=="receive"){
-        listOf(6 to "Sendme",7 to "EasySendMe",8 to "Croc")
-    }else{
-        buildList{
-            if(!AppSettings.engineEnabled(this@showQuickActions,"Croc"))add(5 to "Croc relay")
-            addAll(listOf(1 to "Send text",4 to "EasySendMe",2 to "Broadcast",3 to "Send to browser"))
+        setPadding(dp(20),dp(18),dp(20),dp(18))
+        background=android.graphics.drawable.GradientDrawable().apply{
+            setColor(ThemeTokens.bgPanel)
+            setStroke(dp(1),ThemeTokens.borderSubtle)
+            val r=dp(18).toFloat()
+            cornerRadii=floatArrayOf(r,r,0f,0f,0f,0f,r,r)
         }
     }
-    for((id,title) in actions){
-        panel.addView(Button(this).apply{
-            stateListAnimator=null;elevation=0f;translationZ=0f
-            text=title;isAllCaps=false;gravity=Gravity.CENTER_VERTICAL or Gravity.START
-            setPadding(dp(14),0,dp(14),0);setTextColor(ink);background=rippleRounded(Color.rgb(34,40,51),radiusDp=10,strokeColor=Color.rgb(54,62,78))
-            setOnClickListener{
-                dialog.dismiss()
-                runCatching{quickAction(id)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+    val heading=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;panel.addView(this)}
+    heading.addView(TextView(this).apply{
+        text="Quick actions";textSize=19f;setTextColor(ThemeTokens.textPrimary)
+        setTypeface(typeface,android.graphics.Typeface.BOLD)
+    },LinearLayout.LayoutParams(0,dp(48),1f))
+    iconActionButton(heading,R.drawable.ic_close,"Close quick actions",MainActivity.ButtonTone.GHOST,sizeDp=36){dialog.dismiss()}
+
+    fun sectionLabel(title:String)=TextView(this).apply{
+        text=title;textSize=11.5f;setTextColor(ThemeTokens.textMuted)
+        setTypeface(typeface,android.graphics.Typeface.BOLD)
+        setPadding(0,dp(12),0,dp(4))
+        panel.addView(this)
+    }
+    fun sheetAction(title:String,subtitle:String,iconRes:Int,tone:MainActivity.ButtonTone=MainActivity.ButtonTone.SECONDARY,onClick:()->Unit){
+        val style=ThemeTokens.tone(tone)
+        val row=LinearLayout(this).apply{
+            orientation=LinearLayout.HORIZONTAL
+            gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(12),dp(10),dp(12),dp(10))
+            background=rippleRounded(style.fill,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=style.stroke)
+            isClickable=true;isFocusable=true
+            setOnClickListener{dialog.dismiss();onClick()}
+        }
+        row.addView(ImageView(this).apply{
+            setImageResource(iconRes)
+            imageTintList=tintOf(style.ink)
+            importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        },LinearLayout.LayoutParams(dp(20),dp(20)).apply{marginEnd=dp(12)})
+        val copy=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        copy.addView(TextView(this).apply{text=title;textSize=14f;setTextColor(style.ink);setTypeface(typeface,android.graphics.Typeface.BOLD)})
+        copy.addView(TextView(this).apply{text=subtitle;textSize=11.5f;setTextColor(ThemeTokens.textMuted)})
+        row.addView(copy,LinearLayout.LayoutParams(0,-2,1f))
+        panel.addView(row,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)})
+    }
+
+    val isPro=AppSettings.isProProfile(this)
+    if(tab=="receive"){
+        sectionLabel("RECEIVE")
+        sheetAction("Receive with code",if(isPro)"Croc relay" else "Standard transfer code",R.drawable.ic_receive,MainActivity.ButtonTone.INFO){
+            runCatching{quickAction(8)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
+        sheetAction("EasySendMe",if(isPro)"Short code + Sendme speed" else "Receive with an -esm code",R.drawable.ic_send){
+            runCatching{quickAction(7)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
+        sheetAction("Sendme ticket",if(isPro)"Direct P2P & broadcast" else "Paste a Sendme ticket",R.drawable.ic_globe){
+            runCatching{quickAction(6)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
+    }else{
+        sectionLabel("SEND")
+        if(!AppSettings.engineEnabled(this,"Croc")){
+            sheetAction("Send files","Fast encrypted relay (Croc)",R.drawable.ic_file){
+                runCatching{quickAction(5)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
             }
-        },LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)})
+        }
+        sheetAction("Send text","Share notes or links quickly",R.drawable.ic_text){
+            runCatching{quickAction(1)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
+        sheetAction("Send to browser","Share a getcroc.com link or QR",R.drawable.ic_globe,MainActivity.ButtonTone.INFO){
+            runCatching{quickAction(3)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
+        sheetAction("EasySendMe","Short code with direct P2P",R.drawable.ic_send){
+            runCatching{quickAction(4)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
+        sheetAction("Broadcast","Keep sharing for multiple receivers",R.drawable.ic_devices){
+            runCatching{quickAction(2)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
     }
-    label(panel,"Pairing",12f).apply{
-        setTextColor(Color.LTGRAY)
-        setPadding(0,dp(14),0,0)
-    }
-    for((title,openAction) in listOf(
-        "Show pairing QR" to { openPairHostDialog() },
-        "Scan QR or enter code" to { openPairJoinDialog() },
-    )){
-        panel.addView(Button(this).apply{
-            stateListAnimator=null;elevation=0f;translationZ=0f
-            text=title;isAllCaps=false;gravity=Gravity.CENTER_VERTICAL or Gravity.START
-            setPadding(dp(14),0,dp(14),0);setTextColor(ink);background=rippleRounded(Color.rgb(34,40,51),radiusDp=10,strokeColor=Color.rgb(54,62,78))
-            setOnClickListener{
-                dialog.dismiss()
-                openAction()
-            }
-        },LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)})
-    }
+
+    sectionLabel("DEVICES")
+    sheetAction("Show pairing QR","Let another device pair with this phone",R.drawable.ic_qr,MainActivity.ButtonTone.INFO){openPairHostDialog()}
+    sheetAction("Scan QR or enter code","Pair with a computer or phone",R.drawable.ic_scan){openPairJoinDialog()}
+
     dialog.setContentView(ScrollView(this).apply{isFillViewport=true;addView(panel)})
     dialog.setCanceledOnTouchOutside(true)
     dialog.setOnDismissListener{quickPanel=null}
@@ -129,8 +165,8 @@ internal fun MainActivity.showQuickActions(){
     dialog.show()
     dialog.window?.apply{
         setBackgroundDrawableResource(android.R.color.transparent)
-        setGravity(Gravity.START or Gravity.TOP)
-        setLayout(minOf(dp(300),resources.displayMetrics.widthPixels-dp(48)),ViewGroup.LayoutParams.MATCH_PARENT)
+        setGravity(Gravity.END or Gravity.TOP)
+        setLayout(minOf(dp(300),resources.displayMetrics.widthPixels-dp(40)),ViewGroup.LayoutParams.MATCH_PARENT)
     }
 }
 internal fun MainActivity.quickAction(action:Int){

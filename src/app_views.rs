@@ -2029,11 +2029,11 @@ impl DataBeamApp {
             if let Some(message) = &self.croc_relay_notice {
                 ui.add_space(6.0);
                 ui.label(RichText::new(message).color(p.warning_text).size(12.0));
-                if self.croc_suggest_sendme && ui.button("Use Sendme instead").clicked() { wants_sendme = true; }
+                if self.croc_suggest_sendme && tone_button(ui, "Use Sendme instead", Some(UiIcon::Globe), SemanticTone::Info, ButtonSize::Small).clicked() { wants_sendme = true; }
             }
             if self.sendme_suggest_croc
                 && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
-                && ui.button("Use Croc instead").clicked()
+                && tone_button(ui, "Use Croc instead", Some(UiIcon::Send), SemanticTone::Info, ButtonSize::Small).clicked()
             {
                 wants_croc = true;
             }
@@ -2081,7 +2081,7 @@ impl DataBeamApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if accent_button_sized(ui, "Show QR", color, Vec2::new(92.0, 26.0))
+                        if tone_button(ui, "Show QR", Some(UiIcon::Qr), SemanticTone::Info, ButtonSize::Small)
                             .clicked()
                         {
                             wants_show_qr = true;
@@ -2099,13 +2099,8 @@ impl DataBeamApp {
             // Logs (collapsed)
             if !self.transfer_log.is_empty() {
                 ui.add_space(6.0);
-                if accent_button_sized(
-                    ui,
-                    "Copy Log",
-                    self.engine_color(),
-                    Vec2::new(90.0, 22.0),
-                )
-                .clicked()
+                if tone_button(ui, "Copy Log", Some(UiIcon::Copy), SemanticTone::Ghost, ButtonSize::Small)
+                    .clicked()
                 {
                     let joined = self.transfer_log.join("\n");
                     self.copy_with_toast(ui.ctx(), joined, "Log copied");

@@ -266,8 +266,9 @@ class MainActivity:ComponentActivity() {
     private var updatingSendCodeUi=false
     private var activeSendSasToken=""
     private var capturedSendSasSession=""
-    private lateinit var quickActions:Button
-    private lateinit var quickActionsRow:LinearLayout
+    private lateinit var quickEdgeHandle:FrameLayout
+    private lateinit var quickEdgeBar:View
+    private var imeVisible=false
     internal var quickPanel:Dialog?=null
     private var temporaryEngine:String?=null
     private lateinit var quickBack:Button
@@ -505,57 +506,6 @@ class MainActivity:ComponentActivity() {
         val rippleColor=if(contrastInk(color)==Color.BLACK)Color.argb(46,0,0,0) else Color.argb(54,255,255,255)
         return android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(rippleColor),content,mask)
     }
-    private fun quickMenuIcon():android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
-        private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{
-            color=ink
-            style=android.graphics.Paint.Style.STROKE
-            strokeCap=android.graphics.Paint.Cap.ROUND
-        }
-        override fun getIntrinsicWidth()=dp(18)
-        override fun getIntrinsicHeight()=dp(18)
-        override fun setAlpha(alpha:Int) { paint.alpha=alpha; invalidateSelf() }
-        override fun setColorFilter(cf:android.graphics.ColorFilter?) { paint.colorFilter=cf; invalidateSelf() }
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity()=android.graphics.PixelFormat.TRANSLUCENT
-        override fun draw(canvas:android.graphics.Canvas) {
-            val size=minOf(dp(18),bounds.width(),bounds.height()).toFloat()
-            if(size<=0f) return
-            val s=size/24f
-            val ox=bounds.left+(bounds.width()-size)/2f
-            val oy=bounds.top+(bounds.height()-size)/2f
-            paint.strokeWidth=2.1f*s
-            for(y in listOf(6.5f,12f,17.5f)){
-                canvas.drawLine(ox+3.5f*s,oy+y*s,ox+20.5f*s,oy+y*s,paint)
-            }
-        }
-    }
-    private fun quickBackArrowIcon():android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
-        private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{
-            color=brandAccent
-            style=android.graphics.Paint.Style.STROKE
-            strokeCap=android.graphics.Paint.Cap.ROUND
-            strokeJoin=android.graphics.Paint.Join.ROUND
-        }
-        override fun getIntrinsicWidth()=dp(22)
-        override fun getIntrinsicHeight()=dp(22)
-        override fun setAlpha(alpha:Int) { paint.alpha=alpha; invalidateSelf() }
-        override fun setColorFilter(cf:android.graphics.ColorFilter?) { paint.colorFilter=cf; invalidateSelf() }
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity()=android.graphics.PixelFormat.TRANSLUCENT
-        override fun draw(canvas:android.graphics.Canvas) {
-            val size=minOf(dp(22),bounds.width(),bounds.height()).toFloat()
-            if(size<=0f) return
-            val s=size/24f
-            val ox=bounds.left+(bounds.width()-size)/2f
-            val oy=bounds.top+(bounds.height()-size)/2f
-            fun px(x:Float)=ox+x*s
-            fun py(y:Float)=oy+y*s
-            paint.strokeWidth=2.1f*s
-            canvas.drawLine(px(18.5f),py(12f),px(5.5f),py(12f),paint)
-            canvas.drawLine(px(11f),py(6.5f),px(5.5f),py(12f),paint)
-            canvas.drawLine(px(11f),py(17.5f),px(5.5f),py(12f),paint)
-        }
-    }
     private fun navTabIcon(page:String):android.graphics.drawable.Drawable=object:android.graphics.drawable.Drawable() {
         private var tintColor=ink
         private var alphaValue=255
@@ -676,11 +626,11 @@ class MainActivity:ComponentActivity() {
             },LinearLayout.LayoutParams(-1,dp(48)))
         }
         screen.addView(notificationGate,LinearLayout.LayoutParams(-1,0,1f))
-        val root=FrameLayout(this).apply{setBackgroundColor(Color.rgb(13,15,20))}
+        val root=FrameLayout(this).apply{setBackgroundColor(ThemeTokens.bgWindow)}
         root.addView(screen,FrameLayout.LayoutParams(-1,-1))
         topToast=TextView(this).apply{
             textSize=14f;setTextColor(ink);gravity=Gravity.CENTER
-            background=rounded(Color.rgb(28,33,43)).apply{setStroke(dp(1),accent)}
+            background=rounded(ThemeTokens.bgCardHover).apply{setStroke(dp(1),accent)}
             setPadding(dp(16),dp(10),dp(16),dp(10))
             elevation=dp(8).toFloat();visibility=View.GONE
             setOnClickListener{handler.removeCallbacks(hideTopToast);visibility=View.GONE}
@@ -693,6 +643,8 @@ class MainActivity:ComponentActivity() {
             if(Build.VERSION.SDK_INT>=30){
                 val bars=insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
                 v.setPadding(bars.left,bars.top,bars.right,bars.bottom)
+                val nowIme=insets.isVisible(WindowInsets.Type.ime())
+                if(nowIme!=imeVisible){imeVisible=nowIme;if(::quickEdgeHandle.isInitialized)updateQuickEdgeVisibility()}
             } else {
                 @Suppress("DEPRECATION")
                 v.setPadding(insets.systemWindowInsetLeft,insets.systemWindowInsetTop,insets.systemWindowInsetRight,insets.systemWindowInsetBottom)
@@ -702,6 +654,62 @@ class MainActivity:ComponentActivity() {
         val header=row(layout).apply{gravity=Gravity.CENTER_VERTICAL}
         header.addView(ImageView(this).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(44),dp(48)).apply{marginEnd=dp(10)})
         pageTitle=label(header,"",26f).apply{setTypeface(typeface,android.graphics.Typeface.BOLD);layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
+        quickBack=Button(this).apply{
+            text="";isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER
+            minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0;setPadding(0,0,0,0)
+            stateListAnimator=null;elevation=0f;translationZ=0f
+            val arrow=getDrawable(R.drawable.ic_back)?.mutate()?.apply{setTint(ThemeTokens.brandAccent)}
+            background=android.graphics.drawable.LayerDrawable(listOfNotNull(
+                rippleRounded(ThemeTokens.bgCard,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=ThemeTokens.borderSubtle),
+                arrow,
+            ).toTypedArray())
+            contentDescription="Return from quick action";visibility=View.GONE
+            setSafeClick("Cannot change the active transfer"){returnFromQuickAction()}
+            header.addView(this,LinearLayout.LayoutParams(dp(44),dp(44)).apply{marginEnd=dp(6)})
+        }
+        val help=FrameLayout(this).also{header.addView(it,LinearLayout.LayoutParams(dp(44),dp(44)))}
+        quickEdgeHandle=FrameLayout(this).apply{
+            contentDescription="Quick actions"
+            isClickable=true;isFocusable=true
+            elevation=dp(6).toFloat()
+            val tabShape=android.graphics.drawable.GradientDrawable().apply{
+                setColor(ThemeTokens.bgCardHover)
+                setStroke(dp(1),ThemeTokens.borderSubtle)
+                val r=dp(14).toFloat()
+                cornerRadii=floatArrayOf(r,r,0f,0f,0f,0f,r,r)
+            }
+            val pill=LinearLayout(this@MainActivity).apply{
+                orientation=LinearLayout.HORIZONTAL
+                gravity=Gravity.CENTER
+                background=android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(Color.argb(46,255,255,255)),
+                    tabShape,
+                    android.graphics.drawable.GradientDrawable().apply{
+                        setColor(Color.WHITE)
+                        val r=dp(14).toFloat()
+                        cornerRadii=floatArrayOf(r,r,0f,0f,0f,0f,r,r)
+                    },
+                )
+            }
+            quickEdgeBar=View(this@MainActivity).apply{
+                background=android.graphics.drawable.GradientDrawable().apply{
+                    setColor(accent)
+                    cornerRadius=dp(2).toFloat()
+                }
+            }
+            pill.addView(quickEdgeBar,LinearLayout.LayoutParams(dp(3),dp(24)).apply{marginEnd=dp(2)})
+            pill.addView(ImageView(this@MainActivity).apply{
+                setImageResource(R.drawable.ic_back)
+                imageTintList=tintOf(ThemeTokens.textSecondary)
+                scaleType=ImageView.ScaleType.CENTER_INSIDE
+                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },LinearLayout.LayoutParams(dp(12),dp(16)))
+            addView(pill,FrameLayout.LayoutParams(dp(22),dp(58),Gravity.END or Gravity.CENTER_VERTICAL))
+            setSafeClick{showQuickActions()}
+            root.addView(this,FrameLayout.LayoutParams(dp(44),dp(68),Gravity.END or Gravity.TOP).apply{
+                topMargin=dp(92)
+            })
+        }
         headerVpnRow=LinearLayout(this).apply{
             orientation=LinearLayout.HORIZONTAL
             gravity=Gravity.CENTER_VERTICAL
@@ -732,35 +740,6 @@ class MainActivity:ComponentActivity() {
         backgroundNotice=label(layout,"",12f).apply{
             setTextColor(Color.rgb(255,205,110));visibility=View.GONE;minHeight=dp(48)
             setOnClickListener{showSettings("background")}
-        }
-        quickActionsRow=row(layout).apply{
-            gravity=Gravity.CENTER_VERTICAL
-            layoutParams=LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(10);bottomMargin=dp(14)}
-        }
-        quickActions=Button(this).apply{
-            stateListAnimator=null;elevation=0f;translationZ=0f
-            text="Quick actions";isAllCaps=false;textSize=14f;minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
-            gravity=Gravity.CENTER_VERTICAL
-            setPadding(dp(14),0,dp(18),0)
-            compoundDrawablePadding=dp(10)
-            val menuIcon=quickMenuIcon().also{it.setBounds(0,0,dp(18),dp(18))}
-            setCompoundDrawables(menuIcon,null,null,null)
-            setTextColor(ink);background=rippleRounded(Color.rgb(28,33,43),radiusDp=12,strokeColor=Color.rgb(48,56,70))
-            setSafeClick{showQuickActions()}
-            quickActionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(44)))
-        }
-        val quickBackSpacer=LinearLayout(this).apply{
-            orientation=LinearLayout.HORIZONTAL;gravity=Gravity.END or Gravity.CENTER_VERTICAL
-            quickActionsRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))
-        }
-        quickBack=Button(this).apply{
-            text="";isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER
-            minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0;setPadding(0,0,0,0)
-            stateListAnimator=null;elevation=0f;translationZ=0f
-            background=android.graphics.drawable.LayerDrawable(arrayOf(rippleRounded(Color.rgb(28,33,43),radiusDp=12,strokeColor=Color.rgb(48,56,70)),quickBackArrowIcon()))
-            contentDescription="Return from quick action";visibility=View.GONE
-            setSafeClick("Cannot change the active transfer"){returnFromQuickAction()}
-            quickBackSpacer.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)))
         }
         browserGuidance=label(layout,"Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR.",14f).apply{
             setTextColor(accent);setLinkTextColor(accent);visibility=View.GONE
@@ -945,29 +924,26 @@ class MainActivity:ComponentActivity() {
         bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
         relayNotice=label(transfer,"").apply{setTextColor(Color.rgb(255,205,110))}
-        sharing=row(transfer)
-        copyCode=button(sharing,"Copy code"){copyTextToClipboard("DataBeam",shareValue(),"Copied")}
-            .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER}
-        copyBrowserLink=button(sharing,"Copy link"){copyTextToClipboard("DataBeam link",browserShareUrl(),"Browser link copied")}
-            .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;visibility=View.GONE}
-        button(sharing,"Show QR"){showQr()}
-            .apply{setPadding(dp(6),0,dp(6),0);gravity=Gravity.CENTER;(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
-        sendToPairedDevice=button(transfer,"Send to device"){openActiveOfferPeerPicker()}.apply{visibility=View.GONE}
-        pause=button(transfer,"Pause"){startService(Intent(this,TransferService::class.java).setAction(if(TransferService.state(this).optString("action")=="receive")"pause" else "stop"))}
-        resumeButton=button(transfer,"Resume",true){showResume()}
-        resend=button(transfer,"Resend",true){restoreSendPayload()}
-        openReceived=button(transfer,"Open folder",true){openReceivedFolder()}
-        endPaused=button(transfer,"End transfer"){pendingCrocRestartId="";startService(Intent(this,TransferService::class.java).setAction("stop"))}
-        newTransfer=button(transfer,"Clear transfer card"){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};pendingCrocRestartId="";TransferService.clearState(this,sync=false);previous="";renderedSession="";code.setText("");render()}
-        clearTransferNote=label(transfer,"Clears this card. Saved files and history remain.",12f).apply{setTextColor(Color.LTGRAY)}
-        sendmeFallback=button(transfer,"Use Sendme instead"){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and tap Share files.")}
-        crocFallback=button(transfer,"Use Croc instead"){selectMode("Croc");code.setText("");alert("Croc selected. Ask the sender for a Croc code and enter it to receive.")}
+        sharing=row(transfer).apply{gravity=Gravity.CENTER_VERTICAL}
+        copyCode=actionButton(sharing,"Copy code",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){copyTextToClipboard("DataBeam",shareValue(),"Copied")}
+        copyBrowserLink=actionButton(sharing,"Copy link",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){copyTextToClipboard("DataBeam link",browserShareUrl(),"Browser link copied")}.apply{visibility=View.GONE}
+        actionButton(sharing,"Show QR",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_qr){showQr()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
+        sendToPairedDevice=actionButton(transfer,"Send to device",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_devices){openActiveOfferPeerPicker()}.apply{visibility=View.GONE}
+        pause=actionButton(transfer,"Pause",ButtonTone.WARNING,ButtonSize.STANDARD,iconRes=R.drawable.ic_stop){startService(Intent(this,TransferService::class.java).setAction(if(TransferService.state(this).optString("action")=="receive")"pause" else "stop"))}
+        resumeButton=actionButton(transfer,"Resume",ButtonTone.PRIMARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_receive){showResume()}
+        resend=actionButton(transfer,"Resend",ButtonTone.PRIMARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_send){restoreSendPayload()}
+        openReceived=actionButton(transfer,"Open folder",ButtonTone.SUCCESS,ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){openReceivedFolder()}
+        endPaused=actionButton(transfer,"End transfer",ButtonTone.DESTRUCTIVE,ButtonSize.STANDARD,iconRes=R.drawable.ic_stop){pendingCrocRestartId="";startService(Intent(this,TransferService::class.java).setAction("stop"))}
+        newTransfer=actionButton(transfer,"Clear transfer card",ButtonTone.LINK,ButtonSize.LINK){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};pendingCrocRestartId="";TransferService.clearState(this,sync=false);previous="";renderedSession="";code.setText("");render()}
+        clearTransferNote=label(transfer,"Clears this card. Saved files and history remain.",12f).apply{setTextColor(ThemeTokens.textMuted)}
+        sendmeFallback=actionButton(transfer,"Use Sendme instead",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_globe){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and tap Share files.")}
+        crocFallback=actionButton(transfer,"Use Croc instead",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_send){selectMode("Croc");code.setText("");alert("Croc selected. Ask the sender for a Croc code and enter it to receive.")}
         receivedTextTitle=label(transfer,"Received text",12f)
         receivedText=label(transfer,"").apply{setTextIsSelectable(true)}
-        copyReceivedText=button(transfer,"Copy text"){
+        copyReceivedText=actionButton(transfer,"Copy text",ButtonTone.SUCCESS,ButtonSize.SMALL,iconRes=R.drawable.ic_copy){
             copyTextToClipboard("Received text",receivedText.text.toString())
         }
-        receiveTextTicket=button(transfer,"Receive with Sendme",true){
+        receiveTextTicket=actionButton(transfer,"Receive with Sendme",ButtonTone.PRIMARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_receive){
             require(detectedTextTicket.isNotEmpty()){"No valid Sendme ticket in this text"}
             val value=detectedTextTicket
             selectMode("Sendme");selectTab("receive");code.setText(value);launch("receive")
@@ -983,15 +959,12 @@ class MainActivity:ComponentActivity() {
         }
         historyFiltersRow.addView(filterSpinner(HistoryStatusFilter.entries.map{it.label}){historyStatusFilter=HistoryStatusFilter.entries[it]},LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(6)})
         historyFiltersRow.addView(filterSpinner(HistoryEngineFilter.entries.map{it.label}){historyEngineFilter=HistoryEngineFilter.entries[it]},LinearLayout.LayoutParams(0,-2,1f))
-        historyClearCompleted=button(historyPanel,"Clear completed"){
+        historyClearCompleted=actionButton(historyPanel,"Clear completed",ButtonTone.DESTRUCTIVE,ButtonSize.SMALL,iconRes=R.drawable.ic_trash){
             check(!TransferService.isBusy()){"Finish the active transfer first"}
             val direction=historyDirection
             val prompt=if(direction=="send")"Remove all completed outgoing history entries? Your source files will stay." else "Remove all completed incoming history entries? Saved files will stay."
             confirmAsyncAction(prompt,"Clear","Could not clear history",{TransferCleanup.clearCompleted(this,direction)}){refreshHistoryPanel(true);render()}
-        }.apply{
-            visibility=View.GONE;textSize=13f
-            (layoutParams as? LinearLayout.LayoutParams)?.apply{topMargin=dp(8);height=dp(40)}
-        }
+        }.apply{visibility=View.GONE}
         historyEmpty=label(historyPanel,"").apply{setTextColor(Color.LTGRAY);visibility=View.GONE}
         historyList=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
@@ -1001,10 +974,9 @@ class MainActivity:ComponentActivity() {
             orientation=LinearLayout.VERTICAL;visibility=View.GONE
             layout.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)})
         }
-        val help=FrameLayout(this).also{header.addView(it,LinearLayout.LayoutParams(dp(48),dp(48)))}
         troubleshootButton=Button(this).apply{
             stateListAnimator=null;elevation=0f;translationZ=0f
-            text="?";textSize=20f;isAllCaps=false;setTextColor(ink);setPadding(0,0,0,0);background=rippleRounded(Color.rgb(28,33,43),radiusDp=12,strokeColor=Color.rgb(48,56,70));contentDescription="Troubleshoot"
+            text="?";textSize=20f;isAllCaps=false;setTextColor(ThemeTokens.textSecondary);setPadding(0,0,0,0);background=rippleRounded(ThemeTokens.bgCard,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=ThemeTokens.borderSubtle);contentDescription="Troubleshoot"
             help.addView(this,FrameLayout.LayoutParams(-1,-1))
             setOnClickListener{
                 openExternalUrl(TroubleshootNews.GUIDE_URL,"Could not open troubleshooting guidance"){
@@ -1172,7 +1144,8 @@ class MainActivity:ComponentActivity() {
         // Rebuilt screens (e.g. showSettings) pass force=true.
         if(!force && lastAppliedLocked==locked){updateValidationAndPrimary(state);return}
         lastAppliedLocked=locked
-        quickActions.isEnabled=!locked;quickActions.alpha=if(locked).45f else 1f
+        quickEdgeHandle.isEnabled=!locked
+        updateQuickEdgeVisibility()
         quickBack.isEnabled=!locked;quickBack.alpha=if(locked).45f else 1f
         for(panel in listOf(enginePanel,sendPanel,receivePanel)){enableTree(panel,!locked);panel.alpha=if(locked).55f else 1f}
         updateValidationAndPrimary(state)
@@ -1375,7 +1348,21 @@ class MainActivity:ComponentActivity() {
         val tint=tintOf(color)
         bar.progressTintList=tint
         bar.indeterminateTintList=tint
-        listOf(resumeButton,resend,openReceived,receiveTextTicket).forEach{it.background=rippleRounded(color);it.setTextColor(contrastInk(color))}
+        val insetY = dp(((ThemeTokens.MIN_TOUCH_TARGET_DP - 40).coerceAtLeast(0)) / 2)
+        listOf(
+            resumeButton to R.drawable.ic_receive,
+            resend to R.drawable.ic_send,
+            receiveTextTicket to R.drawable.ic_receive,
+        ).forEach { (btn, iconRes) ->
+            btn.applyTone(ButtonTone.PRIMARY, accentColor = color, iconRes = iconRes, iconSizeDp = 18)
+            if (insetY > 0 && btn.background != null) {
+                btn.background = android.graphics.drawable.InsetDrawable(btn.background, 0, insetY, 0, insetY)
+            }
+        }
+        openReceived.applyTone(ButtonTone.SUCCESS, iconRes = R.drawable.ic_folder, iconSizeDp = 18)
+        if (insetY > 0 && openReceived.background != null) {
+            openReceived.background = android.graphics.drawable.InsetDrawable(openReceived.background, 0, insetY, 0, insetY)
+        }
     }
     private fun updateAccent(mode:String){
         val color=engineAccent(mode)
@@ -1395,7 +1382,14 @@ class MainActivity:ComponentActivity() {
         }
         // Multiline message keeps its dark GradientDrawable fill; backgroundTintList would paint it solid accent.
         message.highlightColor=highlight
+        if(::quickEdgeBar.isInitialized){
+            (quickEdgeBar.background as? android.graphics.drawable.GradientDrawable)?.setColor(color)
+        }
         refreshSelection()
+    }
+    private fun updateQuickEdgeVisibility(){
+        val show=tab in listOf("send","receive") && !imeVisible && !configurationLocked()
+        quickEdgeHandle.visibility=if(show)View.VISIBLE else View.GONE
     }
     private fun turnOffCustomRelay(){
         if(TransferService.isBusy()){
@@ -1411,7 +1405,7 @@ class MainActivity:ComponentActivity() {
         updateAccent(selected)
         pageTitle.text=when(tab){"receive"->"Receive";"transfer"->"Transfer";"history"->"Transfer history";"settings"->"Settings";else->"Send"}
         val setupPage=tab in listOf("send","receive")
-        quickActionsRow.visibility=if(setupPage)View.VISIBLE else View.GONE
+        updateQuickEdgeVisibility()
         quickBack.visibility=if(setupPage && quickActionReturn!=null)View.VISIBLE else View.GONE
         enginePanel.visibility=if(setupPage && (AppSettings.isProProfile(this) || temporaryEngine!=null))View.VISIBLE else View.GONE
         showTransferPage()

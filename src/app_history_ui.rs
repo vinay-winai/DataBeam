@@ -123,27 +123,27 @@ impl DataBeamApp {
                             ui.add_space(4.0);
                             ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
                                 if entry.complete && entry.is_text {
-                                    if ui.button("View").clicked() {
+                                    if tone_button(ui, "View", None, SemanticTone::Info, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::ViewText(index));
                                     }
-                                    if ui.button("Copy text").clicked() {
+                                    if tone_button(ui, "Copy text", Some(UiIcon::Copy), SemanticTone::Success, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::CopyText(index));
                                     }
                                 } else if entry.complete {
-                                    if ui.button("Open folder").clicked() {
+                                    if tone_button(ui, "Open folder", Some(UiIcon::Folder), SemanticTone::Success, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::OpenFolder(entry.location().to_path_buf()));
                                     }
-                                    if entry.wrapper.is_some() && ui.button("Unwrap").clicked() {
+                                    if entry.wrapper.is_some() && tone_button(ui, "Unwrap", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::Unwrap(index));
                                     }
-                                } else if ui.button("Resume").clicked() {
+                                } else if tone_button(ui, "Resume", Some(UiIcon::Receive), SemanticTone::Primary, ButtonSize::Small).clicked() {
                                     if entry.mode == croc_history::ReceiveMode::Croc {
                                         action = Some(HistoryAction::ResumeCroc(index));
                                     } else {
                                         action = Some(HistoryAction::ResumeNative(index));
                                     }
                                 }
-                                if ui.button(if entry.complete { "Remove from history" } else { "Discard partial files" }).clicked() {
+                                if link_button(ui, if entry.complete { "Remove from history" } else { "Discard partial files" }, SemanticTone::Destructive).clicked() {
                                     action = Some(HistoryAction::DiscardReceive(index));
                                 }
                             }));
@@ -192,10 +192,10 @@ impl DataBeamApp {
                             }
                             ui.add_space(4.0);
                             ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
-                                if entry.can_resend() && ui.button("Resend").clicked() {
+                                if entry.can_resend() && tone_button(ui, "Resend", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Small).clicked() {
                                     action = Some(HistoryAction::Resend(index));
                                 }
-                                if ui.button("Remove from history").clicked() {
+                                if link_button(ui, "Remove from history", SemanticTone::Destructive).clicked() {
                                     action = Some(HistoryAction::DiscardSend(index));
                                 }
                             }));
@@ -541,7 +541,9 @@ impl DataBeamApp {
             return false;
         }
         let clicked = ui
-            .add_enabled_ui(!busy, |ui| ui.button("Clear completed").clicked())
+            .add_enabled_ui(!busy, |ui| {
+                tone_button(ui, "Clear completed", Some(UiIcon::Trash), SemanticTone::Destructive, ButtonSize::Small).clicked()
+            })
             .inner;
         ui.add_space(4.0);
         clicked
