@@ -4,6 +4,8 @@ Parked post-UI-overhaul explorations so they do not delay the layout/styling wor
 
 ## 1. Cross-Platform Direct Wi-Fi Handoff (`LocalOnlyHotspot`)
 
+**Status:** MVP implemented (`2151f0d`, hardened after CodeRabbit review); pending live 2-device E2E testing and visual verification of the active hotspot controls.
+
 **Problem:** Two devices are physically close on separate slow networks (e.g., phone on slow 4G/5G, PC on slow Wi-Fi / guest VLAN / VPN), so mDNS LAN discovery does not match them and transfers crawl over WAN.
 
 **Proposed Approach:**

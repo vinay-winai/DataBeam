@@ -105,7 +105,7 @@ Captures of **DataBeam** across **Desktop (Windows `v0.9.9`)** and **Mobile (And
 ## Architecture, Building, & Contributing
 
 - **Bundled Croc Engine:** Both Desktop and Android bundle DataBeam's patched Croc engine (configured via [patches/croc-engine.json](patches/croc-engine.json) and [android/croc-engine.json](android/croc-engine.json)) with GUI telemetry, isolated diagnostic logging, and `croc-relays.json` pool syncing. Desktop isolates Croc config/ticket temp state in app directories and restores its cached binary if damaged; Android packages `libcroc.so` in `jniLibs` and executes it from Android's read-only native library directory using app-private working storage.
-- **Embedded Sendme Engine:** Vendored under [`third_party/sendme`](third_party/sendme) (built around Iroh QUIC/BLAKE3 blobs with rolling transfer telemetry, route reporting, and empty-directory preservation). See [investigations/sendme-upstream-sync.md](investigations/sendme-upstream-sync.md) and [android/README.md](android/README.md) for sync and Android networking notes.
+- **Embedded Sendme Engine:** Vendored under [`third_party/sendme`](third_party/sendme) (built around Iroh QUIC/BLAKE3 blobs with rolling transfer telemetry, route reporting, and empty-directory preservation). See [android/README.md](android/README.md) for Android networking notes.
 - **Building from Source & Contributing:**
   - Desktop setup, checks, and build steps: [CONTRIBUTING.md#desktop-setup--checks](CONTRIBUTING.md#desktop-setup--checks)
   - Android setup, checks, and build steps: [CONTRIBUTING.md#android-setup--checks](CONTRIBUTING.md#android-setup--checks) · [android/README.md](android/README.md)
