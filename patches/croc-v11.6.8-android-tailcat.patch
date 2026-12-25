@@ -2131,7 +2131,7 @@ index ad6d67d0467b382f5ea460aed9c1d9bfd15f8398..136babfdbcc52f91d2bb159c6fecb976
  	return newBundle(connections, started, owner, client.Status, path), nil
  }
 diff --git a/src/tailcattransport/transport_test.go b/src/tailcattransport/transport_test.go
-index 51cda0506921a2a1bbfe00ae6b41bb95de1a8915..b81decbcf9bb70ef088982abdcd86afc09634304 100644
+index 51cda0506921a2a1bbfe00ae6b41bb95de1a8915..85f3426387c359262c1e3a451d35e32ebed4dd7e 100644
 --- a/src/tailcattransport/transport_test.go
 +++ b/src/tailcattransport/transport_test.go
 @@ -8,6 +8,7 @@ import (
@@ -2218,8 +2218,8 @@ index 51cda0506921a2a1bbfe00ae6b41bb95de1a8915..b81decbcf9bb70ef088982abdcd86afc
 +		tracker.set("direct")
 +		<-done
 +		mu.Lock()
-+		if len(seen) > 0 && seen[len(seen)-1] != "direct" {
-+			t.Fatalf("stale path emitted last: %v", seen)
++		if len(seen) == 0 || seen[len(seen)-1] != "direct" {
++			t.Fatalf("expected final path direct, got %v", seen)
 +		}
 +		mu.Unlock()
 +	}
