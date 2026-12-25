@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "revision": 7,
+  "revision": 8,
   "override_public_relays": false,
   "relays": [
     "1.getcroc.com:9009",
@@ -13,8 +13,8 @@
     "croc.hashpwn.net:9009",
     "croc2.hashpwn.net:9009"
   ],
-  "compat_pool_sizes": [6, 7, 8, 9],
-  "min_compat_pool_size": 6,
+  "compat_pool_sizes": [8, 9],
+  "min_compat_pool_size": 8,
   "esm_relays": [
     "129.225.84.238:9009"
   ]
