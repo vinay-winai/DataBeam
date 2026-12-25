@@ -91,21 +91,25 @@ Fresh **v1.4.0** captures (Dark theme by default; Light theme shown in Desktop s
 | --- | --- |
 | <a href="docs/screenshots/v1.4.0/desktop/05_receive-complete.jpg"><img src="docs/screenshots/v1.4.0/desktop/05_receive-complete.jpg" alt="Desktop Receive Complete" width="380"></a><br>Completed `48.0 MB` batch over `direct peer link` (`5.0 MB/s`) with `Open Folder` and `New Transfer`. | <a href="docs/screenshots/v1.4.0/desktop/06_resume-prompt.jpg"><img src="docs/screenshots/v1.4.0/desktop/06_resume-prompt.jpg" alt="Desktop Resume Croc Receive Prompt" width="380"></a><br>Resume modal accepts the sender’s current code and optional 2FA verification before reviewing changes. |
 
-| Review Updated Croc Files | Settings (Pairing, Storage & Tray) |
+| Review Updated Croc Files | Settings (Paired Devices & Storage) |
 | --- | --- |
-| <a href="docs/screenshots/v1.4.0/desktop/07_review-updated-files.jpg"><img src="docs/screenshots/v1.4.0/desktop/07_review-updated-files.jpg" alt="Desktop Review Updated Croc Files Diff" width="380"></a><br>File-level `Replace`, `Add`, and `Remove` diff review before applying changes and keeping matching partial bytes. | <a href="docs/screenshots/v1.4.0/desktop/08_settings.jpg"><img src="docs/screenshots/v1.4.0/desktop/08_settings.jpg" alt="Desktop Settings" width="380"></a><br>Themes, Paired devices (no global ID, remote slots), custom Blob Cache staging, and auto-clear rules. |
+| <a href="docs/screenshots/v1.4.0/desktop/07_review-updated-files.jpg"><img src="docs/screenshots/v1.4.0/desktop/07_review-updated-files.jpg" alt="Desktop Review Updated Croc Files Diff" width="380"></a><br>File-level `Replace`, `Add`, and `Remove` diff review before applying changes and keeping matching partial bytes. | <a href="docs/screenshots/v1.4.0/desktop/08_settings.jpg"><img src="docs/screenshots/v1.4.0/desktop/08_settings.jpg" alt="Desktop Settings Paired Devices and Storage" width="380"></a><br>Expanded `Paired devices` (`SM-M336BU · LAN`, `Auto-accept`, `Pinned`) and `Files and storage` (`~1x` Blob Cache staging, auto-clear). |
 
 | `Everyone on LAN` (Radar Warning) | Pair Device QR |
 | --- | --- |
 | <a href="docs/screenshots/v1.4.0/desktop/09_everyone_on_lan.jpg"><img src="docs/screenshots/v1.4.0/desktop/09_everyone_on_lan.jpg" alt="Desktop Everyone on LAN Warning" width="380"></a><br>Amber sector-radar pill with inline safety warning, manual Accept/Decline notice, and 15-minute auto-revert timer. | <a href="docs/screenshots/v1.4.0/desktop/10_pairing_qr.jpg"><img src="docs/screenshots/v1.4.0/desktop/10_pairing_qr.jpg" alt="Desktop Pair Device QR Modal" width="380"></a><br>Single-use expiring QR code and pairing code modal (Dark theme). |
 
-| Croc Text & Paired Devices (`Send to device`) | Send to Browser |
+| Croc Text & Paired Device (`Send to device`) | Send to Browser |
 | --- | --- |
-| <a href="docs/screenshots/v1.4.0/desktop/11_send_croc_text.jpg"><img src="docs/screenshots/v1.4.0/desktop/11_send_croc_text.jpg" alt="Desktop Croc Text and Paired Devices" width="380"></a><br>Direct UTF-8 text compose with optional 2FA and `Send to device` (`LAN` / `WAN` paired peers + `Pair`). | <a href="docs/screenshots/v1.4.0/desktop/12_send_to_browser.jpg"><img src="docs/screenshots/v1.4.0/desktop/12_send_to_browser.jpg" alt="Desktop Send to Browser" width="380"></a><br>Public-relay `getcroc.com` sharing setup for browser receivers. |
+| <a href="docs/screenshots/v1.4.0/desktop/11_send_croc_text.jpg"><img src="docs/screenshots/v1.4.0/desktop/11_send_croc_text.jpg" alt="Desktop Croc Text and Paired Device" width="380"></a><br>Direct UTF-8 text compose with optional 2FA and `Send to device` (`SM-M336BU (LAN)` + `Pair`). | <a href="docs/screenshots/v1.4.0/desktop/12_send_to_browser.jpg"><img src="docs/screenshots/v1.4.0/desktop/12_send_to_browser.jpg" alt="Desktop Send to Browser" width="380"></a><br>Public-relay `getcroc.com` sharing setup for browser receivers. |
 
 | Transfer History (Completed) | Light Theme |
 | --- | --- |
 | <a href="docs/screenshots/v1.4.0/desktop/13_history_complete.jpg"><img src="docs/screenshots/v1.4.0/desktop/13_history_complete.jpg" alt="Desktop Transfer History Completed" width="380"></a><br>Completed `48.00 MiB` Croc batch showing `Direct` route, `Open folder`, and `Clear completed`. | <a href="docs/screenshots/v1.4.0/desktop/14_home_light_theme.jpg"><img src="docs/screenshots/v1.4.0/desktop/14_home_light_theme.jpg" alt="Desktop Light Theme Home" width="380"></a><br>One of 4 built-in themes (`Follow system`, `Light`, `Dark`, and `Original`). |
+
+| Settings (`Transfers` & `Relays`) |
+| --- |
+| <a href="docs/screenshots/v1.4.0/desktop/15_settings_transfers_relays.jpg"><img src="docs/screenshots/v1.4.0/desktop/15_settings_transfers_relays.jpg" alt="Desktop Transfers and Relays Checks" width="380"></a><br>Expanded `Transfers` and `Relays` showing custom loopback relay, 9 public Croc relays, ESM relay (IP masked), and Sendme relay all `Reachable`. |
 
 ### Mobile (`Android`, phone & tablet)
 
