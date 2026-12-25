@@ -45,7 +45,10 @@ object LocalWifiHandoff {
     private var joinedInfo: Info? = null
     private var joinGeneration = 0L
     private var proxyServers: List<ServerSocket> = emptyList()
+    private val activeBridgeSockets = mutableSetOf<Socket>()
     private val proxyExecutor = Executors.newCachedThreadPool()
+
+    private enum class ProxyStartResult { READY, STALE, FAILED }
 
     fun requiredHostPermissions(): Array<String> = when {
         Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -169,7 +172,7 @@ object LocalWifiHandoff {
 
     private fun isExcludedHotspotInterface(rawName: String): Boolean {
         val name = rawName.lowercase()
-        return name == "wlan0" || name.startsWith("tun") || name.startsWith("tap") ||
+        return name.startsWith("tun") || name.startsWith("tap") ||
             name.startsWith("ppp") || name.startsWith("rmnet") || name.startsWith("ccmni")
     }
 
@@ -188,9 +191,12 @@ object LocalWifiHandoff {
                 val addr = addrs.nextElement()
                 if (addr !is Inet4Address || addr.isLoopbackAddress || !addr.isSiteLocalAddress) continue
                 val ip = addr.hostAddress ?: continue
-                if (ip.startsWith("192.168.49.") || isKnown) {
+                val isNew = "$name:$ip" !in baseline
+                if (isNew && (ip.startsWith("192.168.49.") || isKnown)) {
                     knownMatch.add(ip)
-                } else if ("$name:$ip" !in baseline) {
+                } else if (isKnown && name != "wlan0") {
+                    knownMatch.add(ip)
+                } else if (isNew) {
                     newIfaceMatch.add(ip)
                 }
             }
@@ -354,6 +360,7 @@ object LocalWifiHandoff {
             .build()
         val settled = java.util.concurrent.atomic.AtomicBoolean(false)
         val readyNotified = java.util.concurrent.atomic.AtomicBoolean(false)
+        val connectedDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
         fun hasUsableAddress(lp: LinkProperties?): Boolean =
             lp?.linkAddresses?.any { la ->
                 val a = la.address
@@ -376,15 +383,18 @@ object LocalWifiHandoff {
             runCatching { cm.bindProcessToNetwork(network) }
             // Go subprocesses (libcroc.so) do not inherit bindProcessToNetwork fwmark, so forward
             // Croc's control and data ports (9009..9013) from loopback via this bound Network.
-            val proxyOk = startLoopbackProxy(gen, network, info.hostIp)
-            Log.d("LocalWifiHandoff", "hotspot ready iface=${lp?.interfaceName} addrs=${lp?.linkAddresses?.size ?: 0} host=${info.hostIp} proxy=$proxyOk")
-            if (!proxyOk) {
-                leaveHotspot()
-                mainHandler.post { onError("Could not start local direct Wi-Fi relay bridge.") }
+            val proxyResult = startLoopbackProxy(gen, network, info.hostIp)
+            Log.d("LocalWifiHandoff", "hotspot ready iface=${lp?.interfaceName} addrs=${lp?.linkAddresses?.size ?: 0} host=${info.hostIp} proxy=$proxyResult")
+            if (proxyResult == ProxyStartResult.STALE) return
+            if (proxyResult == ProxyStartResult.FAILED) {
+                if (leaveHotspotIfCurrent(gen)) {
+                    mainHandler.post { onError("Could not start local direct Wi-Fi relay bridge.") }
+                }
                 return
             }
             mainHandler.post {
                 if (synchronized(lock) { gen == joinGeneration }) {
+                    connectedDelivered.set(true)
                     onConnected()
                 }
             }
@@ -416,14 +426,14 @@ object LocalWifiHandoff {
 
             override fun onUnavailable() {
                 if (!settled.compareAndSet(false, true)) return
-                if (synchronized(lock) { gen != joinGeneration }) return
-                leaveHotspot()
-                mainHandler.post { onError("Direct Wi-Fi connection declined or timed out.") }
+                if (leaveHotspotIfCurrent(gen)) {
+                    mainHandler.post { onError("Direct Wi-Fi connection declined or timed out.") }
+                }
             }
 
             override fun onLost(network: Network) {
-                if (synchronized(lock) { gen == joinGeneration }) {
-                    leaveHotspot()
+                if (leaveHotspotIfCurrent(gen) && !connectedDelivered.get()) {
+                    mainHandler.post { onError("Direct Wi-Fi connection dropped.") }
                 }
             }
         }
@@ -434,12 +444,13 @@ object LocalWifiHandoff {
         try {
             cm.requestNetwork(request, callback, 45_000)
         } catch (e: Exception) {
-            leaveHotspot()
-            onError("Could not request direct Wi-Fi (${e.javaClass.simpleName}).")
+            if (leaveHotspotIfCurrent(gen)) {
+                onError("Could not request direct Wi-Fi (${e.javaClass.simpleName}).")
+            }
         }
     }
 
-    private fun startLoopbackProxy(gen: Long, network: Network, hostIp: String): Boolean {
+    private fun startLoopbackProxy(gen: Long, network: Network, hostIp: String): ProxyStartResult {
         val ports = 9009..9013
         val opened = mutableListOf<ServerSocket>()
         val loopback = InetAddress.getByName("127.0.0.1")
@@ -455,14 +466,14 @@ object LocalWifiHandoff {
                             break
                         }
                         Log.d("LocalWifiHandoff", "proxy accept 127.0.0.1:$port")
-                        proxyExecutor.execute { bridgeSocket(network, hostIp, port, client) }
+                        proxyExecutor.execute { bridgeSocket(gen, network, hostIp, port, client) }
                     }
                 }
             }
         } catch (e: Exception) {
             Log.w("LocalWifiHandoff", "proxy bind failed: ${e.javaClass.simpleName}: ${e.message}")
             opened.forEach { runCatching { it.close() } }
-            return false
+            return if (synchronized(lock) { gen != joinGeneration }) ProxyStartResult.STALE else ProxyStartResult.FAILED
         }
         val stale = synchronized(lock) {
             if (gen != joinGeneration) {
@@ -475,50 +486,102 @@ object LocalWifiHandoff {
         }
         if (stale) {
             opened.forEach { runCatching { it.close() } }
-            return false
+            return ProxyStartResult.STALE
         }
-        return true
+        return ProxyStartResult.READY
     }
 
-    private fun bridgeSocket(network: Network, hostIp: String, port: Int, client: Socket) {
+    private fun bridgeSocket(gen: Long, network: Network, hostIp: String, port: Int, client: Socket) {
         var remote: Socket? = null
+        val registeredClient = synchronized(lock) {
+            if (gen != joinGeneration) false else {
+                activeBridgeSockets.add(client)
+                true
+            }
+        }
+        if (!registeredClient) {
+            runCatching { client.close() }
+            return
+        }
         try {
-            remote = network.socketFactory.createSocket(hostIp, port)
+            val connected = network.socketFactory.createSocket(hostIp, port)
+            val registeredRemote = synchronized(lock) {
+                if (gen != joinGeneration) false else {
+                    remote = connected
+                    activeBridgeSockets.add(connected)
+                    true
+                }
+            }
+            if (!registeredRemote) {
+                runCatching { connected.close() }
+                return
+            }
             Log.d("LocalWifiHandoff", "proxy connected $hostIp:$port")
-            val upstream = remote
             val copyDown = proxyExecutor.submit {
-                runCatching { upstream.getInputStream().copyTo(client.getOutputStream()) }
+                runCatching { connected.getInputStream().copyTo(client.getOutputStream()) }
                 runCatching { client.shutdownOutput() }
             }
-            runCatching { client.getInputStream().copyTo(upstream.getOutputStream()) }
-            runCatching { upstream.shutdownOutput() }
+            runCatching { client.getInputStream().copyTo(connected.getOutputStream()) }
+            runCatching { connected.shutdownOutput() }
             runCatching { copyDown.get() }
         } catch (e: Exception) {
             Log.w("LocalWifiHandoff", "proxy dial $hostIp:$port failed: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
+            synchronized(lock) {
+                activeBridgeSockets.remove(client)
+                remote?.let(activeBridgeSockets::remove)
+            }
             runCatching { client.close() }
             runCatching { remote?.close() }
         }
     }
 
+    private fun leaveHotspotIfCurrent(expectedGen: Long): Boolean {
+        val state = synchronized(lock) {
+            if (expectedGen != joinGeneration) return false
+            drainHotspotStateLocked()
+        }
+        closeHotspotState(state)
+        return true
+    }
+
+    private data class HotspotTeardown(
+        val cm: ConnectivityManager?,
+        val cb: ConnectivityManager.NetworkCallback?,
+        val servers: List<ServerSocket>,
+        val sockets: List<Socket>,
+    )
+
+    private fun drainHotspotStateLocked(): HotspotTeardown {
+        joinGeneration++
+        joined = false
+        joinedInfo = null
+        val prevServers = proxyServers
+        proxyServers = emptyList()
+        val prevSockets = activeBridgeSockets.toList()
+        activeBridgeSockets.clear()
+        val cm = clientConnectivityManager
+        val cb = clientCallback
+        clientConnectivityManager = null
+        clientCallback = null
+        return HotspotTeardown(cm, cb, prevServers, prevSockets)
+    }
+
+    private fun closeHotspotState(state: HotspotTeardown) {
+        state.servers.forEach { runCatching { it.close() } }
+        state.sockets.forEach { runCatching { it.close() } }
+        if (state.servers.isNotEmpty()) {
+            Log.d("LocalWifiHandoff", "leaveHotspot closed proxy ports=${state.servers.size} sockets=${state.sockets.size}")
+        }
+        if (state.cm != null) {
+            runCatching { state.cm.bindProcessToNetwork(null) }
+            if (state.cb != null) runCatching { state.cm.unregisterNetworkCallback(state.cb) }
+        }
+    }
+
     fun leaveHotspot() {
-        val (cm, cb, servers) = synchronized(lock) {
-            joinGeneration++
-            joined = false
-            joinedInfo = null
-            val prevServers = proxyServers
-            proxyServers = emptyList()
-            val pair = Triple(clientConnectivityManager, clientCallback, prevServers)
-            clientConnectivityManager = null
-            clientCallback = null
-            pair
-        }
-        servers.forEach { runCatching { it.close() } }
-        if (servers.isNotEmpty()) Log.d("LocalWifiHandoff", "leaveHotspot closed proxy ports=${servers.size}")
-        if (cm != null) {
-            runCatching { cm.bindProcessToNetwork(null) }
-            if (cb != null) runCatching { cm.unregisterNetworkCallback(cb) }
-        }
+        val state = synchronized(lock) { drainHotspotStateLocked() }
+        closeHotspotState(state)
     }
 
     fun stopAll() {
