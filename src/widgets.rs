@@ -105,6 +105,7 @@ pub enum ButtonSize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiIcon {
+    Home,
     Send,
     Receive,
     File,
@@ -129,7 +130,8 @@ pub enum UiIcon {
 }
 
 impl UiIcon {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
+        Self::Home,
         Self::Send,
         Self::Receive,
         Self::File,
@@ -169,6 +171,11 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
     };
 
     match icon {
+        UiIcon::Home => {
+            poly(&[(3.5, 11.5), (12.0, 4.0), (20.5, 11.5)]);
+            poly(&[(6.0, 10.5), (6.0, 20.0), (18.0, 20.0), (18.0, 10.5)]);
+            poly(&[(10.0, 20.0), (10.0, 14.2), (14.0, 14.2), (14.0, 20.0)]);
+        }
         UiIcon::Send => {
             line((12.0, 19.0), (12.0, 5.0));
             poly(&[(6.5, 10.5), (12.0, 5.0), (17.5, 10.5)]);
@@ -786,10 +793,12 @@ pub fn croc_progress_panel(ui: &mut egui::Ui, data: &CrocPanelData, color: Color
 
 // ── Section Header ─────────────────────────────────────────────────
 
-pub fn section_header(ui: &mut egui::Ui, icon: &str, text: &str) {
+pub fn section_header_icon(ui: &mut egui::Ui, icon: UiIcon, text: &str) {
     let p = Palette::for_ui(ui);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(icon).size(15.0));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        paint_icon(ui.painter(), r, icon, p.text_secondary);
         ui.label(RichText::new(text).size(14.0).color(p.text_primary).strong());
     });
 }

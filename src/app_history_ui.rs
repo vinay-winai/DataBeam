@@ -6,7 +6,7 @@ use egui::RichText;
 impl DataBeamApp {
     pub(crate) fn show_history_page(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_ui(ui);
-        section_header(ui, "🕒", "Transfer history");
+        section_header_icon(ui, UiIcon::History, "Transfer history");
         let Some(directory) = Self::croc_history_path() else {
             ui.label("Transfer history is unavailable.");
             return;

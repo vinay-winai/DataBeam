@@ -770,7 +770,7 @@ impl DataBeamApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Send to device").strong().size(12.0).color(p.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Pair").clicked() { open_pair = true; }
+                    if tone_button(ui, "Pair", Some(UiIcon::Qr), SemanticTone::Info, ButtonSize::Small).clicked() { open_pair = true; }
                 });
             });
             ui.add_space(4.0);

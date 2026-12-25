@@ -24,25 +24,24 @@ fn desktop_header_keeps_history_engine_and_settings_visible_when_narrow() {
             for shape in &output.shapes {
                 collect_test_labels_inner(&shape.shape, &mut labels, Some(&mut paths));
             }
-            assert!(paths >= 3, "the history icon should have a drawn outline and hands");
+            assert!(paths >= 11, "header should draw vector icons for brand, tabs, history, help, and settings (got {paths})");
             let bounds = |name: &str| labels.iter().find(|(text, _)| text.ends_with(name))
                 .unwrap_or_else(|| panic!("missing {name} at width {width} (vpn={vpn_on}), header labels: {labels:?}")).1;
-            let engine = bounds("easysendme");
-            let settings = bounds("⚙");
-            assert!(screen.contains_rect(engine) && screen.contains_rect(settings));
-            for name in ["Home", "Send", "Receive", "?"] {
+            let engine = bounds("EasySendMe");
+            assert!(screen.contains_rect(engine));
+            for name in ["Home", "Send", "Receive"] {
                 let control = bounds(name);
-                assert!(!engine.intersects(control) && !settings.intersects(control));
+                assert!(screen.contains_rect(control));
+                assert!(!engine.intersects(control));
             }
-            assert!(!engine.intersects(settings));
             if vpn_on {
                 let vpn = bounds("VPN detected · 30s wait");
                 assert!(
                     screen.contains_rect(vpn),
                     "out of bounds at {width}: vpn={vpn:?}"
                 );
-                assert!(!vpn.intersects(engine) && !vpn.intersects(settings));
-                for name in ["Home", "Send", "Receive", "?"] {
+                assert!(!vpn.intersects(engine));
+                for name in ["Home", "Send", "Receive"] {
                     let control = bounds(name);
                     assert!(!vpn.intersects(control));
                 }

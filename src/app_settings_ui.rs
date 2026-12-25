@@ -14,7 +14,7 @@ impl DataBeamApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
-        section_header(ui, "⚙", "Settings");
+        section_header_icon(ui, UiIcon::Settings, "Settings");
         if ui
             .button("How to use DataBeam")
             .on_hover_text("Open guide on choosing engines, 2FA, resume, and tips")

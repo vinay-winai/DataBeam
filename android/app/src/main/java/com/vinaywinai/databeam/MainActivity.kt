@@ -298,8 +298,8 @@ class MainActivity:ComponentActivity() {
     internal fun styleTabButton(button:Button,active:Boolean,inactiveBg:Int=30){
         button.stateListAnimator=null
         val fill=if(active)accent else Color.rgb(inactiveBg,inactiveBg+5,inactiveBg+13)
-        val stroke=if(active)accent else Color.rgb(50,58,72)
-        button.background=rippleRounded(fill,radiusDp=10,strokeColor=stroke)
+        val stroke=if(active)accent else ThemeTokens.borderSubtle
+        button.background=rippleRounded(fill,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=stroke)
         button.setTextColor(if(active)contrastInk(fill) else ink)
     }
     internal fun contrastInk(color:Int):Int=ThemeTokens.contrastInk(color)
@@ -491,8 +491,8 @@ class MainActivity:ComponentActivity() {
     }
     internal fun dp(value:Int)=(resources.displayMetrics.density*value).toInt()
     internal fun rounded(color:Int)=android.graphics.drawable.GradientDrawable().apply{setColor(color);cornerRadius=dp(12).toFloat()}
-    internal fun cardSurface(color:Int=Color.rgb(22,26,34),radiusDp:Int=14)=android.graphics.drawable.GradientDrawable().apply{
-        setColor(color);cornerRadius=dp(radiusDp).toFloat();setStroke(dp(1),Color.rgb(44,52,66))
+    internal fun cardSurface(color:Int=ThemeTokens.bgCard,radiusDp:Int=ThemeTokens.CARD_RADIUS_DP)=android.graphics.drawable.GradientDrawable().apply{
+        setColor(color);cornerRadius=dp(radiusDp).toFloat();setStroke(dp(1),ThemeTokens.borderSubtle)
     }
     internal fun rippleRounded(color:Int,radiusDp:Int=12,strokeColor:Int?=null):android.graphics.drawable.Drawable{
         val content=android.graphics.drawable.GradientDrawable().apply{
@@ -817,13 +817,13 @@ class MainActivity:ComponentActivity() {
         }
         fileSelectionPanel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;sendPanel.addView(this)}
         selection=label(fileSelectionPanel,"No files selected")
-        clearFiles=button(fileSelectionPanel,"Clear all"){sources.clear();restartedNames.clear();clearShareAlternate();clearSendSasToken();if(!TransferService.isBusy())setVerifySasChecked(true,false);refreshSelection()}.apply{
-            textSize=12f;layoutParams=LinearLayout.LayoutParams(-2,dp(36)).apply{gravity=Gravity.END;bottomMargin=dp(6)}
+        clearFiles=actionButton(fileSelectionPanel,"Clear all",ButtonTone.DESTRUCTIVE,ButtonSize.LINK,iconRes=R.drawable.ic_trash){sources.clear();restartedNames.clear();clearShareAlternate();clearSendSasToken();if(!TransferService.isBusy())setVerifySasChecked(true,false);refreshSelection()}.apply{
+            (layoutParams as LinearLayout.LayoutParams).apply{gravity=Gravity.END;bottomMargin=dp(2)}
         }
         selectionList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;fileSelectionPanel.addView(this)}
-        val pick=row(fileSelectionPanel).apply{(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(8)}
-        button(pick,"Add files"){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addCategory(Intent.CATEGORY_OPENABLE),10)}
-        button(pick,"Add folder"){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
+        val pick=row(fileSelectionPanel).apply{gravity=Gravity.CENTER_VERTICAL;(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(8)}
+        actionButton(pick,"Add files",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_file){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addCategory(Intent.CATEGORY_OPENABLE),10)}
+        actionButton(pick,"Add folder",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         fun clearInputButton(parent:LinearLayout,description:String,gravity:Int,action:()->Unit)=
             compactSymbolButton(parent,description,18f,ink,36,LinearLayout.LayoutParams(dp(34),dp(34)).apply{
                 this.gravity=gravity;marginStart=dp(6)
@@ -886,8 +886,8 @@ class MainActivity:ComponentActivity() {
             clearSendCode.visibility=if(sendCodeRow.visibility==View.VISIBLE && !s.isNullOrEmpty())View.VISIBLE else View.GONE
             updateValidationAndPrimary()
         }
-        sendCodeActions=row(sendPanel).apply{(layoutParams as LinearLayout.LayoutParams).topMargin=dp(6);(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(4)}
-        sendRecent=button(sendCodeActions,"Recent codes"){showRecent("send",sendCode)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
+        sendCodeActions=row(sendPanel).apply{gravity=Gravity.CENTER_VERTICAL;(layoutParams as LinearLayout.LayoutParams).topMargin=dp(4);(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(2)}
+        sendRecent=actionButton(sendCodeActions,"Recent codes",ButtonTone.GHOST,ButtonSize.SMALL,iconRes=R.drawable.ic_history){showRecent("send",sendCode)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         broadcastChoice=CheckBox(this).apply{
             text="Broadcast · keep sharing for multiple receivers";setTextColor(ink)
             buttonTintList=tintOf()
@@ -899,7 +899,7 @@ class MainActivity:ComponentActivity() {
         sendRelayBadge=label(sendPanel,"",12f).apply{
             setTextColor(Color.LTGRAY);visibility=View.GONE
         }
-        sendRelayOff=button(sendPanel,"Turn off custom relay"){turnOffCustomRelay()}.apply{visibility=View.GONE}
+        sendRelayOff=actionButton(sendPanel,"Turn off custom relay",ButtonTone.WARNING,ButtonSize.SMALL,iconRes=R.drawable.ic_close){turnOffCustomRelay()}.apply{visibility=View.GONE}
         receivePanel=card(layout)
         receiveInputTitle=label(receivePanel,"Enter the sender’s code",17f)
         val (_,receiveInput,receiveClear)=fieldWithClear(receivePanel,"Paste a code or Sendme ticket","Clear receive code"){code.setText("")}
@@ -912,26 +912,26 @@ class MainActivity:ComponentActivity() {
             updateValidationAndPrimary()
         }
         code.setText(if(savedInstanceState?.getString("modeName")==selectedMode())savedInstanceState.getString("code") else if(current.optString("action")=="receive" && current.optString("mode")==selectedMode() && current.optString("status")!="complete")receivedCodeText(current) else "")
-        val receiveActions=row(receivePanel)
-        button(receiveActions,"Paste"){
+        val receiveActions=row(receivePanel).apply{gravity=Gravity.CENTER_VERTICAL}
+        actionButton(receiveActions,"Paste",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){
             val clipboard=getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             val clip=clipboard.primaryClip
             code.setText(if(clip!=null && clip.itemCount>0)clip.getItemAt(0).coerceToText(this) else "")
             normalizeInput()
         }
-        button(receiveActions,"Scan QR"){scan()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
-        receiveRecent=button(receivePanel,"Recent codes"){showRecent("receive",code)}
+        actionButton(receiveActions,"Scan QR",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_scan){scan()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
+        receiveRecent=actionButton(receivePanel,"Recent codes",ButtonTone.GHOST,ButtonSize.SMALL,iconRes=R.drawable.ic_history){showRecent("receive",code)}
         verifySasReceiveChoice=sasCheckBox(receivePanel,isSend=false)
         saveLocation=label(receivePanel,"",12f).apply{setTextColor(accent)}
         updateSaveLocation()
         receiveRelayBadge=label(receivePanel,"",12f).apply{
             setTextColor(Color.LTGRAY);visibility=View.GONE
         }
-        receiveRelayOff=button(receivePanel,"Turn off custom relay"){turnOffCustomRelay()}.apply{visibility=View.GONE}
+        receiveRelayOff=actionButton(receivePanel,"Turn off custom relay",ButtonTone.WARNING,ButtonSize.SMALL,iconRes=R.drawable.ic_close){turnOffCustomRelay()}.apply{visibility=View.GONE}
         pairingSendBar=card(layout).apply{visibility=View.GONE}
         val pairHeader=row(pairingSendBar).apply{gravity=Gravity.CENTER_VERTICAL}
         pairHeader.addView(TextView(this).apply{text="Send to device";textSize=14f;setTextColor(ink);setTypeface(typeface,android.graphics.Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
-        button(pairHeader,"Pair",styled=false){openPairHostDialog()}
+        actionButton(pairHeader,"Pair",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_qr){openPairHostDialog()}
         pairingSendList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;pairingSendBar.addView(this)}
         transferEmpty=label(layout,"No active or recent transfer").apply{setTextColor(Color.LTGRAY);visibility=View.GONE}
         val transfer=card(layout);transferPanel=transfer;transfer.visibility=View.GONE
@@ -1017,13 +1017,13 @@ class MainActivity:ComponentActivity() {
             help.addView(this,FrameLayout.LayoutParams(dp(9),dp(9),Gravity.TOP or Gravity.END).apply{topMargin=dp(5);marginEnd=dp(5)})
         }
         footer=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.rgb(19,22,29))
+            orientation=LinearLayout.VERTICAL;setBackgroundColor(ThemeTokens.bgPanel)
             setPadding(dp(12),dp(6),dp(12),dp(10))
             screen.addView(this,LinearLayout.LayoutParams(-1,-2))
         }
-        primary=button(footer,"Share files",true){launch(tab)}
+        primary=actionButton(footer,"Share files",ButtonTone.PRIMARY,ButtonSize.HERO){launch(tab)}
         val navigation=row(footer).apply{
-            background=cardSurface(Color.rgb(26,30,39),radiusDp=14)
+            background=cardSurface(ThemeTokens.bgCard,radiusDp=ThemeTokens.CARD_RADIUS_DP)
             setPadding(dp(4),dp(4),dp(4),dp(4))
             (layoutParams as LinearLayout.LayoutParams).topMargin=dp(8)
         }
@@ -1382,7 +1382,7 @@ class MainActivity:ComponentActivity() {
         if(accent==color)return
         accent=color
         val tint=tintOf(color)
-        primary.background=rippleRounded(color);primary.setTextColor(contrastInk(color))
+        primary.background=rippleRounded(color,radiusDp=ThemeTokens.BUTTON_RADIUS_DP+2);primary.setTextColor(contrastInk(color))
         listOf(browserGuidance,saveLocation,settingsFolder,settingsBackground).forEach{it?.setTextColor(color)}
         browserGuidance.setLinkTextColor(color)
         broadcastChoice.buttonTintList=tint
@@ -1413,7 +1413,7 @@ class MainActivity:ComponentActivity() {
         val setupPage=tab in listOf("send","receive")
         quickActionsRow.visibility=if(setupPage)View.VISIBLE else View.GONE
         quickBack.visibility=if(setupPage && quickActionReturn!=null)View.VISIBLE else View.GONE
-        enginePanel.visibility=if(setupPage)View.VISIBLE else View.GONE
+        enginePanel.visibility=if(setupPage && (AppSettings.isProProfile(this) || temporaryEngine!=null))View.VISIBLE else View.GONE
         showTransferPage()
         if(selected!="Croc"){browserSend=false;quickCrocRelayKeepLan=false}
         browserGuidance.visibility=if(tab=="send" && selected=="Croc" && browserSend)View.VISIBLE else View.GONE
@@ -1424,8 +1424,8 @@ class MainActivity:ComponentActivity() {
         for((page,button) in navigationTabs){
             val selectedPage=tab==page
             button.isSelected=selectedPage
-            button.background=rippleRounded(if(selectedPage)Color.rgb(15,18,24) else Color.TRANSPARENT,radiusDp=10,strokeColor=if(selectedPage)Color.rgb(52,60,74) else null)
-            val tabColor=if(selectedPage)accent else ink
+            button.background=rippleRounded(if(selectedPage)ThemeTokens.bgWindow else Color.TRANSPARENT,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=if(selectedPage)ThemeTokens.borderSubtle else null)
+            val tabColor=if(selectedPage)accent else ThemeTokens.textSecondary
             button.setTextColor(tabColor)
             button.compoundDrawables[1]?.setTint(tabColor)
         }

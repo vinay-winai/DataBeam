@@ -24,33 +24,34 @@ impl DataBeamApp {
             )
             .show(ctx, |ui| {
                 let (engine_color, engine_name) = match self.selected_tool {
-                    SelectedTool::Croc => (CROC_COLOR, "🐊 croc"),
-                    SelectedTool::Sendme => (SENDME_COLOR, "📡 sendme"),
-                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "⚡ easysendme"),
+                    SelectedTool::Croc => (CROC_COLOR, "Croc"),
+                    SelectedTool::Sendme => (SENDME_COLOR, "Sendme"),
+                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "EasySendMe"),
                 };
                 let mut tools_on_second_row = true;
                 ui.horizontal_wrapped(|ui| {
                     let accent = engine_color;
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.spacing_mut().button_padding.x = 7.0;
-                    ui.label(RichText::new("⚡").size(18.0).color(accent));
+                    let (brand_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), brand_rect, UiIcon::Send, accent);
 
                     ui.scope(|ui| {
                         let mut style = (*ui.style()).as_ref().clone();
                         style.visuals.widgets.active.bg_fill = accent;
                         style.visuals.widgets.active.fg_stroke =
-                            egui::Stroke::new(1.0_f32, Color32::BLACK);
+                            egui::Stroke::new(1.0_f32, contrast_text_color(accent));
                         style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent);
                         style.visuals.selection.bg_fill = accent;
-                        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::BLACK);
+                        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, contrast_text_color(accent));
                         ui.set_style(style);
 
                         let transfer_running = self.transfer_state == TransferState::Running;
                         let mut home_button_height = ui.spacing().interact_size.y;
-                        for (label, view) in &[
-                            ("🏠 Home", AppView::Home),
-                            ("📤 Send", AppView::Send),
-                            ("📥 Receive", AppView::Receive),
+                        for (label, icon, view) in &[
+                            ("Home", UiIcon::Home, AppView::Home),
+                            ("Send", UiIcon::Send, AppView::Send),
+                            ("Receive", UiIcon::Receive, AppView::Receive),
                         ] {
                             let active = self.view == *view;
                             let return_to_active = (self.view == AppView::History
@@ -58,24 +59,50 @@ impl DataBeamApp {
                                 || (self.view == AppView::Settings
                                     && self.settings_return_view == *view);
                             let enabled = !transfer_running || active || return_to_active;
-                            let c = if active {
-                                Color32::BLACK
+                            let ink = if active {
+                                contrast_text_color(accent)
                             } else if !enabled {
                                 p.text_muted
                             } else {
                                 p.text_secondary
                             };
-                            let btn = ui.add_enabled(
-                                enabled,
-                                egui::SelectableLabel::new(
-                                    active,
-                                    RichText::new(*label).size(12.0).color(c),
-                                ),
+                            let text_galley = ui.painter().layout_no_wrap(
+                                (*label).to_owned(),
+                                egui::FontId::proportional(12.0),
+                                ink,
                             );
-                            if *view == AppView::Home {
-                                home_button_height = btn.rect.height();
+                            let size = Vec2::new(14.0 + 5.0 + text_galley.size().x + 16.0, 26.0);
+                            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                            let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, enabled, *label));
+                            if ui.is_rect_visible(rect) {
+                                let fill = if active {
+                                    accent
+                                } else if resp.hovered() && enabled {
+                                    p.bg_card_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if fill != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, BUTTON_ROUNDING, fill);
+                                }
+                                let start_x = rect.left() + 8.0;
+                                paint_icon(
+                                    ui.painter(),
+                                    egui::Rect::from_center_size(egui::Pos2::new(start_x + 7.0, rect.center().y), Vec2::splat(14.0)),
+                                    *icon,
+                                    ink,
+                                );
+                                ui.painter().galley(
+                                    egui::Pos2::new(start_x + 19.0, rect.center().y - text_galley.size().y * 0.5),
+                                    text_galley,
+                                    ink,
+                                );
                             }
-                            if btn.clicked() && self.view != *view && enabled {
+                            if *view == AppView::Home {
+                                home_button_height = rect.height();
+                            }
+                            if enabled && resp.clicked() && self.view != *view {
                                 self.view = *view;
                                 if !transfer_running {
                                     self.croc_browser_send = false;
@@ -108,29 +135,21 @@ impl DataBeamApp {
                         }
 
                         let unread_news = self.troubleshoot_news.has_unread();
-                        let troubleshoot_button = ui
-                            .scope(|ui| {
-                                ui.spacing_mut().button_padding.y = 0.0;
-                                ui.add(
-                                    egui::Button::new(
-                                        RichText::new("?").size(18.0).color(p.text_secondary),
-                                    )
-                                    .min_size(egui::vec2(28.0, home_button_height)),
-                                )
-                            })
-                            .inner;
-                        if unread_news {
-                            notification_dot(ui, &troubleshoot_button);
-                        }
-                        if troubleshoot_button
-                            .on_hover_text(if unread_news {
+                        let troubleshoot_button = icon_button(
+                            ui,
+                            UiIcon::Help,
+                            SemanticTone::Ghost,
+                            if unread_news {
                                 "New troubleshooting guide or release news"
                             } else {
                                 "Open troubleshooting guide and release news"
-                            })
-                            .clicked()
-                            && self.ensure_online_for_action()
-                        {
+                            },
+                            home_button_height,
+                        );
+                        if unread_news {
+                            notification_dot(ui, &troubleshoot_button);
+                        }
+                        if troubleshoot_button.clicked() && self.ensure_online_for_action() {
                             match open::that(troubleshoot::GUIDE_URL) {
                                 Ok(()) => {
                                     if self.troubleshoot_news.mark_read() {
@@ -175,17 +194,15 @@ impl DataBeamApp {
             ui.add_space(space);
         }
         status_badge(ui, engine, color);
-        let p = Palette::for_ui(ui);
         let settings_active = self.view == AppView::Settings;
-        if ui
-            .add_sized(
-                egui::vec2(settings_width, 22.0),
-                egui::Button::new(RichText::new("⚙").size(14.0).color(if settings_active { color } else { p.text_secondary }))
-                    .frame(false),
-            )
-            .on_hover_text("Settings")
-            .clicked()
-        {
+        let settings_resp = icon_button(
+            ui,
+            UiIcon::Settings,
+            if settings_active { SemanticTone::Info } else { SemanticTone::Ghost },
+            "Settings",
+            26.0,
+        );
+        if settings_resp.clicked() {
             if !settings_active {
                 self.settings_return_view = match self.view {
                     AppView::History => self.history_return_view,
@@ -436,25 +453,42 @@ impl DataBeamApp {
 
     pub(crate) fn show_home(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_ui(ui);
-        ui.vertical_centered(|ui| {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("DataBeam")
-                    .size(28.0)
-                    .color(p.text_primary)
-                    .strong(),
-            );
-            ui.label(
-                RichText::new("Drag & drop files to start")
-                    .size(11.0)
-                    .color(p.text_muted)
-                    .italics(),
-            );
-            ui.add_space(16.0);
+        let locked = self.transfer_state == TransferState::Running;
+        card_frame(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("DataBeam")
+                        .size(26.0)
+                        .color(p.text_primary)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("Drag & drop files anywhere to send")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let total_gap = 8.0;
+                    let hero_w = (ui.available_width() - total_gap - 120.0).max(160.0);
+                    ui.allocate_ui(Vec2::new(hero_w, 42.0), |ui| {
+                        if tone_button(ui, "Send", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Hero).clicked() {
+                            self.view = AppView::Send;
+                        }
+                    });
+                    if tone_button(ui, "Receive", Some(UiIcon::Receive), SemanticTone::Info, ButtonSize::Standard).clicked() {
+                        self.view = AppView::Receive;
+                    }
+                });
+                ui.add_space(2.0);
+            });
         });
 
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("🔧").size(15.0));
+            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+            paint_icon(ui.painter(), ic_r, UiIcon::Settings, p.text_secondary);
             let heading = ui.label(RichText::new("Engine").size(14.0).color(p.text_primary).strong());
             let height = heading.rect.height();
             let button = egui::Button::new(RichText::new("i").size(12.0).strong())
@@ -481,7 +515,6 @@ impl DataBeamApp {
             .find(|s| s.tool == Tool::Sendme)
             .cloned();
 
-        let locked = self.transfer_state == TransferState::Running;
         ui.add_enabled_ui(!locked, |ui| {
             if let Some(croc) = &croc_status {
                 if tool_card(
@@ -512,41 +545,26 @@ impl DataBeamApp {
             }
         });
 
-        // Live croc self-update status (first check on open, then every 6h).
-        // The Croc engine card above re-reads `tool_statuses` each frame, so
-        // the version there refreshes automatically after an update.
         if let Some(line) = self.croc_update_status_line() {
             ui.add_space(6.0);
             ui.label(RichText::new(line).size(11.0).color(p.text_muted).italics());
         }
 
         ui.add_space(12.0);
-        section_header(ui, "🚀", "Quick Actions");
-        ui.add_space(4.0);
-
-        ui.columns(2, |columns| {
-            for (column, (label, view)) in columns.iter_mut().zip([
-                ("Send", AppView::Send),
-                ("Receive", AppView::Receive),
-            ]) {
-                let size = Vec2::new(column.available_width(), 38.0);
-                if accent_button_sized(column, label, ACCENT_BLUE, size).clicked() {
-                    self.view = view;
-                }
-            }
-        });
-        ui.add_space(4.0);
+        section_header_icon(ui, UiIcon::More, "Quick Actions");
+        ui.add_space(6.0);
 
         let croc_available = croc_status.is_some_and(|status| status.available);
         let sendme_available = sendme_status.is_some_and(|status| status.available);
-        let shortcut = |ui: &mut egui::Ui, label: &str, available: bool| {
-            let size = Vec2::new(ui.available_width(), 34.0);
-            ui.add_enabled(!locked && available, egui::Button::new(label).min_size(size).wrap())
-        };
-        ui.columns(2, |columns| {
-            let croc = &mut columns[0];
-            for (label, text_mode) in [("Croc files", false), ("Croc text", true)] {
-                if shortcut(croc, label, croc_available).clicked() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for (label, icon, text_mode) in [
+                ("Croc files", UiIcon::File, false),
+                ("Croc text", UiIcon::Text, true),
+            ] {
+                if ui.add_enabled_ui(!locked && croc_available, |ui| {
+                    tone_button(ui, label, Some(icon), SemanticTone::Secondary, ButtonSize::Small)
+                }).inner.clicked() {
                     if self.selected_tool != SelectedTool::Croc || self.croc_browser_send || self.croc_text_mode != text_mode {
                         self.clear_send_sas_resume_token();
                     }
@@ -556,7 +574,9 @@ impl DataBeamApp {
                     self.view = AppView::Send;
                 }
             }
-            if shortcut(croc, "Send to browser", croc_available).clicked() {
+            if ui.add_enabled_ui(!locked && croc_available, |ui| {
+                tone_button(ui, "Send to browser", Some(UiIcon::Globe), SemanticTone::Info, ButtonSize::Small)
+            }).inner.clicked() {
                 self.clear_send_sas_resume_token();
                 self.switch_tool(SelectedTool::Croc);
                 self.reset_transfer();
@@ -564,32 +584,31 @@ impl DataBeamApp {
                 self.croc_browser_send = true;
                 self.view = AppView::Send;
             }
-
-            let sendme = &mut columns[1];
-            if shortcut(sendme, "EasySendMe", croc_available && sendme_available)
-                .on_hover_text("Send files with a short code")
-                .clicked()
-            {
+            if ui.add_enabled_ui(!locked && croc_available && sendme_available, |ui| {
+                tone_button(ui, "EasySendMe", Some(UiIcon::Send), SemanticTone::Secondary, ButtonSize::Small)
+            }).inner.on_hover_text("Send files with a short code").clicked() {
                 self.switch_tool(SelectedTool::EazySendme);
                 self.reset_transfer();
                 self.view = AppView::Send;
             }
-            if shortcut(sendme, "Sendme Broadcast", sendme_available).clicked() {
+            if ui.add_enabled_ui(!locked && sendme_available, |ui| {
+                tone_button(ui, "Sendme Broadcast", Some(UiIcon::Devices), SemanticTone::Secondary, ButtonSize::Small)
+            }).inner.clicked() {
                 self.switch_tool(SelectedTool::Sendme);
                 self.sendme_one_shot = false;
                 self.mark_settings_dirty();
                 self.view = AppView::Send;
             }
         });
-        ui.add_space(4.0);
-        ui.columns(2, |columns| {
-            let pair_size = Vec2::new(columns[0].available_width(), 34.0);
-            if columns[0].add(egui::Button::new("Show pairing QR").min_size(pair_size).wrap()).clicked() {
-                let ctx = columns[0].ctx().clone();
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            if tone_button(ui, "Show pairing QR", Some(UiIcon::Qr), SemanticTone::Info, ButtonSize::Standard).clicked() {
+                let ctx = ui.ctx().clone();
                 self.start_host_modal(&ctx);
             }
-            let join_size = Vec2::new(columns[1].available_width(), 34.0);
-            if columns[1].add(egui::Button::new("Enter pairing code").min_size(join_size).wrap()).clicked() {
+            if tone_button(ui, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Ghost, ButtonSize::Standard).clicked() {
                 self.open_pairing_join_modal();
             }
         });
@@ -974,7 +993,7 @@ impl DataBeamApp {
             });
             ui.add_space(8.0);
         }
-        section_header(ui, "📤", "Send");
+        section_header_icon(ui, UiIcon::Send, "Send");
         ui.add_space(4.0);
         let send_locked = self.transfer_state == TransferState::Running;
         let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
@@ -1409,7 +1428,7 @@ impl DataBeamApp {
 
     pub(crate) fn show_receive(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_ui(ui);
-        section_header(ui, "📥", "Receive");
+        section_header_icon(ui, UiIcon::Receive, "Receive");
         self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
         ui.add_space(4.0);
 
