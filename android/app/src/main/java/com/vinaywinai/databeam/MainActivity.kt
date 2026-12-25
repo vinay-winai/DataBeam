@@ -122,18 +122,19 @@ class MainActivity:ComponentActivity() {
     }
     internal lateinit var mode:Spinner
     internal lateinit var code:EditText
-    private lateinit var clearReceiveCode:Button
+    private lateinit var receiveCodeRow:LinearLayout
+    private lateinit var clearReceiveCode:ImageButton
     private lateinit var receiveInputTitle:TextView
     private lateinit var sendCode:EditText
     private lateinit var sendCodeRow:LinearLayout
-    private lateinit var clearSendCode:Button
+    private lateinit var clearSendCode:ImageButton
     private lateinit var sendCodeActions:LinearLayout
     private lateinit var sendRecent:Button
     private lateinit var receiveRecent:Button
     private var codeMode=""
     internal lateinit var message:EditText
     private lateinit var messageRow:LinearLayout
-    private lateinit var clearText:Button
+    private lateinit var clearText:ImageButton
     private lateinit var saveLocation:TextView
     internal lateinit var status:TextView
     internal lateinit var ticket:TextView
@@ -870,27 +871,37 @@ class MainActivity:ComponentActivity() {
         actionButton(pick,"Add files",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_file){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addCategory(Intent.CATEGORY_OPENABLE),10)}
         actionButton(pick,"Add folder",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         fun clearInputButton(parent:LinearLayout,description:String,gravity:Int,action:()->Unit)=
-            compactSymbolButton(parent,description,18f,ink,36,LinearLayout.LayoutParams(dp(34),dp(34)).apply{
-                this.gravity=gravity;marginStart=dp(6)
-                if((gravity and Gravity.TOP)!=0)topMargin=dp(6) else bottomMargin=dp(2)
-            },hidden=true,action=action)
-        fun fieldWithClear(parent:LinearLayout,hint:String,clearDescription:String,multiline:Boolean=false,action:()->Unit):Triple<LinearLayout,EditText,Button>{
+            ImageButton(this).apply{
+                setImageResource(R.drawable.ic_close)
+                imageTintList=tintOf(ThemeTokens.textSecondary)
+                scaleType=ImageView.ScaleType.CENTER_INSIDE
+                contentDescription=description
+                background=rippleRounded(Color.TRANSPARENT,radiusDp=10,strokeColor=null)
+                val pad=dp(11)
+                setPadding(pad,pad,pad,pad)
+                visibility=View.GONE
+                val lp=LinearLayout.LayoutParams(dp(42),dp(42)).apply{
+                    this.gravity=gravity
+                    marginEnd=dp(4)
+                    if((gravity and Gravity.TOP)!=0)topMargin=dp(4)
+                }
+                parent.addView(this,lp)
+                setSafeClick(action=action)
+            }
+        fun fieldWithClear(parent:LinearLayout,hint:String,clearDescription:String,multiline:Boolean=false,action:()->Unit):Triple<LinearLayout,EditText,ImageButton>{
             val box=LinearLayout(this).apply{
                 orientation=LinearLayout.HORIZONTAL
                 gravity=if(multiline)Gravity.TOP else Gravity.CENTER_VERTICAL
+                background=cardSurface(ThemeTokens.bgInput,radiusDp=ThemeTokens.INPUT_RADIUS_DP)
                 parent.addView(this,LinearLayout.LayoutParams(-1,-2))
             }
             val field=EditText(this).apply{
                 this.hint=hint;setTextColor(ink);setHintTextColor(Color.rgb(150,150,150));textSize=15f
+                background=null
                 if(multiline){
                     setSingleLine(false);minLines=5;maxLines=10;gravity=Gravity.TOP or Gravity.START
                     isVerticalScrollBarEnabled=true;scrollBarStyle=View.SCROLLBARS_INSIDE_INSET;overScrollMode=View.OVER_SCROLL_ALWAYS
-                    background=android.graphics.drawable.GradientDrawable().apply{
-                        cornerRadius=dp(8).toFloat()
-                        setColor(Color.rgb(16,16,16))
-                        setStroke(dp(1),Color.rgb(62,62,62))
-                    }
-                    setPadding(dp(12),dp(10),dp(12),dp(10))
+                    setPadding(dp(12),dp(10),dp(4),dp(10))
                     setOnTouchListener{v,event->
                         if(canScrollVertically(-1) || canScrollVertically(1)){
                             when(event.actionMasked){
@@ -905,8 +916,7 @@ class MainActivity:ComponentActivity() {
                 }
                 else{
                     setSingleLine();gravity=Gravity.CENTER_VERTICAL
-                    background=cardSurface(ThemeTokens.bgInput,radiusDp=ThemeTokens.INPUT_RADIUS_DP)
-                    setPadding(dp(12),0,dp(12),0)
+                    setPadding(dp(12),0,dp(4),0)
                 }
             }
             box.addView(field,LinearLayout.LayoutParams(0,if(multiline)-2 else dp(52),1f))
@@ -951,8 +961,8 @@ class MainActivity:ComponentActivity() {
         sendRelayOff=actionButton(sendPanel,"Turn off custom relay",ButtonTone.WARNING,ButtonSize.SMALL,iconRes=R.drawable.ic_close){turnOffCustomRelay()}.apply{visibility=View.GONE}
         receivePanel=card(layout)
         receiveInputTitle=label(receivePanel,"Enter the sender’s code",17f)
-        val (_,receiveInput,receiveClear)=fieldWithClear(receivePanel,"Paste a code or Sendme ticket","Clear receive code"){code.setText("")}
-        code=receiveInput;clearReceiveCode=receiveClear
+        val (receiveBox,receiveInput,receiveClear)=fieldWithClear(receivePanel,"Paste a code or Sendme ticket","Clear receive code"){code.setText("")}
+        receiveCodeRow=receiveBox;code=receiveInput;clearReceiveCode=receiveClear
         receiveCodeHint=label(receivePanel,"",12f).apply{
             setTextColor(Color.rgb(255,205,110));visibility=View.GONE
         }
@@ -1459,13 +1469,12 @@ class MainActivity:ComponentActivity() {
         verifySasReceiveChoice.buttonTintList=tint
         val highlight=Color.argb(110,Color.red(color),Color.green(color),Color.blue(color))
         val subtleBorder=Color.argb(140,Color.red(color),Color.green(color),Color.blue(color))
-        listOf(code,sendCode).forEach{
-            it.backgroundTintList=null
+        listOf(receiveCodeRow,sendCodeRow).forEach{
             (it.background as? android.graphics.drawable.GradientDrawable)?.setStroke(dp(1),subtleBorder)
+        }
+        listOf(code,sendCode,message).forEach{
             it.highlightColor=highlight
         }
-        // Multiline message keeps its dark GradientDrawable fill; backgroundTintList would paint it solid accent.
-        message.highlightColor=highlight
         if(::quickEdgeBar.isInitialized){
             (quickEdgeBar.background as? android.graphics.drawable.GradientDrawable)?.setColor(color)
         }
