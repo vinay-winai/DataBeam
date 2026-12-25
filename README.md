@@ -99,9 +99,9 @@ Fresh **v1.4.0** captures (Dark theme by default; Light theme shown in Desktop s
 | --- | --- |
 | <a href="docs/screenshots/v1.4.0/desktop/09_everyone_on_lan.jpg"><img src="docs/screenshots/v1.4.0/desktop/09_everyone_on_lan.jpg" alt="Desktop Everyone on LAN Warning" width="380"></a><br>Amber sector-radar pill with inline safety warning, manual Accept/Decline notice, and 15-minute auto-revert timer. | <a href="docs/screenshots/v1.4.0/desktop/10_pairing_qr.jpg"><img src="docs/screenshots/v1.4.0/desktop/10_pairing_qr.jpg" alt="Desktop Pair Device QR Modal" width="380"></a><br>Single-use expiring QR code and pairing code modal (Dark theme). |
 
-| Croc Text Compose | Send to Browser |
+| Croc Text & Paired Devices (`Send to device`) | Send to Browser |
 | --- | --- |
-| <a href="docs/screenshots/v1.4.0/desktop/11_send_croc_text.jpg"><img src="docs/screenshots/v1.4.0/desktop/11_send_croc_text.jpg" alt="Desktop Croc Text Compose" width="380"></a><br>Direct UTF-8 text transfer compose view with optional 2-word verification. | <a href="docs/screenshots/v1.4.0/desktop/12_send_to_browser.jpg"><img src="docs/screenshots/v1.4.0/desktop/12_send_to_browser.jpg" alt="Desktop Send to Browser" width="380"></a><br>Public-relay `getcroc.com` sharing setup for browser receivers. |
+| <a href="docs/screenshots/v1.4.0/desktop/11_send_croc_text.jpg"><img src="docs/screenshots/v1.4.0/desktop/11_send_croc_text.jpg" alt="Desktop Croc Text and Paired Devices" width="380"></a><br>Direct UTF-8 text compose with optional 2FA and `Send to device` (`LAN` / `WAN` paired peers + `Pair`). | <a href="docs/screenshots/v1.4.0/desktop/12_send_to_browser.jpg"><img src="docs/screenshots/v1.4.0/desktop/12_send_to_browser.jpg" alt="Desktop Send to Browser" width="380"></a><br>Public-relay `getcroc.com` sharing setup for browser receivers. |
 
 | Transfer History (Completed) | Light Theme |
 | --- | --- |
