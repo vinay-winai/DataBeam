@@ -656,12 +656,12 @@ impl DataBeamApp {
             }
 
             let prev_wan = self.pairing.store.wan_enabled;
-            ui.checkbox(&mut self.pairing.store.wan_enabled, "Allow WAN discovery (rotating daily keys, max 10 active slots)")
-                .on_hover_text("When off, Paired Devices stays strictly LAN-only with zero relay or Pkarr traffic.");
+            ui.checkbox(&mut self.pairing.store.wan_enabled, "Allow remote discovery (up to 10 active slots)")
+                .on_hover_text("When off, Paired Devices stays strictly LAN-only with zero relay or Pkarr traffic. Uses per-pair daily rotating keys.");
             if prev_wan != self.pairing.store.wan_enabled {
                 changed = true;
             }
-            ui.label(RichText::new("No global device ID is stored. LAN uses 5-minute rotating HMAC tags; WAN uses per-pair daily rotating keys (Pinned + most recently used). Transfer engines remain unchanged.").size(10.5).color(p.text_muted));
+            ui.label(RichText::new("Find paired devices over the internet (pinned + most recently used). No global device ID is stored.").size(10.5).color(p.text_muted));
             if changed {
                 self.persist_pairing_store();
                 self.sync_pairing_manager();
@@ -670,11 +670,13 @@ impl DataBeamApp {
             ui.add_space(6.0);
             let mut open_host = false;
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Pair new device").clicked() { open_host = true; }
-                if ui.button("Enter pairing code").clicked() {
+                if widgets::tone_button(ui, "Pair new device", Some(widgets::UiIcon::Qr), theme::SemanticTone::Info, widgets::ButtonSize::Small).clicked() { open_host = true; }
+                if widgets::tone_button(ui, "Enter pairing code", Some(widgets::UiIcon::Scan), theme::SemanticTone::Secondary, widgets::ButtonSize::Small).clicked() {
                     self.pairing.modal = Some(PairingModalState::JoinEntry { code_input: String::new(), error: None, connecting: false });
                 }
-                if !self.pairing.store.peers.is_empty() && ui.button("Reset all pairings").clicked() {
+                if !self.pairing.store.peers.is_empty()
+                    && widgets::tone_button(ui, "Reset all pairings", Some(widgets::UiIcon::Trash), theme::SemanticTone::Destructive, widgets::ButtonSize::Small).clicked()
+                {
                     self.pairing.reset_confirm_open = true;
                 }
             });
@@ -692,6 +694,7 @@ impl DataBeamApp {
                 let mut revoke_id = None;
                 let mut peer_changed = false;
 
+                let peer_count = self.pairing.store.peers.len();
                 let name_counts = peer_name_counts(&self.pairing.store.peers);
                 for peer in &mut self.pairing.store.peers {
                     let on_lan = self.pairing.snapshot.as_ref().is_some_and(|s| {
@@ -708,6 +711,7 @@ impl DataBeamApp {
                             ui.label(RichText::new(lbl).size(10.5).color(p.text_muted));
                         });
                         ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Incoming:").size(11.0).color(p.text_muted));
                             let prev_pol = peer.policy;
                             egui::ComboBox::from_id_salt(("pair_policy", &peer.id))
                                 .selected_text(match peer.policy { PeerPolicy::Ask => "Ask before accepting", PeerPolicy::AutoAccept => "Auto-accept" })
@@ -716,15 +720,24 @@ impl DataBeamApp {
                                     ui.selectable_value(&mut peer.policy, PeerPolicy::AutoAccept, "Auto-accept");
                                 });
                             if prev_pol != peer.policy { peer_changed = true; }
-                            if ui.small_button(if peer.pinned { "Unpin" } else { "Pin WAN" }).clicked() {
-                                if !peer.pinned && pinned_count >= MAX_WAN_LISTENER_SLOTS {
-                                    self.pairing.status_note = Some(format!("Maximum {MAX_WAN_LISTENER_SLOTS} pinned WAN devices reached."));
-                                } else {
-                                    peer.pinned = !peer.pinned;
-                                    peer_changed = true;
+                            if self.pairing.store.wan_enabled && (peer.pinned || peer_count > MAX_WAN_LISTENER_SLOTS) {
+                                let label = if peer.pinned { "Pinned for remote" } else { "Pin for remote" };
+                                let tone = if peer.pinned { theme::SemanticTone::Info } else { theme::SemanticTone::Ghost };
+                                if widgets::tone_button(ui, label, Some(widgets::UiIcon::Globe), tone, widgets::ButtonSize::Small)
+                                    .on_hover_text("Keeps this device in the 10 active remote slots when more than 10 devices are paired.")
+                                    .clicked()
+                                {
+                                    if !peer.pinned && pinned_count >= MAX_WAN_LISTENER_SLOTS {
+                                        self.pairing.status_note = Some(format!("Maximum {MAX_WAN_LISTENER_SLOTS} pinned remote devices reached."));
+                                    } else {
+                                        peer.pinned = !peer.pinned;
+                                        peer_changed = true;
+                                    }
                                 }
                             }
-                            if widgets::destructive_button(ui, "Unpair", true).clicked() { revoke_id = Some(peer.id.clone()); }
+                            if widgets::tone_button(ui, "Unpair", Some(widgets::UiIcon::Trash), theme::SemanticTone::Destructive, widgets::ButtonSize::Small).clicked() {
+                                revoke_id = Some(peer.id.clone());
+                            }
                         });
                     });
                 }

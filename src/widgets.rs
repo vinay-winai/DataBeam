@@ -205,10 +205,9 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             for (x, y) in [(4.0, 4.0), (14.0, 4.0), (4.0, 14.0)] {
                 painter.rect_stroke(Rect::from_min_max(pt(x, y), pt(x + 6.0, y + 6.0)), CornerRadius::same(1), st, StrokeKind::Middle);
             }
-            painter.rect_filled(Rect::from_min_max(pt(14.5, 14.5), pt(16.8, 16.8)), CornerRadius::ZERO, color);
-            painter.rect_filled(Rect::from_min_max(pt(18.0, 18.0), pt(20.0, 20.0)), CornerRadius::ZERO, color);
-            painter.rect_filled(Rect::from_min_max(pt(18.0, 14.0), pt(20.0, 16.0)), CornerRadius::ZERO, color);
-            painter.rect_filled(Rect::from_min_max(pt(14.0, 18.0), pt(16.0, 20.0)), CornerRadius::ZERO, color);
+            for (x, y) in [(13.0, 13.0), (18.2, 13.0), (13.0, 18.2), (18.2, 18.2)] {
+                painter.rect_filled(Rect::from_min_max(pt(x, y), pt(x + 2.8, y + 2.8)), CornerRadius::ZERO, color);
+            }
         }
         UiIcon::Scan => {
             poly(&[(4.0, 8.5), (4.0, 4.0), (8.5, 4.0)]);

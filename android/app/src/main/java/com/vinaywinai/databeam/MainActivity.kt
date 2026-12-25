@@ -444,6 +444,9 @@ class MainActivity:ComponentActivity() {
         minimumHeight = dp(ThemeTokens.MIN_TOUCH_TARGET_DP)
         val insetY = dp(((ThemeTokens.MIN_TOUCH_TARGET_DP - heightDp).coerceAtLeast(0)) / 2)
         applyTone(tone, radiusDp = radiusDp, iconRes = iconRes, iconSizeDp = iconDp)
+        if (size == ButtonSize.LINK) {
+            background = rippleRounded(Color.TRANSPARENT, radiusDp = 8, strokeColor = null)
+        }
         if (insetY > 0 && background != null) {
             background = android.graphics.drawable.InsetDrawable(background, 0, insetY, 0, insetY)
         }
@@ -1442,8 +1445,10 @@ class MainActivity:ComponentActivity() {
         verifySasSendChoice.buttonTintList=tint
         verifySasReceiveChoice.buttonTintList=tint
         val highlight=Color.argb(110,Color.red(color),Color.green(color),Color.blue(color))
+        val subtleBorder=Color.argb(140,Color.red(color),Color.green(color),Color.blue(color))
         listOf(code,sendCode).forEach{
-            it.backgroundTintList=tint
+            it.backgroundTintList=null
+            (it.background as? android.graphics.drawable.GradientDrawable)?.setStroke(dp(1),subtleBorder)
             it.highlightColor=highlight
         }
         // Multiline message keeps its dark GradientDrawable fill; backgroundTintList would paint it solid accent.
