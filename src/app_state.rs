@@ -1089,6 +1089,9 @@ impl DataBeamApp {
                     return false;
                 }
                 croc_history::clear_expired(history, seconds, &worker_cancel);
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
                 kept.extend(croc_history::entries(history).iter().filter_map(|entry|
                     entry.ticket.as_deref().and_then(native_ticket_to_hex_hash)));
             }
@@ -1130,14 +1133,33 @@ impl DataBeamApp {
         }
     }
 
-    pub(crate) fn wait_for_aged_cleanup(&mut self) {
-        if let Some((rx, cancel)) = self.aged_cleanup.take() {
+    pub(crate) fn defer_for_aged_cleanup(&mut self, pending: PendingAfterAgedCleanup) -> bool {
+        if let Some((_, cancel)) = &self.aged_cleanup {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            // The worker checks `cancel` before each item, so this only waits
-            // for any single in-flight deletion to finish before use/revalidation.
-            let _ = rx.recv();
-            self.last_transfer_cleanup = None;
-            self.invalidate_history_cache();
+            self.pending_after_aged_cleanup = Some(pending);
+            self.show_toast("Finishing background cleanup...".to_owned(), ACCENT_BLUE);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn run_pending_after_aged_cleanup(&mut self, pending: PendingAfterAgedCleanup) {
+        match pending {
+            PendingAfterAgedCleanup::StartEasySendMe { ticket, attempt } => {
+                self.start_easy_sendme_download(ticket, attempt);
+            }
+            PendingAfterAgedCleanup::StartReceive {
+                is_auto,
+                expected_hash,
+                online_verified,
+                peer_vpn_override,
+            } => {
+                self.start_receive_inner(is_auto, expected_hash, online_verified, peer_vpn_override);
+            }
+            PendingAfterAgedCleanup::ResumeCrocHistory(req) => {
+                self.finish_croc_history_resume(*req);
+            }
         }
     }
 
@@ -1616,6 +1638,7 @@ impl DataBeamApp {
     }
 
     pub(crate) fn reset_transfer(&mut self) {
+        self.pending_after_aged_cleanup = None;
         self.respond_croc_sas_prompt(false);
         self.respond_croc_partial_prompt(backend::CrocPartialDecision::Cancel);
         self.eazysendme_confirm_sas = false;

@@ -100,7 +100,7 @@ enum TransferState {
     Failed(String),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 enum EasyReceiveAttempt {
     #[default]
     New,
@@ -451,6 +451,36 @@ struct RelayPasswordVerifyJob {
     rx: mpsc::Receiver<Result<(), String>>,
 }
 
+struct PendingCrocResume {
+    directory: PathBuf,
+    entry_id: String,
+    entry_ready_to_save: bool,
+    code: String,
+    binary: String,
+    verify_sas: bool,
+    apply_peer_vpn: bool,
+    allow_peer_vpn_wait: bool,
+    resume_relay: Option<String>,
+    resume_relay_password: Option<String>,
+    pake_mode: Option<String>,
+    alternate_relay_wait: std::time::Duration,
+    wait_duration: std::time::Duration,
+}
+
+enum PendingAfterAgedCleanup {
+    StartEasySendMe {
+        ticket: String,
+        attempt: EasyReceiveAttempt,
+    },
+    StartReceive {
+        is_auto: bool,
+        expected_hash: Option<String>,
+        online_verified: bool,
+        peer_vpn_override: bool,
+    },
+    ResumeCrocHistory(Box<PendingCrocResume>),
+}
+
 struct DataBeamApp {
     view: AppView,
     selected_tool: SelectedTool,
@@ -647,6 +677,7 @@ struct DataBeamApp {
 
     cleanup_scan_rx: Option<mpsc::Receiver<blob_cleanup::Scan>>,
     aged_cleanup: Option<(mpsc::Receiver<bool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    pending_after_aged_cleanup: Option<PendingAfterAgedCleanup>,
     cleanup_targets: Vec<PathBuf>,
     cleanup_bytes: u64,
     cleanup_prompt_open: bool,
@@ -1197,6 +1228,7 @@ impl Default for DataBeamApp {
             eazysendme_code_ticket_map: HashMap::new(),
             cleanup_scan_rx: None,
             aged_cleanup: None,
+            pending_after_aged_cleanup: None,
             cleanup_targets: Vec::new(),
             cleanup_bytes: 0,
             cleanup_prompt_open: false,
@@ -1363,7 +1395,7 @@ impl DataBeamApp {
         }
         self.poll_relay_checks();
 
-        if let Some((rx, _)) = &self.aged_cleanup {
+        let finished_aged_cleanup = if let Some((rx, _)) = &self.aged_cleanup {
             match rx.try_recv() {
                 Ok(completed) => {
                     self.aged_cleanup = None;
@@ -1371,12 +1403,21 @@ impl DataBeamApp {
                         self.last_transfer_cleanup = None;
                     }
                     self.invalidate_history_cache();
+                    true
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.aged_cleanup = None;
                     self.invalidate_history_cache();
+                    true
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            }
+        } else {
+            false
+        };
+        if finished_aged_cleanup {
+            if let Some(pending) = self.pending_after_aged_cleanup.take() {
+                self.run_pending_after_aged_cleanup(pending);
             }
         }
 

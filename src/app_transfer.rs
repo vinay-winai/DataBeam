@@ -490,7 +490,12 @@ impl DataBeamApp {
     }
 
     pub(crate) fn start_easy_sendme_download(&mut self, ticket: String, attempt: EasyReceiveAttempt) {
-        self.wait_for_aged_cleanup();
+        if self.defer_for_aged_cleanup(PendingAfterAgedCleanup::StartEasySendMe {
+            ticket: ticket.clone(),
+            attempt: attempt.clone(),
+        }) {
+            return;
+        }
         self.refresh_vpn_status();
         self.eazysendme_ticket = Some(ticket.clone());
         self.easy_receive_attempt = attempt;
@@ -2775,7 +2780,14 @@ impl DataBeamApp {
         if !self.check_not_updating_and_online(online_verified, allow_lan_croc, effective_tool, is_auto) {
             return;
         }
-        self.wait_for_aged_cleanup();
+        if self.defer_for_aged_cleanup(PendingAfterAgedCleanup::StartReceive {
+            is_auto,
+            expected_hash: expected_hash.clone(),
+            online_verified,
+            peer_vpn_override,
+        }) {
+            return;
+        }
         if easy_code.is_some() && self.selected_tool != SelectedTool::EazySendme {
             let supplied = std::mem::take(&mut self.receive_code);
             self.switch_tool(SelectedTool::EazySendme);

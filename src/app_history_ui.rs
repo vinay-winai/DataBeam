@@ -446,7 +446,6 @@ impl DataBeamApp {
                                 };
                             (binary, resume_relay, resume_relay_password)
                         };
-                        let review_entry = entry.id.clone();
                         let entry_ready_to_save = entry.ready_to_save;
                         self.refresh_vpn_status();
                         let verify_sas = self.croc_verify_sas_receive;
@@ -456,59 +455,25 @@ impl DataBeamApp {
                         let wait_duration = std::time::Duration::from_secs(wait_secs);
                         let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                         let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
-                        self.wait_for_aged_cleanup();
-                        let Some(fresh_entry) = croc_history::entries(&directory)
-                            .into_iter()
-                            .find(|e| e.id == entry.id)
-                        else {
-                            self.history_resume = None;
-                            self.cached_resume_can_change_code = None;
-                            self.show_toast("This partial transfer was already cleared.".to_string(), WARNING);
-                            return;
+                        let req = PendingCrocResume {
+                            directory: directory.clone(),
+                            entry_id: entry.id.clone(),
+                            entry_ready_to_save,
+                            code,
+                            binary,
+                            verify_sas,
+                            apply_peer_vpn,
+                            allow_peer_vpn_wait,
+                            resume_relay,
+                            resume_relay_password,
+                            pake_mode: parsed.pake_mode.clone(),
+                            alternate_relay_wait: alternate_wait,
+                            wait_duration,
                         };
-                        match croc_history::start(
-                            directory.clone(),
-                            fresh_entry.destination.clone(),
-                            &binary,
-                            Some(fresh_entry),
-                            self.always_unwrap,
-                            backend::CrocReceiveOptions {
-                                code: code.clone(),
-                                confirm_sas: verify_sas,
-                                local_vpn: self.vpn_detected,
-                                allow_peer_vpn_wait,
-                                relay: resume_relay,
-                                relay_password: resume_relay_password,
-                                pake_mode: parsed.pake_mode,
-                                alternate_relay_wait: Some(alternate_wait),
-                                reconnect_timeout: Some(wait_duration),
-                                network_watch: Some(self.croc_network_watch(true)),
-                                ..Default::default()
-                            },
-                        ) {
-                            Ok((rx, handle)) => {
-                                self.switch_tool(SelectedTool::Croc);
-                                self.reset_transfer();
-                                self.transfer_is_send = Some(false);
-                                if apply_peer_vpn {
-                                    self.peer_vpn_detected = true;
-                                }
-                                self.begin_transfer_wait_budget(false, true, apply_peer_vpn);
-                                self.view = AppView::Receive;
-                                self.receive_code = code.clone();
-                                self.transfer_code = Some(code);
-                                self.transfer_rx = Some(rx);
-                                self.transfer_handle = Some(handle);
-                                self.transfer_state = TransferState::Running;
-                                self.transfer_start_time = Some(self.animation_time);
-                                self.history_resume = None;
-                                self.cached_resume_can_change_code = None;
-                                self.history_review_entry = (!entry_ready_to_save).then_some(review_entry);
-                                self.invalidate_history_cache();
-                            }
-                            Err(error) => {
-                                self.show_toast(error.to_string(), ERROR);
-                            }
+                        if self.aged_cleanup.is_some() {
+                            self.defer_for_aged_cleanup(PendingAfterAgedCleanup::ResumeCrocHistory(Box::new(req)));
+                        } else {
+                            self.finish_croc_history_resume(req);
                         }
                     }
                 });
@@ -623,6 +588,65 @@ impl DataBeamApp {
             card_frame(ui, |ui| { ui.label(empty_msg); });
         } else if !any_matching {
             card_frame(ui, |ui| { ui.label(no_match_msg); });
+        }
+    }
+
+    pub(crate) fn finish_croc_history_resume(&mut self, req: PendingCrocResume) {
+        self.refresh_vpn_status();
+        let Some(fresh_entry) = croc_history::entries(&req.directory)
+            .into_iter()
+            .find(|e| e.id == req.entry_id)
+        else {
+            self.history_resume = None;
+            self.cached_resume_can_change_code = None;
+            self.show_toast("This partial transfer was already cleared.".to_string(), WARNING);
+            return;
+        };
+        let review_entry = req.entry_id;
+        let code = req.code;
+        match croc_history::start(
+            req.directory,
+            fresh_entry.destination.clone(),
+            &req.binary,
+            Some(fresh_entry),
+            self.always_unwrap,
+            backend::CrocReceiveOptions {
+                code: code.clone(),
+                confirm_sas: req.verify_sas,
+                local_vpn: self.vpn_detected,
+                allow_peer_vpn_wait: req.allow_peer_vpn_wait,
+                relay: req.resume_relay,
+                relay_password: req.resume_relay_password,
+                pake_mode: req.pake_mode,
+                alternate_relay_wait: Some(req.alternate_relay_wait),
+                reconnect_timeout: Some(req.wait_duration),
+                network_watch: Some(self.croc_network_watch(true)),
+                ..Default::default()
+            },
+        ) {
+            Ok((rx, handle)) => {
+                self.switch_tool(SelectedTool::Croc);
+                self.reset_transfer();
+                self.transfer_is_send = Some(false);
+                if req.apply_peer_vpn {
+                    self.peer_vpn_detected = true;
+                }
+                self.begin_transfer_wait_budget(false, true, req.apply_peer_vpn);
+                self.view = AppView::Receive;
+                self.receive_code = code.clone();
+                self.transfer_code = Some(code);
+                self.transfer_rx = Some(rx);
+                self.transfer_handle = Some(handle);
+                self.transfer_state = TransferState::Running;
+                self.transfer_start_time = Some(self.animation_time);
+                self.history_resume = None;
+                self.cached_resume_can_change_code = None;
+                self.history_review_entry = (!req.entry_ready_to_save).then_some(review_entry);
+                self.invalidate_history_cache();
+            }
+            Err(error) => {
+                self.show_toast(error.to_string(), ERROR);
+            }
         }
     }
 
