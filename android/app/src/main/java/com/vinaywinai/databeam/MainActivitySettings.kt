@@ -24,6 +24,7 @@ import java.util.UUID
 internal fun MainActivity.showSettings(focusSection:String?=null){
     settingsConfiguration.clear()
     settingsFolder=null;settingsFolderWarning=null;settingsBackground=null;batteryButton=null;notificationsButton=null
+    settingsBatteryStatus=null;settingsNotifStatus=null;settingsBatteryDot=null;settingsNotifDot=null;settingsBatteryNote=null
     settingsProfileSwitch=null;settingsProfileInfo=null
     sendmeEngineToggle=null;crocEngineToggle=null;easySendMeEngineToggle=null;defaultEngineButton=null
     val panel=settingsPanel
@@ -62,7 +63,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     }
     val isPro=AppSettings.isProProfile(this)
     val casualLabel=TextView(this).apply{
-        text="Casual";textSize=15f;setTextColor(if(!isPro)accent else Color.LTGRAY)
+        text="Casual";textSize=15f;setTextColor(if(!isPro)accent else ThemeTokens.textMuted)
         setPadding(0,dp(6),dp(12),dp(6))
         profileRow.addView(this)
     }
@@ -74,7 +75,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     }
     settingsProfileSwitch=profileSwitch
     val proLabel=TextView(this).apply{
-        text="Pro";textSize=15f;setTextColor(if(isPro)accent else Color.LTGRAY)
+        text="Pro";textSize=15f;setTextColor(if(isPro)accent else ThemeTokens.textMuted)
         setPadding(dp(12),dp(6),0,dp(6))
         profileRow.addView(this)
     }
@@ -151,6 +152,20 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             panel.addView(this)
         }
     }
+    val appearance=section("appearance","Appearance")
+    val currentTheme=AppSettings.themeMode(this)
+    val themeModes=ThemeTokens.Mode.entries
+    actionButton(appearance,"Theme · ${currentTheme.label}",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,singleLine=false){
+        AlertDialog.Builder(this)
+            .setTitle("Theme")
+            .setSingleChoiceItems(themeModes.map{it.label}.toTypedArray(),themeModes.indexOf(currentTheme)){d,idx->
+                d.dismiss()
+                if(themeModes[idx]!=currentTheme)applyThemeMode(themeModes[idx])
+            }
+            .setNegativeButton("Cancel",null)
+            .show()
+    }.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(4)}}
+
     val pairing=section("pairing","Paired devices")
     renderPairingSettingsSection(pairing)
 
@@ -198,14 +213,42 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     label(storage,"Keeps the 20 most recent send and 20 most recent receive entries.").textSize=12f
     settingsConfiguration.add(actionButton(storage,"Review and clean storage",MainActivity.ButtonTone.WARNING,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_trash){showStorageCleanup(true)})
 
-    val background=section("background","Background transfers")
-    settingsBackground=label(background,"")
-    val bgActions=wrappingActionRow(background)
-    batteryButton=actionButton(bgActions,"Battery settings",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD){
+    val bgSection=section("background","Background transfers")
+    fun compactStatusRow(title:String,buttonLabel:String,onClick:()->Unit):Triple<View,TextView,Button> {
+        val cardBox=LinearLayout(this).apply{
+            orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(12),dp(10),dp(12),dp(10))
+            background=cardSurface(ThemeTokens.bgCard,radiusDp=12)
+        }
+        val dot=View(this).apply{
+            background=android.graphics.drawable.GradientDrawable().apply{
+                shape=android.graphics.drawable.GradientDrawable.OVAL
+                setColor(ThemeTokens.textMuted);setSize(dp(8),dp(8))
+            }
+        }
+        cardBox.addView(dot,LinearLayout.LayoutParams(dp(8),dp(8)).apply{marginEnd=dp(10)})
+        val textCol=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        textCol.addView(TextView(this).apply{
+            text=title;textSize=14f;setTextColor(ink)
+            setTypeface(typeface,android.graphics.Typeface.BOLD)
+        })
+        val statusView=TextView(this).apply{textSize=12f;setTextColor(ThemeTokens.textMuted)}
+        textCol.addView(statusView)
+        cardBox.addView(textCol,LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(8)})
+        val btn=actionButton(cardBox,buttonLabel,MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.SMALL,action=onClick).apply{
+            (layoutParams as LinearLayout.LayoutParams).marginEnd=0
+        }
+        bgSection.addView(cardBox,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)})
+        return Triple(dot,statusView,btn)
+    }
+    val (batDot,batStatus,batBtn)=compactStatusRow("Battery","Manage"){
         startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
     }
-    if(!unrestricted())label(background,"Open Battery and choose Unrestricted.").textSize=12f
-    notificationsButton=actionButton(bgActions,"Notifications",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD){
+    settingsBatteryDot=batDot;settingsBatteryStatus=batStatus;batteryButton=batBtn
+    settingsBatteryNote=label(bgSection,"Open Battery and choose Unrestricted.").apply{
+        textSize=11.5f;setTextColor(ThemeTokens.textMuted);visibility=if(unrestricted())View.GONE else View.VISIBLE
+    }
+    val (notifDot,notifStatus,notifBtn)=compactStatusRow("Notifications","Manage"){
         val manager=getSystemService(NotificationManager::class.java)
         val channel=manager.getNotificationChannel(TransferService.CHANNEL)
         val intent=if(manager.areNotificationsEnabled() && channel?.importance==NotificationManager.IMPORTANCE_NONE)
@@ -213,6 +256,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         else Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
         startActivity(intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName))
     }
+    settingsNotifDot=notifDot;settingsNotifStatus=notifStatus;notificationsButton=notifBtn
     updateBackgroundStatus()
 
     groupHeading("ADVANCED")
@@ -334,7 +378,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             body.addView(this)
         }
         val errorLabel=TextView(this).apply{
-            setTextColor(Color.rgb(255,140,120));textSize=12f;visibility=View.GONE
+            setTextColor(ThemeTokens.errorText);textSize=12f;visibility=View.GONE
             body.addView(this)
         }
         val dlg=AlertDialog.Builder(this)
@@ -435,7 +479,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 }
                 text="${entry.endpoint} $tag"
                 isChecked=entry.id==activeId
-                setTextColor(if(!isPublic && !isLoopback && entry.password.isBlank())Color.rgb(255,205,110) else ink)
+                setTextColor(if(!isPublic && !isLoopback && entry.password.isBlank())ThemeTokens.warningText else ink)
                 buttonTintList=tintOf()
                 setOnClickListener{
                     if(configurationLocked())return@setOnClickListener
@@ -449,16 +493,16 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             val statusLabel=label(customRelaysContainer,"").apply{textSize=12f;visibility=View.GONE}
             if(checkingCustomRelayId==entry.id){
                 statusLabel.visibility=View.VISIBLE
-                statusLabel.setTextColor(Color.LTGRAY)
+                statusLabel.setTextColor(ThemeTokens.textSecondary)
                 statusLabel.text="Checking ${entry.endpoint}…"
             } else customRelayHealth[entry.id]?.let{health->
                 statusLabel.visibility=View.VISIBLE
                 health.onSuccess{ok->
                     statusLabel.text=if(ok)"Reachable" else "Unreachable"
-                    statusLabel.setTextColor(if(ok)Color.rgb(115,220,130) else Color.rgb(255,205,110))
+                    statusLabel.setTextColor(if(ok)ThemeTokens.successText else ThemeTokens.warningText)
                 }.onFailure{err->
                     statusLabel.text=err.message ?: "Check failed"
-                    statusLabel.setTextColor(Color.rgb(255,205,110))
+                    statusLabel.setTextColor(ThemeTokens.warningText)
                 }
             }
             val btnRow=wrappingActionRow(customRelaysContainer,bottomMarginDp=4)
@@ -549,7 +593,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                     if(result.optBoolean("reachable"))"Reachable · ${result.getJSONArray("relays").let{a->(0 until a.length()).joinToString(", "){a.getString(it)}}}\nIroh relay connection established. Transfers may use Direct or Relay."
                     else "Unreachable · "+result.optString("message","Sendme relay could not be reached.")
                 },{"Check failed: ${it.message}"})
-                sendmeResults.setTextColor(if(outcome.getOrNull()?.optBoolean("reachable")==true)Color.rgb(115,220,130) else Color.rgb(255,205,110))
+                sendmeResults.setTextColor(if(outcome.getOrNull()?.optBoolean("reachable")==true)ThemeTokens.successText else ThemeTokens.warningText)
             }
         }.start()
     }
@@ -583,7 +627,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             }.show()
     })
     @Suppress("DEPRECATION") val version=packageManager.getPackageInfo(packageName,0).versionName.orEmpty()
-    label(panel,"v$version").apply{textSize=12f;contentDescription="Version $version";setTextColor(Color.LTGRAY);setPadding(0,dp(14),0,dp(4))}
+    label(panel,"v$version").apply{textSize=12f;contentDescription="Version $version";setTextColor(ThemeTokens.textMuted);setPadding(0,dp(14),0,dp(4))}
     selectTab("settings")
     lockConfiguration(configurationLocked(),force=true)
     if(hasExpandedLowerSection)scrollToBottom()

@@ -1,34 +1,54 @@
 package com.vinaywinai.databeam
 
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ThemeTokensTest {
-    private fun luminance(color: Int): Double {
-        fun ch(v: Int): Double {
-            val s = v / 255.0
-            return if (s <= 0.04045) s / 12.92 else Math.pow((s + 0.055) / 1.055, 2.4)
-        }
-        return 0.2126 * ch((color ushr 16) and 0xFF) +
-            0.7152 * ch((color ushr 8) and 0xFF) +
-            0.0722 * ch(color and 0xFF)
-    }
-
-    private fun contrast(a: Int, b: Int): Double {
-        val la = luminance(a)
-        val lb = luminance(b)
-        val hi = maxOf(la, lb)
-        val lo = minOf(la, lb)
-        return (hi + 0.05) / (lo + 0.05)
+    @After
+    fun resetTheme() {
+        ThemeTokens.apply(ThemeTokens.Mode.DARK, systemDark = true)
     }
 
     @Test
-    fun allButtonTonesMeetWcagAaContrast() {
-        for (tone in MainActivity.ButtonTone.values()) {
-            val style = ThemeTokens.tone(tone)
-            val bg = if (style.fill == 0) ThemeTokens.bgCard else style.fill
-            val ratio = contrast(style.ink, bg)
-            assertTrue("Contrast too low for $tone: $ratio", ratio >= 4.5)
+    fun resolvesModesAndSystemPreference() {
+        assertEquals(ThemeTokens.DARK_PALETTE, ThemeTokens.resolve(ThemeTokens.Mode.DARK, systemDark = false))
+        assertEquals(ThemeTokens.ORIGINAL_PALETTE, ThemeTokens.resolve(ThemeTokens.Mode.ORIGINAL, systemDark = false))
+        assertEquals(ThemeTokens.LIGHT_PALETTE, ThemeTokens.resolve(ThemeTokens.Mode.LIGHT, systemDark = true))
+        assertEquals(ThemeTokens.LIGHT_PALETTE, ThemeTokens.resolve(ThemeTokens.Mode.SYSTEM, systemDark = false))
+        assertEquals(ThemeTokens.DARK_PALETTE, ThemeTokens.resolve(ThemeTokens.Mode.SYSTEM, systemDark = true))
+        assertEquals(ThemeTokens.Mode.DARK, ThemeTokens.Mode.fromWire("unknown"))
+        assertEquals(ThemeTokens.Mode.LIGHT, ThemeTokens.Mode.fromWire("light"))
+        assertEquals(ThemeTokens.Mode.ORIGINAL, ThemeTokens.Mode.fromWire("original"))
+        assertEquals(ThemeTokens.Mode.SYSTEM, ThemeTokens.Mode.fromWire("system"))
+    }
+
+    @Test
+    fun textAndToneContrastRemainReadableInAllThemes() {
+        for ((mode, sysDark) in listOf(
+            ThemeTokens.Mode.DARK to true,
+            ThemeTokens.Mode.ORIGINAL to true,
+            ThemeTokens.Mode.LIGHT to false,
+        )) {
+            val p = ThemeTokens.apply(mode, sysDark)
+            assertEquals(mode != ThemeTokens.Mode.LIGHT, ThemeTokens.isDark)
+            if (mode == ThemeTokens.Mode.LIGHT) assertFalse(p.dark)
+            assertTrue("primary on card ($mode)", ThemeTokens.contrastRatio(p.textPrimary, p.bgCard) >= 4.5)
+            assertTrue("secondary on card ($mode)", ThemeTokens.contrastRatio(p.textSecondary, p.bgCard) >= 4.5)
+            assertTrue("muted on card ($mode)", ThemeTokens.contrastRatio(p.textMuted, p.bgCard) >= 4.2)
+            for (tone in listOf(
+                MainActivity.ButtonTone.PRIMARY,
+                MainActivity.ButtonTone.SECONDARY,
+                MainActivity.ButtonTone.INFO,
+                MainActivity.ButtonTone.SUCCESS,
+                MainActivity.ButtonTone.WARNING,
+                MainActivity.ButtonTone.DESTRUCTIVE,
+            )) {
+                val st = ThemeTokens.tone(tone)
+                assertTrue("tone $tone ($mode)", ThemeTokens.contrastRatio(st.ink, st.fill) >= 4.5)
+            }
         }
     }
 }

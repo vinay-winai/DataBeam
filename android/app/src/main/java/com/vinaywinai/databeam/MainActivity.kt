@@ -71,6 +71,11 @@ class MainActivity:ComponentActivity() {
     internal var settingsFolder:TextView?=null
     internal var settingsFolderWarning:TextView?=null
     internal var settingsBackground:TextView?=null
+    internal var settingsBatteryStatus:TextView?=null
+    internal var settingsNotifStatus:TextView?=null
+    internal var settingsBatteryDot:View?=null
+    internal var settingsNotifDot:View?=null
+    internal var settingsBatteryNote:TextView?=null
     internal var batteryButton:Button?=null
     internal var notificationsButton:Button?=null
     internal var settingsProfileSwitch:Switch?=null
@@ -179,7 +184,7 @@ class MainActivity:ComponentActivity() {
     private val hideTopToast=Runnable{if(::topToast.isInitialized)topToast.visibility=View.GONE}
     private fun showTopToast(messageText:String){
         topToast.text=messageText
-        topToast.background=rounded(Color.rgb(34,34,34)).apply{setStroke(dp(1),accent)}
+        topToast.background=rounded(ThemeTokens.bgCardHover).apply{setStroke(dp(1),accent)}
         topToast.visibility=View.VISIBLE
         handler.removeCallbacks(hideTopToast)
         handler.postDelayed(hideTopToast,3_500L)
@@ -221,7 +226,7 @@ class MainActivity:ComponentActivity() {
     internal var cachedQrValue=""
     internal var cachedQrBitmap:Bitmap?=null
     internal var lastHistoryTabDirection=""
-    internal val ink=ThemeTokens.textPrimary
+    internal val ink:Int get()=ThemeTokens.textPrimary
     private val brandAccent=ThemeTokens.brandAccent
     internal var accent=brandAccent
     private var transferAccent=brandAccent
@@ -309,7 +314,7 @@ class MainActivity:ComponentActivity() {
         setOnClickListener{runCatching(action).onFailure{alert(it.message ?: fallback)}}
     internal fun styleTabButton(button:Button,active:Boolean,inactiveBg:Int=30){
         button.stateListAnimator=null
-        val fill=if(active)accent else Color.rgb(inactiveBg,inactiveBg+5,inactiveBg+13)
+        val fill=if(active)accent else ThemeTokens.bgCardHover
         val stroke=if(active)accent else ThemeTokens.borderSubtle
         button.background=rippleRounded(fill,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=stroke)
         button.setTextColor(if(active)contrastInk(fill) else ink)
@@ -524,7 +529,7 @@ class MainActivity:ComponentActivity() {
     internal fun infoButton(parent:LinearLayout,description:String,sizeDp:Int,bgShade:Int,onClick:()->Unit)=ImageButton(this).apply{
         setImageResource(R.drawable.ic_info)
         imageTintList=tintOf(ink)
-        background=rippleRounded(Color.rgb(bgShade,bgShade+4,bgShade+10),radiusDp=12,strokeColor=Color.rgb(50,58,72))
+        background=rippleRounded(ThemeTokens.bgCard,radiusDp=12,strokeColor=ThemeTokens.borderSubtle)
         contentDescription=description
         parent.addView(this,LinearLayout.LayoutParams(dp(sizeDp),dp(sizeDp)))
         setOnClickListener{onClick()}
@@ -536,7 +541,7 @@ class MainActivity:ComponentActivity() {
         stateListAnimator=null;elevation=0f;translationZ=0f
         text="×";isAllCaps=false;textSize=textSizeSp;includeFontPadding=false;gravity=Gravity.CENTER
         setPadding(0,0,0,0);minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
-        setTextColor(textColor);background=rippleRounded(Color.rgb(bgShade,bgShade+4,bgShade+10),radiusDp=10,strokeColor=Color.rgb(50,58,72))
+        setTextColor(textColor);background=rippleRounded(ThemeTokens.bgCard,radiusDp=10,strokeColor=ThemeTokens.borderSubtle)
         contentDescription=description;if(hidden)visibility=View.GONE
         parent.addView(this,params);setSafeClick(action=action)
     }
@@ -652,11 +657,21 @@ class MainActivity:ComponentActivity() {
             }
         }
     }
+    internal fun applyThemeMode(mode:ThemeTokens.Mode){
+        AppSettings.setThemeMode(this,mode)
+        val systemDark=(resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES
+        ThemeTokens.apply(mode,systemDark)
+        recreate()
+    }
     override fun onCreate(savedInstanceState:Bundle?) {
+        val systemDark=(resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES
+        ThemeTokens.apply(AppSettings.themeMode(this),systemDark)
+        setTheme(if(ThemeTokens.isDark)R.style.DataBeamTheme else R.style.DataBeamTheme_Light)
         super.onCreate(savedInstanceState)
+        val barStyle=if(ThemeTokens.isDark)SystemBarStyle.dark(Color.TRANSPARENT) else SystemBarStyle.light(Color.TRANSPARENT,Color.TRANSPARENT)
         enableEdgeToEdge(
-            statusBarStyle=SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle=SystemBarStyle.dark(Color.TRANSPARENT)
+            statusBarStyle=barStyle,
+            navigationBarStyle=barStyle
         )
         NativeBridge.initialize(applicationContext)
         initPairing()
@@ -687,20 +702,20 @@ class MainActivity:ComponentActivity() {
         hasTransferCard=renderedSession.isNotEmpty()
         tab=savedInstanceState?.getString("tab") ?: if(renderedSession.isNotEmpty() &&
             current.optString("status") !in listOf("","complete"))"transfer" else "send"
-        val scroll=ScrollView(this).apply{setBackgroundColor(Color.rgb(13,15,20));isFillViewport=true}
+        val scroll=ScrollView(this).apply{setBackgroundColor(ThemeTokens.bgWindow);isFillViewport=true}
         screenScroll=scroll
-        val screen=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(Color.rgb(13,15,20))}
+        val screen=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setBackgroundColor(ThemeTokens.bgWindow)}
         val layout=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(12),dp(20),dp(24))}
         screenLayout=layout
         scroll.addView(layout);screen.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         notificationGate=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setBackgroundColor(Color.rgb(13,15,20))
+            orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setBackgroundColor(ThemeTokens.bgWindow)
             setPadding(dp(24),dp(32),dp(24),dp(32));visibility=View.GONE
             addView(ImageView(this@MainActivity).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(64),dp(64)).apply{bottomMargin=dp(16)})
             addView(TextView(this@MainActivity).apply{text="Allow notifications to continue";textSize=22f;setTextColor(ink);gravity=Gravity.CENTER;setPadding(0,0,0,dp(10))})
             addView(TextView(this@MainActivity).apply{
                 text="DataBeam needs notifications enabled to keep transfers running reliably and show progress. Enable notifications to use this app."
-                textSize=14f;setTextColor(Color.LTGRAY);gravity=Gravity.CENTER;setPadding(0,0,0,dp(22))
+                textSize=14f;setTextColor(ThemeTokens.textSecondary);gravity=Gravity.CENTER;setPadding(0,0,0,dp(22))
             })
             addView(Button(this@MainActivity).apply{
                 stateListAnimator=null;elevation=0f;translationZ=0f
@@ -735,7 +750,6 @@ class MainActivity:ComponentActivity() {
             insets
         }
         val header=row(layout).apply{gravity=Gravity.CENTER_VERTICAL}
-        header.addView(ImageView(this).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(44),dp(48)).apply{marginEnd=dp(10)})
         pageTitle=label(header,"",26f).apply{setTypeface(typeface,android.graphics.Typeface.BOLD);layoutParams=LinearLayout.LayoutParams(0,-2,1f)}
         quickBack=Button(this).apply{
             text="";isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER
@@ -756,7 +770,7 @@ class MainActivity:ComponentActivity() {
             isClickable=true;isFocusable=true
             elevation=dp(6).toFloat()
             val tabShape=android.graphics.drawable.GradientDrawable().apply{
-                setColor(Color.argb(215,28,34,44))
+                setColor(ThemeTokens.quickHandleFill)
                 val r=dp(10).toFloat()
                 cornerRadii=floatArrayOf(r,r,0f,0f,0f,0f,r,r)
             }
@@ -815,7 +829,7 @@ class MainActivity:ComponentActivity() {
             headerUpdateRow.addView(this,LinearLayout.LayoutParams(-2,-2))
         }
         backgroundNotice=label(layout,"",12f).apply{
-            setTextColor(Color.rgb(255,205,110));visibility=View.GONE;minHeight=dp(48)
+            setTextColor(ThemeTokens.warningText);visibility=View.GONE;minHeight=dp(48)
             setOnClickListener{showSettings("background")}
         }
         browserGuidance=label(layout,"Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR.",14f).apply{
@@ -847,7 +861,7 @@ class MainActivity:ComponentActivity() {
         }
         infoButton(enginePicker,"About transfer engines",48,28){showEngineInfo()}
         mode.setSelection(engines.indexOf(initialMode))
-        engineDescription=label(engine,"",12f).apply{setTextColor(Color.LTGRAY)}
+        engineDescription=label(engine,"",12f).apply{setTextColor(ThemeTokens.textSecondary)}
         sendPanel=card(layout)
         contentSwitch=row(sendPanel).apply{(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(10)}
         filesChoice=button(contentSwitch,"Files"){if(sendKind!="files")clearSendSasToken();sendKind="files";updatePanels()}
@@ -907,7 +921,7 @@ class MainActivity:ComponentActivity() {
                 parent.addView(this,LinearLayout.LayoutParams(-1,-2))
             }
             val field=EditText(this).apply{
-                this.hint=hint;setTextColor(ink);setHintTextColor(Color.rgb(150,150,150));textSize=15f
+                this.hint=hint;setTextColor(ink);setHintTextColor(ThemeTokens.textMuted);textSize=15f
                 background=null
                 if(multiline){
                     setSingleLine(false);minLines=5;maxLines=10;gravity=Gravity.TOP or Gravity.START
@@ -943,7 +957,7 @@ class MainActivity:ComponentActivity() {
         }
         sendCodeRow=sendCodeBox;sendCode=sendCodeInput;clearSendCode=sendCodeClear
         sendCodeHint=label(sendPanel,"",12f).apply{
-            setTextColor(Color.rgb(255,205,110));visibility=View.GONE
+            setTextColor(ThemeTokens.warningText);visibility=View.GONE
         }
         sendCode.watchText(onChanged={
             if(!updatingSendCodeUi){
@@ -967,7 +981,7 @@ class MainActivity:ComponentActivity() {
         }
         verifySasSendChoice=sasCheckBox(sendPanel,isSend=true)
         sendRelayBadge=label(sendPanel,"",12f).apply{
-            setTextColor(Color.LTGRAY);visibility=View.GONE
+            setTextColor(ThemeTokens.textSecondary);visibility=View.GONE
         }
         sendRelayOff=actionButton(sendPanel,"Turn off custom relay",ButtonTone.WARNING,ButtonSize.SMALL,iconRes=R.drawable.ic_close){turnOffCustomRelay()}.apply{visibility=View.GONE}
         receivePanel=card(layout)
@@ -975,7 +989,7 @@ class MainActivity:ComponentActivity() {
         val (receiveBox,receiveInput,receiveClear)=fieldWithClear(receivePanel,"Paste a code or Sendme ticket","Clear receive code"){code.setText("")}
         receiveCodeRow=receiveBox;code=receiveInput;clearReceiveCode=receiveClear
         receiveCodeHint=label(receivePanel,"",12f).apply{
-            setTextColor(Color.rgb(255,205,110));visibility=View.GONE
+            setTextColor(ThemeTokens.warningText);visibility=View.GONE
         }
         code.watchText{s->
             clearReceiveCode.visibility=if(s.isNullOrEmpty())View.GONE else View.VISIBLE
@@ -995,7 +1009,7 @@ class MainActivity:ComponentActivity() {
         saveLocation=label(receivePanel,"",12f).apply{setTextColor(accent)}
         updateSaveLocation()
         receiveRelayBadge=label(receivePanel,"",12f).apply{
-            setTextColor(Color.LTGRAY);visibility=View.GONE
+            setTextColor(ThemeTokens.textSecondary);visibility=View.GONE
         }
         receiveRelayOff=actionButton(receivePanel,"Turn off custom relay",ButtonTone.WARNING,ButtonSize.SMALL,iconRes=R.drawable.ic_close){turnOffCustomRelay()}.apply{visibility=View.GONE}
         pairingSendBar=card(layout).apply{visibility=View.GONE}
@@ -1003,18 +1017,18 @@ class MainActivity:ComponentActivity() {
         pairHeader.addView(TextView(this).apply{text="Send to device";textSize=14f;setTextColor(ink);setTypeface(typeface,android.graphics.Typeface.BOLD)},LinearLayout.LayoutParams(0,-2,1f))
         actionButton(pairHeader,"Pair",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_qr){openPairHostDialog()}
         pairingSendList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;pairingSendBar.addView(this)}
-        transferEmpty=label(layout,"No active or recent transfer").apply{setTextColor(Color.LTGRAY);visibility=View.GONE}
+        transferEmpty=label(layout,"No active or recent transfer").apply{setTextColor(ThemeTokens.textSecondary);visibility=View.GONE}
         val transfer=card(layout);transferPanel=transfer;transfer.visibility=View.GONE
-        transferDirection=label(transfer,"",12f).apply{setTextColor(Color.LTGRAY)}
+        transferDirection=label(transfer,"",12f).apply{setTextColor(ThemeTokens.textSecondary)}
         status=label(transfer,"",20f).apply{setTextIsSelectable(true)}
         route=label(transfer,"",12f).apply{setTextColor(accent)}
         peerVpnBadge=label(transfer,"",12f).apply{
-            setTextColor(Color.rgb(255,205,110));visibility=View.GONE
+            setTextColor(ThemeTokens.warningText);visibility=View.GONE
         }
-        detail=label(transfer,"").apply{setTextColor(Color.LTGRAY)}
+        detail=label(transfer,"").apply{setTextColor(ThemeTokens.textSecondary)}
         bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
-        relayNotice=label(transfer,"").apply{setTextColor(Color.rgb(255,205,110))}
+        relayNotice=label(transfer,"").apply{setTextColor(ThemeTokens.warningText)}
         sharing=wrappingActionRow(transfer)
         copyCode=actionButton(sharing,"Copy code",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){copyTextToClipboard("DataBeam",shareValue(),"Copied")}
         copyBrowserLink=actionButton(sharing,"Copy link",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){copyTextToClipboard("DataBeam link",browserShareUrl(),"Browser link copied")}.apply{visibility=View.GONE}
@@ -1056,7 +1070,7 @@ class MainActivity:ComponentActivity() {
             val prompt=if(direction=="send")"Remove all completed outgoing history entries? Your source files will stay." else "Remove all completed incoming history entries? Saved files will stay."
             confirmAsyncAction(prompt,"Clear","Could not clear history",{TransferCleanup.clearCompleted(this,direction)}){refreshHistoryPanel(true);render()}
         }.apply{visibility=View.GONE}
-        historyEmpty=label(historyPanel,"").apply{setTextColor(Color.LTGRAY);visibility=View.GONE}
+        historyEmpty=label(historyPanel,"").apply{setTextColor(ThemeTokens.textSecondary);visibility=View.GONE}
         historyList=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
             historyPanel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8)})
@@ -1328,19 +1342,27 @@ class MainActivity:ComponentActivity() {
             notificationGate.visibility=if(notifications)View.GONE else View.VISIBLE
             if(::footer.isInitialized)footer.visibility=if(notifications)View.VISIBLE else View.GONE
         }
-        val batteryLine="Battery · ${if(battery)"Unrestricted enabled" else "Restricted or optimized"}"
-        val notifLine="Notifications · ${if(notifications)"Enabled" else "Disabled"}"
-        val okInk=ThemeTokens.tone(ButtonTone.SUCCESS).ink
-        val warnInk=ThemeTokens.tone(ButtonTone.WARNING).ink
-        settingsBackground?.text=android.text.SpannableStringBuilder().apply{
-            val s1=length;append(batteryLine)
-            setSpan(android.text.style.ForegroundColorSpan(if(battery)okInk else warnInk),s1,length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            append("\n")
-            val s2=length;append(notifLine)
-            setSpan(android.text.style.ForegroundColorSpan(if(notifications)okInk else warnInk),s2,length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val okInk=ThemeTokens.successText
+        val warnInk=ThemeTokens.warningText
+        settingsBatteryStatus?.apply{
+            text=if(battery)"Unrestricted enabled" else "Restricted or optimized"
+            setTextColor(if(battery)okInk else warnInk)
         }
-        batteryButton?.text=if(battery)"Manage battery settings" else "Allow unrestricted battery use"
-        notificationsButton?.text=if(notifications)"Manage notifications" else "Enable transfer notifications"
+        settingsBatteryDot?.background=android.graphics.drawable.GradientDrawable().apply{
+            shape=android.graphics.drawable.GradientDrawable.OVAL
+            setColor(if(battery)okInk else warnInk);setSize(dp(8),dp(8))
+        }
+        settingsBatteryNote?.visibility=if(battery)View.GONE else View.VISIBLE
+        settingsNotifStatus?.apply{
+            text=if(notifications)"Enabled" else "Disabled"
+            setTextColor(if(notifications)okInk else warnInk)
+        }
+        settingsNotifDot?.background=android.graphics.drawable.GradientDrawable().apply{
+            shape=android.graphics.drawable.GradientDrawable.OVAL
+            setColor(if(notifications)okInk else warnInk);setSize(dp(8),dp(8))
+        }
+        batteryButton?.text=if(battery)"Manage" else "Allow"
+        notificationsButton?.text=if(notifications)"Manage" else "Enable"
         if(::backgroundNotice.isInitialized){
             val showBatteryWarning=false
             backgroundNotice.visibility=if(!showBatteryWarning && notifications)View.GONE else View.VISIBLE
@@ -1357,7 +1379,7 @@ class MainActivity:ComponentActivity() {
                 view.text=""
             }else{
                 view.text=note.first
-                view.setTextColor(if(note.second)Color.rgb(255,205,110) else Color.LTGRAY)
+                view.setTextColor(if(note.second)ThemeTokens.warningText else ThemeTokens.textSecondary)
                 view.visibility=View.VISIBLE
             }
         }
@@ -1986,7 +2008,7 @@ class MainActivity:ComponentActivity() {
         val colored=android.text.SpannableString(value)
         relayResultLineRegex.findAll(value).forEach{match->
             val good=match.value.contains("Reachable") && !match.value.contains("Unreachable")
-            colored.setSpan(android.text.style.ForegroundColorSpan(if(good)Color.rgb(115,220,130) else Color.rgb(255,205,110)),match.range.first,match.range.last+1,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            colored.setSpan(android.text.style.ForegroundColorSpan(if(good)ThemeTokens.successText else ThemeTokens.warningText),match.range.first,match.range.last+1,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         return colored
     }

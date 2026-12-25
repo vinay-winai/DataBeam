@@ -128,7 +128,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
         } else if(complete) details else emptyList()
         val card=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
-            background=cardSurface(Color.rgb(24,28,36),radiusDp=12)
+            background=cardSurface(ThemeTokens.bgCard,radiusDp=12)
             setPadding(dp(14),dp(12),dp(14),dp(12))
             isClickable=true;isFocusable=true
             addView(TextView(this@refreshHistoryPanel).apply{
@@ -136,7 +136,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 setTypeface(typeface,android.graphics.Typeface.BOLD)
             })
             addView(TextView(this@refreshHistoryPanel).apply{
-                text=subText;textSize=13f;setTextColor(Color.LTGRAY);setPadding(0,dp(2),0,0)
+                text=subText;textSize=13f;setTextColor(ThemeTokens.textSecondary);setPadding(0,dp(2),0,0)
             })
             if(metaList.isNotEmpty()){
                 addView(TextView(this@refreshHistoryPanel).apply{
@@ -149,7 +149,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 val msg=entry.optString("message").ifBlank{TransferLabels.interruptedMessage(entry)}
                 if(msg.isNotBlank()){
                     addView(TextView(this@refreshHistoryPanel).apply{
-                        text=msg;textSize=12f;maxLines=4;setTextColor(Color.rgb(255,195,110));setPadding(0,dp(2),0,0)
+                        text=msg;textSize=12f;maxLines=4;setTextColor(ThemeTokens.warningText);setPadding(0,dp(2),0,0)
                     })
                 }
             }
@@ -186,12 +186,12 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 }
                 actionsRow.addView(View(this@refreshHistoryPanel),LinearLayout.LayoutParams(0,0,1f))
                 actionsRow.addView(TextView(this@refreshHistoryPanel).apply{
-                    text="Tap for more";textSize=12f;setTextColor(Color.rgb(155,165,175))
+                    text="Tap for more";textSize=12f;setTextColor(ThemeTokens.textMuted)
                 })
                 addView(actionsRow)
             }else{
                 addView(TextView(this@refreshHistoryPanel).apply{
-                    text="Tap for more";textSize=12f;setTextColor(Color.rgb(155,165,175))
+                    text="Tap for more";textSize=12f;setTextColor(ThemeTokens.textMuted)
                     gravity=Gravity.END;setPadding(0,dp(6),0,0)
                 })
             }

@@ -57,7 +57,7 @@ internal fun MainActivity.showEngineInfo(){
             val items=if(showCons) info.cons else info.pros
             for(line in items){
                 body.addView(TextView(this).apply{
-                    text="- $line";textSize=13f;setTextColor(Color.LTGRAY)
+                    text="- $line";textSize=13f;setTextColor(ThemeTokens.textSecondary)
                     setPadding(dp(8),dp(2),0,dp(2))
                 })
             }

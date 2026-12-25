@@ -8,4 +8,13 @@
         <item name="android:textColorPrimary">#F2F5F9</item>
         <item name="android:textColorSecondary">#A8B2C2</item>
     </style>
+    <style name="DataBeamTheme.Light" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/databeam_accent</item>
+        <item name="android:colorBackground">#F3F5F9</item>
+        <item name="android:windowBackground">#F3F5F9</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+        <item name="android:colorButtonNormal">#EBEFF6</item>
+        <item name="android:textColorPrimary">#14171C</item>
+        <item name="android:textColorSecondary">#404754</item>
+    </style>
 </resources>

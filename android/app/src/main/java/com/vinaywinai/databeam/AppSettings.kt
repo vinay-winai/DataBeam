@@ -468,6 +468,8 @@ object AppSettings {
     fun setCleanupDays(c:Context,days:Int){updateStore(c,sync=false){it.put("transferCleanupDays",days)}}
     fun historyCapEnabled(c:Context)=optBoolean(readStore(c),"transferHistoryCap",true)
     fun setHistoryCapEnabled(c:Context,enabled:Boolean){updateStore(c,sync=false){it.put("transferHistoryCap",enabled)}}
+    internal fun themeMode(c:Context)=ThemeTokens.Mode.fromWire(optString(readStore(c),"themeMode",ThemeTokens.Mode.DARK.wire))
+    internal fun setThemeMode(c:Context,mode:ThemeTokens.Mode){updateStore(c,sync=false){it.put("themeMode",mode.wire)}}
     fun folder(c:Context)=optString(readStore(c),"saveFolder","")
     fun folderLabel(c:Context)=optString(readStore(c),"saveFolderLabel","Downloads / DataBeam")
     fun setFolder(c:Context,uri:Uri?,label:String="Downloads / DataBeam"){

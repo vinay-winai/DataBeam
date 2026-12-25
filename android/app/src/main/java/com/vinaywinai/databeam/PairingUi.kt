@@ -408,18 +408,18 @@ private fun MainActivity.showPairedSheet(
         orientation = LinearLayout.VERTICAL
         setPadding(dp(20), dp(10), dp(20), dp(20))
         background = GradientDrawable().apply {
-            setColor(Color.rgb(24, 28, 36))
+            setColor(ThemeTokens.bgCard)
             cornerRadii = floatArrayOf(
                 dp(20).toFloat(), dp(20).toFloat(),
                 dp(20).toFloat(), dp(20).toFloat(),
                 0f, 0f, 0f, 0f,
             )
-            setStroke(dp(1), Color.rgb(54, 64, 82))
+            setStroke(dp(1), ThemeTokens.borderSubtle)
         }
     }
     val handle = View(this).apply {
         background = GradientDrawable().apply {
-            setColor(Color.rgb(74, 84, 102))
+            setColor(ThemeTokens.borderSubtle)
             cornerRadius = dp(3).toFloat()
         }
     }
@@ -481,14 +481,14 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         body.addView(TextView(this).apply {
             text = "From: ${ev.optString("peer_name")} ($badge)\nEngine: ${engineLabel(ev.optString("engine"))}\nPayload: ${ev.optString("summary")}$sizeText"
             textSize = 14f
-            setTextColor(Color.rgb(214, 220, 232))
+            setTextColor(ThemeTokens.textSecondary)
             setLineSpacing(dp(3).toFloat(), 1f)
         }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
         val remSecs = ((INCOMING_OFFER_TTL_MS - (SystemClock.elapsedRealtime() - ev.optLong("_receivedAtMs"))) / 1000L).coerceAtLeast(0L)
         val expiresView = TextView(this).apply {
             text = "Expires in ${remSecs / 60}:%02d".format(remSecs % 60)
             textSize = 12f
-            setTextColor(Color.rgb(156, 166, 184))
+            setTextColor(ThemeTokens.textMuted)
         }
         pairingState.incomingExpiresView = expiresView
         body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn || localWifi != null) 10 else 16) })
@@ -496,9 +496,9 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
             body.addView(TextView(this).apply {
                 text = "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
                 textSize = 12.5f
-                setTextColor(Color.rgb(255, 205, 110))
+                setTextColor(ThemeTokens.warningText)
                 setPadding(dp(12), dp(10), dp(12), dp(10))
-                background = cardSurface(Color.rgb(48, 38, 22), radiusDp = 10)
+                background = cardSurface(ThemeTokens.warningFill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (localWifi != null) 10 else 16) })
         }
         if (localWifi != null) {
@@ -791,7 +791,7 @@ internal fun MainActivity.openPairHostDialog() {
             text = "Preparing one-time pairing QR…"
             textSize = 13.5f
             minLines = 2
-            setTextColor(Color.rgb(196, 204, 218))
+            setTextColor(ThemeTokens.textSecondary)
             sheet.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         }
         val qrFrame = FrameLayout(this).apply {
@@ -966,7 +966,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     val isPro = AppSettings.isProProfile(this)
     if (cfg.loadBlocked) {
         label(container, "Paired devices storage could not be decrypted. Existing file preserved.", size = 12f)
-            .setTextColor(Color.rgb(255, 205, 110))
+            .setTextColor(ThemeTokens.warningText)
         button(container, "Discard unreadable pairing data", styled = false) {
             AlertDialog.Builder(this)
                 .setTitle("Discard unreadable pairing data?")
@@ -1021,10 +1021,10 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     if (cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN) {
         val rem = pairingState.snapshot.optLong("everyone_remaining_secs")
         label(container, "Unpaired devices always require Accept/Decline. Auto-reverts in ${rem / 60}:%02d.".format(rem % 60), size = 12f)
-            .setTextColor(Color.rgb(255, 205, 110))
+            .setTextColor(ThemeTokens.warningText)
     }
     container.addView(Switch(this).apply {
-        text = if (isPro) "Allow WAN discovery (rotating daily keys, max 10 active slots)" else "Allow remote discovery"
+        text = if (isPro) "Allow remote discovery (rotating daily keys, max 10 active slots)" else "Allow remote discovery"
         isChecked = cfg.wanEnabled
         setTextColor(ink)
         setPadding(0, dp(10), 0, dp(4))
@@ -1036,7 +1036,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     })
     label(
         container,
-        if (isPro) "No global device ID is stored. LAN uses 5-minute rotating HMAC tags; WAN uses per-pair daily rotating keys (pinned + most recently used)."
+        if (isPro) "No global device ID is stored. LAN uses 5-minute rotating HMAC tags; remote uses per-pair daily rotating keys (pinned + most recently used)."
         else "Find paired devices over the internet (up to 10 active). Turn off for local Wi-Fi only.",
         size = 12f,
     ).setTextColor(ThemeTokens.textMuted)
@@ -1061,11 +1061,11 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     }
     val autoThumbTint = android.content.res.ColorStateList(
         arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-        intArrayOf(Color.rgb(116, 232, 155), Color.rgb(168, 178, 194)),
+        intArrayOf(ThemeTokens.successText, ThemeTokens.textMuted),
     )
     val autoTrackTint = android.content.res.ColorStateList(
         arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-        intArrayOf(Color.rgb(46, 125, 74), Color.rgb(58, 66, 82)),
+        intArrayOf(ThemeTokens.tone(MainActivity.ButtonTone.SUCCESS).stroke ?: ThemeTokens.successText, ThemeTokens.borderSubtle),
     )
     for (i in 0 until peerCount) {
         val peer = cfg.peers.optJSONObject(i) ?: continue
@@ -1119,7 +1119,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         controlsRow.addView(TextView(this).apply {
             text = "Auto-accept"
             textSize = 13f
-            setTextColor(if (isAuto) Color.rgb(116, 232, 155) else ThemeTokens.textSecondary)
+            setTextColor(if (isAuto) ThemeTokens.successText else ThemeTokens.textSecondary)
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
         controlsRow.addView(Switch(this).apply {
             isChecked = isAuto
@@ -1179,7 +1179,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             sheet.addView(TextView(this).apply {
                 text = "No paired or nearby devices found yet."
                 textSize = 14f
-                setTextColor(Color.rgb(196, 204, 218))
+                setTextColor(ThemeTokens.textSecondary)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
             button(sheet, "Pair now", emphasized = true) { d.dismiss(); openPairHostDialog() }
             button(sheet, "Close") { d.dismiss() }.apply { applyTone(MainActivity.ButtonTone.GHOST) }
