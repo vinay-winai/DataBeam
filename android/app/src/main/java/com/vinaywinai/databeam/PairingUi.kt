@@ -28,13 +28,14 @@ import java.util.UUID
 
 private const val PENDING_TARGET_TTL_MS = 30_000L
 private const val INCOMING_OFFER_TTL_MS = 180_000L
-private const val ACCEPTED_OFFER_DEDUP_TTL_MS = 600_000L
+private const val ACCEPTED_OFFER_DEDUP_TTL_MS = 180_000L
 private const val MAX_ACCEPTED_OFFER_KEYS = 32
 
 internal fun incomingOfferDedupKey(ev: JSONObject): String {
     val peer = ev.optString("peer_id").takeIf { it.isNotBlank() && it != "null" }
         ?: "unpaired:${ev.optString("peer_name")}"
-    return "$peer|${ev.optString("engine")}|${ev.optString("secret_value")}"
+    val contentHash = ev.optString("content_hash").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+    return "$peer|${ev.optString("engine")}|${ev.optString("secret_value")}|${ev.optLong("total_bytes")}|${ev.optString("summary")}|$contentHash"
 }
 
 internal class PairingSessionState {
@@ -133,6 +134,7 @@ internal fun MainActivity.pollPairing() {
             pairingState.lanDiscovery?.startOrRefresh()
         }
     }
+    pruneExpiredIncomingOffers(now)
     val raw = runCatching { NativeBridge.pairingPollEvents() }.getOrNull().orEmpty()
     if (raw.isNotBlank() && raw != "[]") {
         val arr = runCatching { JSONArray(raw) }.getOrNull()
@@ -150,7 +152,6 @@ internal fun MainActivity.pollPairing() {
         refreshPairingSettingsPeerStatuses()
     }
     maybeDispatchPendingPairingOffer()
-    pruneExpiredIncomingOffers(now)
     renderNextIncomingOfferIfIdle()
 }
 
@@ -177,6 +178,17 @@ private fun MainActivity.recordAcceptedOffer(ev: JSONObject, nowMs: Long = Syste
 private fun MainActivity.isDuplicateOrRecentlyAcceptedOffer(ev: JSONObject, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
     pruneAcceptedOfferKeys(nowMs)
     val key = incomingOfferDedupKey(ev)
+    val cur = TransferService.state(this)
+    if (
+        key in pairingState.acceptedOfferKeys &&
+        !TransferService.isBusy() &&
+        cur.optString("action") == "receive" &&
+        cur.optString("status") in listOf("interrupted", "stopped", "paused") &&
+        cur.optString("code") == ev.optString("secret_value")
+    ) {
+        pairingState.acceptedOfferKeys.remove(key)
+        return false
+    }
     if (key in pairingState.acceptedOfferKeys) return true
     if (pairingState.displayedIncomingOffer?.let(::incomingOfferDedupKey) == key) return true
     return pairingState.incomingQueue.any { incomingOfferDedupKey(it) == key }

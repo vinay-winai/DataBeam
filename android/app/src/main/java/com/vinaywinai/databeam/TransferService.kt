@@ -29,7 +29,7 @@ class TransferService : Service() {
             "reviewCrocChanges","resumingCroc","crocReview","crocPartialPrompt","crocSasPrompt",
             "route","senderRoutes","timingConcurrent","firstPayloadDone",
             "phase","relayNotice","suggestSendme","suggestCroc","slowRelayCrocHint","troubleshooting","codeRevision",
-            "cacheInfo","awaitingCacheChoice","cachedReceiveBytes",
+            "cacheInfo","awaitingCacheChoice","cachedReceiveBytes","crocExit",
         )
         private fun isDirectCrocEligible(c:JSONObject,output:File)=
             Build.VERSION.SDK_INT>=29 && c.optString("saveFolder").isEmpty() &&

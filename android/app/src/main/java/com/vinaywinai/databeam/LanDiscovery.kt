@@ -32,7 +32,7 @@ class LanDiscovery(private val context: Context) {
     private var multicastLock: WifiManager.MulticastLock? = null
     private val instanceName = buildInstanceName()
 
-    private var active = false
+    @Volatile private var active = false
     private var activeDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var activeRegListener: NsdManager.RegistrationListener? = null
     private var registeredName: String? = null
@@ -201,12 +201,15 @@ class LanDiscovery(private val context: Context) {
     }
 
     private fun schedulePendingRemoval(name: String) {
-        val task = Runnable {
-            val shouldRemove = synchronized(pendingRemovals) {
-                pendingRemovals.remove(name) != null && active
-            }
-            if (shouldRemove) {
-                NativeBridge.pairingRemoveLanPeer(name)
+        val task = object : Runnable {
+            override fun run() {
+                synchronized(pendingRemovals) {
+                    if (pendingRemovals[name] !== this) return
+                    pendingRemovals.remove(name)
+                    if (active) {
+                        NativeBridge.pairingRemoveLanPeer(name)
+                    }
+                }
             }
         }
         synchronized(pendingRemovals) {
@@ -290,7 +293,11 @@ class LanDiscovery(private val context: Context) {
         for ((k, v) in serviceInfo.attributes) {
             if (v != null) txt.put(k, String(v, StandardCharsets.UTF_8))
         }
-        NativeBridge.pairingUpdateLanPeer(name, ips.toString(), port, txt.toString())
+        synchronized(pendingRemovals) {
+            if (!active) return
+            pendingRemovals.remove(name)?.let(mainHandler::removeCallbacks)
+            NativeBridge.pairingUpdateLanPeer(name, ips.toString(), port, txt.toString())
+        }
     }
 
     private fun acquireMulticastLock() {

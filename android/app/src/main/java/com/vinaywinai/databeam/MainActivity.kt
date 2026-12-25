@@ -1747,8 +1747,15 @@ class MainActivity:ComponentActivity() {
             if(a.length()>6)"$shown\n… and ${a.length()-6} more" else shown
         }.orEmpty()
         val skipped=s.optInt("skippedDuplicateFiles").takeIf{it>0}?.let{if(it==1)"Skipped 1 identical file" else "Skipped $it identical files"}.orEmpty()
+        val batteryHint=if(
+            s.optString("status")=="interrupted" &&
+            s.optString("mode")=="Croc" &&
+            s.optInt("crocExit")==1 &&
+            s.optString("phase") in listOf("Waiting for receiver","Waiting for sender","Finding sender") &&
+            !unrestricted()
+        )"If the screen turned off, open Settings → Battery and choose Unrestricted." else ""
         setTextIfChanged(detail,if(s.optString("status")=="complete")listOf(names,skipped,TransferLabels.message(s),TransferTiming.elapsedText(s)).filter{it.isNotEmpty()}.joinToString("\n")
-            else listOf(TransferLabels.message(s,showedRetainedSelection),names,skipped,progress,files,rate,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n"))
+            else listOf(TransferLabels.message(s,showedRetainedSelection),batteryHint,names,skipped,progress,files,rate,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n"))
         bar.isIndeterminate=running && m.total==0L && !s.has("percent") && s.optInt("filesTotal")==0
         bar.progress=m.permille
         bar.visibility=if(running || paused || stopping || s.optString("status")=="stopped")View.VISIBLE else View.GONE

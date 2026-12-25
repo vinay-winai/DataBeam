@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 const PAIRED_DEVICES_FILE: &str = "paired-devices.json";
 const PAIRED_DEVICES_AAD: &[u8] = b"databeam:paired-devices:v1";
 const INCOMING_OFFER_TTL: Duration = Duration::from_secs(180);
-const ACCEPTED_OFFER_DEDUP_TTL: Duration = Duration::from_secs(600);
+const ACCEPTED_OFFER_DEDUP_TTL: Duration = Duration::from_secs(180);
 const MAX_ACCEPTED_OFFER_KEYS: usize = 32;
 
 #[derive(Clone)]
@@ -37,6 +37,7 @@ pub(crate) struct IncomingOfferPrompt {
     pub(crate) secret_value: String,
     pub(crate) summary: String,
     pub(crate) total_bytes: u64,
+    pub(crate) content_hash: Option<String>,
     pub(crate) peer_vpn: bool,
     pub(crate) uses_custom_relay: bool,
     pub(crate) received_at: Instant,
@@ -50,7 +51,11 @@ impl IncomingOfferPrompt {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("unpaired:{}", self.peer_name));
-        format!("{peer}|{:?}|{}", self.engine, self.secret_value)
+        let hash = self.content_hash.as_deref().unwrap_or("");
+        format!(
+            "{peer}|{:?}|{}|{}|{}|{hash}",
+            self.engine, self.secret_value, self.total_bytes, self.summary
+        )
     }
 }
 
@@ -79,7 +84,7 @@ pub(crate) struct PairingUiState {
     pub(crate) modal: Option<PairingModalState>,
     pub(crate) reset_confirm_open: bool,
     pub(crate) incoming_queue: VecDeque<IncomingOfferPrompt>,
-    pub(crate) accepted_offer_keys: VecDeque<(String, Instant)>,
+    pub(crate) accepted_offer_keys: VecDeque<(String, String, Instant)>,
     pub(crate) pending_offer_target: Option<PendingOfferTarget>,
     pub(crate) dispatched_offer_for_code: Option<String>,
     pub(crate) status_note: Option<String>,
@@ -312,6 +317,15 @@ impl DataBeamApp {
     }
 
     pub(crate) fn poll_pairing(&mut self, ctx: &egui::Context) {
+        self.prune_expired_incoming_offers();
+        if matches!(self.transfer_state, TransferState::Failed(_)) {
+            let failed_code = self.receive_code.clone();
+            if !failed_code.is_empty() {
+                self.pairing
+                    .accepted_offer_keys
+                    .retain(|(_, secret, _)| secret != &failed_code);
+            }
+        }
         let Some(mgr) = self.pairing.manager.as_ref() else { return; };
         let events = mgr.drain_events();
         for ev in events {
@@ -326,13 +340,12 @@ impl DataBeamApp {
         {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
-        self.prune_expired_incoming_offers();
         self.maybe_dispatch_pending_pairing_offer();
     }
 
     fn prune_accepted_offer_keys(&mut self) {
         let now = Instant::now();
-        self.pairing.accepted_offer_keys.retain(|(_, expires)| now < *expires);
+        self.pairing.accepted_offer_keys.retain(|(_, _, expires)| now < *expires);
         while self.pairing.accepted_offer_keys.len() > MAX_ACCEPTED_OFFER_KEYS {
             self.pairing.accepted_offer_keys.pop_front();
         }
@@ -340,17 +353,19 @@ impl DataBeamApp {
 
     fn record_accepted_offer(&mut self, prompt: &IncomingOfferPrompt) {
         let key = prompt.dedup_key();
-        self.pairing.accepted_offer_keys.retain(|(k, _)| k != &key);
-        self.pairing
-            .accepted_offer_keys
-            .push_back((key, Instant::now() + ACCEPTED_OFFER_DEDUP_TTL));
+        self.pairing.accepted_offer_keys.retain(|(k, _, _)| k != &key);
+        self.pairing.accepted_offer_keys.push_back((
+            key,
+            prompt.secret_value.clone(),
+            Instant::now() + ACCEPTED_OFFER_DEDUP_TTL,
+        ));
         self.prune_accepted_offer_keys();
     }
 
     fn is_duplicate_or_recently_accepted_offer(&mut self, prompt: &IncomingOfferPrompt) -> bool {
         self.prune_accepted_offer_keys();
         let key = prompt.dedup_key();
-        self.pairing.accepted_offer_keys.iter().any(|(k, _)| k == &key)
+        self.pairing.accepted_offer_keys.iter().any(|(k, _, _)| k == &key)
             || self.pairing.incoming_queue.iter().any(|p| p.dedup_key() == key)
     }
 
@@ -397,7 +412,7 @@ impl DataBeamApp {
             PairingEvent::PeerRevoked { peer_id } => {
                 self.pairing.incoming_queue.retain(|p| p.peer_id.as_deref() != Some(peer_id.as_str()));
                 let prefix = format!("{peer_id}|");
-                self.pairing.accepted_offer_keys.retain(|(k, _)| !k.starts_with(&prefix));
+                self.pairing.accepted_offer_keys.retain(|(k, _, _)| !k.starts_with(&prefix));
                 self.refresh_pairing_snapshot();
             }
             PairingEvent::WanPeerPromoted { peer_id, last_wan_used_secs } => {
@@ -446,11 +461,11 @@ impl DataBeamApp {
             PairingEvent::Error { message } => self.pairing.status_note = Some(message),
             PairingEvent::IncomingOffer {
                 offer_id, peer_id, peer_name, paired, auto_accept, engine, secret_value,
-                summary, total_bytes, peer_vpn, uses_custom_relay, ..
+                summary, total_bytes, content_hash, peer_vpn, uses_custom_relay, ..
             } => {
                 let prompt = IncomingOfferPrompt {
                     peer_id, peer_name, paired, engine, secret_value, summary,
-                    total_bytes, peer_vpn, uses_custom_relay,
+                    total_bytes, content_hash, peer_vpn, uses_custom_relay,
                     received_at: Instant::now(),
                 };
                 if self.is_duplicate_or_recently_accepted_offer(&prompt) {
