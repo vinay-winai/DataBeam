@@ -1729,8 +1729,9 @@ class TransferService : Service() {
             if(percent!=null && c.optString("mode")=="Croc" && !line.trimStart().startsWith("Hashing ")){synchronized(this){if(!state.optBoolean("overallProgress"))state.put("preparing",false).put("phase","Transferring").put("percent",percent.groupValues[1].toInt().coerceIn(0,100)).put("progress",percent.groupValues[2])};persistObserveThrottled()}
             if(line=="DATABEAM_VERIFY_V1" || line.contains("Saving files",ignoreCase=true))terminalPhase.set(true)
             if(line.startsWith("Sending (") || line.startsWith("Receiving ("))markPayloadStarted()
-            synchronized(errors){errors.append(line).append('\n');if(errors.length>16000)errors.delete(0,errors.length-16000)}
-            log(line)
+            val safeLine=RelayRecovery.redactCrocPassFlag(line)
+            synchronized(errors){errors.append(safeLine).append('\n');if(errors.length>16000)errors.delete(0,errors.length-16000)}
+            log(safeLine)
         }
         val readFailure=java.util.concurrent.atomic.AtomicReference<Exception?>()
         val err=Thread {

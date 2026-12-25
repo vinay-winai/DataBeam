@@ -193,19 +193,29 @@ object UiControlsRegression {
                 AppSettings.setDefaultEngine(c,"Sendme")
                 AppSettings.remember(c,"Croc","receive","preserve-this-recent-code")
                 navigationButton(activity,"settings").performClick()
+            }
+            runner.waitForIdleSync()
+            main {
                 check(find(settingsRoot()){it is Button && it.text=="Reset to defaults"}!!.performClick())
             }
             fun waitClickable(text:String):android.view.accessibility.AccessibilityNodeInfo {
                 val end=System.currentTimeMillis()+5000
+                val seen=mutableSetOf<String>()
                 while(System.currentTimeMillis()<end){
-                    val hit=runner.uiAutomation.windows
-                        .mapNotNull{it.root}
-                        .flatMap{it.findAccessibilityNodeInfosByText(text).orEmpty()}
-                        .firstOrNull{it.text?.toString()?.equals(text,ignoreCase=true)==true && it.isClickable}
-                    if(hit!=null)return hit
+                    val roots=listOfNotNull(runner.uiAutomation.rootInActiveWindow) +
+                        runner.uiAutomation.windows.mapNotNull{it.root}
+                    for(root in roots){
+                        val idHit=root.findAccessibilityNodeInfosByViewId("android:id/button1")
+                            ?.firstOrNull{it.isClickable && it.text?.toString()?.equals(text,ignoreCase=true)==true}
+                        if(idHit!=null)return idHit
+                        val hits=root.findAccessibilityNodeInfosByText(text).orEmpty()
+                        hits.forEach{n->n.text?.toString()?.let{seen.add(it)}}
+                        val hit=hits.firstOrNull{it.text?.toString()?.equals(text,ignoreCase=true)==true && it.isClickable}
+                        if(hit!=null)return hit
+                    }
                     Thread.sleep(50)
                 }
-                error("Missing dialog button: $text")
+                error("Missing dialog button: $text (seen=$seen)")
             }
             runner.waitForIdleSync()
             check(waitClickable("Reset").performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
@@ -280,7 +290,7 @@ object UiControlsRegression {
                 (field("sendCode") as EditText).setText("abc")
                 check(!(field("primary") as Button).isEnabled){"Primary button stayed enabled for <7-char send code"}
                 check((field("sendCodeHint") as View).visibility==View.VISIBLE){"Inline send code length hint missing"}
-                (field("clearSendCode") as Button).performClick()
+                (field("clearSendCode") as View).performClick()
                 check((field("sendCode") as EditText).text.isEmpty())
                 check((field("clearSendCode") as View).visibility==View.GONE)
                 check((field("primary") as Button).isEnabled){"Primary button stayed disabled after clearing send code"}
@@ -291,7 +301,7 @@ object UiControlsRegression {
                 (field("code") as EditText).setText("demo-recv-code")
                 check((field("primary") as Button).isEnabled){"Primary button stayed disabled for valid receive code"}
                 check((field("clearReceiveCode") as View).visibility==View.VISIBLE)
-                (field("clearReceiveCode") as Button).performClick()
+                (field("clearReceiveCode") as View).performClick()
                 check((field("code") as EditText).text.isEmpty())
                 check((field("clearReceiveCode") as View).visibility==View.GONE)
                 navigationButton(activity,"send").performClick()
@@ -317,7 +327,7 @@ object UiControlsRegression {
                 check((field("message") as EditText).minLines>=5 && (field("message") as EditText).scrollBarStyle==View.SCROLLBARS_INSIDE_INSET){"Text area styling missing"}
                 (field("message") as EditText).setText(text)
                 check((field("clearText") as View).visibility==View.VISIBLE)
-                (field("clearText") as Button).performClick()
+                (field("clearText") as View).performClick()
                 check((field("message") as EditText).text.isEmpty())
                 check((field("clearText") as View).visibility==View.GONE)
                 (field("message") as EditText).setText(text)
@@ -349,7 +359,7 @@ object UiControlsRegression {
                 check((field("pause") as View).isEnabled)
                 navigationButton(activity,"settings").performClick()
                 val controls=field("settingsConfiguration") as List<*>
-                check(controls.any{it is Button && it.text=="Review and clean transfer storage"}){"Storage cleanup setting missing"}
+                check(controls.any{it is Button && it.text=="Review and clean storage"}){"Storage cleanup setting missing"}
                 check(controls.all{!(it as View).isEnabled}){"Transfer settings could change while active"}
                 navigationButton(activity,"transfer").performClick()
             }

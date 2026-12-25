@@ -2999,6 +2999,34 @@ fn relay_password_probe_classifies_bad_good_and_unreachable() {
 }
 
 #[test]
+fn croc_output_redacts_pass_flag_in_all_forms() {
+    let cases = [
+        (
+            "croc --relay 127.0.0.1:9109 --pass hunter2 alpha-beta-gamma",
+            "croc --relay 127.0.0.1:9109 --pass [redacted] alpha-beta-gamma",
+        ),
+        (
+            "croc --pass=hunter2 alpha-beta-gamma",
+            "croc --pass=[redacted] alpha-beta-gamma",
+        ),
+        (
+            "croc --pass 'my secret' alpha-beta-gamma",
+            "croc --pass [redacted] alpha-beta-gamma",
+        ),
+        (
+            "croc --pass \"my \\\"secret\\\"\" alpha-beta-gamma",
+            "croc --pass [redacted] alpha-beta-gamma",
+        ),
+        ("croc --password foo bar", "croc --password foo bar"),
+        ("Sending 'text' (37 B)", "Sending 'text' (37 B)"),
+        ("croc --pass", "croc --pass"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(super::croc::redact_croc_pass_flag(input), expected, "input: {input}");
+    }
+}
+
+#[test]
 #[ignore = "live local relay probe; run with DATABEAM_CROC_BINARY pointing at a croc binary"]
 fn relay_password_verification_against_local_relay() {
     use super::*;

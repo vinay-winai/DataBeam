@@ -1944,7 +1944,70 @@ pub(super) fn parse_croc_output_with_progress(
         return;
     }
 
-    let _ = tx.send(TransferMsg::Output(trimmed.to_string()));
+    let _ = tx.send(TransferMsg::Output(redact_croc_pass_flag(trimmed)));
+}
+
+pub(super) fn redact_croc_pass_flag(line: &str) -> String {
+    if !line.contains("--pass") {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if at_word_start && bytes[i..].starts_with(b"--pass") {
+            let after_flag = i + 6;
+            if after_flag < bytes.len() && (bytes[after_flag] == b'=' || bytes[after_flag].is_ascii_whitespace()) {
+                out.push_str("--pass");
+                let mut j = after_flag;
+                if bytes[j] == b'=' {
+                    out.push('=');
+                    j += 1;
+                } else {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        out.push(bytes[j] as char);
+                        j += 1;
+                    }
+                }
+                if j < bytes.len() {
+                    if bytes[j] == b'\'' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j] != b'\'' {
+                            j += 1;
+                        }
+                        if j < bytes.len() {
+                            j += 1;
+                        }
+                    } else if bytes[j] == b'"' {
+                        j += 1;
+                        while j < bytes.len() {
+                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                j += 2;
+                                continue;
+                            }
+                            if bytes[j] == b'"' {
+                                j += 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                    } else {
+                        while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                    }
+                    out.push_str("[redacted]");
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub(super) fn find_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> Option<usize> {

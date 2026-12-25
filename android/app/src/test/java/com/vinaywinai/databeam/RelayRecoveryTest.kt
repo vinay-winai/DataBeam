@@ -658,4 +658,26 @@ class RelayRecoveryTest {
             RelayRecovery.failureMessage("write tcp: network is down", 1),
         )
     }
+
+    @Test fun redactCrocPassFlagRedactsAllForms() {
+        assertEquals(
+            "croc --relay 127.0.0.1:9109 --pass [redacted] alpha-beta-gamma",
+            RelayRecovery.redactCrocPassFlag("croc --relay 127.0.0.1:9109 --pass hunter2 alpha-beta-gamma"),
+        )
+        assertEquals(
+            "croc --pass=[redacted] alpha-beta-gamma",
+            RelayRecovery.redactCrocPassFlag("croc --pass=hunter2 alpha-beta-gamma"),
+        )
+        assertEquals(
+            "croc --pass [redacted] alpha-beta-gamma",
+            RelayRecovery.redactCrocPassFlag("croc --pass 'my secret' alpha-beta-gamma"),
+        )
+        assertEquals(
+            "croc --pass [redacted] alpha-beta-gamma",
+            RelayRecovery.redactCrocPassFlag("croc --pass \"my \\\"secret\\\"\" alpha-beta-gamma"),
+        )
+        assertEquals("croc --password foo bar", RelayRecovery.redactCrocPassFlag("croc --password foo bar"))
+        assertEquals("Sending 'text' (37 B)", RelayRecovery.redactCrocPassFlag("Sending 'text' (37 B)"))
+        assertEquals("croc --pass", RelayRecovery.redactCrocPassFlag("croc --pass"))
+    }
 }

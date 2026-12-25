@@ -509,6 +509,61 @@ object RelayRecovery {
             }
         }
 
+    internal fun redactCrocPassFlag(line: String): String {
+        if (!line.contains("--pass")) return line
+        val out = StringBuilder(line.length)
+        var i = 0
+        while (i < line.length) {
+            val atWordStart = i == 0 || line[i - 1].isWhitespace()
+            if (atWordStart && line.startsWith("--pass", startIndex = i)) {
+                val afterFlag = i + 6
+                if (afterFlag < line.length && (line[afterFlag] == '=' || line[afterFlag].isWhitespace())) {
+                    out.append("--pass")
+                    var j = afterFlag
+                    if (line[j] == '=') {
+                        out.append('=')
+                        j++
+                    } else {
+                        while (j < line.length && line[j].isWhitespace()) {
+                            out.append(line[j])
+                            j++
+                        }
+                    }
+                    if (j < line.length) {
+                        when (line[j]) {
+                            '\'' -> {
+                                j++
+                                while (j < line.length && line[j] != '\'') j++
+                                if (j < line.length) j++
+                            }
+                            '"' -> {
+                                j++
+                                while (j < line.length) {
+                                    if (line[j] == '\\' && j + 1 < line.length) {
+                                        j += 2
+                                        continue
+                                    }
+                                    if (line[j] == '"') {
+                                        j++
+                                        break
+                                    }
+                                    j++
+                                }
+                            }
+                            else -> while (j < line.length && !line[j].isWhitespace()) j++
+                        }
+                        out.append("[redacted]")
+                    }
+                    i = j
+                    continue
+                }
+            }
+            out.append(line[i])
+            i++
+        }
+        return out.toString()
+    }
+
     fun verifyCustomRelayPassword(
         rawEndpoint: String,
         passwordRaw: String,
