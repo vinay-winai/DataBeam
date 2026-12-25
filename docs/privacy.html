@@ -73,7 +73,8 @@
             <nav class="nav">
                 <a href="./">Home</a>
                 <a href="how-to-use.html">How to use</a>
-                <a href="https://github.com/vinay-winai/DataBeam" target="_blank">GitHub</a>
+                <a href="privacy.html">Privacy</a>
+                <a href="https://github.com/vinay-winai/DataBeam" target="_blank" rel="noopener noreferrer">GitHub</a>
             </nav>
         </header>
 
@@ -96,6 +97,7 @@
             <h2>3. Permissions Used on Android</h2>
             <ul>
                 <li><strong>Network, Wi-Fi state &amp; multicast:</strong> Used to establish direct LAN and relay-assisted peer transfers, including <code>CHANGE_WIFI_MULTICAST_STATE</code> for local device discovery.</li>
+                <li><strong>Storage (Android 8&ndash;9 only):</strong> <code>WRITE_EXTERNAL_STORAGE</code> (capped at <code>maxSdkVersion="28"</code>) is used only on older Android versions to save received files to Downloads when no custom folder is selected.</li>
                 <li><strong>Nearby Wi-Fi devices (optional, Android 13+):</strong> <code>NEARBY_WIFI_DEVICES</code> (marked <code>neverForLocation</code>) is requested only when starting or joining a temporary, no-internet <strong>Direct Wi-Fi hotspot</strong> (<code>LocalOnlyHotspot</code>). On Android 8&ndash;12, the OS requires <code>ACCESS_FINE_LOCATION</code> / <code>ACCESS_COARSE_LOCATION</code> (capped at <code>maxSdkVersion="32"</code>) solely for local-only hotspot handoff; DataBeam does not read, store, or transmit your location.</li>
                 <li><strong>Camera (optional):</strong> Requested only when you open the built-in QR scanner to read a transfer or pairing code. Camera frames are processed on-device and are not uploaded by DataBeam.</li>
                 <li><strong>Notifications &amp; Foreground Service (<code>dataSync</code>):</strong> Used to display live transfer progress and keep user-initiated transfers running reliably in the background.</li>

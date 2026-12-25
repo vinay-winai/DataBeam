@@ -25,7 +25,8 @@ function safeGithubUrl(value) {
 }
 
 function androidApkUrl() {
-    const asset = gReleaseData?.assets?.find(item => item.name.toLowerCase() === "databeam_android-arm64.apk");
+    const assets = Array.isArray(gReleaseData?.assets) ? gReleaseData.assets : [];
+    const asset = assets.find(item => typeof item?.name === "string" && item.name.toLowerCase() === "databeam_android-arm64.apk");
     return safeGithubUrl(asset?.browser_download_url)
         || `${LATEST_DOWNLOAD_BASE}/DataBeam_android-arm64.apk`;
 }
@@ -123,7 +124,7 @@ async function setupOSLinks() {
 function updateDownloadLinks() {
     document.getElementById("link-android").href = androidApkUrl();
     if (gUserOS === "android") showAndroidDownload();
-    if (!gReleaseData || !gReleaseData.assets) return;
+    if (!gReleaseData || !Array.isArray(gReleaseData.assets)) return;
 
     let windowsAsset = null;
     let macUnivAsset = null;
@@ -131,6 +132,7 @@ function updateDownloadLinks() {
     const linuxAssets = { x64: null, arm64: null };
 
     gReleaseData.assets.forEach(asset => {
+        if (typeof asset?.name !== "string") return;
         const name = asset.name.toLowerCase();
         const safeUrl = safeGithubUrl(asset.browser_download_url);
         if (!safeUrl) return;
@@ -178,7 +180,7 @@ function updateDownloadLinks() {
     const secStatus = document.getElementById("secondary-download");
     if (secStatus) {
         secStatus.style.display = "none";
-        secStatus.innerHTML = "";
+        secStatus.textContent = "";
     }
 
     if (gUserOS === "windows" && windowsAsset) {
