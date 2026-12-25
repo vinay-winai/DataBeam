@@ -79,7 +79,7 @@
 
         <main class="policy-wrap">
             <h1>Privacy Policy</h1>
-            <p class="policy-meta">Applies to <strong>DataBeam</strong> (Desktop and Android: <code>com.vinaywinai.databeam</code>) · Effective November 25, 2026</p>
+            <p class="policy-meta">Applies to <strong>DataBeam</strong> (Desktop and Android: <code>com.vinaywinai.databeam</code>) · Effective November 25, 2026 · Updated December 25, 2026</p>
 
             <p>DataBeam is an open-source, peer-to-peer file and text transfer application built around Croc and Sendme. We do not require accounts, show advertisements, or sell or share your personal data.</p>
 
@@ -90,13 +90,14 @@
                 <li><strong>Public or custom relays:</strong> When direct peer-to-peer connections cannot be established, encrypted transfer traffic passes through public Croc/Iroh relays or a custom relay you configure in Settings.</li>
             </ul>
 
-            <h2>2. Local Device Storage</h2>
-            <p>Preferences, recent short codes, receive history, and incomplete transfer caches are stored locally on your device solely to support pause/resume and user preferences. On Android, automatic cloud backup and device-to-device data extraction are disabled.</p>
+            <h2>2. Local Device Storage &amp; Paired Devices</h2>
+            <p>Preferences, recent short codes, encrypted paired-device keys, sent/received Croc text history, receive history, and incomplete transfer caches are stored locally on your device solely to support pairing, pause/resume, and user preferences. Temporary direct Wi-Fi hotspot passphrases are never logged or persisted to disk. Paired-device discovery stores no global device ID: LAN advertisements use 5-minute rotating HMAC tags (plus same-subnet UDP heartbeats on Android), remote discovery uses per-pair daily rotating keys (up to 10 active slots), and <strong>Everyone on LAN</strong> broadcasts your display name only while enabled and auto-reverts to <strong>Paired only</strong> after 15 minutes. On Android, automatic cloud backup and device-to-device data extraction are disabled.</p>
 
             <h2>3. Permissions Used on Android</h2>
             <ul>
-                <li><strong>Network &amp; Wi-Fi state:</strong> Used to establish direct LAN and relay-assisted peer transfers.</li>
-                <li><strong>Camera (optional):</strong> Requested only when you open the built-in QR scanner to read a transfer code or ticket. Camera frames are processed on-device and are not uploaded by DataBeam.</li>
+                <li><strong>Network, Wi-Fi state &amp; multicast:</strong> Used to establish direct LAN and relay-assisted peer transfers, including <code>CHANGE_WIFI_MULTICAST_STATE</code> for local device discovery.</li>
+                <li><strong>Nearby Wi-Fi devices (optional, Android 13+):</strong> <code>NEARBY_WIFI_DEVICES</code> (marked <code>neverForLocation</code>) is requested only when starting or joining a temporary, no-internet <strong>Direct Wi-Fi hotspot</strong> (<code>LocalOnlyHotspot</code>). On Android 8&ndash;12, the OS requires <code>ACCESS_FINE_LOCATION</code> / <code>ACCESS_COARSE_LOCATION</code> (capped at <code>maxSdkVersion="32"</code>) solely for local-only hotspot handoff; DataBeam does not read, store, or transmit your location.</li>
+                <li><strong>Camera (optional):</strong> Requested only when you open the built-in QR scanner to read a transfer or pairing code. Camera frames are processed on-device and are not uploaded by DataBeam.</li>
                 <li><strong>Notifications &amp; Foreground Service (<code>dataSync</code>):</strong> Used to display live transfer progress and keep user-initiated transfers running reliably in the background.</li>
             </ul>
 
