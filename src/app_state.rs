@@ -1046,11 +1046,18 @@ impl DataBeamApp {
         self.invalidate_history_cache();
     }
 
-    pub(crate) fn clear_aged_transfers(&mut self) {
+    pub(crate) fn clear_aged_transfers(&mut self, ctx: &egui::Context) {
         if self.transfer_state == TransferState::Running
             || self.history_resume.is_some()
             || self.history_discard.is_some()
             || self.history_send_discard.is_some()
+        {
+            if let Some((_, cancel)) = &self.aged_cleanup {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return;
+        }
+        if self.aged_cleanup.is_some()
             || self.last_transfer_cleanup.is_some_and(|last| last.elapsed().as_secs() < 3600)
         {
             return;
@@ -1068,18 +1075,58 @@ impl DataBeamApp {
         self.eazysendme_code_ticket_map.retain(|_, entry| entry.timestamp == 0 || entry.timestamp > seconds);
         let mut kept: std::collections::HashSet<_> = self.eazysendme_code_ticket_map.values()
             .filter_map(|entry| native_ticket_to_hex_hash(&entry.ticket)).collect();
-        if let Some(history) = Self::croc_history_path() {
-            croc_history::clear_expired(&history, seconds);
-            kept.extend(croc_history::entries(&history).iter().filter_map(|entry|
-                entry.ticket.as_deref().and_then(native_ticket_to_hex_hash)));
-        }
-        if let Some(send_dir) = Self::send_history_path() {
-            croc_history::clear_expired_sends(&send_dir, seconds);
-        }
-        blob_cleanup::clear_expired(self.sendme_blob_scan_roots(), &kept, cutoff);
-        self.invalidate_history_cache();
         if present != self.eazysendme_code_ticket_map.len() {
             self.mark_settings_dirty();
+        }
+        let history_path = Self::croc_history_path();
+        let send_dir = Self::send_history_path();
+        let scan_roots = self.sendme_blob_scan_roots();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let run_cleanup = move || {
+            if let Some(history) = &history_path {
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                croc_history::clear_expired(history, seconds, &worker_cancel);
+                kept.extend(croc_history::entries(history).iter().filter_map(|entry|
+                    entry.ticket.as_deref().and_then(native_ticket_to_hex_hash)));
+            }
+            if let Some(dir) = &send_dir {
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                croc_history::clear_expired_sends(dir, seconds, &worker_cancel);
+            }
+            if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            blob_cleanup::clear_expired(scan_roots, &kept, cutoff, &worker_cancel);
+            !worker_cancel.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        #[cfg(test)]
+        {
+            let _ = ctx;
+            let _ = run_cleanup();
+            self.invalidate_history_cache();
+        }
+        #[cfg(not(test))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint_ctx = ctx.clone();
+            if std::thread::Builder::new()
+                .name("databeam-aged-cleanup".to_string())
+                .spawn(move || {
+                    let completed = run_cleanup();
+                    let _ = tx.send(completed);
+                    repaint_ctx.request_repaint();
+                })
+                .is_ok()
+            {
+                self.aged_cleanup = Some((rx, cancel));
+            } else {
+                self.last_transfer_cleanup = None;
+            }
         }
     }
 

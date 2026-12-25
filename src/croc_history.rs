@@ -443,8 +443,11 @@ pub fn clear_completed_send(send_dir: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
-pub fn clear_expired_sends(send_dir: &Path, cutoff: u64) {
+pub fn clear_expired_sends(send_dir: &Path, cutoff: u64, cancel: &AtomicBool) {
     for entry in send_entries(send_dir) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let age_from = entry.completed_at.unwrap_or(entry.updated);
         if age_from != 0 && age_from <= cutoff {
             let _ = discard_send(send_dir, &entry.id);
@@ -865,8 +868,11 @@ pub fn clear_all_for_compat_break(history: &Path, send_dir: &Path, receive_dests
     }
 }
 
-pub fn clear_expired(history: &Path, cutoff: u64) {
+pub fn clear_expired(history: &Path, cutoff: u64, cancel: &AtomicBool) {
     for entry in read_entries(history) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let age_from = entry.completed_at.unwrap_or(entry.updated);
         if !entry.ready_to_save && age_from != 0 && age_from <= cutoff {
             let _ = if entry.mode == ReceiveMode::Croc {
@@ -2167,7 +2173,7 @@ mod tests {
             vec![id_complete.as_str()]
         );
 
-        clear_expired_sends(&send_dir, 150);
+        clear_expired_sends(&send_dir, 150, &AtomicBool::new(false));
         assert_eq!(send_entries(&send_dir).len(), 1);
         discard_send(&send_dir, &id_partial).unwrap();
         assert!(send_entries(&send_dir).is_empty());

@@ -646,6 +646,7 @@ struct DataBeamApp {
     eazysendme_code_ticket_map: HashMap<String, EazyCacheEntry>,
 
     cleanup_scan_rx: Option<mpsc::Receiver<blob_cleanup::Scan>>,
+    aged_cleanup: Option<(mpsc::Receiver<bool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     cleanup_targets: Vec<PathBuf>,
     cleanup_bytes: u64,
     cleanup_prompt_open: bool,
@@ -1195,6 +1196,7 @@ impl Default for DataBeamApp {
             native_engines_always_expanded: false,
             eazysendme_code_ticket_map: HashMap::new(),
             cleanup_scan_rx: None,
+            aged_cleanup: None,
             cleanup_targets: Vec::new(),
             cleanup_bytes: 0,
             cleanup_prompt_open: false,
@@ -1356,10 +1358,27 @@ impl DataBeamApp {
             }
             self.initialized_once = true;
 
-            self.clear_aged_transfers();
+            self.clear_aged_transfers(ctx);
             self.start_blob_cleanup_scan(ctx, true);
         }
         self.poll_relay_checks();
+
+        if let Some((rx, _)) = &self.aged_cleanup {
+            match rx.try_recv() {
+                Ok(completed) => {
+                    self.aged_cleanup = None;
+                    if !completed {
+                        self.last_transfer_cleanup = None;
+                    }
+                    self.invalidate_history_cache();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.aged_cleanup = None;
+                    self.invalidate_history_cache();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
 
         if let Some(rx) = &self.cleanup_scan_rx {
             match rx.try_recv() {
@@ -1394,7 +1413,7 @@ impl DataBeamApp {
         if self.transfer_state == TransferState::Running {
             self.update_native_receive_entry(None);
         }
-        self.clear_aged_transfers();
+        self.clear_aged_transfers(ctx);
         if was_running && self.transfer_state != TransferState::Running {
             self.cached_blob_dir_size = None;
             if self.selected_tool == SelectedTool::Croc {

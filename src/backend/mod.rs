@@ -592,6 +592,28 @@ impl ProcessHandle {
         self.cancel.store(true, Ordering::Relaxed);
         // Hold the PID mutex while signaling so the child owner cannot reap/untrack
         // and allow Windows to reuse the PID before `taskkill` completes.
+        #[cfg(windows)]
+        {
+            let child_pid = self.child_pid.clone();
+            if std::thread::Builder::new()
+                .name("databeam-kill-pid".to_string())
+                .spawn(move || {
+                    if let Ok(guard) = child_pid.lock() {
+                        if let Some(pid) = *guard {
+                            kill_pid(pid);
+                        }
+                    }
+                })
+                .is_err()
+            {
+                if let Ok(guard) = self.child_pid.lock() {
+                    if let Some(pid) = *guard {
+                        kill_pid(pid);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
         if let Ok(guard) = self.child_pid.lock() {
             if let Some(pid) = *guard {
                 kill_pid(pid);
