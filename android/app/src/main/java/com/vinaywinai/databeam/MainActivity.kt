@@ -1735,7 +1735,13 @@ class MainActivity:ComponentActivity() {
                     val resumed=TransferCleanup.recoverEasyReceive(this,state)
                     if(selectedMode()=="Sendme")resumed.put("ticket",entered)
                     if(selectedMode()=="EasySendMe")EasyReceive.reuseSavedTicket(resumed,NativeBridge::hash)
-                    if(selectedMode()=="Croc")resumed.put("resumingCroc",true)
+                    if(selectedMode()=="Croc"){
+                        resumed.put("resumingCroc",true)
+                        if(scannedPakeMode.isNotEmpty() && scannedPakeCode==entered){
+                            resumed.put("pakeMode",scannedPakeMode)
+                            scannedPakeCode="";scannedPakeMode=""
+                        }
+                    }
                     if(effectiveMode in listOf("Croc","EasySendMe"))resumed.put("confirmSas",verifySasReceiveChoice.isChecked)
                     start(resumed);return
                 }
