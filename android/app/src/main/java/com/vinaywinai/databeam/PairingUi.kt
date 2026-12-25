@@ -1079,7 +1079,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
                 if (pinned) "Pinned for remote" else "Pin for remote",
                 if (pinned) MainActivity.ButtonTone.INFO else MainActivity.ButtonTone.GHOST,
                 MainActivity.ButtonSize.SMALL,
-                iconRes = R.drawable.ic_globe,
+                iconRes = R.drawable.ic_pin,
             ) {
                 if (!PairingStore.setPeerPinned(this, pid, !pinned)) {
                     Toast.makeText(this, "Maximum 10 pinned remote devices reached.", Toast.LENGTH_LONG).show()

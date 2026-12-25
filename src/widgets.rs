@@ -128,12 +128,13 @@ pub enum UiIcon {
     Info,
     Warning,
     Globe,
+    Pin,
     More,
 }
 
 #[cfg(test)]
 impl UiIcon {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Home,
         Self::Send,
         Self::Receive,
@@ -156,6 +157,7 @@ impl UiIcon {
         Self::Info,
         Self::Warning,
         Self::Globe,
+        Self::Pin,
         Self::More,
     ];
 }
@@ -300,6 +302,20 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             painter.circle_stroke(pt(12.0, 12.0), 8.2 * s, st);
             line((3.8, 12.0), (20.2, 12.0));
             painter.circle_stroke(pt(12.0, 12.0), 4.0 * s, st);
+        }
+        UiIcon::Pin => {
+            line((8.5, 4.0), (15.5, 4.0));
+            poly(&[
+                (9.5, 4.0),
+                (9.0, 10.0),
+                (6.5, 12.5),
+                (6.5, 14.0),
+                (17.5, 14.0),
+                (17.5, 12.5),
+                (15.0, 10.0),
+                (14.5, 4.0),
+            ]);
+            line((12.0, 14.0), (12.0, 20.5));
         }
         UiIcon::More => {
             for x in [6.5, 12.0, 17.5] {

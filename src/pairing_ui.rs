@@ -723,7 +723,7 @@ impl DataBeamApp {
                             if self.pairing.store.wan_enabled && (peer.pinned || peer_count > MAX_WAN_LISTENER_SLOTS) {
                                 let label = if peer.pinned { "Pinned for remote" } else { "Pin for remote" };
                                 let tone = if peer.pinned { theme::SemanticTone::Info } else { theme::SemanticTone::Ghost };
-                                if widgets::tone_button(ui, label, Some(widgets::UiIcon::Globe), tone, widgets::ButtonSize::Small)
+                                if widgets::tone_button(ui, label, Some(widgets::UiIcon::Pin), tone, widgets::ButtonSize::Small)
                                     .on_hover_text("Keeps this device in the 10 active remote slots when more than 10 devices are paired.")
                                     .clicked()
                                 {
