@@ -165,33 +165,33 @@
                     <tbody>
                         <tr>
                             <td>Transfer Engines</td>
-                            <td class="highlight">Dual-engine: Croc + Sendme + EasySendMe</td>
-                            <td class="dim">Sendme / Iroh only</td>
+                            <td class="highlight">Dual-engine: Croc, Sendme &amp; EasySendMe</td>
+                            <td class="dim">Sendme only</td>
                         </tr>
                         <tr>
                             <td>Resumable Transfers</td>
-                            <td class="highlight">Yes (Drops, restarts, power loss &amp; changed Croc batches with file-diff review)</td>
-                            <td>Yes (Iroh / Sendme resume; no edited-batch diff)</td>
+                            <td class="highlight">Yes (Drops, restarts, power loss &amp; changed batches)</td>
+                            <td class="dim">Partial (Same-session only; partial data wiped on restart or Android kill)</td>
                         </tr>
                         <tr>
-                            <td>Paired Devices &amp; Privacy Keys</td>
-                            <td class="highlight">Yes (No global ID: 5-min rotating LAN HMAC tags, daily rotating remote keys, Pin + MRU-10, UDP LAN beacon, 15-min Everyone on LAN auto-revert)</td>
-                            <td>Yes (mDNS nearby &amp; Ed25519 remote pairing, visibility modes)</td>
+                            <td>Paired Devices &amp; Privacy</td>
+                            <td class="highlight">Yes (No permanent device ID &mdash; rotating private IDs, pinned favorites, works on restrictive Wi-Fi, 15-min auto-lock for nearby strangers)</td>
+                            <td>Partial (Nearby &amp; remote pairing with visibility modes, but uses a permanent device ID)</td>
                         </tr>
                         <tr>
-                            <td>Direct Wi-Fi Hotspot Handoff</td>
-                            <td class="highlight">Yes (Built-in Android LocalOnlyHotspot switch + Join direct Wi-Fi prompt for paired &amp; unpaired Everyone on LAN peers)</td>
-                            <td class="dim">Manual Wi-Fi / phone hotspot + mDNS</td>
+                            <td>Direct Wi-Fi Hotspot (No Router)</td>
+                            <td class="highlight">Yes (Built-in Android hotspot toggle + one-tap join prompt)</td>
+                            <td class="dim">Manual (Turn on Wi-Fi/hotspot yourself)</td>
                         </tr>
                         <tr>
-                            <td>Auto-Accept (Trusted Peers)</td>
-                            <td class="highlight">Yes (Pauses on unjoined hotspot offers so receivers don't skip Wi-Fi Direct)</td>
+                            <td>Auto-Accept (Trusted Devices)</td>
+                            <td class="highlight">Yes (Pauses on hotspot offers so you can tap Join first)</td>
                             <td>Yes (Per paired device)</td>
                         </tr>
                         <tr>
-                            <td>Performance &amp; UI</td>
-                            <td class="highlight">Native UI (no Tauri/WebView; egui &amp; Kotlin Views), 4 themes (System/Light/Dark/Original), ~1&times; Android Croc staging</td>
-                            <td class="dim">Tauri + WebView UI (higher CPU &amp; RAM; ~2&times; staging space on Android)</td>
+                            <td>Speed, Size &amp; Themes</td>
+                            <td class="highlight">Lightweight native app; 4 themes (incl. Follow System); ~1&times; temp space on Android (Croc)</td>
+                            <td class="dim">Heavier web-based UI (more CPU/RAM); ~2&times; temp space on Android</td>
                         </tr>
                         <tr>
                             <td>Account Required</td>
@@ -204,14 +204,14 @@
                             <td>Unlimited</td>
                         </tr>
                         <tr>
-                            <td>Privacy &amp; 2FA</td>
-                            <td class="highlight">E2E encrypted + optional 2FA SAS code words (Croc &amp; EasySendMe) + custom Croc relays</td>
-                            <td>E2E encrypted (Ed25519 / BLAKE3; pairing verification code)</td>
+                            <td>Security &amp; Verification</td>
+                            <td class="highlight">End-to-end encrypted, optional 2-word check, private custom relays</td>
+                            <td>End-to-end encrypted + pairing code</td>
                         </tr>
                         <tr>
-                            <td>Default Relay Performance</td>
-                            <td class="highlight">Fast Croc public &amp; custom relay choice + Iroh Sendme</td>
-                            <td class="dim">Iroh free relays only</td>
+                            <td>Relay Speed &amp; Choice</td>
+                            <td class="highlight">Fast public relays + optional custom relay</td>
+                            <td class="dim">Free built-in relays only</td>
                         </tr>
                         <tr>
                             <td>Cost</td>
@@ -225,18 +225,18 @@
                         </tr>
                         <tr>
                             <td>Sending Text</td>
-                            <td>Yes (Croc, with encrypted sent &amp; received history)</td>
+                            <td>Yes (with encrypted sent &amp; received history)</td>
                             <td>Yes</td>
                         </tr>
                         <tr>
                             <td>Ease of Use</td>
-                            <td class="highlight">Short, memorable codes, EasySendMe &amp; Send to device</td>
+                            <td class="highlight">Short memorable codes, EasySendMe &amp; Send to device</td>
                             <td>Pairing + short codes/links</td>
                         </tr>
                         <tr>
                             <td>Share via QR Code</td>
-                            <td class="highlight">Yes (Direct code/ticket text + built-in offline Android CameraX/ZXing scanner)</td>
-                            <td>Yes (Share/receive QR &amp; browser link)</td>
+                            <td class="highlight">Yes (Built-in offline Android scanner)</td>
+                            <td>Yes (QR &amp; browser link)</td>
                         </tr>
                         <tr>
                             <td>Desktop Apps</td>
@@ -245,28 +245,28 @@
                         </tr>
                         <tr>
                             <td>Mobile app</td>
-                            <td><a class="comparison-download" href="https://github.com/vinay-winai/DataBeam/releases">Yes (Native Android app)</a>, for iOS I recommend <a class="comparison-download" href="https://crocapp.dev/" target="_blank" rel="noopener noreferrer">https://crocapp.dev/</a></td>
-                            <td>Yes (Android app)</td>
+                            <td><a class="comparison-download" href="https://github.com/vinay-winai/DataBeam/releases">Yes (Native Android)</a>; iOS: <a class="comparison-download" href="https://crocapp.dev/" target="_blank" rel="noopener noreferrer">https://crocapp.dev/</a></td>
+                            <td>Yes (Android)</td>
                         </tr>
                         <tr>
                             <td>Web app</td>
                             <td>getcroc.com and app.dashbeam.net compatible</td>
-                            <td>app.dashbeam.net (Limited throughput)</td>
+                            <td>app.dashbeam.net (Limited speed)</td>
                         </tr>
                         <tr>
-                            <td>CLI &amp; AI Agent (MCP)</td>
-                            <td>Compatible with standard <code>croc</code> &amp; <code>sendme</code> CLIs</td>
-                            <td class="highlight">Built-in <code>dashbeam</code> CLI &amp; MCP server</td>
+                            <td>CLI &amp; AI Tools (MCP)</td>
+                            <td>Soon (Works with standard <code>croc</code> &amp; <code>sendme</code> CLIs)</td>
+                            <td class="highlight">Yes (Built-in CLI &amp; MCP server)</td>
                         </tr>
                         <tr>
-                            <td>Overwrite Conflict Resolution</td>
-                            <td class="highlight">Yes (Smart Hash Match)</td>
+                            <td>Duplicate File Handling</td>
+                            <td class="highlight">Yes (Skips identical files automatically)</td>
                             <td class="dim">No</td>
                         </tr>
                         <tr>
-                            <td>Automatic Retry System</td>
-                            <td class="highlight">Yes (Desktop EasySendMe)</td>
-                            <td class="dim">Manual</td>
+                            <td>Automatic Retry</td>
+                            <td>Partial (Desktop EasySendMe)</td>
+                            <td class="dim">No (Manual retry)</td>
                         </tr>
                         <tr>
                             <td>File Server Mode (Broadcast)</td>
