@@ -199,7 +199,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     settingsConfiguration.add(actionButton(storage,"Review and clean storage",MainActivity.ButtonTone.WARNING,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_trash){showStorageCleanup(true)})
 
     val background=section("background","Background transfers")
-    settingsBackground=label(background,"").apply{setTextColor(accent)}
+    settingsBackground=label(background,"")
     val bgActions=wrappingActionRow(background)
     batteryButton=actionButton(bgActions,"Battery settings",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD){
         startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))

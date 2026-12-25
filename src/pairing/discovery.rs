@@ -108,11 +108,15 @@ fn run_mdns_loop(
                 Some(info) => {
                     let sig = advert_signature(&info);
                     if sig != last_signature {
-                        if let Some(prev) = registered_fullname.take() {
-                            let _ = daemon.unregister(&prev);
-                        }
                         if let Some(service_info) = build_service_info(&instance_id, &info) {
                             let fullname = service_info.get_fullname().to_string();
+                            // Replace same-fullname advertisements in place so rotating TXT tags
+                            // do not broadcast an mDNS Goodbye that flaps peers to Remote.
+                            if let Some(prev) = registered_fullname.as_deref() {
+                                if prev != fullname {
+                                    let _ = daemon.unregister(prev);
+                                }
+                            }
                             if daemon.register(service_info).is_ok() {
                                 registered_fullname = Some(fullname);
                                 last_signature = sig;

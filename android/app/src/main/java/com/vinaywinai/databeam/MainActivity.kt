@@ -1304,7 +1304,17 @@ class MainActivity:ComponentActivity() {
             notificationGate.visibility=if(notifications)View.GONE else View.VISIBLE
             if(::footer.isInitialized)footer.visibility=if(notifications)View.VISIBLE else View.GONE
         }
-        settingsBackground?.text="Battery · ${if(battery)"Unrestricted enabled" else "Restricted or optimized"}\nNotifications · ${if(notifications)"Enabled" else "Disabled"}"
+        val batteryLine="Battery · ${if(battery)"Unrestricted enabled" else "Restricted or optimized"}"
+        val notifLine="Notifications · ${if(notifications)"Enabled" else "Disabled"}"
+        val okInk=ThemeTokens.tone(ButtonTone.SUCCESS).ink
+        val warnInk=ThemeTokens.tone(ButtonTone.WARNING).ink
+        settingsBackground?.text=android.text.SpannableStringBuilder().apply{
+            val s1=length;append(batteryLine)
+            setSpan(android.text.style.ForegroundColorSpan(if(battery)okInk else warnInk),s1,length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            append("\n")
+            val s2=length;append(notifLine)
+            setSpan(android.text.style.ForegroundColorSpan(if(notifications)okInk else warnInk),s2,length,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
         batteryButton?.text=if(battery)"Manage battery settings" else "Allow unrestricted battery use"
         notificationsButton?.text=if(notifications)"Manage notifications" else "Enable transfer notifications"
         if(::backgroundNotice.isInitialized){
@@ -1439,7 +1449,7 @@ class MainActivity:ComponentActivity() {
         accent=color
         val tint=tintOf(color)
         primary.background=rippleRounded(color,radiusDp=ThemeTokens.BUTTON_RADIUS_DP+2);primary.setTextColor(contrastInk(color))
-        listOf(browserGuidance,saveLocation,settingsFolder,settingsBackground).forEach{it?.setTextColor(color)}
+        listOf(browserGuidance,saveLocation,settingsFolder).forEach{it?.setTextColor(color)}
         browserGuidance.setLinkTextColor(color)
         broadcastChoice.buttonTintList=tint
         verifySasSendChoice.buttonTintList=tint
