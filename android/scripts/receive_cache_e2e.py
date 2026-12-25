@@ -50,21 +50,26 @@ def main():
         if case not in sessions:sessions.append(case)
         config=dict(id=case,mode=mode,action='receive',ticket=ticket,testTimeoutSeconds=170,streamState=True)
         config.update(options)
-        if mode=='EasySendMe':
-            code='cache-'+uuid.uuid4().hex[:12]+'-esm';relay_ep='127.0.0.1:39009';config.update(code=code,relay=relay_ep);config.pop('ticket')
-            relay_proc=spawn([CROC,'relay','--host','127.0.0.1','--ports','39009,39010,39011,39012,39013'],label+'-relay')
-            for port in range(39009,39014):adb('reverse',f'tcp:{port}',f'tcp:{port}')
-            time.sleep(1)
-            spawn([CROC,'--yes','--ignore-stdin','--relay',relay_ep,'send','--no-local','--text',ticket],label+'-handoff',dict(os.environ,CROC_SECRET=code,CROC_NO_UPDATE_CHECK='1'))
-        else:
-            relay_proc=None
-        payload=base64.b64encode(json.dumps(config).encode()).decode()
-        phone=spawn([ADB,'shell','am','instrument','-w','-e','config',payload,RUNNER],label+'-phone')
-        try:phone.wait(timeout=190)
+        relay_proc=None
+        mapped_ports=[]
+        try:
+            if mode=='EasySendMe':
+                code='cache-'+uuid.uuid4().hex[:12]+'-esm';relay_ep='127.0.0.1:39009';config.update(code=code,relay=relay_ep);config.pop('ticket')
+                relay_proc=spawn([CROC,'relay','--host','127.0.0.1','--ports','39009,39010,39011,39012,39013'],label+'-relay')
+                for port in range(39009,39014):
+                    adb('reverse',f'tcp:{port}',f'tcp:{port}')
+                    mapped_ports.append(port)
+                time.sleep(1)
+                spawn([CROC,'--yes','--ignore-stdin','--relay',relay_ep,'send','--no-local','--text',ticket],label+'-handoff',dict(os.environ,CROC_SECRET=code,CROC_NO_UPDATE_CHECK='1'))
+            payload=base64.b64encode(json.dumps(config).encode()).decode()
+            phone=spawn([ADB,'shell','am','instrument','-w','-e','config',payload,RUNNER],label+'-phone')
+            phone.wait(timeout=190)
         finally:
             if relay_proc is not None:
-                stop(relay_proc)
-                for port in range(39009,39014):adb('reverse','--remove',f'tcp:{port}',check=False)
+                try:stop(relay_proc)
+                except Exception:pass
+            for port in mapped_ports:
+                adb('reverse','--remove',f'tcp:{port}',check=False)
             s=stream_state(work/(label+'-phone.out')) or state()
             if s.get('id')==case:records.append(s);(work/(label+'-state.json')).write_text(json.dumps(s,indent=2,ensure_ascii=False),encoding='utf8')
         output=(work/(label+'-phone.out')).read_text(encoding='utf8',errors='replace')

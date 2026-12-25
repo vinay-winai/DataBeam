@@ -582,7 +582,14 @@ pub struct ProcessHandle {
 
 impl ProcessHandle {
     pub fn cancel_on_exit(&self) {
-        self.request_cancel();
+        self.cancel.store(true, Ordering::Relaxed);
+        // Terminate synchronously on exit so Windows cannot abort a detached
+        // `databeam-kill-pid` worker when the main thread returns.
+        if let Ok(guard) = self.child_pid.lock() {
+            if let Some(pid) = *guard {
+                kill_pid(pid);
+            }
+        }
         if let Some(shutdown) = &self.receive_shutdown {
             let _ = shutdown.recv_timeout(Duration::from_secs(3));
         }

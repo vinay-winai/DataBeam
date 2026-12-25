@@ -456,11 +456,21 @@ impl DataBeamApp {
                         let wait_duration = std::time::Duration::from_secs(wait_secs);
                         let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                         let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
+                        self.wait_for_aged_cleanup();
+                        let Some(fresh_entry) = croc_history::entries(&directory)
+                            .into_iter()
+                            .find(|e| e.id == entry.id)
+                        else {
+                            self.history_resume = None;
+                            self.cached_resume_can_change_code = None;
+                            self.show_toast("This partial transfer was already cleared.".to_string(), WARNING);
+                            return;
+                        };
                         match croc_history::start(
                             directory.clone(),
-                            entry.destination.clone(),
+                            fresh_entry.destination.clone(),
                             &binary,
-                            Some(entry),
+                            Some(fresh_entry),
                             self.always_unwrap,
                             backend::CrocReceiveOptions {
                                 code: code.clone(),

@@ -1130,6 +1130,17 @@ impl DataBeamApp {
         }
     }
 
+    pub(crate) fn wait_for_aged_cleanup(&mut self) {
+        if let Some((rx, cancel)) = self.aged_cleanup.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            // The worker checks `cancel` before each item, so this only waits
+            // for any single in-flight deletion to finish before use/revalidation.
+            let _ = rx.recv();
+            self.last_transfer_cleanup = None;
+            self.invalidate_history_cache();
+        }
+    }
+
     pub(crate) fn apply_blob_cleanup_scan(&mut self, scan: blob_cleanup::Scan) {
         let before = self.sendme_blob_cleanup_dirs.clone();
         let active = (self.transfer_state == TransferState::Running)

@@ -997,7 +997,7 @@ impl Drop for DataBeamApp {
             handle.cancel_on_exit();
         }
         if let Some(handle) = &self.eazysendme_croc_handle {
-            handle.request_cancel();
+            handle.cancel_on_exit();
         }
     }
 }
