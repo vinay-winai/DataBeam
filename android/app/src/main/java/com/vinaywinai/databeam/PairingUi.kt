@@ -213,13 +213,13 @@ private fun MainActivity.pruneExpiredIncomingOffers(nowMs: Long) {
             pairingState.incomingDialog = null
             pairingState.displayedIncomingOffer = null
             pairingState.incomingExpiresView = null
-            Toast.makeText(this, "Incoming transfer offer expired.", Toast.LENGTH_SHORT).show()
+            showTopToast("Incoming transfer offer expired.", 2_400L)
         } else if (receivedAt > 0L) {
             val secs = (remainingMs / 1000L).coerceAtLeast(0L)
             pairingState.incomingExpiresView?.text = "Expires in ${secs / 60}:%02d".format(secs % 60)
         }
     } else if (expiredAny) {
-        Toast.makeText(this, "Incoming transfer offer expired.", Toast.LENGTH_SHORT).show()
+        showTopToast("Incoming transfer offer expired.", 2_400L)
     }
 }
 
@@ -285,13 +285,13 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
                 return
             }
             syncPairingConfig(forceRediscover = true)
-            Toast.makeText(this, "Paired with ${peer.optString("name")}", Toast.LENGTH_LONG).show()
+            showTopToast("Paired with ${peer.optString("name")}", 3_500L)
             if (tab == "settings") showSettings("pairing")
         }
         "pairing_cancelled" -> {
             pairingState.hostDialog?.dismiss()
             pairingState.joinConfirmDialog?.dismiss()
-            Toast.makeText(this, ev.optString("reason", "Pairing cancelled."), Toast.LENGTH_LONG).show()
+            showTopToast(ev.optString("reason", "Pairing cancelled."), 3_500L)
         }
         "peer_revoked" -> {
             val pid = ev.optString("peer_id")
@@ -326,12 +326,12 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             } else {
                 ev.optString("error").ifEmpty { "Could not reach $label" }
             }
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            showTopToast(msg, 3_500L)
         }
         "discovery_auto_reverted" -> {
             PairingStore.saveDiscoveryMode(this, PairingStore.DiscoveryMode.PAIRED_ONLY)
             syncPairingConfig()
-            Toast.makeText(this, "LAN discovery reverted to Paired only.", Toast.LENGTH_LONG).show()
+            showTopToast("LAN discovery reverted to Paired only.", 3_500L)
         }
         "incoming_offer" -> {
             val nowMs = SystemClock.elapsedRealtime()
@@ -357,14 +357,14 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
                 return
             }
             if (paired && autoAccept && !hasEnoughFreeSpace(totalBytes)) {
-                Toast.makeText(this, "Auto-accept skipped: not enough free space.", Toast.LENGTH_LONG).show()
+                showTopToast("Auto-accept skipped: not enough free space.", 3_500L)
             }
             ev.put("_receivedAtMs", nowMs)
             if (pairingState.incomingQueue.size < 8) pairingState.incomingQueue.addLast(ev)
             renderNextIncomingOfferIfIdle()
         }
         "error" -> {
-            ev.optString("message").takeIf { it.isNotEmpty() }?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+            ev.optString("message").takeIf { it.isNotEmpty() }?.let { showTopToast(it, 3_500L) }
         }
     }
 }
@@ -380,7 +380,7 @@ private fun engineLabel(wire: String): String = when (wire) {
 
 internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean): Boolean {
     if (configurationLocked()) {
-        Toast.makeText(this, "Finish or pause the active transfer first.", Toast.LENGTH_LONG).show()
+        showTopToast("Finish or pause the active transfer first.", 3_500L)
         return false
     }
     val engine = ev.optString("engine")
@@ -392,7 +392,7 @@ internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean): Bo
     val ok = runCatching { launch("receive") }.onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
     val started = ok && configurationLocked()
     if (started && auto) {
-        Toast.makeText(this, "Auto-accepted ${ev.optString("summary")} from ${ev.optString("peer_name")}", Toast.LENGTH_LONG).show()
+        showTopToast("Auto-accepted ${ev.optString("summary")} from ${ev.optString("peer_name")}", 3_500L)
     }
     return started
 }
@@ -449,7 +449,11 @@ private fun MainActivity.showPairedSheet(
         setGravity(Gravity.BOTTOM)
         setLayout(minOf(dp(560), resources.displayMetrics.widthPixels), ViewGroup.LayoutParams.WRAP_CONTENT)
     }
+    dialog.setOnDismissListener {
+        if (activeToastDialog?.get() === dialog) activeToastDialog = null
+    }
     dialog.show()
+    activeToastDialog = java.lang.ref.WeakReference(dialog)
     return dialog
 }
 
@@ -502,6 +506,8 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 background = cardSurface(ThemeTokens.warningFill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (localWifi != null) 10 else 16) })
         }
+        var joinBtnRef: Button? = null
+        var acceptBtnRef: Button? = null
         if (localWifi != null) {
             body.addView(TextView(this).apply {
                 text = "Direct Wi-Fi available (${localWifi.ssid}). Joining pauses regular Wi-Fi during this transfer."
@@ -510,13 +516,18 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = cardSurface(ThemeTokens.tone(MainActivity.ButtonTone.INFO).fill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
-            lateinit var joinBtn: TextView
-            joinBtn = actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
+            joinBtnRef = actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
                 val startJoin = {
-                    joinBtn.isEnabled = false
-                    joinBtn.alpha = 0.6f
-                    joinBtn.text = "Connecting to direct Wi-Fi…"
-                    Toast.makeText(this, "Connecting to ${localWifi.ssid}…", Toast.LENGTH_SHORT).show()
+                    joinBtnRef?.apply {
+                        isEnabled = false
+                        alpha = 0.6f
+                        text = "Joining direct Wi-Fi…"
+                    }
+                    acceptBtnRef?.apply {
+                        isEnabled = false
+                        alpha = 0.55f
+                    }
+                    showTopToast("Connecting to ${localWifi.ssid}…", 2_400L)
                     LocalWifiHandoff.joinHotspot(
                         this,
                         localWifi,
@@ -532,16 +543,28 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                                 d.dismiss()
                             } else {
                                 LocalWifiHandoff.leaveHotspot()
-                                joinBtn.isEnabled = true
-                                joinBtn.alpha = 1f
-                                joinBtn.text = "Join direct Wi-Fi"
+                                joinBtnRef?.apply {
+                                    isEnabled = true
+                                    alpha = 1f
+                                    text = "Join direct Wi-Fi"
+                                }
+                                acceptBtnRef?.apply {
+                                    isEnabled = true
+                                    alpha = 1f
+                                }
                             }
                         },
                         onError = { err ->
-                            joinBtn.isEnabled = true
-                            joinBtn.alpha = 1f
-                            joinBtn.text = "Join direct Wi-Fi"
-                            Toast.makeText(this, "$err You can still tap Accept.", Toast.LENGTH_LONG).show()
+                            joinBtnRef?.apply {
+                                isEnabled = true
+                                alpha = 1f
+                                text = "Join direct Wi-Fi"
+                            }
+                            acceptBtnRef?.apply {
+                                isEnabled = true
+                                alpha = 1f
+                            }
+                            showTopToast("$err You can still tap Accept.", 3_500L)
                         },
                     )
                 }
@@ -569,7 +592,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
             applyTone(MainActivity.ButtonTone.GHOST)
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
         }
-        button(actions, "Accept", emphasized = true) {
+        acceptBtnRef = button(actions, "Accept", emphasized = true) {
             if (acceptIncomingOffer(ev, auto = false)) {
                 accepted = true
                 recordAcceptedOffer(ev)
@@ -582,6 +605,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
     }
     pairingState.incomingDialog = dialog
     dialog.setOnDismissListener {
+        if (activeToastDialog?.get() === dialog) activeToastDialog = null
         if (pairingState.incomingDialog === dialog) {
             if (!accepted && !TransferService.isBusy()) LocalWifiHandoff.leaveHotspot()
             pairingState.incomingDialog = null
@@ -663,10 +687,10 @@ private fun MainActivity.maybeDispatchPendingPairingOffer() {
 private fun MainActivity.dispatchPairingOffer(kind: String, id: String, name: String, draft: JSONObject) {
     val (res, err) = nativeError({ NativeBridge.pairingSendOffer(kind, id, draft.toString()) }, "Could not send offer to $name.")
     if (res == null || err != null) {
-        Toast.makeText(this, err ?: "Could not send offer to $name.", Toast.LENGTH_LONG).show()
+        showTopToast(err ?: "Could not send offer to $name.", 3_500L)
         return
     }
-    Toast.makeText(this, "Sending offer to $name…", Toast.LENGTH_SHORT).show()
+    showTopToast("Sending offer to $name…", 2_200L)
 }
 
 private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<Triple<String, String, String>> {
@@ -780,7 +804,7 @@ private fun MainActivity.queueSendToDevice(kind: String, id: String, name: Strin
     if (configurationLocked()) {
         val draft = currentOfferDraft(TransferService.state(this))
         if (draft != null) dispatchPairingOffer(kind, id, name, draft)
-        else Toast.makeText(this, "Preparing sharing code… try again in a moment.", Toast.LENGTH_SHORT).show()
+        else showTopToast("Preparing sharing code… try again in a moment.", 2_400L)
         return
     }
     pairingState.pendingTargetKind = kind
@@ -854,7 +878,7 @@ internal fun MainActivity.openPairHostDialog() {
             if (pairingState.hostQrCode.isNotEmpty()) {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("DataBeam pairing", pairingState.hostQrCode))
-                Toast.makeText(this, "Pairing code copied", Toast.LENGTH_SHORT).show()
+                showTopToast("Pairing code copied", 2_200L)
             }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4) }
@@ -961,7 +985,7 @@ internal fun MainActivity.startPairingJoin(raw: String) {
     if (res == null || err != null) {
         alert(err ?: "Could not start pairing connection.")
     } else {
-        Toast.makeText(this, "Connecting to device…", Toast.LENGTH_SHORT).show()
+        showTopToast("Connecting to device…", 2_200L)
     }
 }
 
@@ -1028,7 +1052,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     actionButton(nameRow, "Save", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.SMALL, iconRes = R.drawable.ic_check) {
         PairingStore.saveDeviceName(this, nameInput.text.toString())
         syncPairingConfig()
-        Toast.makeText(this, "Device name saved", Toast.LENGTH_SHORT).show()
+        showTopToast("Device name saved", 2_200L)
     }.apply {
         (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
     }
@@ -1169,7 +1193,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
                 iconRes = R.drawable.ic_pin,
             ) {
                 if (!PairingStore.setPeerPinned(this, pid, !pinned)) {
-                    Toast.makeText(this, "Maximum 10 pinned remote devices reached.", Toast.LENGTH_LONG).show()
+                    showTopToast("Maximum 10 pinned remote devices reached.", 3_500L)
                 } else {
                     syncPairingConfig(); showSettings("pairing")
                 }
@@ -1197,7 +1221,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
 internal fun MainActivity.openActiveOfferPeerPicker() {
     initPairing()
     val draft = currentOfferDraft(TransferService.state(this)) ?: run {
-        Toast.makeText(this, "Start sharing first so the code or ticket is ready.", Toast.LENGTH_SHORT).show()
+        showTopToast("Start sharing first so the code or ticket is ready.", 2_400L)
         return
     }
     val items = buildOfferTargetItems(PairingStore.load(this))
@@ -1215,7 +1239,8 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
     }
     showPairedSheet("Send to device") { sheet, d ->
         val hosting = LocalWifiHandoff.isHosting()
-        actionButton(
+        lateinit var hotspotBtn: Button
+        hotspotBtn = actionButton(
             sheet,
             if (hosting) "Stop direct Wi-Fi hotspot" else "Start direct Wi-Fi hotspot",
             if (hosting) MainActivity.ButtonTone.SUCCESS else MainActivity.ButtonTone.SECONDARY,
@@ -1224,20 +1249,28 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
         ) {
             if (hosting) {
                 LocalWifiHandoff.stopHost()
-                Toast.makeText(this, "Direct Wi-Fi hotspot stopped.", Toast.LENGTH_SHORT).show()
                 d.dismiss()
+                showTopToast("Direct Wi-Fi hotspot stopped.", 2_200L)
                 openActiveOfferPeerPicker()
             } else {
                 val startHotspot = {
-                    Toast.makeText(this, "Starting direct Wi-Fi hotspot…", Toast.LENGTH_SHORT).show()
+                    hotspotBtn.isEnabled = false
+                    hotspotBtn.alpha = 0.6f
+                    hotspotBtn.text = "Starting direct Wi-Fi…"
+                    showTopToast("Starting direct Wi-Fi hotspot…", 2_400L)
                     LocalWifiHandoff.startHost(
                         this,
                         onReady = {
-                            Toast.makeText(this, "Direct Wi-Fi ready. Pick a paired device.", Toast.LENGTH_SHORT).show()
                             d.dismiss()
                             openActiveOfferPeerPicker()
+                            showTopToast("Direct Wi-Fi ready. Pick a paired device.", 2_800L)
                         },
-                        onError = { err -> Toast.makeText(this, err, Toast.LENGTH_LONG).show() },
+                        onError = { err ->
+                            hotspotBtn.isEnabled = true
+                            hotspotBtn.alpha = 1f
+                            hotspotBtn.text = "Start direct Wi-Fi hotspot"
+                            showTopToast(err, 3_500L)
+                        },
                     )
                 }
                 if (LocalWifiHandoff.hasHostPermission(this)) {

@@ -29,7 +29,7 @@ internal fun MainActivity.openTransferHistory(direction:String="receive"){
 internal fun MainActivity.copyTextToClipboard(label:String,text:String,toastMessage:String="Text copied"){
     runCatching{
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label,text))
-        Toast.makeText(this,toastMessage,Toast.LENGTH_SHORT).show()
+        showTopToast(toastMessage,2_200L)
     }.onFailure{alert(it.message ?: "Could not copy text")}
 }
 internal fun MainActivity.sendHistoryTitle(entry:JSONObject):String {

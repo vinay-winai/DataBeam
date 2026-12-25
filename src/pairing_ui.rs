@@ -1077,7 +1077,7 @@ impl DataBeamApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(360.0)
+            .default_width(400.0)
             .show(ctx, |ui| {
                 let badge = if prompt.paired { "Paired" } else { "Unpaired LAN" };
                 ui.label(RichText::new(format!("From: {} ({badge})", prompt.peer_name)).strong());
@@ -1101,15 +1101,16 @@ impl DataBeamApp {
                 }
                 ui.add_space(8.0);
                 let busy = self.transfer_state == TransferState::Running || connecting_wifi;
-                ui.horizontal(|ui| {
-                    if let Some(_wifi) = wifi_opt.as_ref() {
-                        let lbl = if connecting_wifi { "Joining..." } else { "Join direct Wi-Fi" };
-                        if ui.add_enabled_ui(!busy, |ui| widgets::tone_button(ui, lbl, Some(widgets::UiIcon::Broadcast), theme::SemanticTone::Info, widgets::ButtonSize::Small)).inner.clicked() {
-                            join_wifi = true;
-                        }
+                if wifi_opt.is_some() {
+                    let lbl = if connecting_wifi { "Joining direct Wi-Fi..." } else { "Join direct Wi-Fi" };
+                    if ui.add_enabled_ui(!busy, |ui| widgets::tone_button(ui, lbl, Some(widgets::UiIcon::Broadcast), theme::SemanticTone::Info, widgets::ButtonSize::Standard)).inner.clicked() {
+                        join_wifi = true;
                     }
-                    if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, "Accept", SENDME_COLOR, Vec2::new(112.0, 32.0))).inner.clicked() { accept = true; }
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
                     if widgets::ghost_button(ui, "Decline").clicked() { decline = true; }
+                    if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, "Accept", SENDME_COLOR, Vec2::new(112.0, 32.0))).inner.clicked() { accept = true; }
                 });
                 if self.transfer_state == TransferState::Running {
                     ui.label(RichText::new("Finish or stop the active transfer before accepting.").size(10.5).color(p.text_muted));

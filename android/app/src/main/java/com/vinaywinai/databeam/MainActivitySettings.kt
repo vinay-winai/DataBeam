@@ -95,7 +95,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 showSettings()
             }.onFailure{
                 resettingDefaults=false
-                Toast.makeText(this@showSettings,it.message ?: "Could not change settings profile",Toast.LENGTH_LONG).show()
+                showTopToast(it.message ?: "Could not change settings profile",3_500L)
                 updatingProfile=true
                 profileSwitch.isChecked=AppSettings.isProProfile(this@showSettings)
                 updatingProfile=false
@@ -271,7 +271,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                     val selected=selectedMode()
                     AppSettings.setEngineEnabled(this@showSettings,engine,enabled)
                     refreshEngines(selected)
-                }.onFailure{Toast.makeText(this@showSettings,it.message ?: "Keep at least one engine enabled",Toast.LENGTH_LONG).show()}
+                }.onFailure{showTopToast(it.message ?: "Keep at least one engine enabled",3_500L)}
                 updatingEngines=true
                 sendmeEngineToggle?.isChecked=AppSettings.engineEnabled(this@showSettings,"Sendme")
                 crocEngineToggle?.isChecked=AppSettings.engineEnabled(this@showSettings,"Croc")
@@ -639,7 +639,7 @@ internal fun MainActivity.showStorageCleanup(manual:Boolean){
     if(cleanupScanning || cleanupDialog?.isShowing==true)return
     val extra=sources.filter{it.scheme=="file"}.mapNotNull{it.path}
     cleanupScanning=true
-    if(manual)Toast.makeText(this,"Checking transfer storage…",Toast.LENGTH_SHORT).show()
+    if(manual)showTopToast("Checking transfer storage…",2_200L)
     Thread{
         val result=runCatching{TransferCleanup.scan(this,extra)}
         runOnUiThread{
@@ -650,7 +650,7 @@ internal fun MainActivity.showStorageCleanup(manual:Boolean){
                 val available=report.receives.filter{it.mode in AppSettings.modes(this)}
                 val bytes=candidates.sumOf{it.bytes}
                 if(!manual && candidates.isEmpty() && available.isEmpty()){
-                    if(report.reclaimed>0)Toast.makeText(this,"Freed ${ProgressEvents.size(report.reclaimed)} of saved working copies",Toast.LENGTH_LONG).show()
+                    if(report.reclaimed>0)showTopToast("Freed ${ProgressEvents.size(report.reclaimed)} of saved working copies",3_500L)
                     return@onSuccess
                 }
                 val message="Freed ${ProgressEvents.size(report.reclaimed)} automatically.\nIncomplete transfer data: ${ProgressEvents.size(bytes)}.\nKept for resume/restart: ${ProgressEvents.size(report.protectedBytes)}.\n\nDeleting removes older caches and temporary copies; saved files stay intact.\n\nTo remove protected resume data, delete its entry in History → Incoming first."

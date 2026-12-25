@@ -165,10 +165,8 @@ class MainActivity:ComponentActivity() {
     }
     internal lateinit var screenScroll:ScrollView
     internal lateinit var screenLayout:LinearLayout
-    private var offlineToast:Toast?=null
     private fun showOfflineToast(messageText:String){
-        offlineToast?.cancel()
-        offlineToast=Toast.makeText(this,messageText,Toast.LENGTH_LONG).also{it.show()}
+        showTopToast(messageText,3_500L)
     }
     internal fun ensureOnlineForTransfer(allowLanCroc:Boolean=false):Boolean{
         if(allowLanCroc || NetworkStatus.isDeviceOnline(this))return true
@@ -180,14 +178,47 @@ class MainActivity:ComponentActivity() {
         showOfflineToast(NetworkStatus.OFFLINE_ACTION_MESSAGE)
         return false
     }
+    internal var activeToastDialog:java.lang.ref.WeakReference<Dialog>?=null
+    private var activeDialogToastView:TextView?=null
+    private val hideDialogTopToast=Runnable{
+        activeDialogToastView?.let{view->(view.parent as? android.view.ViewGroup)?.removeView(view)}
+        activeDialogToastView=null
+    }
     private lateinit var topToast:TextView
     private val hideTopToast=Runnable{if(::topToast.isInitialized)topToast.visibility=View.GONE}
-    private fun showTopToast(messageText:String){
+    internal fun showTopToast(messageText:String,durationMs:Long=3_500L){
+        handler.removeCallbacks(hideDialogTopToast)
+        activeDialogToastView?.let{view->(view.parent as? android.view.ViewGroup)?.removeView(view)}
+        activeDialogToastView=null
+        val dialogDecor=(activeToastDialog?.get()?.takeIf{it.isShowing}?.window?.decorView as? FrameLayout)
+        if(dialogDecor!=null){
+            val topInset=if(Build.VERSION.SDK_INT>=30){
+                dialogDecor.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())?.top ?: 0
+            } else {
+                @Suppress("DEPRECATION") dialogDecor.rootWindowInsets?.systemWindowInsetTop ?: 0
+            }
+            val pill=TextView(this).apply{
+                text=messageText;textSize=14f;setTextColor(ink);gravity=Gravity.CENTER
+                background=rounded(ThemeTokens.bgCardHover).apply{setStroke(dp(1),accent)}
+                setPadding(dp(16),dp(10),dp(16),dp(10))
+                elevation=dp(16).toFloat()
+                isClickable=false;isFocusable=false
+            }
+            dialogDecor.addView(pill,FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply{
+                topMargin=topInset+dp(12);marginStart=dp(20);marginEnd=dp(20)
+            })
+            activeDialogToastView=pill
+            if(::topToast.isInitialized)topToast.visibility=View.GONE
+            handler.postDelayed(hideDialogTopToast,durationMs)
+            return
+        }
+        if(!::topToast.isInitialized)return
         topToast.text=messageText
+        topToast.setTextColor(ink)
         topToast.background=rounded(ThemeTokens.bgCardHover).apply{setStroke(dp(1),accent)}
         topToast.visibility=View.VISIBLE
         handler.removeCallbacks(hideTopToast)
-        handler.postDelayed(hideTopToast,3_500L)
+        handler.postDelayed(hideTopToast,durationMs)
     }
     internal lateinit var settingsPanel:LinearLayout
     private lateinit var selectionList:LinearLayout
@@ -1520,12 +1551,12 @@ class MainActivity:ComponentActivity() {
     }
     private fun turnOffCustomRelay(){
         if(TransferService.isBusy()){
-            Toast.makeText(this,"Finish or stop the current transfer first",Toast.LENGTH_SHORT).show();return
+            showTopToast("Finish or stop the current transfer first",2_200L);return
         }
         AppSettings.selectCustomRelay(this,null)
         if(::renderCustomRelaysList.isInitialized)renderCustomRelaysList()
         updatePanels()
-        Toast.makeText(this,"Custom relay turned off — using public relays",Toast.LENGTH_SHORT).show()
+        showTopToast("Custom relay turned off — using public relays",2_400L)
     }
     internal fun updatePanels(){
         val selected=selectedMode()
@@ -2028,7 +2059,7 @@ class MainActivity:ComponentActivity() {
     internal fun alert(s:String){AlertDialog.Builder(this).setMessage(s).setPositiveButton("OK",null).show()}
     @Deprecated("Legacy result API") override fun onActivityResult(request:Int,result:Int,data:Intent?){
         super.onActivityResult(request,result,data);if(request !in listOf(10,11) || result!=RESULT_OK || data==null)return
-        if(configurationLocked()){Toast.makeText(this,"Finish or pause the transfer before changing files",Toast.LENGTH_SHORT).show();return}
+        if(configurationLocked()){showTopToast("Finish or pause the transfer before changing files",2_400L);return}
         val incoming=mutableListOf<Uri>()
         data.clipData?.let{for(i in 0 until it.itemCount)it.getItemAt(i).uri?.let(incoming::add)} ?: data.data?.let{incoming.add(it)}
         val fresh=incoming.distinct().filter{it !in sources}
@@ -2058,7 +2089,7 @@ class MainActivity:ComponentActivity() {
         val text=i.getCharSequenceExtra(if(i.action==Intent.ACTION_PROCESS_TEXT)Intent.EXTRA_PROCESS_TEXT else Intent.EXTRA_TEXT)?.toString()
             ?: if(rawIncoming.isEmpty())i.clipData?.takeIf{it.itemCount>0}?.getItemAt(0)?.text?.toString().orEmpty() else ""
         if(incoming.isEmpty() && text.isBlank())return
-        if(configurationLocked()){Toast.makeText(this,"Finish or pause the transfer before changing files",Toast.LENGTH_LONG).show();return}
+        if(configurationLocked()){showTopToast("Finish or pause the transfer before changing files",3_500L);return}
         clearSendSasToken()
         sources.clear();sources.addAll(incoming)
         if(i.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION!=0){
