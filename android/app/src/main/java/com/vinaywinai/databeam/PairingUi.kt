@@ -123,7 +123,30 @@ internal fun MainActivity.refreshPairingSnapshot(force: Boolean = false) {
     pairingState.lastSnapshotMs = now
     runCatching {
         val raw = NativeBridge.pairingSnapshot()
-        if (raw.isNotBlank()) pairingState.snapshot = JSONObject(raw)
+        if (raw.isNotBlank()) {
+            val snap = JSONObject(raw)
+            pairingState.snapshot = snap
+            val lanPeers = snap.optJSONArray("lan_peers")
+            if (lanPeers != null && lanPeers.length() > 0) {
+                val pairedIps = mutableMapOf<String, String>()
+                for (i in 0 until lanPeers.length()) {
+                    val peer = lanPeers.optJSONObject(i) ?: continue
+                    val peerId = peer.optString("paired_peer_id")
+                    if (peerId.isEmpty() || peerId == "null") continue
+                    val addrs = peer.optJSONArray("addrs") ?: continue
+                    for (j in 0 until addrs.length()) {
+                        val host = addrs.optString(j).substringBeforeLast(':')
+                        if (host.count { it == '.' } == 3) {
+                            pairedIps[peerId] = host
+                            break
+                        }
+                    }
+                }
+                if (pairedIps.isNotEmpty()) {
+                    pairingState.lanDiscovery?.recordPairedLanPeers(pairedIps)
+                }
+            }
+        }
     }
 }
 

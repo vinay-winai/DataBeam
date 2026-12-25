@@ -40,11 +40,15 @@ class LanDiscovery(private val context: Context) {
         private const val MAX_RESOLVE_RETRIES = 3
         private const val UDP_BEACON_PORT = 41729
         private const val UDP_BEACON_INTERVAL_MS = 5_000L
-        private const val UDP_STALE_MS = 15_000L
+        private const val UDP_STALE_MS = 20_000L
         private const val MAX_UDP_PACKET_BYTES = 2048
         private const val MAX_UDP_PEERS = 128
+        private const val MAX_PAIRED_LAN_IPS = 16
+        private const val PAIRED_LAN_IPS_PREFS = "databeam_lan_ips"
+        private const val PAIRED_LAN_IPS_KEY = "peer_ips"
         private val RESOLVE_RETRY_DELAYS_MS = longArrayOf(500L, 1_500L, 3_000L)
         private val UDP_ID_REGEX = Regex("^db-[0-9a-f]{8}$")
+        private val IPV4_LITERAL_REGEX = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
     }
 
     private data class ResolvedLanPeer(val ipsJson: String, val port: Int, val txtJson: String)
@@ -82,8 +86,47 @@ class LanDiscovery(private val context: Context) {
     private var udpAdPayload: ByteArray? = null
     private var udpLastSentMs = 0L
     private val udpLastSeenMs = mutableMapOf<String, Long>()
+    private val pairedLanIpsLock = Any()
+    private val pairedLanIps = LinkedHashMap<String, String>()
+    private val pairedLanPrefs = context.applicationContext.getSharedPreferences(PAIRED_LAN_IPS_PREFS, Context.MODE_PRIVATE)
     private val udpSendExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "databeam-lan-udp-tx").apply { isDaemon = true }
+    }
+
+    init {
+        val saved = pairedLanPrefs.getStringSet(PAIRED_LAN_IPS_KEY, emptySet()).orEmpty()
+        for (entry in saved) {
+            val idx = entry.indexOf('=')
+            if (idx <= 0 || idx >= entry.lastIndex) continue
+            val peerId = entry.substring(0, idx)
+            val ip = entry.substring(idx + 1)
+            if (IPV4_LITERAL_REGEX.matches(ip) && pairedLanIps.size < MAX_PAIRED_LAN_IPS) {
+                pairedLanIps[peerId] = ip
+            }
+        }
+    }
+
+    fun recordPairedLanPeers(entries: Map<String, String>) {
+        if (entries.isEmpty()) return
+        val snapshotToSave: Set<String>? = synchronized(pairedLanIpsLock) {
+            var changed = false
+            for ((peerId, rawIp) in entries) {
+                val ip = rawIp.trim()
+                if (peerId.isBlank() || !IPV4_LITERAL_REGEX.matches(ip)) continue
+                if (pairedLanIps[peerId] == ip) continue
+                pairedLanIps.remove(peerId)
+                pairedLanIps[peerId] = ip
+                while (pairedLanIps.size > MAX_PAIRED_LAN_IPS) {
+                    val oldest = pairedLanIps.entries.iterator().next().key
+                    pairedLanIps.remove(oldest)
+                }
+                changed = true
+            }
+            if (changed) pairedLanIps.entries.mapTo(mutableSetOf()) { "${it.key}=${it.value}" } else null
+        }
+        if (snapshotToSave != null) {
+            pairedLanPrefs.edit().putStringSet(PAIRED_LAN_IPS_KEY, snapshotToSave).apply()
+        }
     }
 
     private fun newDiscoveryListener(): NsdManager.DiscoveryListener =
@@ -457,7 +500,7 @@ class LanDiscovery(private val context: Context) {
             val reply = replyPayload
             val sock = synchronized(udpLock) { if (udpGen == gen) udpSocket else null }
             if (reply != null && sock != null) {
-                sendUdpBeaconAsync(sock, reply)
+                sendUdpBeaconAsync(sock, reply, directReplyTo = addr)
             }
         }
     }
@@ -475,27 +518,67 @@ class LanDiscovery(private val context: Context) {
         }
     }
 
-    private fun sendUdpBeaconAsync(sock: DatagramSocket, payload: ByteArray) {
+    private fun sendUdpBeaconAsync(sock: DatagramSocket, payload: ByteArray, directReplyTo: InetAddress? = null) {
         runCatching {
-            udpSendExecutor.execute { sendUdpBeacon(sock, payload) }
+            udpSendExecutor.execute { sendUdpBeacon(sock, payload, directReplyTo) }
         }
     }
 
-    private fun sendUdpBeacon(sock: DatagramSocket, payload: ByteArray) {
+    private fun ipv4ToInt(addr: Inet4Address): Int {
+        val b = addr.address
+        return ((b[0].toInt() and 0xff) shl 24) or
+            ((b[1].toInt() and 0xff) shl 16) or
+            ((b[2].toInt() and 0xff) shl 8) or
+            (b[3].toInt() and 0xff)
+    }
+
+    private fun sameIpv4Subnet(local: Inet4Address, prefixLen: Int, target: Inet4Address): Boolean {
+        if (prefixLen !in 1..30) return false
+        val mask = (-1) shl (32 - prefixLen)
+        return (ipv4ToInt(local) and mask) == (ipv4ToInt(target) and mask)
+    }
+
+    private fun sendUdpBeacon(sock: DatagramSocket, payload: ByteArray, directReplyTo: InetAddress? = null) {
         if (sock.isClosed || payload.size > MAX_UDP_PACKET_BYTES) return
         val targets = mutableSetOf<InetAddress>()
+        val localSubnets = mutableListOf<Pair<Inet4Address, Int>>()
+        val ownIps = mutableSetOf<String>()
         runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
         runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
             for (iface in interfaces) {
                 if (!iface.isUp || iface.isLoopback) continue
                 for (ia in iface.interfaceAddresses) {
+                    val v4 = ia.address as? Inet4Address
+                    if (v4 != null && !v4.isLoopbackAddress && !v4.isAnyLocalAddress) {
+                        v4.hostAddress?.let(ownIps::add)
+                        localSubnets.add(v4 to ia.networkPrefixLength.toInt())
+                    }
                     val bcast = ia.broadcast as? Inet4Address ?: continue
                     if (!bcast.isLoopbackAddress && !bcast.isAnyLocalAddress) {
                         targets.add(bcast)
                     }
                 }
             }
+        }
+        // Routers/Wi-Fi power-save often drop broadcasts to phones, so also send direct
+        // unicast heartbeats to paired peers last seen on the same IPv4 subnet.
+        val remembered = synchronized(pairedLanIpsLock) { pairedLanIps.values.toList() }
+        for (ip in remembered) {
+            if (ip in ownIps) continue
+            val candidate = runCatching { InetAddress.getByName(ip) as? Inet4Address }.getOrNull() ?: continue
+            if (candidate.isLoopbackAddress || candidate.isAnyLocalAddress || candidate.isMulticastAddress) continue
+            if (localSubnets.any { (local, prefix) -> sameIpv4Subnet(local, prefix, candidate) }) {
+                targets.add(candidate)
+            }
+        }
+        if (directReplyTo is Inet4Address &&
+            !directReplyTo.isLoopbackAddress &&
+            !directReplyTo.isAnyLocalAddress &&
+            !directReplyTo.isMulticastAddress &&
+            directReplyTo.hostAddress?.let { it !in ownIps } == true
+        ) {
+            targets.add(directReplyTo)
         }
         for (target in targets) {
             runCatching {
