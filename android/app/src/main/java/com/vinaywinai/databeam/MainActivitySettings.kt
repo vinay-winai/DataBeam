@@ -162,7 +162,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         contentDescription="Open download folder"
         (layoutParams as LinearLayout.LayoutParams).marginEnd=0
     }
-    val folderActions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}
+    val folderActions=wrappingActionRow(storage)
     settingsConfiguration.add(actionButton(folderActions,"Change folder…",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
     settingsConfiguration.add(actionButton(folderActions,"Use default",MainActivity.ButtonTone.GHOST,MainActivity.ButtonSize.SMALL){AppSettings.setFolder(this,null);updateSaveLocation()})
     label(storage,"Folder changes apply to new transfers.").textSize=12f
@@ -200,7 +200,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
 
     val background=section("background","Background transfers")
     settingsBackground=label(background,"").apply{setTextColor(accent)}
-    val bgActions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;background.addView(this)}
+    val bgActions=wrappingActionRow(background)
     batteryButton=actionButton(bgActions,"Battery settings",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD){
         startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$packageName")))
     }
@@ -461,10 +461,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                     statusLabel.setTextColor(Color.rgb(255,205,110))
                 }
             }
-            val btnRow=LinearLayout(this).apply{
-                orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
-                customRelaysContainer.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(4)})
-            }
+            val btnRow=wrappingActionRow(customRelaysContainer,bottomMarginDp=4)
             val checkOne=actionButton(btnRow,if(checkingCustomRelayId==entry.id)"Checking…" else "Check",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL){
                 val host=RelayDns.parseEndpoint(entry.endpoint)?.first ?: entry.endpoint
                 val allowOffline=NetworkStatus.isPrivateOrLocalRelayHost(host) || RelayDns.isLoopbackEndpoint(entry.endpoint)
@@ -556,14 +553,10 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             }
         }.start()
     }
-    val footerRow=LinearLayout(this).apply{
-        orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
-        panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
-    }
+    val footerRow=wrappingActionRow(panel,topMarginDp=12)
     actionButton(footerRow,"Privacy policy",MainActivity.ButtonTone.LINK,MainActivity.ButtonSize.LINK){
         openExternalUrl(MainActivity.PRIVACY_POLICY_URL,"Could not open privacy policy")
     }
-    footerRow.addView(View(this),LinearLayout.LayoutParams(0,0,1f))
     settingsConfiguration.add(actionButton(footerRow,"Reset to defaults",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_trash){
         require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
         AlertDialog.Builder(this).setTitle("Reset settings?")

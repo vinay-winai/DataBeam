@@ -104,6 +104,7 @@ pub enum ButtonSize {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum UiIcon {
     Home,
     Send,
@@ -129,6 +130,7 @@ pub enum UiIcon {
     More,
 }
 
+#[cfg(test)]
 impl UiIcon {
     pub const ALL: [Self; 22] = [
         Self::Home,

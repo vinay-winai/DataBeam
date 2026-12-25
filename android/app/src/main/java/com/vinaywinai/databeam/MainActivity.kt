@@ -316,6 +316,68 @@ class MainActivity:ComponentActivity() {
         this.text=text;textSize=size;setTextColor(ink);setPadding(0,dp(topPad),0,dp(6));parent.addView(this)
     }
     private fun row(parent:LinearLayout)=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;parent.addView(this)}
+    internal fun wrappingActionRow(parent:LinearLayout,topMarginDp:Int=0,bottomMarginDp:Int=0):LinearLayout=
+        object:LinearLayout(this){
+            init{orientation=HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+            override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
+                val widthMode=MeasureSpec.getMode(widthMeasureSpec)
+                val maxWidth=if(widthMode==MeasureSpec.UNSPECIFIED)Int.MAX_VALUE else MeasureSpec.getSize(widthMeasureSpec)
+                val availW=(maxWidth-paddingLeft-paddingRight).coerceAtLeast(0)
+                var lineW=0;var lineH=0;var totalH=paddingTop+paddingBottom;var maxLineW=0
+                for(i in 0 until childCount){
+                    val child=getChildAt(i)
+                    if(child.visibility==View.GONE)continue
+                    val lp=child.layoutParams as MarginLayoutParams
+                    val childWSpec=if(availW==Int.MAX_VALUE)MeasureSpec.makeMeasureSpec(0,MeasureSpec.UNSPECIFIED)
+                        else MeasureSpec.makeMeasureSpec((availW-lp.leftMargin-lp.rightMargin).coerceAtLeast(0),MeasureSpec.AT_MOST)
+                    val childHSpec=if(lp.height>=0)MeasureSpec.makeMeasureSpec(lp.height,MeasureSpec.EXACTLY)
+                        else MeasureSpec.makeMeasureSpec(0,MeasureSpec.UNSPECIFIED)
+                    child.measure(childWSpec,childHSpec)
+                    val cw=child.measuredWidth+lp.leftMargin+lp.rightMargin
+                    val ch=child.measuredHeight+lp.topMargin+lp.bottomMargin
+                    if(lineW>0 && lineW+cw>availW){
+                        maxLineW=maxOf(maxLineW,lineW);totalH+=lineH;lineW=cw;lineH=ch
+                    }else{
+                        lineW+=cw;lineH=maxOf(lineH,ch)
+                    }
+                }
+                maxLineW=maxOf(maxLineW,lineW);totalH+=lineH
+                val w=resolveSize(maxLineW+paddingLeft+paddingRight,widthMeasureSpec)
+                val h=resolveSize(totalH,heightMeasureSpec)
+                setMeasuredDimension(w,h)
+            }
+            override fun onLayout(changed:Boolean,l:Int,t:Int,r:Int,b:Int){
+                val availW=(r-l-paddingLeft-paddingRight).coerceAtLeast(0)
+                var x=paddingLeft;var y=paddingTop;var lineH=0
+                val lineChildren=mutableListOf<View>()
+                fun flushLine(){
+                    for(child in lineChildren){
+                        val lp=child.layoutParams as MarginLayoutParams
+                        val cy=y+(lineH-child.measuredHeight)/2
+                        child.layout(x+lp.leftMargin,cy,x+lp.leftMargin+child.measuredWidth,cy+child.measuredHeight)
+                        x+=child.measuredWidth+lp.leftMargin+lp.rightMargin
+                    }
+                    lineChildren.clear();y+=lineH;lineH=0;x=paddingLeft
+                }
+                var usedW=0
+                for(i in 0 until childCount){
+                    val child=getChildAt(i)
+                    if(child.visibility==View.GONE)continue
+                    val lp=child.layoutParams as MarginLayoutParams
+                    val cw=child.measuredWidth+lp.leftMargin+lp.rightMargin
+                    val ch=child.measuredHeight+lp.topMargin+lp.bottomMargin
+                    if(lineChildren.isNotEmpty() && usedW+cw>availW){
+                        flushLine();usedW=0
+                    }
+                    lineChildren.add(child);usedW+=cw;lineH=maxOf(lineH,ch)
+                }
+                if(lineChildren.isNotEmpty())flushLine()
+            }
+        }.also{
+            parent.addView(it,LinearLayout.LayoutParams(-1,-2).apply{
+                topMargin=dp(topMarginDp);bottomMargin=dp(bottomMarginDp)
+            })
+        }
     internal fun card(parent:LinearLayout)=LinearLayout(this).apply{
         orientation=LinearLayout.VERTICAL;background=cardSurface()
         setPadding(dp(16),dp(12),dp(16),dp(14))
@@ -800,7 +862,7 @@ class MainActivity:ComponentActivity() {
             (layoutParams as LinearLayout.LayoutParams).apply{gravity=Gravity.END;bottomMargin=dp(2)}
         }
         selectionList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;fileSelectionPanel.addView(this)}
-        val pick=row(fileSelectionPanel).apply{gravity=Gravity.CENTER_VERTICAL;(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(8)}
+        val pick=wrappingActionRow(fileSelectionPanel,bottomMarginDp=8)
         actionButton(pick,"Add files",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_file){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addCategory(Intent.CATEGORY_OPENABLE),10)}
         actionButton(pick,"Add folder",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         fun clearInputButton(parent:LinearLayout,description:String,gravity:Int,action:()->Unit)=
@@ -891,7 +953,7 @@ class MainActivity:ComponentActivity() {
             updateValidationAndPrimary()
         }
         code.setText(if(savedInstanceState?.getString("modeName")==selectedMode())savedInstanceState.getString("code") else if(current.optString("action")=="receive" && current.optString("mode")==selectedMode() && current.optString("status")!="complete")receivedCodeText(current) else "")
-        val receiveActions=row(receivePanel).apply{gravity=Gravity.CENTER_VERTICAL}
+        val receiveActions=wrappingActionRow(receivePanel)
         actionButton(receiveActions,"Paste",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){
             val clipboard=getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             val clip=clipboard.primaryClip
@@ -924,7 +986,7 @@ class MainActivity:ComponentActivity() {
         bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
         relayNotice=label(transfer,"").apply{setTextColor(Color.rgb(255,205,110))}
-        sharing=row(transfer).apply{gravity=Gravity.CENTER_VERTICAL}
+        sharing=wrappingActionRow(transfer)
         copyCode=actionButton(sharing,"Copy code",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){copyTextToClipboard("DataBeam",shareValue(),"Copied")}
         copyBrowserLink=actionButton(sharing,"Copy link",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){copyTextToClipboard("DataBeam link",browserShareUrl(),"Browser link copied")}.apply{visibility=View.GONE}
         actionButton(sharing,"Show QR",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_qr){showQr()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}

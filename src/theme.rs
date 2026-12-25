@@ -50,6 +50,7 @@ pub const ERROR: Color32 = Color32::from_rgb(255, 100, 100);
 pub const NOTIFICATION_ORANGE: Color32 = Color32::from_rgb(255, 77, 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum SemanticTone {
     Primary,
     Secondary,

@@ -1,3 +1,4 @@
 <resources>
  <string name="share_with_databeam">Send with DataBeam</string>
+ <string name="close_quick_actions">Close quick actions</string>
 </resources>

@@ -91,7 +91,7 @@ internal fun MainActivity.showQuickActions(){
         text="Quick actions";textSize=19f;setTextColor(ThemeTokens.textPrimary)
         setTypeface(typeface,android.graphics.Typeface.BOLD)
     },LinearLayout.LayoutParams(0,dp(48),1f))
-    iconActionButton(heading,R.drawable.ic_close,"Close quick actions",MainActivity.ButtonTone.GHOST,sizeDp=36){dialog.dismiss()}
+    iconActionButton(heading,R.drawable.ic_close,getString(R.string.close_quick_actions),MainActivity.ButtonTone.GHOST,sizeDp=36){dialog.dismiss()}
 
     fun sectionLabel(title:String)=TextView(this).apply{
         text=title;textSize=11.5f;setTextColor(ThemeTokens.textMuted)
