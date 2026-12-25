@@ -195,10 +195,12 @@ class MainActivity:ComponentActivity() {
             val topInset=if(Build.VERSION.SDK_INT>=30){
                 dialogDecor.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())?.top ?: 0
             } else {
-                @Suppress("DEPRECATION") dialogDecor.rootWindowInsets?.systemWindowInsetTop ?: 0
+                @Suppress("DEPRECATION")
+                dialogDecor.rootWindowInsets?.systemWindowInsetTop ?: 0
             }
             val pill=TextView(this).apply{
                 text=messageText;textSize=14f;setTextColor(ink);gravity=Gravity.CENTER
+                accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE
                 background=rounded(ThemeTokens.bgCardHover).apply{setStroke(dp(1),accent)}
                 setPadding(dp(16),dp(10),dp(16),dp(10))
                 elevation=dp(16).toFloat()
@@ -213,6 +215,7 @@ class MainActivity:ComponentActivity() {
             return
         }
         if(!::topToast.isInitialized)return
+        topToast.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE
         topToast.text=messageText
         topToast.setTextColor(ink)
         topToast.background=rounded(ThemeTokens.bgCardHover).apply{setStroke(dp(1),accent)}
