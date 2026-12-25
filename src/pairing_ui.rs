@@ -51,11 +51,11 @@ impl IncomingOfferPrompt {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("unpaired:{}", self.peer_name));
-        let hash = self.content_hash.as_deref().unwrap_or("");
-        format!(
-            "{peer}|{:?}|{}|{}|{}|{hash}",
-            self.engine, self.secret_value, self.total_bytes, self.summary
-        )
+        let payload = match self.content_hash.as_deref().filter(|s| !s.is_empty()) {
+            Some(h) => format!("h:{h}"),
+            None => format!("s:{}|{}", self.total_bytes, self.summary),
+        };
+        format!("{peer}|{:?}|{}|{payload}", self.engine, self.secret_value)
     }
 }
 

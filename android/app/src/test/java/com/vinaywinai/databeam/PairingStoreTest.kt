@@ -108,11 +108,11 @@ class PairingStoreTest {
     @Test fun incomingOfferDedupKeyHandlesPairedNullPeerIdAndReusedCode() {
         val paired = JSONObject().put("peer_id", "p1").put("peer_name", "PC").put("engine", "croc").put("secret_value", "abc-123").put("total_bytes", 10L).put("summary", "a.txt")
         val sameCodeDifferentFile = JSONObject().put("peer_id", "p1").put("peer_name", "PC").put("engine", "croc").put("secret_value", "abc-123").put("total_bytes", 20L).put("summary", "b.txt")
-        val unpairedNull = JSONObject().put("peer_id", JSONObject.NULL).put("peer_name", "Guest").put("engine", "sendme").put("secret_value", "tok").put("total_bytes", 5L).put("summary", "x.bin").put("content_hash", "h1")
-        val unpairedMissing = JSONObject().put("peer_name", "Guest").put("engine", "sendme").put("secret_value", "tok").put("total_bytes", 5L).put("summary", "x.bin").put("content_hash", "h1")
-        assertEquals("p1|croc|abc-123|10|a.txt|", incomingOfferDedupKey(paired))
+        val unpairedNull = JSONObject().put("peer_id", JSONObject.NULL).put("peer_name", "Guest").put("engine", "sendme").put("secret_value", "tok").put("total_bytes", 0L).put("summary", "x.bin").put("content_hash", "h1")
+        val unpairedUpdatedSize = JSONObject().put("peer_name", "Guest").put("engine", "sendme").put("secret_value", "tok").put("total_bytes", 500L).put("summary", "x.bin").put("content_hash", "h1")
+        assertEquals("p1|croc|abc-123|s:10|a.txt", incomingOfferDedupKey(paired))
         assertNotEquals(incomingOfferDedupKey(paired), incomingOfferDedupKey(sameCodeDifferentFile))
-        assertEquals("unpaired:Guest|sendme|tok|5|x.bin|h1", incomingOfferDedupKey(unpairedNull))
-        assertEquals(incomingOfferDedupKey(unpairedNull), incomingOfferDedupKey(unpairedMissing))
+        assertEquals("unpaired:Guest|sendme|tok|h:h1", incomingOfferDedupKey(unpairedNull))
+        assertEquals(incomingOfferDedupKey(unpairedNull), incomingOfferDedupKey(unpairedUpdatedSize))
     }
 }

@@ -34,8 +34,9 @@ private const val MAX_ACCEPTED_OFFER_KEYS = 32
 internal fun incomingOfferDedupKey(ev: JSONObject): String {
     val peer = ev.optString("peer_id").takeIf { it.isNotBlank() && it != "null" }
         ?: "unpaired:${ev.optString("peer_name")}"
-    val contentHash = ev.optString("content_hash").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
-    return "$peer|${ev.optString("engine")}|${ev.optString("secret_value")}|${ev.optLong("total_bytes")}|${ev.optString("summary")}|$contentHash"
+    val contentHash = ev.optString("content_hash").takeIf { it.isNotBlank() && it != "null" }
+    val payload = if (contentHash != null) "h:$contentHash" else "s:${ev.optLong("total_bytes")}|${ev.optString("summary")}"
+    return "$peer|${ev.optString("engine")}|${ev.optString("secret_value")}|$payload"
 }
 
 internal class PairingSessionState {
