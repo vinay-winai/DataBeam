@@ -1,12 +1,14 @@
 package com.vinaywinai.databeam
 
 import android.content.Context
+import android.net.Network
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.NetworkInterface
@@ -24,9 +26,14 @@ class LanDiscovery(private val context: Context) {
     companion object {
         private const val SERVICE_TYPE = "_databeam._udp."
         private const val LOST_DEBOUNCE_MS = 12_000L
+        private const val PERIODIC_REDISCOVER_MS = 45_000L
+        private const val LOSS_REDISCOVER_COOLDOWN_MS = 25_000L
+        private const val MAX_SERVICE_INFO_CALLBACKS = 32
         private const val MAX_RESOLVE_RETRIES = 3
         private val RESOLVE_RETRY_DELAYS_MS = longArrayOf(500L, 1_500L, 3_000L)
     }
+
+    private data class ServiceCallbackEntry(val network: Network?, val callback: Any)
 
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -34,6 +41,7 @@ class LanDiscovery(private val context: Context) {
     private val pendingRemovals = mutableMapOf<String, Runnable>()
     private val pendingRetries = mutableMapOf<String, Runnable>()
     private val resolveRetries = mutableMapOf<String, Int>()
+    private val serviceInfoCallbacks = mutableMapOf<String, ServiceCallbackEntry>()
     private var multicastLock: WifiManager.MulticastLock? = null
     private val instanceName = buildInstanceName()
 
@@ -42,6 +50,7 @@ class LanDiscovery(private val context: Context) {
     private var activeRegListener: NsdManager.RegistrationListener? = null
     private var registeredName: String? = null
     private var lastAdSignature = ""
+    private var lastRediscoverAtMs = 0L
     private var resolving = false
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
 
@@ -78,18 +87,18 @@ class LanDiscovery(private val context: Context) {
                 val name = serviceInfo.serviceName ?: return
                 if (name == instanceName || name == registeredName) return
                 cancelPendingRemoval(name)
-                synchronized(resolveQueue) {
-                    if (resolveQueue.size < 32 && resolveQueue.none { it.serviceName == name }) {
-                        resolveQueue.addLast(serviceInfo)
-                    }
+                if (Build.VERSION.SDK_INT >= 34) {
+                    registerServiceInfoCallbackApi34(name, serviceInfo)
+                } else {
+                    enqueueResolve(serviceInfo)
                 }
-                drainResolveQueue()
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 val name = serviceInfo.serviceName ?: return
                 if (name == instanceName) return
                 schedulePendingRemoval(name)
+                mainHandler.post { maybeRediscoverOnLoss() }
             }
         }
 
@@ -144,20 +153,13 @@ class LanDiscovery(private val context: Context) {
         }
         active = true
         acquireMulticastLock()
-        if (forceRediscover) {
-            val oldDisc = activeDiscoveryListener
-            activeDiscoveryListener = null
-            if (oldDisc != null) {
-                runCatching { manager.stopServiceDiscovery(oldDisc) }
-            }
-        }
-        if (activeDiscoveryListener == null) {
-            val listener = newDiscoveryListener()
-            activeDiscoveryListener = listener
-            runCatching { manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener) }
-                .onFailure {
-                    if (activeDiscoveryListener === listener) activeDiscoveryListener = null
-                }
+        val nowMs = SystemClock.elapsedRealtime()
+        // Restart discovery periodically so Android 14+ MdnsDiscoveryManager does not back off
+        // to 96s query intervals against a 120s mDNS TTL and flap LAN peers to Remote.
+        val periodicDue = activeDiscoveryListener != null &&
+            (nowMs - lastRediscoverAtMs >= PERIODIC_REDISCOVER_MS)
+        if (forceRediscover || periodicDue || activeDiscoveryListener == null) {
+            restartDiscoveryLocked(manager, nowMs)
         }
         val shouldAdvertise = ad.optBoolean("shouldAdvertise")
         val port = ad.optInt("port")
@@ -205,25 +207,178 @@ class LanDiscovery(private val context: Context) {
             }
             unregisterIfNeeded(manager)
         }
+        clearServiceInfoCallbacks()
         synchronized(resolveQueue) { resolveQueue.clear() }
         clearPendingRemovals()
         clearResolveRetries()
+        lastRediscoverAtMs = 0L
         resolving = false
         releaseMulticastLock()
         runCatching { NativeBridge.pairingClearLanPeers() }
     }
 
+    private fun restartDiscoveryLocked(manager: NsdManager, nowMs: Long) {
+        val oldDisc = activeDiscoveryListener
+        activeDiscoveryListener = null
+        if (oldDisc != null) {
+            runCatching { manager.stopServiceDiscovery(oldDisc) }
+        }
+        lastRediscoverAtMs = nowMs
+        val listener = newDiscoveryListener()
+        activeDiscoveryListener = listener
+        runCatching { manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onFailure {
+                if (activeDiscoveryListener === listener) activeDiscoveryListener = null
+            }
+    }
+
+    @Synchronized
+    private fun maybeRediscoverOnLoss() {
+        if (!active) return
+        val manager = nsd ?: return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastRediscoverAtMs < LOSS_REDISCOVER_COOLDOWN_MS) return
+        restartDiscoveryLocked(manager, nowMs)
+    }
+
+    private fun enqueueResolve(serviceInfo: NsdServiceInfo) {
+        val name = serviceInfo.serviceName ?: return
+        synchronized(resolveQueue) {
+            if (resolveQueue.size < 32 && resolveQueue.none { it.serviceName == name }) {
+                resolveQueue.addLast(serviceInfo)
+            }
+        }
+        drainResolveQueue()
+    }
+
+    private fun registerServiceInfoCallbackApi34(name: String, serviceInfo: NsdServiceInfo) {
+        if (Build.VERSION.SDK_INT < 34) return
+        val manager = nsd ?: return
+        val targetNetwork = serviceInfo.network
+        var replaced: Any? = null
+        var fallbackToResolve = false
+        synchronized(this@LanDiscovery) {
+            if (!active) return
+            val cb = object : NsdManager.ServiceInfoCallback {
+                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                    val owns = synchronized(serviceInfoCallbacks) {
+                        if (serviceInfoCallbacks[name]?.callback === this) {
+                            serviceInfoCallbacks.remove(name)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (owns && active) enqueueResolve(serviceInfo)
+                }
+
+                override fun onServiceUpdated(updated: NsdServiceInfo) {
+                    val owns = synchronized(serviceInfoCallbacks) {
+                        active && serviceInfoCallbacks[name]?.callback === this
+                    }
+                    if (!owns) return
+                    runCatching { handleResolved(updated) }
+                }
+
+                override fun onServiceLost() {
+                    val owns = synchronized(serviceInfoCallbacks) {
+                        active && serviceInfoCallbacks[name]?.callback === this
+                    }
+                    if (!owns) return
+                    schedulePendingRemoval(name)
+                    mainHandler.post { maybeRediscoverOnLoss() }
+                }
+
+                override fun onServiceInfoCallbackUnregistered() {
+                    synchronized(serviceInfoCallbacks) {
+                        if (serviceInfoCallbacks[name]?.callback === this) serviceInfoCallbacks.remove(name)
+                    }
+                }
+            }
+            val shouldRegister = synchronized(serviceInfoCallbacks) {
+                val existing = serviceInfoCallbacks[name]
+                when {
+                    existing != null && existing.network == targetNetwork -> false
+                    existing != null -> {
+                        replaced = existing.callback
+                        serviceInfoCallbacks[name] = ServiceCallbackEntry(targetNetwork, cb)
+                        true
+                    }
+                    serviceInfoCallbacks.size >= MAX_SERVICE_INFO_CALLBACKS -> {
+                        fallbackToResolve = true
+                        false
+                    }
+                    else -> {
+                        serviceInfoCallbacks[name] = ServiceCallbackEntry(targetNetwork, cb)
+                        true
+                    }
+                }
+            }
+            if (!shouldRegister) {
+                if (fallbackToResolve) enqueueResolve(serviceInfo)
+                return
+            }
+            replaced?.let { old ->
+                runCatching { manager.unregisterServiceInfoCallback(old as NsdManager.ServiceInfoCallback) }
+            }
+            // Register while holding the lifecycle lock so stop() cannot unregister before registration.
+            runCatching {
+                manager.registerServiceInfoCallback(serviceInfo, { r -> mainHandler.post(r) }, cb)
+            }.onFailure {
+                val owns = synchronized(serviceInfoCallbacks) {
+                    if (serviceInfoCallbacks[name]?.callback === cb) {
+                        serviceInfoCallbacks.remove(name)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (owns && active) fallbackToResolve = true
+            }
+        }
+        if (fallbackToResolve && active) enqueueResolve(serviceInfo)
+    }
+
+    private fun detachServiceInfoCallbackLocked(name: String): Any? {
+        if (Build.VERSION.SDK_INT < 34) return null
+        return synchronized(serviceInfoCallbacks) { serviceInfoCallbacks.remove(name)?.callback }
+    }
+
+    private fun clearServiceInfoCallbacks() {
+        if (Build.VERSION.SDK_INT < 34) return
+        val callbacks = synchronized(serviceInfoCallbacks) {
+            val list = serviceInfoCallbacks.values.map { it.callback }
+            serviceInfoCallbacks.clear()
+            list
+        }
+        val manager = nsd ?: return
+        for (cb in callbacks) {
+            runCatching { manager.unregisterServiceInfoCallback(cb as NsdManager.ServiceInfoCallback) }
+        }
+    }
+
     private fun schedulePendingRemoval(name: String) {
         val task = object : Runnable {
             override fun run() {
-                synchronized(pendingRemovals) {
-                    if (pendingRemovals[name] !== this) return
-                    pendingRemovals.remove(name)
-                    if (active) {
-                        NativeBridge.pairingRemoveLanPeer(name)
+                var detachedCb: Any? = null
+                val removed = synchronized(pendingRemovals) {
+                    if (pendingRemovals[name] !== this) {
+                        false
+                    } else {
+                        pendingRemovals.remove(name)
+                        detachedCb = detachServiceInfoCallbackLocked(name)
+                        if (active) {
+                            NativeBridge.pairingRemoveLanPeer(name)
+                        }
+                        true
                     }
                 }
-                cancelResolveRetry(name, resetCount = true)
+                if (removed) {
+                    if (Build.VERSION.SDK_INT >= 34 && detachedCb != null) {
+                        runCatching { nsd?.unregisterServiceInfoCallback(detachedCb as NsdManager.ServiceInfoCallback) }
+                    }
+                    cancelResolveRetry(name, resetCount = true)
+                }
             }
         }
         synchronized(pendingRemovals) {
