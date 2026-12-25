@@ -296,6 +296,13 @@ object RelayRecovery {
         }
     }
 
+    internal fun shouldPickFastestCrocRelay(
+        action: String,
+        mode: String,
+        customRelay: String,
+        oldCode: String,
+    ): Boolean = action == "send" && mode == "Croc" && customRelay.isEmpty() && oldCode.isEmpty()
+
     fun newFastestCode(
         stopped: () -> Boolean = { false },
         fastestPicker: () -> String? = { fastestCompatRelay(stopped) },

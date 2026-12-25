@@ -1429,6 +1429,22 @@ pub(super) fn croc_send_command(
     cmd
 }
 
+pub(super) fn croc_send_uses_fastest_relay(
+    browser_send: bool,
+    easy_sendme: bool,
+    custom_code: Option<&str>,
+    effective_relay: Option<&str>,
+    env_custom_relay: bool,
+) -> bool {
+    if browser_send {
+        return true;
+    }
+    !easy_sendme
+        && custom_code.is_none_or(|code| code.trim().is_empty())
+        && effective_relay.is_none()
+        && !env_custom_relay
+}
+
 pub fn croc_send(
     mut opts: CrocSendOptions,
     binary_path: &str,
@@ -1438,15 +1454,20 @@ pub fn croc_send(
     let skip_duplicates = opts.skip_duplicates;
     let network_watch = opts.network_watch.take();
     let relay = opts.relay.take();
+    let env_custom_relay = ["CROC_RELAY", "CROC_RELAY6"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    let make_fastest_picker = || -> CodePicker {
+        Box::new(|tx, cancel| {
+            let _ = tx.send(TransferMsg::Output("Selecting fastest Croc relay…".to_string()));
+            Some(fastest_browser_croc_code(cancel))
+        })
+    };
     let (initial_code, pick_code, configured_relay): (Option<String>, Option<CodePicker>, Option<String>) =
         if browser_send {
             opts.easy_sendme = false;
             opts.relay_password = None;
-            let picker: CodePicker = Box::new(|tx, cancel| {
-                let _ = tx.send(TransferMsg::Output("Selecting fastest Croc relay…".to_string()));
-                Some(fastest_browser_croc_code(cancel))
-            });
-            (None, Some(picker), None)
+            (None, Some(make_fastest_picker()), None)
         } else {
             let effective_relay = if opts.easy_sendme {
                 relay.filter(|ep| crate::croc_relays::is_loopback_relay_endpoint(ep))
@@ -1456,11 +1477,21 @@ pub fn croc_send(
             if opts.easy_sendme {
                 opts.relay_password = None;
             }
-            (
-                Some(opts.custom_code.clone().unwrap_or_else(random_croc_code)),
-                None,
-                effective_relay,
-            )
+            if croc_send_uses_fastest_relay(
+                false,
+                opts.easy_sendme,
+                opts.custom_code.as_deref(),
+                effective_relay.as_deref(),
+                env_custom_relay,
+            ) {
+                (None, Some(make_fastest_picker()), None)
+            } else {
+                (
+                    Some(opts.custom_code.clone().unwrap_or_else(random_croc_code)),
+                    None,
+                    effective_relay,
+                )
+            }
         };
     let easy_sendme = opts.easy_sendme && !browser_send;
     spawn_prepared_croc_transfer(

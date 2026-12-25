@@ -1108,7 +1108,7 @@ class TransferService : Service() {
         val oldCode=if(isBrowserCrocSend && allowRecovery) "" else c.optString("code")
         if(action=="send" && oldCode.isEmpty())c.put("randomCode",true)
         val code=when {
-            isBrowserCrocSend && oldCode.isEmpty() -> {
+            RelayRecovery.shouldPickFastestCrocRelay(action, c.optString("mode"), customRelayInput, oldCode) -> {
                 synchronized(this){state.put("message","Selecting fastest Croc relay…")};persist()
                 RelayRecovery.newFastestCode(stopped={stopping.get()})
             }

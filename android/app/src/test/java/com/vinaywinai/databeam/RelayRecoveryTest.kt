@@ -181,6 +181,14 @@ class RelayRecoveryTest {
         assertEquals("2.getcroc.com:9009", picked)
     }
 
+    @Test fun shouldPickFastestCrocRelayOnlyForRandomPublicCrocSends() {
+        assertTrue(RelayRecovery.shouldPickFastestCrocRelay("send", "Croc", "", ""))
+        assertFalse(RelayRecovery.shouldPickFastestCrocRelay("send", "Croc", "", "my-custom-code"))
+        assertFalse(RelayRecovery.shouldPickFastestCrocRelay("send", "Croc", "relay.example:9009", ""))
+        assertFalse(RelayRecovery.shouldPickFastestCrocRelay("send", "EasySendMe", "", ""))
+        assertFalse(RelayRecovery.shouldPickFastestCrocRelay("receive", "Croc", "", ""))
+    }
+
     @Test fun fastestCompatRelayWaitsPastOldNineSecondDeadline(){
         // Worst-case probe is an 8s DNS fallback plus a 3s connect window; the old
         // hardcoded 9s deadline returned null before a slow-DNS relay could answer.

@@ -3554,3 +3554,15 @@ fn relay_check_pool_handles_more_than_concurrency_cap() {
         max_active.load(Ordering::SeqCst)
     );
 }
+
+#[test]
+fn croc_send_uses_fastest_relay_only_for_random_public_croc_sends() {
+    use super::croc::croc_send_uses_fastest_relay;
+    assert!(croc_send_uses_fastest_relay(true, false, Some("custom-code"), Some("relay.example:9009"), true));
+    assert!(croc_send_uses_fastest_relay(false, false, None, None, false));
+    assert!(croc_send_uses_fastest_relay(false, false, Some("   "), None, false));
+    assert!(!croc_send_uses_fastest_relay(false, false, Some("my-custom-code"), None, false));
+    assert!(!croc_send_uses_fastest_relay(false, false, None, Some("relay.example:9009"), false));
+    assert!(!croc_send_uses_fastest_relay(false, false, None, None, true));
+    assert!(!croc_send_uses_fastest_relay(false, true, None, None, false));
+}
