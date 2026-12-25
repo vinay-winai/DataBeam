@@ -697,8 +697,13 @@ impl DataBeamApp {
             }
 
             let prev_wan = self.pairing.store.wan_enabled;
-            ui.checkbox(&mut self.pairing.store.wan_enabled, "Allow remote discovery (up to 10 active slots)")
-                .on_hover_text("When off, Paired Devices stays strictly LAN-only with zero relay or Pkarr traffic. Uses per-pair daily rotating keys.");
+            widgets::checkbox(
+                ui,
+                &mut self.pairing.store.wan_enabled,
+                "Allow remote discovery (up to 10 active slots)",
+                ACCENT_BLUE,
+            )
+            .on_hover_text("When off, Paired Devices stays strictly LAN-only with zero relay or Pkarr traffic. Uses per-pair daily rotating keys.");
             if prev_wan != self.pairing.store.wan_enabled {
                 changed = true;
             }

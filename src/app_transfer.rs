@@ -39,16 +39,22 @@ impl DataBeamApp {
     }
 
     pub(crate) fn render_sas_verify_checkbox(&mut self, ui: &mut egui::Ui, for_send: bool, enabled: bool) {
+        let accent = self.engine_color();
         let checked = if for_send {
             &mut self.croc_verify_sas_send
         } else {
             &mut self.croc_verify_sas_receive
         };
         if ui
-            .add_enabled(
-                enabled,
-                egui::Checkbox::new(checked, "Verify 2 code words before transfer (2FA)"),
-            )
+            .add_enabled_ui(enabled, |ui| {
+                widgets::checkbox(
+                    ui,
+                    checked,
+                    "Verify 2 code words before transfer (2FA)",
+                    accent,
+                )
+            })
+            .inner
             .changed()
         {
             if !*checked {

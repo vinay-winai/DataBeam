@@ -400,6 +400,66 @@ pub fn accent_icon_button(
     response
 }
 
+pub fn checkbox(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    accent: Color32,
+) -> egui::Response {
+    let p = Palette::for_ui(ui);
+    let enabled = ui.is_enabled();
+    let box_size = 15.0;
+    let gap = 8.0;
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let text_color = if enabled { p.text_primary } else { p.text_muted };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
+    let desired = Vec2::new(box_size + gap + galley.size().x, galley.size().y.max(box_size) + 2.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            *checked = !*checked;
+            response.mark_changed();
+        }
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label)
+    });
+    if ui.is_rect_visible(rect) {
+        let box_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - box_size * 0.5),
+            Vec2::splat(box_size),
+        );
+        let radius = CornerRadius::same(4);
+        if *checked {
+            let fill = if enabled { accent } else { darken(accent, 30) };
+            ui.painter().rect_filled(box_rect, radius, fill);
+            let inner = Rect::from_center_size(box_rect.center(), Vec2::splat(11.0));
+            paint_icon(ui.painter(), inner, UiIcon::Check, contrast_text_color(fill));
+        } else {
+            let fill = if enabled && response.hovered() { p.bg_card_hover } else { p.bg_input };
+            let border = if enabled && response.hovered() {
+                accent
+            } else {
+                p.text_muted
+            };
+            ui.painter().rect_filled(box_rect, radius, fill);
+            ui.painter().rect_stroke(
+                box_rect,
+                radius,
+                Stroke::new(1.3_f32, border),
+                StrokeKind::Inside,
+            );
+        }
+        let text_pos = Pos2::new(
+            box_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+    response
+}
+
 pub fn toggle_switch(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
     let p = Palette::for_ui(ui);
     let label_color = if on { p.success_text } else { p.text_secondary };

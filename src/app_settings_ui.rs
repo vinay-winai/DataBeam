@@ -99,9 +99,13 @@ impl DataBeamApp {
                     // `set_minimize_to_tray` runs, making its changed-guard always
                     // true and silently skipping init/drop/persist.
                     let mut tray_toggle = self.minimize_to_tray;
-                    if ui
-                        .checkbox(&mut tray_toggle, "Keep running in system tray when closed")
-                        .changed()
+                    if widgets::checkbox(
+                        ui,
+                        &mut tray_toggle,
+                        "Keep running in system tray when closed",
+                        ACCENT_BLUE,
+                    )
+                    .changed()
                     {
                         let ctx = ui.ctx().clone();
                         self.set_minimize_to_tray(&ctx, tray_toggle);
@@ -109,10 +113,14 @@ impl DataBeamApp {
                     #[cfg(all(windows, debug_assertions))]
                     {
                         let mut debug_toggle = self.tray_debug_log;
-                        if ui
-                            .checkbox(&mut debug_toggle, "Tray debug log (temp file)")
-                            .on_hover_text("Writes tray events to databeam-tray-debug.log in the temp dir")
-                            .changed()
+                        if widgets::checkbox(
+                            ui,
+                            &mut debug_toggle,
+                            "Tray debug log (temp file)",
+                            ACCENT_BLUE,
+                        )
+                        .on_hover_text("Writes tray events to databeam-tray-debug.log in the temp dir")
+                        .changed()
                         {
                             self.tray_debug_log = debug_toggle;
                             tray::set_debug_enabled(debug_toggle);

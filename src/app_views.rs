@@ -1432,15 +1432,17 @@ impl DataBeamApp {
     }
 
     pub(crate) fn eazysendme_auto_retry_checkbox(&mut self, ui: &mut egui::Ui, locked: bool) {
+        let accent = self.engine_color();
         ui.add_space(4.0);
         ui.add_enabled_ui(!locked, |ui| {
-            if ui
-                .checkbox(
-                    &mut self.eazysendme_auto_retry,
-                    RichText::new("Auto-retry on failure").size(12.0),
-                )
-                .on_hover_text("Automatically retries connection failures up to 3 times (resets to enabled on launch).")
-                .changed()
+            if widgets::checkbox(
+                ui,
+                &mut self.eazysendme_auto_retry,
+                "Auto-retry on failure",
+                accent,
+            )
+            .on_hover_text("Automatically retries connection failures up to 3 times (resets to enabled on launch).")
+            .changed()
             {
                 self.mark_settings_dirty();
             }
@@ -2204,7 +2206,9 @@ impl DataBeamApp {
         label: &str,
         hover: &str,
     ) -> bool {
-        ui.checkbox(value, label).on_hover_text(hover).changed()
+        widgets::checkbox(ui, value, label, ACCENT_BLUE)
+            .on_hover_text(hover)
+            .changed()
     }
 
     pub(crate) fn render_transfer_route_labels(
