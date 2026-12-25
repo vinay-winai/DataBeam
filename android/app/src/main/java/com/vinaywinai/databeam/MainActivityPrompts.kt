@@ -143,7 +143,7 @@ internal fun MainActivity.showQuickActions(){
         sheetAction("Send text","Share notes or links quickly",R.drawable.ic_text){
             runCatching{quickAction(1)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
-        sheetAction("Send to browser","Share a getcroc.com link or QR",R.drawable.ic_globe,MainActivity.ButtonTone.INFO){
+        sheetAction("Send to browser","Share a getcroc.com link or QR",R.drawable.ic_globe,MainActivity.ButtonTone.SECONDARY){
             runCatching{quickAction(3)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
         sheetAction("EasySendMe","Short code with direct P2P",R.drawable.ic_send){
@@ -155,7 +155,7 @@ internal fun MainActivity.showQuickActions(){
     }
 
     sectionLabel("DEVICES")
-    sheetAction("Show pairing QR","Let another device pair with this phone",R.drawable.ic_qr,MainActivity.ButtonTone.INFO){openPairHostDialog()}
+    sheetAction("Show pairing QR","Let another device pair with this phone",R.drawable.ic_qr,MainActivity.ButtonTone.SECONDARY){openPairHostDialog()}
     sheetAction("Scan QR or enter code","Pair with a computer or phone",R.drawable.ic_scan){openPairJoinDialog()}
 
     dialog.setContentView(ScrollView(this).apply{isFillViewport=true;addView(panel)})

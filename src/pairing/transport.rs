@@ -22,8 +22,8 @@ use crate::pairing::protocol::{
     MAX_NAME_CHARS, OFFER_ALPN, PAIRING_TTL_SECS, PAIR_ALPN, PROTOCOL_VERSION,
 };
 use crate::pairing::protocol::{
-    OfferAck, OfferEngine, OfferPayload, PairingChallenge, PairingDecision, PairingRequest,
-    ReplayGuard, UnpairedRateLimiter, WireControlEnvelope,
+    LocalWifiInfo, OfferAck, OfferEngine, OfferPayload, PairingChallenge, PairingDecision,
+    PairingRequest, ReplayGuard, UnpairedRateLimiter, WireControlEnvelope,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
@@ -87,6 +87,8 @@ pub struct OfferDraft {
     pub peer_vpn: bool,
     #[serde(default)]
     pub uses_custom_relay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_wifi: Option<LocalWifiInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +110,8 @@ pub enum PairingEvent {
         replaces_offer_id: Option<String>,
         peer_vpn: bool,
         uses_custom_relay: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_wifi: Option<LocalWifiInfo>,
     },
     PairingHostCodeReady {
         session_id: String,
@@ -377,6 +381,7 @@ fn make_incoming_offer(
         replaces_offer_id: if paired { offer.replaces_offer_id } else { None },
         peer_vpn: offer.peer_vpn,
         uses_custom_relay: offer.uses_custom_relay,
+        local_wifi: if paired { offer.local_wifi } else { None },
     }
 }
 
@@ -396,6 +401,7 @@ fn draft_to_offer(draft: OfferDraft, sender_name: &str, counter: u64) -> Result<
         draft.uses_custom_relay,
         counter,
     );
+    offer.local_wifi = draft.local_wifi;
     validate_offer_payload(&mut offer)?;
     Ok(offer)
 }
@@ -1701,6 +1707,10 @@ async fn handle_incoming_offer(
                 let _ = write_ack(&mut send, false, reason, None).await;
                 return Err(msg.into());
             }
+            if offer.local_wifi.is_some() {
+                let _ = write_ack(&mut send, false, "paired_only", None).await;
+                return Err("Direct Wi-Fi handoff is only allowed for paired devices.".into());
+            }
             validate_offer_payload(&mut offer)?;
             let wake = {
                 let mut inner = manager.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2158,10 +2168,15 @@ mod tests {
                 .iter()
                 .filter_map(|a| match a { TransportAddr::Ip(s) => Some(*s), _ => None })
                 .collect();
-            let offer = build_offer_payload(
+            let mut offer = build_offer_payload(
                 "off1".into(), "Device A", OfferEngine::Sendme, false, "blobabcdefghijk".into(),
                 "hello.txt", 42, 1, Some("a".repeat(64)), None, false, false, unix_now_millis(),
             );
+            offer.local_wifi = Some(LocalWifiInfo {
+                ssid: "AndroidShare_9001".into(),
+                password: "passphrase-test-99".into(),
+                host_ip: "192.168.49.1".into(),
+            });
             let u = send_unpaired_offer_lan(None, rx_addr.id, &addrs, &offer).await;
             assert!(u.is_err() || !u.unwrap().accepted);
             let w = send_paired_offer_lan(None, &[0x99u8; 32], rx_addr.id, &addrs, &offer).await;
@@ -2175,8 +2190,8 @@ mod tests {
             });
             wait_for(|| {
                 rx_mgr.drain_events().into_iter().find_map(|ev| match ev {
-                    PairingEvent::IncomingOffer { offer_id, paired: true, auto_accept: true, summary, .. }
-                        if summary == "hello.txt" => Some(offer_id),
+                    PairingEvent::IncomingOffer { offer_id, paired: true, auto_accept: true, summary, local_wifi, .. }
+                        if summary == "hello.txt" && local_wifi.as_ref().is_some_and(|w| w.ssid == "AndroidShare_9001") => Some(offer_id),
                     _ => None,
                 })
             }).await;

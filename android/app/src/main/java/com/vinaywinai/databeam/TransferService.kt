@@ -816,6 +816,7 @@ class TransferService : Service() {
                         timing.pause(SystemClock.elapsedRealtime());timing.save(state)
                     }
                     releaseLocks()
+                    LocalWifiHandoff.stopAll()
                     if(cancelledPartialPrompt){
                         clearState(this@TransferService,sync=true)
                     }else{

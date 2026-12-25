@@ -505,7 +505,7 @@ impl DataBeamApp {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
-            paint_icon(ui.painter(), ic_r, UiIcon::Settings, p.text_secondary);
+            paint_icon(ui.painter(), ic_r, UiIcon::Layers, p.text_secondary);
             let heading = ui.label(RichText::new("Engine").size(14.0).color(p.text_primary).strong());
             let height = heading.rect.height();
             let button = egui::Button::new(RichText::new("i").size(12.0).strong())
@@ -927,11 +927,12 @@ impl DataBeamApp {
                                 .color(p.text_muted)
                                 .size(10.5),
                         );
-                        if accent_button_sized(
+                        if accent_icon_button(
                             ui,
-                            "📂",
+                            UiIcon::Folder,
                             self.engine_color(),
                             Vec2::new(32.0, 22.0),
+                            "Choose folder",
                         )
                         .clicked()
                         {
@@ -997,8 +998,10 @@ impl DataBeamApp {
             }
             ui.add_space(8.0);
         }
+        section_header_icon(ui, UiIcon::Send, "Send");
         self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
         if self.selected_tool == SelectedTool::Croc && self.croc_browser_send {
+            ui.add_space(6.0);
             card_frame(ui, |ui| {
                 ui.label(RichText::new("Share with a browser").strong().color(p.text_primary));
                 ui.label(
@@ -1009,7 +1012,6 @@ impl DataBeamApp {
             });
             ui.add_space(8.0);
         }
-        section_header_icon(ui, UiIcon::Send, "Send");
         ui.add_space(4.0);
         let send_locked = self.transfer_state == TransferState::Running;
         let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
@@ -1022,6 +1024,7 @@ impl DataBeamApp {
 
         if self.selected_tool == SelectedTool::EazySendme {
             card_frame(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("EasySendMe code").color(p.text_primary).strong());
                 });
@@ -1207,7 +1210,8 @@ impl DataBeamApp {
             if self.send_items.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(20.0);
-                    ui.label(RichText::new("📁").size(32.0).color(p.text_muted));
+                    let (fr, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), fr, UiIcon::Folder, p.text_muted);
                     let message = if croc_text_mode {
                         RichText::new("Text mode enabled: file/folder selection is disabled")
                             .color(p.warning_text).strong()
@@ -1225,8 +1229,9 @@ impl DataBeamApp {
                     .show(ui, |ui| {
                         for (i, item) in self.send_items.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                let icon = if item.is_dir { "📂" } else { "📄" };
-                                ui.label(RichText::new(icon).size(14.0));
+                                let icon = if item.is_dir { UiIcon::Folder } else { UiIcon::File };
+                                let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                                paint_icon(ui.painter(), ir, icon, p.text_secondary);
                                 let name = item
                                     .path
                                     .file_name()
@@ -1272,7 +1277,7 @@ impl DataBeamApp {
             ui.add_space(4.0);
             ui.add_enabled_ui(!send_locked, |ui| {
                 if toggle_button_sized(
-                    ui, if self.sendme_one_shot { "📡 Broadcast" } else { "📡 Broadcast On" },
+                    ui, if self.sendme_one_shot { "Broadcast" } else { "Broadcast On" },
                     !self.sendme_one_shot,
                     SENDME_COLOR, Vec2::new(130.0, 32.0),
                 ).clicked() {
@@ -1303,10 +1308,10 @@ impl DataBeamApp {
                     SelectedTool::Croc => (
                         CROC_COLOR,
                         if croc_text_mode {
-                            "🐊 Send Text".to_string()
+                            "Send Text".to_string()
                         } else {
                             format!(
-                                "🐊 Send{}",
+                                "Send{}",
                                 if self.send_items.len() > 1 {
                                     format!(" {} items", self.send_items.len())
                                 } else {
@@ -1318,7 +1323,7 @@ impl DataBeamApp {
                     SelectedTool::Sendme => (
                         SENDME_COLOR,
                         format!(
-                            "📡 Send{}",
+                            "Send{}",
                             if self.send_items.len() > 1 {
                                 format!(" {} items", self.send_items.len())
                             } else {
@@ -1329,7 +1334,7 @@ impl DataBeamApp {
                     SelectedTool::EazySendme => (
                         EAZYSENDME_COLOR,
                         format!(
-                            "⚡ EasySendMe{}",
+                            "EasySendMe{}",
                             if self.send_items.len() > 1 {
                                 format!(" {} items", self.send_items.len())
                             } else {
@@ -1623,7 +1628,7 @@ impl DataBeamApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(dir) = folder.or_else(|| self.effective_receive_folder()) {
-                        if accent_button_sized(ui, "↗", self.engine_color(), Vec2::new(24.0, 22.0))
+                        if accent_icon_button(ui, UiIcon::External, self.engine_color(), Vec2::new(26.0, 22.0), "Open folder")
                             .clicked()
                         {
                             let _ = open::that(&dir);
@@ -1632,7 +1637,7 @@ impl DataBeamApp {
                     let receive_running = self.transfer_state == TransferState::Running;
                     if ui
                         .add_enabled_ui(!receive_running, |ui| {
-                            accent_button_sized(ui, "📂", self.engine_color(), Vec2::new(32.0, 22.0))
+                            accent_icon_button(ui, UiIcon::Folder, self.engine_color(), Vec2::new(32.0, 22.0), "Choose folder")
                         })
                         .inner
                         .clicked()
@@ -1684,9 +1689,9 @@ impl DataBeamApp {
         match &self.transfer_state {
             TransferState::Idle => {
                 let (color, label) = match self.selected_tool {
-                    SelectedTool::Croc => (CROC_COLOR, "🐊 Receive"),
-                    SelectedTool::Sendme => (SENDME_COLOR, "📡 Receive"),
-                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "⚡ Receive"),
+                    SelectedTool::Croc => (CROC_COLOR, "Receive"),
+                    SelectedTool::Sendme => (SENDME_COLOR, "Receive"),
+                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "Receive"),
                 };
                 if accent_button(ui, label, color).clicked() {
                     self.start_receive(false);
@@ -1701,7 +1706,7 @@ impl DataBeamApp {
                 ui.horizontal(|ui| {
                     if accent_button_sized(
                         ui,
-                        "🆕 New Transfer",
+                        "New Transfer",
                         self.engine_color(),
                         Vec2::new(130.0, 32.0),
                     )
@@ -1968,7 +1973,8 @@ impl DataBeamApp {
                 }
                 TransferState::Completed => {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("✅").size(14.0));
+                        let (cr, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                        paint_icon(ui.painter(), cr, UiIcon::Check, p.success_text);
                         ui.label(RichText::new("Complete").color(p.success_text).strong().size(13.0));
                         if let Some(e) = self.transfer_elapsed_secs() {
                             ui.label(
@@ -2023,7 +2029,8 @@ impl DataBeamApp {
                 }
                 TransferState::Failed(e) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("❌").size(14.0));
+                        let (xr, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                        paint_icon(ui.painter(), xr, UiIcon::Close, p.error_text);
                         ui.label(RichText::new(e).color(p.error_text).size(12.0));
                         // NOTE: failure-path elapsed is shown here for consistency;
                         // the original request was the Elapsed label in the

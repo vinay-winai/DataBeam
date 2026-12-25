@@ -472,8 +472,9 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
     val ev = pairingState.incomingQueue.firstOrNull() ?: return
     val paired = ev.optBoolean("paired")
     val sizeText = ev.optLong("total_bytes").takeIf { it > 0 }?.let { "\nSize: ${ProgressEvents.size(it)}" }.orEmpty()
-    val customRelayWarn = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
-    val badge = if (paired) "Paired" else "Unpaired LAN"
+        val customRelayWarn = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
+        val localWifi = if (paired) LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi")) else null
+        val badge = if (paired) "Paired" else "Unpaired LAN"
     pairingState.displayedIncomingOffer = ev
     val title = if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)"
     val dialog = showPairedSheet(title, cancelable = false) { body, d ->
@@ -490,7 +491,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
             setTextColor(Color.rgb(156, 166, 184))
         }
         pairingState.incomingExpiresView = expiresView
-        body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn) 10 else 16) })
+        body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn || localWifi != null) 10 else 16) })
         if (customRelayWarn) {
             body.addView(TextView(this).apply {
                 text = "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
@@ -498,7 +499,41 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 setTextColor(Color.rgb(255, 205, 110))
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = cardSurface(Color.rgb(48, 38, 22), radiusDp = 10)
-            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (localWifi != null) 10 else 16) })
+        }
+        if (localWifi != null) {
+            body.addView(TextView(this).apply {
+                text = "Direct Wi-Fi available (${localWifi.ssid}). Joining pauses regular Wi-Fi during this transfer."
+                textSize = 12.5f
+                setTextColor(ThemeTokens.tone(MainActivity.ButtonTone.INFO).ink)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = cardSurface(ThemeTokens.tone(MainActivity.ButtonTone.INFO).fill, radiusDp = 10)
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+            actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_broadcast) {
+                Toast.makeText(this, "Connecting to ${localWifi.ssid}…", Toast.LENGTH_SHORT).show()
+                LocalWifiHandoff.joinHotspot(
+                    this,
+                    localWifi,
+                    onConnected = {
+                        if (acceptIncomingOffer(ev, auto = false)) {
+                            recordAcceptedOffer(ev)
+                            pairingState.incomingQueue.removeAll { it === ev }
+                            d.dismiss()
+                        } else {
+                            LocalWifiHandoff.leaveHotspot()
+                        }
+                    },
+                    onError = { err ->
+                        Toast.makeText(this, "$err You can still tap Accept.", Toast.LENGTH_LONG).show()
+                    },
+                )
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).apply {
+                    width = LinearLayout.LayoutParams.MATCH_PARENT
+                    marginEnd = 0
+                    bottomMargin = dp(10)
+                }
+            }
         }
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         body.addView(actions, LinearLayout.LayoutParams(-1, -2))
@@ -563,7 +598,10 @@ private fun MainActivity.currentOfferDraft(saved: JSONObject): JSONObject? {
         .put("item_count", if (isText) 1 else (names?.length() ?: 1))
         .put("peer_vpn", saved.optBoolean("vpnDetected"))
         .put("uses_custom_relay", modeName == "Croc" && saved.optString("relay").isNotEmpty())
-        .apply { if (contentHash != null) put("content_hash", contentHash) }
+        .apply {
+            if (contentHash != null) put("content_hash", contentHash)
+            LocalWifiHandoff.currentInfoJson()?.let { put("local_wifi", it) }
+        }
 }
 
 private fun MainActivity.maybeDispatchPendingPairingOffer() {
@@ -626,7 +664,7 @@ private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<T
             val pid = peer.optString("id")
             if (pid !in shown) {
                 val name = disambiguatedPeerName(peer.optString("name"), pid, nameCounts)
-                items.add(Triple("paired", pid, "$name (WAN)"))
+                items.add(Triple("paired", pid, "$name (Remote)"))
             }
         }
     }
@@ -674,7 +712,7 @@ internal fun MainActivity.refreshPairingSendBar() {
         val (displayName, badgeText, badgeTone) = when {
             label.endsWith(" (LAN)") -> Triple(label.removeSuffix(" (LAN)"), "LAN", MainActivity.ButtonTone.SUCCESS)
             label.endsWith(" (Unpaired LAN)") -> Triple(label.removeSuffix(" (Unpaired LAN)"), "UNPAIRED", MainActivity.ButtonTone.WARNING)
-            label.endsWith(" (WAN)") -> Triple(label.removeSuffix(" (WAN)"), "WAN", MainActivity.ButtonTone.INFO)
+            label.endsWith(" (Remote)") -> Triple(label.removeSuffix(" (Remote)"), "Remote", MainActivity.ButtonTone.INFO)
             else -> Triple(label, "", MainActivity.ButtonTone.SECONDARY)
         }
         val row = LinearLayout(this).apply {
@@ -1149,10 +1187,51 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
         return
     }
     showPairedSheet("Send to device") { sheet, d ->
+        val hosting = LocalWifiHandoff.isHosting()
+        actionButton(
+            sheet,
+            if (hosting) "Stop direct Wi-Fi hotspot" else "Start direct Wi-Fi hotspot",
+            if (hosting) MainActivity.ButtonTone.SUCCESS else MainActivity.ButtonTone.SECONDARY,
+            MainActivity.ButtonSize.STANDARD,
+            iconRes = R.drawable.ic_broadcast,
+        ) {
+            if (hosting) {
+                LocalWifiHandoff.stopHost()
+                Toast.makeText(this, "Direct Wi-Fi hotspot stopped.", Toast.LENGTH_SHORT).show()
+                d.dismiss()
+                openActiveOfferPeerPicker()
+            } else {
+                val startHotspot = {
+                    Toast.makeText(this, "Starting direct Wi-Fi hotspot…", Toast.LENGTH_SHORT).show()
+                    LocalWifiHandoff.startHost(
+                        this,
+                        onReady = {
+                            Toast.makeText(this, "Direct Wi-Fi ready. Pick a paired device.", Toast.LENGTH_SHORT).show()
+                            d.dismiss()
+                            openActiveOfferPeerPicker()
+                        },
+                        onError = { err -> Toast.makeText(this, err, Toast.LENGTH_LONG).show() },
+                    )
+                }
+                if (LocalWifiHandoff.hasHostPermission(this)) {
+                    startHotspot()
+                } else {
+                    onLocalWifiPermissionGranted = startHotspot
+                    localWifiPermission.launch(LocalWifiHandoff.requiredHostPermissions())
+                }
+            }
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).apply {
+                width = LinearLayout.LayoutParams.MATCH_PARENT
+                marginEnd = 0
+                bottomMargin = dp(10)
+            }
+        }
+        val activeDraft = currentOfferDraft(TransferService.state(this)) ?: draft
         for ((kind, id, label) in items) {
             button(sheet, label) {
                 d.dismiss()
-                dispatchPairingOffer(kind, id, label, draft)
+                dispatchPairingOffer(kind, id, label, activeDraft)
             }
         }
         button(sheet, "Cancel") { d.dismiss() }.apply { applyTone(MainActivity.ButtonTone.GHOST) }

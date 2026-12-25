@@ -81,7 +81,7 @@ pub fn received_text_card(
 // ── Accent Button ──────────────────────────────────────────────────
 
 pub fn accent_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let desired_size = Vec2::new(ui.available_width().min(280.0), 38.0);
+    let desired_size = Vec2::new(ui.available_width().max(120.0), 38.0);
     accent_button_sized(ui, text, color, desired_size)
 }
 
@@ -131,11 +131,13 @@ pub enum UiIcon {
     Pin,
     Bolt,
     More,
+    Layers,
+    External,
 }
 
 #[cfg(test)]
 impl UiIcon {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 27] = [
         Self::Home,
         Self::Send,
         Self::Receive,
@@ -161,6 +163,8 @@ impl UiIcon {
         Self::Pin,
         Self::Bolt,
         Self::More,
+        Self::Layers,
+        Self::External,
     ];
 }
 
@@ -353,7 +357,80 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
                 painter.circle_filled(pt(x, 12.0), (1.6 * s).max(1.2), color);
             }
         }
+        UiIcon::Layers => {
+            poly(&[(12.0, 4.0), (20.5, 8.5), (12.0, 13.0), (3.5, 8.5), (12.0, 4.0)]);
+            poly(&[(3.5, 13.0), (12.0, 17.5), (20.5, 13.0)]);
+            poly(&[(3.5, 17.0), (12.0, 21.0), (20.5, 17.0)]);
+        }
+        UiIcon::External => {
+            poly(&[(14.0, 4.5), (19.5, 4.5), (19.5, 10.0)]);
+            line((10.5, 13.5), (19.5, 4.5));
+            poly(&[(17.5, 13.0), (17.5, 19.5), (4.5, 19.5), (4.5, 6.5), (11.0, 6.5)]);
+        }
     }
+}
+
+pub fn accent_icon_button(
+    ui: &mut egui::Ui,
+    icon: UiIcon,
+    color: Color32,
+    size: Vec2,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip));
+    if ui.is_rect_visible(rect) {
+        let fill = if !ui.is_enabled() {
+            darken(color, 35)
+        } else if response.is_pointer_button_down_on() {
+            darken(color, 18)
+        } else if response.hovered() {
+            lighten(color, 18)
+        } else {
+            color
+        };
+        ui.painter().rect_filled(rect, BUTTON_ROUNDING, fill);
+        let fg = contrast_text_color(fill);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size.x.min(size.y) * 0.68));
+        paint_icon(ui.painter(), icon_rect, icon, fg);
+    }
+    response
+}
+
+pub fn toggle_switch(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
+    let p = Palette::for_ui(ui);
+    let label_color = if on { p.success_text } else { p.text_secondary };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let lbl = ui.label(RichText::new(label).size(11.5).color(label_color));
+        let desired = Vec2::new(34.0, 18.0);
+        let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), on, label));
+        if ui.is_rect_visible(rect) {
+            let track = if on {
+                Color32::from_rgb(46, 125, 74)
+            } else {
+                p.bg_card_hover
+            };
+            let stroke = if on {
+                Color32::from_rgb(87, 196, 126)
+            } else {
+                p.border_subtle
+            };
+            let radius = CornerRadius::same(9);
+            ui.painter().rect_filled(rect, radius, track);
+            ui.painter().rect_stroke(rect, radius, Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+            let knob_x = if on { rect.right() - 9.0 } else { rect.left() + 9.0 };
+            let knob_color = if on { Color32::from_rgb(116, 232, 155) } else { p.text_secondary };
+            ui.painter().circle_filled(Pos2::new(knob_x, rect.center().y), 6.2, knob_color);
+        }
+        resp.union(lbl)
+    })
+    .inner
 }
 
 pub fn tone_button_enabled(

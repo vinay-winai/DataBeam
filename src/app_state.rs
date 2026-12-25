@@ -2497,7 +2497,7 @@ impl DataBeamApp {
         qr_payload: &str,
         accent: Color32,
     ) {
-        if accent_button_sized(ui, "🔗 Copy Link", accent, Vec2::new(100.0, 24.0)).clicked() {
+        if accent_button_sized(ui, "Copy Link", accent, Vec2::new(100.0, 24.0)).clicked() {
             self.copy_with_toast(ui.ctx(), qr_payload.to_owned(), "Browser link copied");
         }
     }

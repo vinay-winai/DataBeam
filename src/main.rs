@@ -32,6 +32,7 @@ mod app_transfer;
 mod app_views;
 mod pairing;
 mod pairing_ui;
+mod local_wifi;
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod parse_tests;

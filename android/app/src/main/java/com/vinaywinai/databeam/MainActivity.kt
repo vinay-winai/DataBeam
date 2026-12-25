@@ -239,6 +239,16 @@ class MainActivity:ComponentActivity() {
         updateBackgroundStatus()
         if(notificationsAllowed() && !cleanupScanned)showStorageCleanup(false)
     }
+    internal var onLocalWifiPermissionGranted:(()->Unit)?=null
+    internal val localWifiPermission=registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){results->
+        val cb=onLocalWifiPermissionGranted
+        onLocalWifiPermissionGranted=null
+        if(results.values.all{it}){
+            cb?.invoke()
+        }else{
+            showTopToast("Nearby Wi-Fi permission is needed for direct hotspot handoff.")
+        }
+    }
     internal lateinit var sharing:LinearLayout
     private lateinit var copyCode:Button
     private lateinit var copyBrowserLink:Button

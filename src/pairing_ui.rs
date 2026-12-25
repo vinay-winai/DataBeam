@@ -11,7 +11,7 @@ use crate::pairing::identity::{
     unix_now_secs, DiscoveryMode, PairedDevicesStore, PeerPolicy, MAX_WAN_LISTENER_SLOTS,
 };
 use crate::pairing::protocol::{
-    sanitize_display_text, OfferEngine, EVERYONE_ON_LAN_TTL_SECS, MAX_NAME_CHARS,
+    sanitize_display_text, LocalWifiInfo, OfferEngine, EVERYONE_ON_LAN_TTL_SECS, MAX_NAME_CHARS,
 };
 use crate::pairing::transport::{OfferDraft, PairingEvent, PairingManager, PairingSnapshot};
 use crate::*;
@@ -40,6 +40,7 @@ pub(crate) struct IncomingOfferPrompt {
     pub(crate) content_hash: Option<String>,
     pub(crate) peer_vpn: bool,
     pub(crate) uses_custom_relay: bool,
+    pub(crate) local_wifi: Option<LocalWifiInfo>,
     pub(crate) received_at: Instant,
 }
 
@@ -88,6 +89,9 @@ pub(crate) struct PairingUiState {
     pub(crate) pending_offer_target: Option<PendingOfferTarget>,
     pub(crate) dispatched_offer_for_code: Option<String>,
     pub(crate) status_note: Option<String>,
+    pub(crate) active_local_wifi: Option<(String, Option<String>)>,
+    pub(crate) local_wifi_connecting: bool,
+    pub(crate) local_wifi_rx: Option<std::sync::mpsc::Receiver<(IncomingOfferPrompt, Result<Option<String>, String>)>>,
 }
 
 impl PairingUiState {
@@ -96,7 +100,14 @@ impl PairingUiState {
             || matches!(self.modal, Some(PairingModalState::HostConfirm { .. }))
     }
 
+    pub(crate) fn restore_local_wifi(&mut self) {
+        if let Some((hotspot_ssid, prev_ssid)) = self.active_local_wifi.take() {
+            crate::local_wifi::restore_previous(prev_ssid.as_deref(), &hotspot_ssid);
+        }
+    }
+
     pub(crate) fn shutdown(&mut self) {
+        self.restore_local_wifi();
         self.mdns.take();
         if let Some(mgr) = self.manager.take() {
             mgr.shutdown();
@@ -318,6 +329,34 @@ impl DataBeamApp {
 
     pub(crate) fn poll_pairing(&mut self, ctx: &egui::Context) {
         self.prune_expired_incoming_offers();
+        if let Some(rx) = self.pairing.local_wifi_rx.as_ref() {
+            if let Ok((item, res)) = rx.try_recv() {
+                self.pairing.local_wifi_rx = None;
+                self.pairing.local_wifi_connecting = false;
+                match res {
+                    Ok(prev_ssid) => {
+                        if let Some(wifi) = item.local_wifi.as_ref() {
+                            self.pairing.active_local_wifi = Some((wifi.ssid.clone(), prev_ssid));
+                        }
+                        self.accept_incoming_offer(item.clone(), false);
+                        if self.transfer_state == TransferState::Running {
+                            self.record_accepted_offer(&item);
+                            self.pairing.incoming_queue.retain(|p| p.dedup_key() != item.dedup_key());
+                        } else {
+                            self.pairing.restore_local_wifi();
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("{err} You can still tap Accept."), WARNING);
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        if !matches!(self.transfer_state, TransferState::Running) && self.pairing.active_local_wifi.is_some() {
+            self.pairing.restore_local_wifi();
+        }
         if matches!(self.transfer_state, TransferState::Failed(_)) {
             let failed_code = self.receive_code.clone();
             if !failed_code.is_empty() {
@@ -441,7 +480,7 @@ impl DataBeamApp {
                 }
             }
             PairingEvent::OfferSendResult { target_label, ok, ack_status, used_wan, error, .. } => {
-                let path_tag = if used_wan { "WAN" } else { "LAN" };
+                let path_tag = if used_wan { "Remote" } else { "LAN" };
                 let (msg, color) = if ok {
                     let suffix = if ack_status == "auto_accepted" { " - auto-accepted" } else { "" };
                     (format!("Sent offer to {target_label} ({path_tag}){suffix}"), SUCCESS)
@@ -461,11 +500,12 @@ impl DataBeamApp {
             PairingEvent::Error { message } => self.pairing.status_note = Some(message),
             PairingEvent::IncomingOffer {
                 offer_id, peer_id, peer_name, paired, auto_accept, engine, secret_value,
-                summary, total_bytes, content_hash, peer_vpn, uses_custom_relay, ..
+                summary, total_bytes, content_hash, peer_vpn, uses_custom_relay, local_wifi, ..
             } => {
                 let prompt = IncomingOfferPrompt {
                     peer_id, peer_name, paired, engine, secret_value, summary,
                     total_bytes, content_hash, peer_vpn, uses_custom_relay,
+                    local_wifi: if paired { local_wifi } else { None },
                     received_at: Instant::now(),
                 };
                 if self.is_duplicate_or_recently_accepted_offer(&prompt) {
@@ -540,6 +580,7 @@ impl DataBeamApp {
             replaces_offer_id: None,
             peer_vpn: self.vpn_detected,
             uses_custom_relay: self.selected_tool == SelectedTool::Croc && !self.croc_browser_send && self.custom_croc_relay().is_some(),
+            local_wifi: None,
         })
     }
 
@@ -736,9 +777,7 @@ impl DataBeamApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let is_auto = peer.policy == PeerPolicy::AutoAccept;
-                            let auto_tone = if is_auto { theme::SemanticTone::Success } else { theme::SemanticTone::Ghost };
-                            let auto_icon = is_auto.then_some(widgets::UiIcon::Check);
-                            if widgets::tone_button(ui, "Auto-accept", auto_icon, auto_tone, widgets::ButtonSize::Small)
+                            if widgets::toggle_switch(ui, is_auto, "Auto-accept")
                                 .on_hover_text(if is_auto { "On: accepts incoming files automatically" } else { "Off: asks before receiving files" })
                                 .clicked()
                             {
@@ -999,8 +1038,10 @@ impl DataBeamApp {
     fn render_incoming_offer_modal(&mut self, ctx: &egui::Context) {
         let Some(prompt) = self.pairing.incoming_queue.front() else { return; };
         let p = Palette::for_ctx(ctx);
-        let (mut accept, mut decline) = (false, false);
+        let (mut accept, mut decline, mut join_wifi) = (false, false, false);
         let title = if prompt.paired { "Incoming transfer" } else { "Incoming LAN transfer (unpaired)" };
+        let wifi_opt = prompt.paired.then(|| prompt.local_wifi.clone()).flatten();
+        let connecting_wifi = self.pairing.local_wifi_connecting;
         egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
@@ -1019,17 +1060,44 @@ impl DataBeamApp {
                 if prompt.engine == OfferEngine::Croc && prompt.uses_custom_relay {
                     ui.label(RichText::new("Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting.").size(11.0).color(p.warning_text));
                 }
+                if let Some(wifi) = wifi_opt.as_ref() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Direct Wi-Fi available ({}). Joining temporarily pauses regular Wi-Fi.", wifi.ssid))
+                            .size(11.0)
+                            .color(SENDME_COLOR),
+                    );
+                }
                 ui.add_space(8.0);
-                let busy = self.transfer_state == TransferState::Running;
+                let busy = self.transfer_state == TransferState::Running || connecting_wifi;
                 ui.horizontal(|ui| {
+                    if let Some(_wifi) = wifi_opt.as_ref() {
+                        let lbl = if connecting_wifi { "Joining..." } else { "Join direct Wi-Fi" };
+                        if ui.add_enabled_ui(!busy, |ui| widgets::tone_button(ui, lbl, Some(widgets::UiIcon::Broadcast), theme::SemanticTone::Info, widgets::ButtonSize::Small)).inner.clicked() {
+                            join_wifi = true;
+                        }
+                    }
                     if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, "Accept", SENDME_COLOR, Vec2::new(112.0, 32.0))).inner.clicked() { accept = true; }
                     if widgets::ghost_button(ui, "Decline").clicked() { decline = true; }
                 });
-                if busy {
+                if self.transfer_state == TransferState::Running {
                     ui.label(RichText::new("Finish or stop the active transfer before accepting.").size(10.5).color(p.text_muted));
                 }
             });
-        if accept {
+        if join_wifi {
+            if let Some(item) = self.pairing.incoming_queue.front().cloned() {
+                if let Some(wifi) = item.local_wifi.clone() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pairing.local_wifi_connecting = true;
+                    self.pairing.local_wifi_rx = Some(rx);
+                    self.show_toast(format!("Connecting to {}...", wifi.ssid), WARNING);
+                    std::thread::spawn(move || {
+                        let res = crate::local_wifi::connect_temporary(&wifi);
+                        let _ = tx.send((item, res));
+                    });
+                }
+            }
+        } else if accept {
             if let Some(item) = self.pairing.incoming_queue.pop_front() {
                 self.accept_incoming_offer(item.clone(), false);
                 if self.transfer_state == TransferState::Running {

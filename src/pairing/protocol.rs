@@ -121,6 +121,52 @@ impl OfferEngine {
     }
 }
 
+/// Optional direct Wi-Fi hotspot credentials shared ONLY inside paired offers.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalWifiInfo {
+    pub ssid: String,
+    pub password: String,
+    pub host_ip: String,
+}
+
+impl std::fmt::Debug for LocalWifiInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalWifiInfo")
+            .field("ssid", &self.ssid)
+            .field("password", &"<redacted>")
+            .field("host_ip", &self.host_ip)
+            .finish()
+    }
+}
+
+pub fn validate_local_wifi_info(info: &mut LocalWifiInfo) -> Result<(), String> {
+    if info.ssid.is_empty()
+        || info.ssid.len() > 32
+        || info.ssid.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid direct Wi-Fi network name.".into());
+    }
+    if info.password.len() < 8
+        || info.password.len() > 63
+        || info.password.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid direct Wi-Fi password length.".into());
+    }
+    info.host_ip = info.host_ip.trim().to_string();
+    let ip: IpAddr = info
+        .host_ip
+        .parse()
+        .map_err(|_| "Invalid direct Wi-Fi host IP.".to_string())?;
+    let allowed = match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unique_local(),
+    };
+    if !allowed {
+        return Err("Direct Wi-Fi host IP must be a private local address.".into());
+    }
+    Ok(())
+}
+
 /// Bounded transfer offer sent over the control channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OfferPayload {
@@ -144,6 +190,8 @@ pub struct OfferPayload {
     pub peer_vpn: bool,
     #[serde(default)]
     pub uses_custom_relay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_wifi: Option<LocalWifiInfo>,
     pub timestamp_secs: u64,
     #[serde(default)]
     pub counter: u64,
@@ -216,6 +264,9 @@ pub fn validate_offer_payload(offer: &mut OfferPayload) -> Result<(), String> {
     }
     if offer.replaces_offer_id.as_deref().is_some_and(|r| !is_valid_offer_id(r)) {
         return Err("Invalid replacement offer ID.".into());
+    }
+    if let Some(wifi) = &mut offer.local_wifi {
+        validate_local_wifi_info(wifi)?;
     }
     Ok(())
 }
@@ -661,6 +712,7 @@ pub fn build_offer_payload(
         replaces_offer_id,
         peer_vpn,
         uses_custom_relay,
+        local_wifi: None,
         timestamp_secs: unix_now_secs(),
         counter,
         nonce: B64URL.encode(rand::random::<[u8; 16]>()),
@@ -832,5 +884,30 @@ mod tests {
         assert_eq!(dec.lan_addrs, addrs);
         assert!(decode_pairing_qr(&qr, now + 181).is_err());
         assert!(decode_pairing_qr("invalid", now).is_err());
+    }
+
+    #[test]
+    fn local_wifi_validation_and_redacted_debug() {
+        let mut ok = LocalWifiInfo {
+            ssid: "AndroidShare_4242".into(),
+            password: "super-secret-password".into(),
+            host_ip: " 192.168.49.1 ".into(),
+        };
+        assert!(validate_local_wifi_info(&mut ok).is_ok());
+        assert_eq!(ok.host_ip, "192.168.49.1");
+        let dbg = format!("{ok:?}");
+        assert!(dbg.contains("<redacted>") && !dbg.contains("super-secret-password"));
+
+        for bad in [
+            LocalWifiInfo { ssid: "".into(), password: "password123".into(), host_ip: "192.168.49.1".into() },
+            LocalWifiInfo { ssid: "bad\nssid".into(), password: "password123".into(), host_ip: "192.168.49.1".into() },
+            LocalWifiInfo { ssid: "ok".into(), password: "short".into(), host_ip: "192.168.49.1".into() },
+            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "127.0.0.1".into() },
+            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "8.8.8.8".into() },
+            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "0.0.0.0".into() },
+        ] {
+            let mut bad = bad;
+            assert!(validate_local_wifi_info(&mut bad).is_err(), "should reject {bad:?}");
+        }
     }
 }
