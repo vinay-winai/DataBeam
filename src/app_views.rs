@@ -622,9 +622,9 @@ impl DataBeamApp {
             if tone_button(ui, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                 self.open_pairing_join_modal();
             }
+            self.render_discovery_pill(ui);
         });
-        ui.add_space(6.0);
-        self.render_discovery_mode_control(ui, true);
+        self.render_discovery_warning(ui);
     }
 
     pub(crate) fn show_croc_send_setup(&mut self, ui: &mut egui::Ui, send_locked: bool) {

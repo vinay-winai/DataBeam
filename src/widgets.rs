@@ -114,6 +114,7 @@ pub enum UiIcon {
     Text,
     Qr,
     Scan,
+    Devices,
     Broadcast,
     Radar,
     History,
@@ -135,7 +136,7 @@ pub enum UiIcon {
 
 #[cfg(test)]
 impl UiIcon {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Home,
         Self::Send,
         Self::Receive,
@@ -144,6 +145,7 @@ impl UiIcon {
         Self::Text,
         Self::Qr,
         Self::Scan,
+        Self::Devices,
         Self::Broadcast,
         Self::Radar,
         Self::History,
@@ -229,6 +231,11 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             poly(&[(20.0, 15.5), (20.0, 20.0), (15.5, 20.0)]);
             poly(&[(8.5, 20.0), (4.0, 20.0), (4.0, 15.5)]);
             line((5.5, 12.0), (18.5, 12.0));
+        }
+        UiIcon::Devices => {
+            painter.rect_stroke(Rect::from_min_max(pt(3.0, 5.5), pt(15.5, 15.0)), CornerRadius::same(1), st, StrokeKind::Middle);
+            line((7.0, 18.5), (12.0, 18.5));
+            painter.rect_stroke(Rect::from_min_max(pt(15.5, 9.5), pt(21.0, 19.5)), CornerRadius::same(1), st, StrokeKind::Middle);
         }
         UiIcon::Broadcast => {
             let center = pt(12.0, 12.0);
@@ -672,6 +679,84 @@ pub fn tone_button(
             text_galley,
             ink,
         );
+    }
+    response
+}
+
+/// Pill button matching `ButtonSize::Small` with a painted trailing dropdown chevron.
+pub fn dropdown_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: UiIcon,
+    tone: SemanticTone,
+) -> egui::Response {
+    let p = Palette::for_ui(ui);
+    let tc = p.tone(tone);
+    let height = 27.0;
+    let font_size = 11.5;
+    let pad_x = 11.0;
+    let icon_size = 13.0;
+    let gap = 6.0;
+    let caret_w = 8.0;
+    let caret_gap = 6.0;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::new(font_size, FontFamily::Proportional),
+        tc.text,
+    );
+    let width = pad_x * 2.0 + icon_size + gap + galley.size().x + caret_gap + caret_w;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
+        let fill = if !enabled {
+            darken(tc.fill, 14)
+        } else if pressed {
+            darken(tc.fill, 14)
+        } else if hovered {
+            lighten(tc.fill, 14)
+        } else {
+            tc.fill
+        };
+        let draw_rect = if pressed && enabled {
+            rect.translate(egui::vec2(0.0, 1.0))
+        } else {
+            rect
+        };
+        ui.painter().rect_filled(draw_rect, PILL_ROUNDING, fill);
+        if tc.has_border {
+            let stroke_col = if hovered && enabled {
+                lighten(tc.border, 24)
+            } else {
+                tc.border
+            };
+            ui.painter().rect_stroke(
+                draw_rect,
+                PILL_ROUNDING,
+                Stroke::new(1.0_f32, stroke_col),
+                StrokeKind::Inside,
+            );
+        }
+        let ink = if enabled { tc.text } else { p.text_muted };
+        let mut x = draw_rect.left() + pad_x;
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(x + icon_size * 0.5, draw_rect.center().y),
+            Vec2::splat(icon_size),
+        );
+        paint_icon(ui.painter(), icon_rect, icon, ink);
+        x += icon_size + gap;
+        let text_w = galley.size().x;
+        let text_pos = Pos2::new(x, draw_rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, ink);
+        let cx = x + text_w + caret_gap + caret_w * 0.5;
+        let cy = draw_rect.center().y;
+        let caret = Stroke::new(1.4_f32, ink);
+        ui.painter().line_segment([Pos2::new(cx - 3.2, cy - 1.4), Pos2::new(cx, cy + 2.0)], caret);
+        ui.painter().line_segment([Pos2::new(cx, cy + 2.0), Pos2::new(cx + 3.2, cy - 1.4)], caret);
     }
     response
 }
