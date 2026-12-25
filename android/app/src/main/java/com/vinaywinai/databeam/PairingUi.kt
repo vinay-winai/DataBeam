@@ -1152,14 +1152,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         label(container, "Pin keeps a device in the 10 active remote slots.", size = 11.5f)
             .setTextColor(ThemeTokens.textMuted)
     }
-    val autoThumbTint = android.content.res.ColorStateList(
-        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-        intArrayOf(ThemeTokens.successText, ThemeTokens.textMuted),
-    )
-    val autoTrackTint = android.content.res.ColorStateList(
-        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-        intArrayOf(ThemeTokens.tone(MainActivity.ButtonTone.SUCCESS).stroke ?: ThemeTokens.successText, ThemeTokens.borderSubtle),
-    )
+    val (autoThumbTint, autoTrackTint) = successSwitchTints()
     for (i in 0 until peerCount) {
         val peer = cfg.peers.optJSONObject(i) ?: continue
         val pid = peer.optString("id")
@@ -1260,6 +1253,15 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     }
 }
 
+internal fun successSwitchTints(): Pair<android.content.res.ColorStateList, android.content.res.ColorStateList> =
+    android.content.res.ColorStateList(
+        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+        intArrayOf(ThemeTokens.successText, ThemeTokens.textMuted),
+    ) to android.content.res.ColorStateList(
+        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+        intArrayOf(ThemeTokens.tone(MainActivity.ButtonTone.SUCCESS).stroke ?: ThemeTokens.successText, ThemeTokens.borderSubtle),
+    )
+
 internal fun MainActivity.openActiveOfferPeerPicker() {
     initPairing()
     val draft = currentOfferDraft(TransferService.state(this)) ?: run {
@@ -1279,38 +1281,72 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
         }
         return
     }
+    val hasPaired = items.any { it.first == "paired" }
     showPairedSheet("Send to device") { sheet, d ->
-        val hosting = LocalWifiHandoff.isHosting()
-        lateinit var hotspotBtn: Button
-        hotspotBtn = actionButton(
-            sheet,
-            if (hosting) "Stop direct Wi-Fi hotspot" else "Start direct Wi-Fi hotspot",
-            if (hosting) MainActivity.ButtonTone.SUCCESS else MainActivity.ButtonTone.SECONDARY,
-            MainActivity.ButtonSize.STANDARD,
-            iconRes = R.drawable.ic_broadcast,
-        ) {
-            if (hosting) {
-                LocalWifiHandoff.stopHost()
-                d.dismiss()
-                showTopToast("Direct Wi-Fi hotspot stopped.", 2_200L)
-                openActiveOfferPeerPicker()
-            } else {
+        if (hasPaired || LocalWifiHandoff.isHosting()) {
+            val (thumbTint, trackTint) = successSwitchTints()
+            var updatingSwitch = false
+            val hotspotCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = cardSurface(ThemeTokens.bgCard, radiusDp = 12)
+                sheet.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+            }
+            val hotspotText = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                hotspotCard.addView(this, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(10) })
+            }
+            val hotspotTitle = TextView(this).apply {
+                text = "Direct Wi-Fi hotspot"
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                hotspotText.addView(this, LinearLayout.LayoutParams(-1, -2))
+            }
+            val hotspotSubtitle = TextView(this).apply {
+                textSize = 12f
+                setTextColor(ThemeTokens.textMuted)
+                hotspotText.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+            }
+            val hotspotSwitch = Switch(this).apply {
+                thumbTintList = thumbTint
+                trackTintList = trackTint
+                contentDescription = "Direct Wi-Fi hotspot"
+                hotspotCard.addView(this, LinearLayout.LayoutParams(-2, -2))
+            }
+            fun applyHotspotUi(checked: Boolean, starting: Boolean) {
+                updatingSwitch = true
+                hotspotSwitch.isChecked = checked
+                hotspotSwitch.isEnabled = !starting
+                hotspotCard.alpha = if (starting) 0.72f else 1f
+                hotspotTitle.setTextColor(if (checked && !starting) ThemeTokens.successText else ink)
+                hotspotSubtitle.text = when {
+                    starting -> "Starting hotspot…"
+                    checked -> "Ready — pick a paired device below to send"
+                    else -> "Optional faster link for paired devices"
+                }
+                updatingSwitch = false
+            }
+            applyHotspotUi(checked = LocalWifiHandoff.isHosting(), starting = false)
+            hotspotSwitch.setOnCheckedChangeListener { _, checked ->
+                if (updatingSwitch) return@setOnCheckedChangeListener
+                if (!checked) {
+                    LocalWifiHandoff.stopHost()
+                    applyHotspotUi(checked = false, starting = false)
+                    showTopToast("Direct Wi-Fi hotspot stopped.", 2_200L)
+                    return@setOnCheckedChangeListener
+                }
                 val startHotspot = {
-                    hotspotBtn.isEnabled = false
-                    hotspotBtn.alpha = 0.6f
-                    hotspotBtn.text = "Starting direct Wi-Fi…"
+                    if (d.isShowing) applyHotspotUi(checked = true, starting = true)
                     showTopToast("Starting direct Wi-Fi hotspot…", 2_400L)
                     LocalWifiHandoff.startHost(
                         this,
                         onReady = {
-                            d.dismiss()
-                            openActiveOfferPeerPicker()
+                            if (d.isShowing) applyHotspotUi(checked = true, starting = false)
                             showTopToast("Direct Wi-Fi ready. Pick a paired device.", 2_800L)
                         },
                         onError = { err ->
-                            hotspotBtn.isEnabled = true
-                            hotspotBtn.alpha = 1f
-                            hotspotBtn.text = "Start direct Wi-Fi hotspot"
+                            if (d.isShowing) applyHotspotUi(checked = false, starting = false)
                             showTopToast(err, 3_500L)
                         },
                     )
@@ -1318,21 +1354,24 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
                 if (LocalWifiHandoff.hasHostPermission(this)) {
                     startHotspot()
                 } else {
+                    applyHotspotUi(checked = true, starting = true)
                     onLocalWifiPermissionGranted = startHotspot
+                    onLocalWifiPermissionDenied = {
+                        if (d.isShowing) applyHotspotUi(checked = false, starting = false)
+                    }
                     localWifiPermission.launch(LocalWifiHandoff.requiredHostPermissions())
                 }
             }
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).apply {
-                width = LinearLayout.LayoutParams.MATCH_PARENT
-                marginEnd = 0
-                bottomMargin = dp(10)
-            }
+            sheet.addView(TextView(this).apply {
+                text = "Choose a device"
+                textSize = 12f
+                setTextColor(ThemeTokens.textMuted)
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
         }
-        val activeDraft = currentOfferDraft(TransferService.state(this)) ?: draft
         for ((kind, id, label) in items) {
             button(sheet, label) {
                 d.dismiss()
+                val activeDraft = currentOfferDraft(TransferService.state(this)) ?: draft
                 val sendDraft = if (kind == "paired") {
                     activeDraft
                 } else {
