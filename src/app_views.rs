@@ -584,7 +584,7 @@ impl DataBeamApp {
         ui.add_space(4.0);
         ui.columns(2, |columns| {
             let pair_size = Vec2::new(columns[0].available_width(), 34.0);
-            if columns[0].add(egui::Button::new("Pair device").min_size(pair_size).wrap()).clicked() {
+            if columns[0].add(egui::Button::new("Show pairing QR").min_size(pair_size).wrap()).clicked() {
                 let ctx = columns[0].ctx().clone();
                 self.start_host_modal(&ctx);
             }

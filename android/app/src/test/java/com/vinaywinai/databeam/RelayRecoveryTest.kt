@@ -639,4 +639,15 @@ class RelayRecoveryTest {
         )
         assertEquals(listOf(targets.last()),result)
     }
+
+    @Test fun failureMessageExplainsConnectionAbortAndNetworkDown() {
+        assertEquals(
+            "Network connection dropped mid-transfer.",
+            RelayRecovery.failureMessage("read tcp 10.0.0.2:44321->2.getcroc.com:9009: software caused connection abort", 1),
+        )
+        assertEquals(
+            "Network is unreachable. Check Wi-Fi or mobile data.",
+            RelayRecovery.failureMessage("write tcp: network is down", 1),
+        )
+    }
 }

@@ -1413,13 +1413,15 @@ pub(super) fn croc_send_command(
         cmd.arg("--disable-clipboard");
     }
     cmd.arg("send");
+    if !opts.easy_sendme && !opts.browser_send {
+        cmd.args(opts.route_preference.file_arguments());
+    }
     if opts.text_mode {
         if let Some(path) = text_file {
             cmd.arg("--text").arg("-");
             cmd.env("DATABEAM_CROC_TEXT_FILE", path);
         }
     } else {
-        cmd.args(opts.route_preference.file_arguments());
         cmd.env("DATABEAM_CROC_FILE_DIGEST", "1");
         // Stop option parsing so a filename beginning with '-' is a path.
         cmd.arg("--").args(paths);

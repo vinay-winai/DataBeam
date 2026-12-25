@@ -5,6 +5,8 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
@@ -20,10 +22,13 @@ import java.util.ArrayDeque
 class LanDiscovery(private val context: Context) {
     companion object {
         private const val SERVICE_TYPE = "_databeam._udp."
+        private const val LOST_DEBOUNCE_MS = 12_000L
     }
 
     private val nsd = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingRemovals = mutableMapOf<String, Runnable>()
     private var multicastLock: WifiManager.MulticastLock? = null
     private val instanceName = buildInstanceName()
 
@@ -65,9 +70,11 @@ class LanDiscovery(private val context: Context) {
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (!active) return
-                if (serviceInfo.serviceName == instanceName || serviceInfo.serviceName == registeredName) return
+                val name = serviceInfo.serviceName ?: return
+                if (name == instanceName || name == registeredName) return
+                cancelPendingRemoval(name)
                 synchronized(resolveQueue) {
-                    if (resolveQueue.size < 32 && resolveQueue.none { it.serviceName == serviceInfo.serviceName }) {
+                    if (resolveQueue.size < 32 && resolveQueue.none { it.serviceName == name }) {
                         resolveQueue.addLast(serviceInfo)
                     }
                 }
@@ -75,8 +82,9 @@ class LanDiscovery(private val context: Context) {
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                if (serviceInfo.serviceName == instanceName) return
-                NativeBridge.pairingRemoveLanPeer(serviceInfo.serviceName)
+                val name = serviceInfo.serviceName ?: return
+                if (name == instanceName) return
+                schedulePendingRemoval(name)
             }
         }
 
@@ -186,9 +194,41 @@ class LanDiscovery(private val context: Context) {
             unregisterIfNeeded(manager)
         }
         synchronized(resolveQueue) { resolveQueue.clear() }
+        clearPendingRemovals()
         resolving = false
         releaseMulticastLock()
         runCatching { NativeBridge.pairingClearLanPeers() }
+    }
+
+    private fun schedulePendingRemoval(name: String) {
+        val task = Runnable {
+            val shouldRemove = synchronized(pendingRemovals) {
+                pendingRemovals.remove(name) != null && active
+            }
+            if (shouldRemove) {
+                NativeBridge.pairingRemoveLanPeer(name)
+            }
+        }
+        synchronized(pendingRemovals) {
+            pendingRemovals.remove(name)?.let(mainHandler::removeCallbacks)
+            if (active) {
+                pendingRemovals[name] = task
+                mainHandler.postDelayed(task, LOST_DEBOUNCE_MS)
+            }
+        }
+    }
+
+    private fun cancelPendingRemoval(name: String) {
+        synchronized(pendingRemovals) {
+            pendingRemovals.remove(name)?.let(mainHandler::removeCallbacks)
+        }
+    }
+
+    private fun clearPendingRemovals() {
+        synchronized(pendingRemovals) {
+            pendingRemovals.values.forEach(mainHandler::removeCallbacks)
+            pendingRemovals.clear()
+        }
     }
 
     private fun unregisterIfNeeded(manager: NsdManager) {
@@ -233,6 +273,7 @@ class LanDiscovery(private val context: Context) {
         if (!active) return
         val name = serviceInfo.serviceName ?: return
         if (name == instanceName || name == registeredName) return
+        cancelPendingRemoval(name)
         val port = serviceInfo.port
         if (port <= 0) return
         val ips = JSONArray()

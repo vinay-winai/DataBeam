@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 
 const PAIRED_DEVICES_FILE: &str = "paired-devices.json";
 const PAIRED_DEVICES_AAD: &[u8] = b"databeam:paired-devices:v1";
+const INCOMING_OFFER_TTL: Duration = Duration::from_secs(180);
+const ACCEPTED_OFFER_DEDUP_TTL: Duration = Duration::from_secs(600);
+const MAX_ACCEPTED_OFFER_KEYS: usize = 32;
 
 #[derive(Clone)]
 pub(crate) struct IncomingOfferPrompt {
@@ -36,6 +39,19 @@ pub(crate) struct IncomingOfferPrompt {
     pub(crate) total_bytes: u64,
     pub(crate) peer_vpn: bool,
     pub(crate) uses_custom_relay: bool,
+    pub(crate) received_at: Instant,
+}
+
+impl IncomingOfferPrompt {
+    fn dedup_key(&self) -> String {
+        let peer = self
+            .peer_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("unpaired:{}", self.peer_name));
+        format!("{peer}|{:?}|{}", self.engine, self.secret_value)
+    }
 }
 
 #[derive(Clone)]
@@ -63,6 +79,7 @@ pub(crate) struct PairingUiState {
     pub(crate) modal: Option<PairingModalState>,
     pub(crate) reset_confirm_open: bool,
     pub(crate) incoming_queue: VecDeque<IncomingOfferPrompt>,
+    pub(crate) accepted_offer_keys: VecDeque<(String, Instant)>,
     pub(crate) pending_offer_target: Option<PendingOfferTarget>,
     pub(crate) dispatched_offer_for_code: Option<String>,
     pub(crate) status_note: Option<String>,
@@ -210,7 +227,9 @@ fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &Pa
     for lp in &snapshot.lan_peers {
         let display = match &lp.paired_peer_id {
             Some(pid) => {
-                shown.insert(pid.as_str());
+                if !shown.insert(pid.as_str()) {
+                    continue;
+                }
                 format!("{} (LAN)", disambiguated_peer_name(&lp.display_name, pid, &counts))
             }
             None => format!("{} (Unpaired LAN)", lp.display_name),
@@ -301,10 +320,48 @@ impl DataBeamApp {
         if self.pairing.last_snapshot_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
             self.refresh_pairing_snapshot();
         }
-        if self.pairing.modal.is_some() || self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan {
+        if self.pairing.modal.is_some()
+            || !self.pairing.incoming_queue.is_empty()
+            || self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan
+        {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        self.prune_expired_incoming_offers();
         self.maybe_dispatch_pending_pairing_offer();
+    }
+
+    fn prune_accepted_offer_keys(&mut self) {
+        let now = Instant::now();
+        self.pairing.accepted_offer_keys.retain(|(_, expires)| now < *expires);
+        while self.pairing.accepted_offer_keys.len() > MAX_ACCEPTED_OFFER_KEYS {
+            self.pairing.accepted_offer_keys.pop_front();
+        }
+    }
+
+    fn record_accepted_offer(&mut self, prompt: &IncomingOfferPrompt) {
+        let key = prompt.dedup_key();
+        self.pairing.accepted_offer_keys.retain(|(k, _)| k != &key);
+        self.pairing
+            .accepted_offer_keys
+            .push_back((key, Instant::now() + ACCEPTED_OFFER_DEDUP_TTL));
+        self.prune_accepted_offer_keys();
+    }
+
+    fn is_duplicate_or_recently_accepted_offer(&mut self, prompt: &IncomingOfferPrompt) -> bool {
+        self.prune_accepted_offer_keys();
+        let key = prompt.dedup_key();
+        self.pairing.accepted_offer_keys.iter().any(|(k, _)| k == &key)
+            || self.pairing.incoming_queue.iter().any(|p| p.dedup_key() == key)
+    }
+
+    fn prune_expired_incoming_offers(&mut self) {
+        let before = self.pairing.incoming_queue.len();
+        self.pairing
+            .incoming_queue
+            .retain(|p| p.received_at.elapsed() < INCOMING_OFFER_TTL);
+        if self.pairing.incoming_queue.len() < before {
+            self.show_toast("Incoming transfer offer expired.".into(), WARNING);
+        }
     }
 
     fn handle_pairing_event(&mut self, ev: PairingEvent) {
@@ -339,6 +396,8 @@ impl DataBeamApp {
             }
             PairingEvent::PeerRevoked { peer_id } => {
                 self.pairing.incoming_queue.retain(|p| p.peer_id.as_deref() != Some(peer_id.as_str()));
+                let prefix = format!("{peer_id}|");
+                self.pairing.accepted_offer_keys.retain(|(k, _)| !k.starts_with(&prefix));
                 self.refresh_pairing_snapshot();
             }
             PairingEvent::WanPeerPromoted { peer_id, last_wan_used_secs } => {
@@ -392,7 +451,16 @@ impl DataBeamApp {
                 let prompt = IncomingOfferPrompt {
                     peer_id, peer_name, paired, engine, secret_value, summary,
                     total_bytes, peer_vpn, uses_custom_relay,
+                    received_at: Instant::now(),
                 };
+                if self.is_duplicate_or_recently_accepted_offer(&prompt) {
+                    if auto_accept {
+                        if let Some(mgr) = &self.pairing.manager {
+                            mgr.resolve_auto_accept(&offer_id, false);
+                        }
+                    }
+                    return;
+                }
                 let can_auto = auto_accept
                     && paired
                     && self.transfer_state != TransferState::Running
@@ -412,7 +480,9 @@ impl DataBeamApp {
                         mgr.resolve_auto_accept(&offer_id, did_auto);
                     }
                 }
-                if !did_auto && self.pairing.incoming_queue.len() < 8 {
+                if did_auto {
+                    self.record_accepted_offer(&prompt);
+                } else if self.pairing.incoming_queue.len() < 8 {
                     self.pairing.incoming_queue.push_back(prompt);
                 }
             }
@@ -743,6 +813,7 @@ impl DataBeamApp {
         let Some(mut modal) = self.pairing.modal.take() else { return; };
         let mut open = true;
         let mut close_and_cancel = false;
+        let mut switch_to_join = false;
         let mut confirm_decision = None;
         let mut start_join = None;
         let p = Palette::for_ctx(ctx);
@@ -767,7 +838,10 @@ impl DataBeamApp {
                         ui.horizontal(|ui| { ui.spinner(); ui.label("Preparing one-time pairing QR..."); });
                     }
                     ui.add_space(6.0);
-                    if ui.button("Cancel").clicked() { close_and_cancel = true; }
+                    ui.horizontal(|ui| {
+                        if ui.button("Enter pairing code").clicked() { switch_to_join = true; }
+                        if widgets::ghost_button(ui, "Cancel").clicked() { close_and_cancel = true; }
+                    });
                 }
                 PairingModalState::HostConfirm { session_id, peer_name, confirm_code } => {
                     ui.label(format!("Pair with {peer_name}?"));
@@ -826,7 +900,16 @@ impl DataBeamApp {
                 self.pairing.modal = None;
             }
         }
-        if !open || close_and_cancel {
+        if switch_to_join {
+            if let Some(mgr) = self.pairing.manager.clone() {
+                mgr.cancel_pairing();
+            }
+            self.pairing.modal = Some(PairingModalState::JoinEntry {
+                code_input: String::new(),
+                error: None,
+                connecting: false,
+            });
+        } else if !open || close_and_cancel {
             if let Some(mgr) = self.pairing.manager.clone() {
                 mgr.cancel_pairing();
             }
@@ -882,6 +965,8 @@ impl DataBeamApp {
                 if prompt.total_bytes > 0 {
                     ui.label(format!("Size: {}", backend::format_size_unit(prompt.total_bytes)));
                 }
+                let rem = INCOMING_OFFER_TTL.saturating_sub(prompt.received_at.elapsed()).as_secs();
+                ui.label(RichText::new(format!("Expires in {}:{:02}", rem / 60, rem % 60)).size(11.0).color(p.text_muted));
                 if prompt.engine == OfferEngine::Croc && prompt.uses_custom_relay {
                     ui.label(RichText::new("Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting.").size(11.0).color(p.warning_text));
                 }
@@ -897,7 +982,10 @@ impl DataBeamApp {
             });
         if accept {
             if let Some(item) = self.pairing.incoming_queue.pop_front() {
-                self.accept_incoming_offer(item, false);
+                self.accept_incoming_offer(item.clone(), false);
+                if self.transfer_state == TransferState::Running {
+                    self.record_accepted_offer(&item);
+                }
             }
         } else if decline {
             self.pairing.incoming_queue.pop_front();

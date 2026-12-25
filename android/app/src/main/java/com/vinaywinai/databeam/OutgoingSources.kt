@@ -21,7 +21,7 @@ import java.text.Normalizer
 import java.util.UUID
 
 /** Named aliases to held provider descriptors; no payload copy for ordinary seekable files. */
-class OutgoingSources(private val context:Context,val directory:File,private val stopped:()->Boolean,private val copying:()->Unit,private val allowRestrictedDescriptors:Boolean=false):Closeable {
+class OutgoingSources(private val context:Context,val directory:File,private val stopped:()->Boolean,private val copying:()->Unit,private val allowRestrictedDescriptors:Boolean=false,private val preferDescriptorBroker:Boolean=false):Closeable {
     private data class Entry(val uri: Uri, val name: String, val folder: Boolean = false)
 
     private val held=mutableListOf<AssetFileDescriptor>()
@@ -126,14 +126,18 @@ class OutgoingSources(private val context:Context,val directory:File,private val
             if(seekable){
                 val fd=source.parcelFileDescriptor.fd
                 val procPath="/proc/${Process.myPid()}/fd/$fd"
-                val canReopen=runCatching{java.io.FileInputStream(procPath).use{true}}.getOrDefault(false)
-                val canPass= !canReopen && allowRestrictedDescriptors && runCatching{
+                fun probePread():Boolean = allowRestrictedDescriptors && runCatching{
                     Os.fstat(source.fileDescriptor).st_size==0L ||
                         Os.pread(source.fileDescriptor,ByteArray(1),0,1,0)==1
                 }.getOrDefault(false)
-                if(canReopen || canPass){
-                    Os.symlink(if(canPass)"databeam-fd:$fd" else procPath,target.absolutePath)
-                    if(canPass)restrictedDescriptors[target]=source
+                // Child processes (Croc) cannot follow /proc/<ppid>/fd/<fd> on release
+                // builds (PR_SET_DUMPABLE=0 + hidepid=invisible), so pass FDs via SCM_RIGHTS.
+                val canPass=preferDescriptorBroker && probePread()
+                val canReopen=!preferDescriptorBroker && runCatching{java.io.FileInputStream(procPath).use{true}}.getOrDefault(false)
+                val useBroker=canPass || (!preferDescriptorBroker && !canReopen && probePread())
+                if(useBroker || canReopen){
+                    Os.symlink(if(useBroker)"databeam-fd:$fd" else procPath,target.absolutePath)
+                    if(useBroker)restrictedDescriptors[target]=source
                     held.add(source);aliases.add(target);descriptor=null;referenced++;return target
                 }
             }

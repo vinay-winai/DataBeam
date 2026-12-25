@@ -27,6 +27,15 @@ import org.json.JSONObject
 import java.util.UUID
 
 private const val PENDING_TARGET_TTL_MS = 30_000L
+private const val INCOMING_OFFER_TTL_MS = 180_000L
+private const val ACCEPTED_OFFER_DEDUP_TTL_MS = 600_000L
+private const val MAX_ACCEPTED_OFFER_KEYS = 32
+
+internal fun incomingOfferDedupKey(ev: JSONObject): String {
+    val peer = ev.optString("peer_id").takeIf { it.isNotBlank() && it != "null" }
+        ?: "unpaired:${ev.optString("peer_name")}"
+    return "$peer|${ev.optString("engine")}|${ev.optString("secret_value")}"
+}
 
 internal class PairingSessionState {
     var initialized = false
@@ -47,6 +56,8 @@ internal class PairingSessionState {
     var incomingDialog: Dialog? = null
     var displayedIncomingOffer: JSONObject? = null
     val incomingQueue = ArrayDeque<JSONObject>()
+    val acceptedOfferKeys = LinkedHashMap<String, Long>()
+    var incomingExpiresView: TextView? = null
     var pendingTargetKind = ""
     var pendingTargetId = ""
     var pendingTargetName = ""
@@ -139,7 +150,60 @@ internal fun MainActivity.pollPairing() {
         refreshPairingSettingsPeerStatuses()
     }
     maybeDispatchPendingPairingOffer()
+    pruneExpiredIncomingOffers(now)
     renderNextIncomingOfferIfIdle()
+}
+
+private fun MainActivity.pruneAcceptedOfferKeys(nowMs: Long) {
+    val it = pairingState.acceptedOfferKeys.entries.iterator()
+    while (it.hasNext()) {
+        if (nowMs >= it.next().value) it.remove()
+    }
+    while (pairingState.acceptedOfferKeys.size > MAX_ACCEPTED_OFFER_KEYS) {
+        val first = pairingState.acceptedOfferKeys.entries.iterator()
+        if (!first.hasNext()) break
+        first.next()
+        first.remove()
+    }
+}
+
+private fun MainActivity.recordAcceptedOffer(ev: JSONObject, nowMs: Long = SystemClock.elapsedRealtime()) {
+    val key = incomingOfferDedupKey(ev)
+    pairingState.acceptedOfferKeys.remove(key)
+    pairingState.acceptedOfferKeys[key] = nowMs + ACCEPTED_OFFER_DEDUP_TTL_MS
+    pruneAcceptedOfferKeys(nowMs)
+}
+
+private fun MainActivity.isDuplicateOrRecentlyAcceptedOffer(ev: JSONObject, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+    pruneAcceptedOfferKeys(nowMs)
+    val key = incomingOfferDedupKey(ev)
+    if (key in pairingState.acceptedOfferKeys) return true
+    if (pairingState.displayedIncomingOffer?.let(::incomingOfferDedupKey) == key) return true
+    return pairingState.incomingQueue.any { incomingOfferDedupKey(it) == key }
+}
+
+private fun MainActivity.pruneExpiredIncomingOffers(nowMs: Long) {
+    val expiredAny = pairingState.incomingQueue.removeAll { ev ->
+        val receivedAt = ev.optLong("_receivedAtMs")
+        receivedAt > 0L && nowMs - receivedAt >= INCOMING_OFFER_TTL_MS
+    }
+    val displayed = pairingState.displayedIncomingOffer
+    if (displayed != null) {
+        val receivedAt = displayed.optLong("_receivedAtMs")
+        val remainingMs = INCOMING_OFFER_TTL_MS - (nowMs - receivedAt)
+        if (receivedAt > 0L && remainingMs <= 0L) {
+            pairingState.incomingDialog?.dismiss()
+            pairingState.incomingDialog = null
+            pairingState.displayedIncomingOffer = null
+            pairingState.incomingExpiresView = null
+            Toast.makeText(this, "Incoming transfer offer expired.", Toast.LENGTH_SHORT).show()
+        } else if (receivedAt > 0L) {
+            val secs = (remainingMs / 1000L).coerceAtLeast(0L)
+            pairingState.incomingExpiresView?.text = "Expires in ${secs / 60}:%02d".format(secs % 60)
+        }
+    } else if (expiredAny) {
+        Toast.makeText(this, "Incoming transfer offer expired.", Toast.LENGTH_SHORT).show()
+    }
 }
 
 private fun MainActivity.handlePairingEvent(ev: JSONObject) {
@@ -209,10 +273,13 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
         "peer_revoked" -> {
             val pid = ev.optString("peer_id")
             pairingState.incomingQueue.removeAll { it.optString("peer_id") == pid }
+            val prefix = "$pid|"
+            pairingState.acceptedOfferKeys.keys.removeAll { it.startsWith(prefix) }
             if (pairingState.displayedIncomingOffer?.optString("peer_id") == pid) {
                 pairingState.incomingDialog?.dismiss()
                 pairingState.incomingDialog = null
                 pairingState.displayedIncomingOffer = null
+                pairingState.incomingExpiresView = null
             }
             refreshPairingSnapshot(force = true)
             refreshPairingSendBar()
@@ -244,6 +311,14 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             Toast.makeText(this, "LAN discovery reverted to Paired only.", Toast.LENGTH_LONG).show()
         }
         "incoming_offer" -> {
+            val nowMs = SystemClock.elapsedRealtime()
+            val duplicate = isDuplicateOrRecentlyAcceptedOffer(ev, nowMs)
+            if (duplicate) {
+                if (ev.optBoolean("auto_accept")) {
+                    runCatching { NativeBridge.pairingResolveAutoAccept(ev.optString("offer_id"), false) }
+                }
+                return
+            }
             val paired = ev.optBoolean("paired")
             val autoAccept = ev.optBoolean("auto_accept")
             val customRelay = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
@@ -254,10 +329,14 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             if (autoAccept) {
                 runCatching { NativeBridge.pairingResolveAutoAccept(ev.optString("offer_id"), didAuto) }
             }
-            if (didAuto) return
+            if (didAuto) {
+                recordAcceptedOffer(ev, nowMs)
+                return
+            }
             if (paired && autoAccept && !hasEnoughFreeSpace(totalBytes)) {
                 Toast.makeText(this, "Auto-accept skipped: not enough free space.", Toast.LENGTH_LONG).show()
             }
+            ev.put("_receivedAtMs", nowMs)
             if (pairingState.incomingQueue.size < 8) pairingState.incomingQueue.addLast(ev)
             renderNextIncomingOfferIfIdle()
         }
@@ -380,7 +459,15 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
             textSize = 14f
             setTextColor(Color.rgb(214, 220, 232))
             setLineSpacing(dp(3).toFloat(), 1f)
-        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn) 10 else 16) })
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+        val remSecs = ((INCOMING_OFFER_TTL_MS - (SystemClock.elapsedRealtime() - ev.optLong("_receivedAtMs"))) / 1000L).coerceAtLeast(0L)
+        val expiresView = TextView(this).apply {
+            text = "Expires in ${remSecs / 60}:%02d".format(remSecs % 60)
+            textSize = 12f
+            setTextColor(Color.rgb(156, 166, 184))
+        }
+        pairingState.incomingExpiresView = expiresView
+        body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn) 10 else 16) })
         if (customRelayWarn) {
             body.addView(TextView(this).apply {
                 text = "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
@@ -401,6 +488,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         }
         button(actions, "Accept", emphasized = true) {
             if (acceptIncomingOffer(ev, auto = false)) {
+                recordAcceptedOffer(ev)
                 pairingState.incomingQueue.removeAll { it === ev }
             }
             d.dismiss()
@@ -413,6 +501,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         if (pairingState.incomingDialog === dialog) {
             pairingState.incomingDialog = null
             pairingState.displayedIncomingOffer = null
+            pairingState.incomingExpiresView = null
         }
     }
 }
@@ -494,20 +583,28 @@ private fun MainActivity.dispatchPairingOffer(kind: String, id: String, name: St
 
 private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<Triple<String, String, String>> {
     val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
+    val nameCounts = peerNameCounts(cfg.peers)
     val items = mutableListOf<Triple<String, String, String>>()
     val shown = mutableSetOf<String>()
     for (i in 0 until lanPeers.length()) {
         val lp = lanPeers.optJSONObject(i) ?: continue
         val pid = lp.optString("paired_peer_id").takeIf { it.isNotEmpty() && it != "null" }
-        if (pid != null) shown.add(pid)
-        val label = if (pid != null) "${lp.optString("display_name")} (LAN)" else "${lp.optString("display_name")} (Unpaired LAN)"
-        items.add(Triple(if (pid != null) "paired" else "lan", pid ?: lp.optString("key"), label))
+        if (pid != null) {
+            if (!shown.add(pid)) continue
+            val name = disambiguatedPeerName(lp.optString("display_name"), pid, nameCounts)
+            items.add(Triple("paired", pid, "$name (LAN)"))
+        } else {
+            items.add(Triple("lan", lp.optString("key"), "${lp.optString("display_name")} (Unpaired LAN)"))
+        }
     }
     if (cfg.wanEnabled) {
         for (i in 0 until cfg.peers.length()) {
             val peer = cfg.peers.optJSONObject(i) ?: continue
             val pid = peer.optString("id")
-            if (pid !in shown) items.add(Triple("paired", pid, "${peer.optString("name")} (WAN)"))
+            if (pid !in shown) {
+                val name = disambiguatedPeerName(peer.optString("name"), pid, nameCounts)
+                items.add(Triple("paired", pid, "$name (WAN)"))
+            }
         }
     }
     return items
@@ -584,6 +681,11 @@ internal fun MainActivity.openPairHostDialog() {
                 Toast.makeText(this, "Pairing code copied", Toast.LENGTH_SHORT).show()
             }
         }.apply { visibility = View.GONE }
+        button(sheet, "Scan QR or enter code") {
+            NativeBridge.pairingCancel()
+            d.dismiss()
+            openPairJoinDialog()
+        }
         button(sheet, "Cancel") {
             NativeBridge.pairingCancel()
             d.dismiss()

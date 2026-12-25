@@ -1225,10 +1225,10 @@ object RelayRecovery {
         if(lower.contains("connection refused")){
             return "Connection was refused by the relay or sender."
         }
-        if(lower.contains("connection reset") || lower.contains("broken pipe") || lower.contains("use of closed network connection")){
+        if(lower.contains("connection reset") || lower.contains("broken pipe") || lower.contains("use of closed network connection") || lower.contains("software caused connection abort") || lower.contains("connection aborted")){
             return "Network connection dropped mid-transfer."
         }
-        if(lower.contains("network is unreachable") || lower.contains("no route to host")){
+        if(lower.contains("network is unreachable") || lower.contains("no route to host") || lower.contains("network is down")){
             return "Network is unreachable. Check Wi-Fi or mobile data."
         }
         if(lower.contains("peer error:") && lower.contains("refusing files")){
@@ -1247,9 +1247,9 @@ object RelayRecovery {
                 lower=="eof" || lower.endsWith(": eof") || lower.contains("unexpected eof") ||
                 listOf(
                     "could not", "relay connection failed", "error:", "peer error:", "failed:", "password", "passphrase", "pake",
-                    "permission denied", "room not found", "room is full", "connection reset", "connection refused",
+                    "permission denied", "room not found", "room is full", "connection reset", "connection refused", "software caused connection abort", "connection aborted",
                     "timed out", "i/o timeout", "context deadline exceeded", "use of closed network connection",
-                    "broken pipe", "network is unreachable", "no route to host", "relay closed", "lookup ",
+                    "broken pipe", "network is unreachable", "no route to host", "network is down", "relay closed", "lookup ",
                     "decompress", "corrupt input", "no such file", "no public relay", "sharing different files", "text was sent",
                     "cannot verify this sender", "no saved file list", "verification failed for", "the saved partial transfer was kept",
                     "waiting for peer to rejoin", "sas verification refused", "peer refused sas verification", "sas initialization/reveal timed out", "sas commitment mismatch", "sas verification requires", "--confirm requires sas support"

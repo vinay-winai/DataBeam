@@ -3288,6 +3288,50 @@ fn worker_pool_caps_total_threads_and_queues_excess() {
 }
 
 #[test]
+fn croc_send_command_passes_route_flags_for_text_and_skips_for_easy_sendme() {
+    let mut opts = super::CrocSendOptions::default();
+    opts.text_mode = true;
+    opts.route_preference = super::CrocRoutePreference::AlwaysRelay;
+    let text_file = std::path::Path::new("msg.txt");
+    let args: Vec<String> = super::croc_send_command(
+        "croc",
+        &opts,
+        &[],
+        Some("code-123"),
+        None,
+        Some(text_file),
+    )
+    .get_args()
+    .map(|arg| arg.to_string_lossy().into_owned())
+    .collect();
+    assert!(
+        args.windows(2).any(|w| w == ["--transport", "relay"]),
+        "AlwaysRelay text send must pass --transport relay: {args:?}"
+    );
+    assert!(
+        args.iter().any(|a| a == "--no-local"),
+        "AlwaysRelay text send must pass --no-local: {args:?}"
+    );
+
+    opts.easy_sendme = true;
+    let esm_args: Vec<String> = super::croc_send_command(
+        "croc",
+        &opts,
+        &[],
+        Some("code-123"),
+        None,
+        Some(text_file),
+    )
+    .get_args()
+    .map(|arg| arg.to_string_lossy().into_owned())
+    .collect();
+    assert!(
+        !esm_args.iter().any(|a| a == "--transport" || a == "--no-local"),
+        "EasySendMe handoff must not inherit Croc route flags: {esm_args:?}"
+    );
+}
+
+#[test]
 fn croc_send_command_passes_disable_clipboard_only_when_opted_out() {
     let mut opts = super::CrocSendOptions::default();
     let files = vec![std::path::PathBuf::from("sample.bin")];

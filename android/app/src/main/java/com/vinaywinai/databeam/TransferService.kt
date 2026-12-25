@@ -837,7 +837,8 @@ class TransferService : Service() {
         val useCroc=c.optString("mode")=="Croc"
         val sources=OutgoingSources(this,folder,{stopping.get()},
             {synchronized(this){state.put("phase","Copying provider file")};persist()},
-            allowRestrictedDescriptors=useCroc || runCatching{NativeBridge.supportsSendmeFileDescriptors()}.getOrDefault(false))
+            allowRestrictedDescriptors=useCroc || runCatching{NativeBridge.supportsSendmeFileDescriptors()}.getOrDefault(false),
+            preferDescriptorBroker=useCroc)
         outgoingSources=sources
         val selected=sources.addAll((0 until uris.length()).map{android.net.Uri.parse(uris.getString(it))})
         val files=if(c.optBoolean("skipDuplicateFiles",AppSettings.skipDuplicateFiles(this)))
@@ -1182,12 +1183,12 @@ class TransferService : Service() {
         if(c.optBoolean("confirmSas") && !(action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")))args.add("--confirm")
         if(action=="send") {
             args.add("send")
+            if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend")) {
+                args.addAll(CrocRoutePreference.fromStored(c.optString("crocRoutePreference")).fileArguments)
+            }
             // Croc reads piped text from DATABEAM_CROC_TEXT_FILE so stdin remains
             // dedicated to DATABEAM_CROC_SAS_GATE on both file and text transfers.
             if(sendText!=null) args.addAll(listOf("--text","-")) else {
-                if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend")) {
-                    args.addAll(CrocRoutePreference.fromStored(c.optString("crocRoutePreference")).fileArguments)
-                }
                 args.add("--");val paths=c.getJSONArray("paths")
                 for(i in 0 until paths.length())args.add(paths.getString(i))
             }

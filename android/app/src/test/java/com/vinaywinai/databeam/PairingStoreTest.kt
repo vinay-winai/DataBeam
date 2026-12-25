@@ -104,4 +104,13 @@ class PairingStoreTest {
         PairingStore.saveDeviceName(ctx, "ShouldNotOverwrite")
         assertEquals(bad, prefs.getString("__enc_pairing_v1", null))
     }
+
+    @Test fun incomingOfferDedupKeyHandlesPairedAndNullPeerId() {
+        val paired = JSONObject().put("peer_id", "p1").put("peer_name", "PC").put("engine", "croc").put("secret_value", "abc-123")
+        val unpairedNull = JSONObject().put("peer_id", JSONObject.NULL).put("peer_name", "Guest").put("engine", "sendme").put("secret_value", "tok")
+        val unpairedMissing = JSONObject().put("peer_name", "Guest").put("engine", "sendme").put("secret_value", "tok")
+        assertEquals("p1|croc|abc-123", incomingOfferDedupKey(paired))
+        assertEquals("unpaired:Guest|sendme|tok", incomingOfferDedupKey(unpairedNull))
+        assertEquals(incomingOfferDedupKey(unpairedNull), incomingOfferDedupKey(unpairedMissing))
+    }
 }

@@ -55,6 +55,8 @@ impl Drop for LanMdnsService {
     }
 }
 
+const LAN_LOST_DEBOUNCE: Duration = Duration::from_secs(12);
+
 fn run_mdns_loop(
     daemon: ServiceDaemon,
     manager: Arc<PairingManager>,
@@ -66,6 +68,7 @@ fn run_mdns_loop(
     let mut last_signature = String::new();
     let mut last_reconcile = Instant::now() - Duration::from_secs(60);
     let mut waiting_for_bind = false;
+    let mut pending_removals: HashMap<String, Instant> = HashMap::new();
     let own_prefix = format!("{instance_id}.");
 
     loop {
@@ -93,6 +96,7 @@ fn run_mdns_loop(
             } else if !should_browse && browse_rx.is_some() {
                 let _ = daemon.stop_browse(SERVICE_TYPE_LOCAL);
                 browse_rx = None;
+                pending_removals.clear();
                 manager.clear_lan_peers();
             }
             let desired = ad.filter(|info| {
@@ -127,11 +131,15 @@ fn run_mdns_loop(
         if let Some(rx) = browse_rx.as_ref() {
             while let Ok(event) = rx.try_recv() {
                 match event {
+                    ServiceEvent::ServiceFound(_, fullname) if !fullname.starts_with(&own_prefix) => {
+                        pending_removals.remove(&fullname);
+                    }
                     ServiceEvent::ServiceResolved(resolved) => {
                         let fullname = resolved.get_fullname();
                         if fullname.starts_with(&own_prefix) {
                             continue;
                         }
+                        pending_removals.remove(fullname);
                         let props: HashMap<String, String> = resolved
                             .get_properties()
                             .iter()
@@ -148,9 +156,21 @@ fn run_mdns_loop(
                         }
                     }
                     ServiceEvent::ServiceRemoved(_, fullname) if !fullname.starts_with(&own_prefix) => {
-                        manager.remove_lan_peer(&fullname);
+                        pending_removals.insert(fullname, Instant::now() + LAN_LOST_DEBOUNCE);
                     }
                     _ => {}
+                }
+            }
+            if !pending_removals.is_empty() {
+                let now = Instant::now();
+                let expired: Vec<String> = pending_removals
+                    .iter()
+                    .filter(|(_, deadline)| now >= **deadline)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in expired {
+                    pending_removals.remove(&name);
+                    manager.remove_lan_peer(&name);
                 }
             }
         }

@@ -700,11 +700,12 @@ impl PairingManager {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let mut lan_peers = Vec::new();
+            let mut paired_lan_by_id: HashMap<String, DiscoveredLanPeer> = HashMap::new();
+            let mut unpaired_lan_peers = Vec::new();
             for (key, entry) in &inner.lan_peers {
                 let matched = match_lan_peer_by_tags(&inner.peers, &entry.tags, now);
                 if let Some(peer) = matched {
-                    lan_peers.push(DiscoveredLanPeer {
+                    let candidate = DiscoveredLanPeer {
                         key: key.clone(),
                         paired_peer_id: Some(peer.id.clone()),
                         display_name: peer.name.clone(),
@@ -712,9 +713,18 @@ impl PairingManager {
                         addrs: entry.addrs.iter().map(|a| a.to_string()).collect(),
                         unpaired_accepting: false,
                         last_seen_secs: entry.last_seen_secs,
-                    });
+                    };
+                    let replace = paired_lan_by_id
+                        .get(&peer.id)
+                        .is_none_or(|prev| {
+                            (candidate.last_seen_secs, candidate.key.as_str())
+                                >= (prev.last_seen_secs, prev.key.as_str())
+                        });
+                    if replace {
+                        paired_lan_by_id.insert(peer.id.clone(), candidate);
+                    }
                 } else if mode == DiscoveryMode::EveryoneOnLan && entry.unpaired_accepting {
-                    lan_peers.push(DiscoveredLanPeer {
+                    unpaired_lan_peers.push(DiscoveredLanPeer {
                         key: key.clone(),
                         paired_peer_id: None,
                         display_name: entry.unpaired_name.clone().unwrap_or_else(|| "Nearby device".into()),
@@ -725,6 +735,8 @@ impl PairingManager {
                     });
                 }
             }
+            let mut lan_peers: Vec<DiscoveredLanPeer> =
+                paired_lan_by_id.into_values().chain(unpaired_lan_peers).collect();
             lan_peers.sort_by(|a, b| {
                 b.paired_peer_id
                     .is_some()
@@ -1325,13 +1337,18 @@ impl PairingManager {
             let peer = inner.peers[idx].clone();
             let sender_name = inner.device_name.clone();
             let wan_enabled = inner.wan_enabled;
-            let lan_target = inner.lan_peers.values().find_map(|entry| {
-                if now_secs.saturating_sub(entry.last_seen_secs) > LAN_PEER_TTL_SECS {
-                    return None;
-                }
-                match_lan_peer_by_tags(std::slice::from_ref(&peer), &entry.tags, now_secs)?;
-                Some((entry.endpoint_id, entry.addrs.clone()))
-            });
+            let lan_target = inner
+                .lan_peers
+                .values()
+                .filter_map(|entry| {
+                    if now_secs.saturating_sub(entry.last_seen_secs) > LAN_PEER_TTL_SECS {
+                        return None;
+                    }
+                    match_lan_peer_by_tags(std::slice::from_ref(&peer), &entry.tags, now_secs)?;
+                    Some((entry.last_seen_secs, entry.endpoint_id, entry.addrs.clone()))
+                })
+                .max_by_key(|(seen, _, _)| *seen)
+                .map(|(_, eid, addrs)| (eid, addrs));
             let lan_ep = inner.lan_router.as_ref().map(|r| r.endpoint().clone());
             let wake = inner.push_event(PairingEvent::PeerTxCounterUpdated {
                 peer_id: peer.id.clone(),
@@ -2309,6 +2326,38 @@ mod tests {
             mgr.update_lan_peer_from_txt(&format!("spam-{i}"), &ip, 1234, &make_txt(&SecretKey::generate()));
         }
         assert_eq!(mgr.inner.lock().unwrap().lan_peers.len(), MAX_LAN_PEERS);
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn snapshot_deduplicates_paired_lan_peers_and_keeps_newest() {
+        let psk = [0x5Au8; 32];
+        let peer = mk_peer("peer-dup", psk, PairRole::Initiator, PeerPolicy::Ask);
+        let mgr = PairingManager::new("Node".into(), DiscoveryMode::PairedOnly, None, false, vec![peer]).unwrap();
+        let ip = [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25))];
+        let tag = crate::pairing::identity::lan_tag_hex(&psk, crate::pairing::identity::lan_bucket(unix_now_secs()));
+        let make_txt = |sk: &SecretKey| {
+            let mut m = HashMap::new();
+            m.insert("v".into(), "1".into());
+            m.insert("e".into(), hex_encode(sk.public().as_bytes()));
+            m.insert("t0".into(), tag.clone());
+            m
+        };
+        let old_sk = SecretKey::generate();
+        let new_sk = SecretKey::generate();
+        mgr.update_lan_peer_from_txt("db-old", &ip, 1111, &make_txt(&old_sk));
+        mgr.update_lan_peer_from_txt("db-new", &ip, 2222, &make_txt(&new_sk));
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            let now = unix_now_secs();
+            inner.lan_peers.get_mut("db-old").unwrap().last_seen_secs = now.saturating_sub(20);
+            inner.lan_peers.get_mut("db-new").unwrap().last_seen_secs = now;
+        }
+        let snap = mgr.snapshot();
+        assert_eq!(snap.lan_peers.len(), 1);
+        assert_eq!(snap.lan_peers[0].paired_peer_id.as_deref(), Some("peer-dup"));
+        assert_eq!(snap.lan_peers[0].key, "db-new");
+        assert_eq!(snap.lan_peers[0].endpoint_id_hex, hex_encode(new_sk.public().as_bytes()));
         mgr.shutdown();
     }
 }
