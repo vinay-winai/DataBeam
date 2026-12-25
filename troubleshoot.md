@@ -3,9 +3,9 @@
 **Please join this group to participate in Google Play closed testing.**
 https://groups.google.com/g/databeam-closed-test
 
-## DataBeam 1.2.0 released
+## DataBeam 1.4.0 released
 
-`v1.2.0` (Desktop & Android `versionCode` 824, superseding `1.1.1`) splits local and peer VPN badges (header vs transfer card), adds WireSock VPN detection, fixes poisoned Sendme receive caches and pending peer-VPN wait hints, isolates Settings relay checks with a 5s staggered probe policy, updates custom relay UI & `croc-relays.json` to 8 relays, reduces release binary size (`opt-level = "s"`), and cleans up guides/UI wording.
+`v1.4.0` (Desktop & Android `versionCode` 825, superseding `1.2.0`; `1.3.0` skipped) adds **Paired Devices** (`LAN` + WAN `iroh`, `Pin + MRU-10`), **Everyone on LAN** (with 15-minute auto-revert, Quick actions Discovery pill/radar warning icon, Accept/Decline, and unpaired peer dedup), **Direct Wi-Fi hotspot** handoff (`LocalOnlyHotspot` sender switch card, `Join direct Wi-Fi` prioritized above Auto-accept, centered button icon, Android loopback bridge, and non-concurrent STA+AP warning), rebases Croc onto **`v11.7.5-databeam`** with faster LAN direct probes for text & small files and PQ receive link support, adds Android **Follow system / Light / Dark / Original** themes & top toasts, redacts `--pass` in logs, hardens Desktop/Android/Sendme perf and reliability (non-blocking aged cleanup, fixed `LanDiscovery` thread leak, reduced idle wakeups), and syncs `croc-relays.json` to **9 live relays** (rev 7, `override_public_relays: false`).
 
 ## DataBeam for Android
 

@@ -566,6 +566,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                         isEnabled = false
                         alpha = 0.6f
                         text = "Joining direct Wi-Fi…"
+                        contentDescription = "Joining direct Wi-Fi…"
                     }
                     acceptBtnRef?.apply {
                         isEnabled = false
