@@ -403,6 +403,12 @@ impl DataBeamApp {
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Cancel").clicked() {
+                        if matches!(
+                            &self.pending_after_aged_cleanup,
+                            Some(PendingAfterAgedCleanup::ResumeCrocHistory(req)) if req.entry_id == entry.id
+                        ) {
+                            self.pending_after_aged_cleanup = None;
+                        }
                         self.history_resume = None;
                         self.cached_resume_can_change_code = None;
                     }

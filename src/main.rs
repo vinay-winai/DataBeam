@@ -477,6 +477,8 @@ enum PendingAfterAgedCleanup {
         expected_hash: Option<String>,
         online_verified: bool,
         peer_vpn_override: bool,
+        receive_code: String,
+        selected_tool: SelectedTool,
     },
     ResumeCrocHistory(Box<PendingCrocResume>),
 }

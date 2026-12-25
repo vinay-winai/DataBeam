@@ -2785,6 +2785,8 @@ impl DataBeamApp {
             expected_hash: expected_hash.clone(),
             online_verified,
             peer_vpn_override,
+            receive_code: self.receive_code.clone(),
+            selected_tool: self.selected_tool,
         }) {
             return;
         }

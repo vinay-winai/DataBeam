@@ -1154,8 +1154,15 @@ impl DataBeamApp {
                 expected_hash,
                 online_verified,
                 peer_vpn_override,
+                receive_code,
+                selected_tool,
             } => {
-                self.start_receive_inner(is_auto, expected_hash, online_verified, peer_vpn_override);
+                if self.transfer_state != TransferState::Running
+                    && self.receive_code == receive_code
+                    && self.selected_tool == selected_tool
+                {
+                    self.start_receive_inner(is_auto, expected_hash, online_verified, peer_vpn_override);
+                }
             }
             PendingAfterAgedCleanup::ResumeCrocHistory(req) => {
                 self.finish_croc_history_resume(*req);
