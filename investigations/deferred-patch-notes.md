@@ -7,10 +7,9 @@ Minor low-impact observations from the 2026-12-20 `patches/` audit that were int
 - **Detail:** `Options::open_source_file` calls `file.try_clone()` on every lookup for session-local Android descriptors. During hashing, `SourceFileReader` reads via positional `read_at` and does not need an independent seek cursor, though `finish_import_impl` and `open_external` still expect an owned `File`.
 - **Impact:** One extra `dup()` syscall per file import on Android.
 
-## 2. Cold-path extra dial before local disposable-room probe
-- **Patch:** `patches/croc-v11.6.8-android-local-route.patch` (`src/croc/relay_dial.go`)
-- **Detail:** `connectRelayControlContextWithLocalProbe` opens a TCP socket via `raceRelayTCP` first, then calls `dataBeamLocalRouteUsable` (which opens a separate control connection to a disposable room and probes data ports), and only then runs the real-room handshake on the first socket.
-- **Impact:** Extra cold-path TCP dial on local-relay attempts; leaves the first socket open while probing. Changing it risks subtle timing changes around `context.AfterFunc` / local-room safety, so kept as-is for now.
+## 2. Cold-path extra dial before local disposable-room probe *(resolved)*
+- **Patch:** `patches/croc-v11.6.8-android-local-route.patch` (`src/croc/relay_dial.go`, `src/croc/databeam_android_local_route.go`)
+- **Resolution:** `connectRelayControlContextWithLocalProbe` now probes candidates in parallel via `dataBeamConnectUsableCandidate` before dialing the real control room, eliminating the idle socket, and raises the probe budgets to `2 s` control + `2 s` data ports (`4 s` overall) so phone-to-phone Wi-Fi bursts do not reject healthy LAN routes.
 
 ## 3. Blocked `os.Stdin` reader goroutine on aborted offer gate
 - **Patch:** `patches/croc-v11.6.8-databeam-revisions.patch` (`src/croc/databeam_revision.go`, `readOfferGateReply`)
