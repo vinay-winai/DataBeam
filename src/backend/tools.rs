@@ -708,12 +708,12 @@ pub(super) fn run_croc_command(binary: &str, args: &[&str], stdin_input: Option<
     }
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
-    let out_reader = spawn_worker_join(move || {
+    let out_reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
         bytes
     });
-    let err_reader = spawn_worker_join(move || {
+    let err_reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stderr.read_to_end(&mut bytes);
         bytes

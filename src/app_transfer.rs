@@ -438,7 +438,7 @@ impl DataBeamApp {
                 Some(hash.clone()),
             _ => None,
         };
-        self.start_receive_inner(is_auto, expected_hash, !is_auto);
+        self.start_receive_inner(is_auto, expected_hash, !is_auto, false);
     }
 
     pub(crate) fn require_fresh_easy_ticket(&mut self, expected_hash: String, message: &str) {
@@ -2408,6 +2408,7 @@ impl DataBeamApp {
             }
         });
 
+        let wants_kb = ctx.wants_keyboard_input();
         let (mut dropped, fallback_payloads): (Vec<PathBuf>, Vec<String>) = ctx.input(|i| {
             let mut direct_paths = Vec::new();
             let mut payloads = Vec::new();
@@ -2420,13 +2421,15 @@ impl DataBeamApp {
                 }
             }
 
-            for event in &i.events {
-                let text = match event {
-                    egui::Event::Paste(s) | egui::Event::Text(s) => s,
-                    _ => continue,
-                };
-                if looks_like_file_drop_payload(text) {
-                    payloads.push(text.clone());
+            if !wants_kb {
+                for event in &i.events {
+                    let text = match event {
+                        egui::Event::Paste(s) | egui::Event::Text(s) => s,
+                        _ => continue,
+                    };
+                    if looks_like_file_drop_payload(text) {
+                        payloads.push(text.clone());
+                    }
                 }
             }
 
@@ -2761,10 +2764,10 @@ impl DataBeamApp {
     }
 
     pub(crate) fn start_receive(&mut self, is_auto: bool) {
-        self.start_receive_inner(is_auto, None, false);
+        self.start_receive_inner(is_auto, None, false, false);
     }
 
-    pub(crate) fn start_receive_inner(&mut self, is_auto: bool, expected_hash: Option<String>, online_verified: bool) {
+    pub(crate) fn start_receive_inner(&mut self, is_auto: bool, expected_hash: Option<String>, online_verified: bool, peer_vpn_override: bool) {
         if self.app_updater.installing {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
@@ -2853,7 +2856,7 @@ impl DataBeamApp {
         }
         let croc_input = (self.selected_tool == SelectedTool::Croc)
             .then(|| parse_croc_receive_input(&self.receive_code));
-        let peer_vpn = croc_input.as_ref().is_some_and(|parsed| parsed.peer_vpn);
+        let peer_vpn = peer_vpn_override || croc_input.as_ref().is_some_and(|parsed| parsed.peer_vpn);
         let (wait_duration, verify_sas, allow_peer_vpn_wait) =
             self.init_transfer_session(false, is_auto, self.croc_verify_sas_receive, peer_vpn);
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {

@@ -188,6 +188,8 @@ pub(super) fn should_fast_fail_croc_on_network_change(
 }
 
 
+const MAX_CROC_LINE_BYTES: usize = 256 * 1024;
+
 pub(super) fn read_lines_cr_aware(
     reader: impl Read + Send + 'static,
     tx: mpsc::Sender<TransferMsg>,
@@ -233,7 +235,10 @@ pub(super) fn read_lines_cr_aware(
             match chunk[pos..].iter().position(|b| *b == b'\r' || *b == b'\n') {
                 Some(rel) => {
                     let idx = pos + rel;
-                    buf.extend_from_slice(&chunk[pos..idx]);
+                    let room = MAX_CROC_LINE_BYTES.saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[pos..pos + (idx - pos).min(room)]);
+                    }
                     if chunk[idx] == b'\r' {
                         pending_cr = true;
                     } else {
@@ -243,7 +248,10 @@ pub(super) fn read_lines_cr_aware(
                 }
                 None => {
                     let prev_len = buf.len();
-                    buf.extend_from_slice(&chunk[pos..]);
+                    let room = MAX_CROC_LINE_BYTES.saturating_sub(prev_len);
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[pos..pos + (chunk.len() - pos).min(room)]);
+                    }
                     let appended = &buf[prev_len..];
                     pos = chunk.len();
                     // Prompts don't end in a newline (e.g. "Overwrite? (y/N)" or
@@ -795,7 +803,7 @@ where
                 let network_watch = network_watch.clone();
                 let joined_relay = joined_relay.clone();
                 let joined_custom_relay = joined_custom_relay;
-                spawn_worker_join(move || {
+                std::thread::spawn(move || {
                     if is_stdout && !announce_code {
                         // Croc writes the exact text payload to stdout, while
                         // transfer status/prompts use stderr. Do not split,
@@ -984,6 +992,10 @@ where
                 let mut waiting_since: Option<Instant> = None;
                 loop {
                     if cancel2.load(Ordering::Relaxed) {
+                        untrack_child_pid(child.id());
+                        if let Ok(mut pid) = pid_handle.lock() {
+                            *pid = None;
+                        }
                         let _ = child.kill();
                         break child.wait();
                     }
@@ -1009,6 +1021,10 @@ where
                                 if fast_fail {
                                     fast_failed_reason =
                                         Some(croc_network_change_message(announce_code));
+                                    untrack_child_pid(child.id());
+                                    if let Ok(mut pid) = pid_handle.lock() {
+                                        *pid = None;
+                                    }
                                     let _ = child.kill();
                                     break child.wait();
                                 }
@@ -1036,6 +1052,10 @@ where
                                         ) {
                                             pending_next_rotation = Some(target);
                                             rotated_this_attempt = true;
+                                            untrack_child_pid(child.id());
+                                            if let Ok(mut pid) = pid_handle.lock() {
+                                                *pid = None;
+                                            }
                                             let _ = child.kill();
                                             break child.wait();
                                         } else {
@@ -1058,6 +1078,10 @@ where
                     if cancel2.load(Ordering::Relaxed) {
                         let start = cancel_started.get_or_insert_with(Instant::now);
                         if start.elapsed() >= Duration::from_secs(1) {
+                            untrack_child_pid(child.id());
+                            if let Ok(mut pid) = pid_handle.lock() {
+                                *pid = None;
+                            }
                             let _ = child.kill();
                             break child.wait();
                         }
@@ -1880,12 +1904,15 @@ pub(super) fn parse_croc_output_with_progress(
         return;
     }
 
-    if contains_ascii_case_insensitive(trimmed, b"overwrite")
-        || contains_ascii_case_insensitive(trimmed, b"--overwrite")
-        || (trimmed.len() >= 7
-            && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"resume ")
+    let is_conflict_prompt = (trimmed.len() >= 10
+        && (trimmed.as_bytes()[..10].eq_ignore_ascii_case(b"overwrite ")
+            || (trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"resume ")))
+        && contains_ascii_case_insensitive(trimmed, b"(y/n)"))
+        || (trimmed.len() >= 10
+            && trimmed.as_bytes()[..10].eq_ignore_ascii_case(b"overwrite?")
             && contains_ascii_case_insensitive(trimmed, b"(y/n)"))
-    {
+        || contains_ascii_case_insensitive(trimmed, b"(use --overwrite): ");
+    if is_conflict_prompt {
         let detail = trimmed.split_once(' ').and_then(|(action, rest)| {
             if action.eq_ignore_ascii_case("overwrite") || action.eq_ignore_ascii_case("resume") {
                 if let Some(quoted) = rest.strip_prefix('\'') {

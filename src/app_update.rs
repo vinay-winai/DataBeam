@@ -117,11 +117,17 @@ pub fn kick_online_refresh() {
         return;
     }
     crate::backend::spawn_worker(move || {
+        struct ResetInFlight;
+        impl Drop for ResetInFlight {
+            fn drop(&mut self) {
+                ONLINE_PROBE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetInFlight;
         let online = has_internet_route();
         if let Ok(mut cache) = ONLINE_CACHE.lock() {
             *cache = Some((online, Instant::now()));
         }
-        ONLINE_PROBE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 }
 

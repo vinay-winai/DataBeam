@@ -259,7 +259,7 @@ impl SendItem {
             },
             Err(_) => Self {
                 path,
-                size: None,
+                size: Some(0),
                 is_dir: false,
             },
         }

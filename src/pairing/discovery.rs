@@ -27,7 +27,6 @@ pub struct LanMdnsService {
 
 impl LanMdnsService {
     pub fn start(manager: Arc<PairingManager>) -> Option<Self> {
-        let daemon = ServiceDaemon::new().ok()?;
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let wake_tx = cmd_tx.clone();
         manager.set_mdns_wake_callback(Arc::new(move || {
@@ -36,7 +35,7 @@ impl LanMdnsService {
         let instance_id = hex_encode(&rand::random::<[u8; 4]>());
         let handle = thread::Builder::new()
             .name("databeam-pairing-mdns".to_string())
-            .spawn(move || run_mdns_loop(daemon, manager, instance_id, cmd_rx))
+            .spawn(move || run_mdns_loop(manager, instance_id, cmd_rx))
             .ok()?;
         Some(Self { cmd_tx, handle: Some(handle) })
     }
@@ -58,11 +57,11 @@ impl Drop for LanMdnsService {
 const LAN_LOST_DEBOUNCE: Duration = Duration::from_secs(12);
 
 fn run_mdns_loop(
-    daemon: ServiceDaemon,
     manager: Arc<PairingManager>,
     instance_id: String,
     cmd_rx: mpsc::Receiver<MdnsCmd>,
 ) {
+    let mut daemon: Option<ServiceDaemon> = None;
     let mut browse_rx = None;
     let mut registered_fullname: Option<String> = None;
     let mut last_signature = String::new();
@@ -73,7 +72,7 @@ fn run_mdns_loop(
 
     loop {
         let wait = if browse_rx.is_some() {
-            Duration::from_millis(200)
+            Duration::from_millis(1000)
         } else if waiting_for_bind {
             Duration::from_millis(500)
         } else {
@@ -87,14 +86,37 @@ fn run_mdns_loop(
         let reconcile_every = if waiting_for_bind { Duration::from_secs(1) } else { Duration::from_secs(30) };
         if woke || last_reconcile.elapsed() >= reconcile_every {
             last_reconcile = Instant::now();
+            let mode_active = manager.discovery_mode() != DiscoveryMode::Off;
+            if !mode_active {
+                if let Some(d) = daemon.take() {
+                    if let Some(prev) = registered_fullname.take() {
+                        let _ = d.unregister(&prev);
+                    }
+                    if browse_rx.take().is_some() {
+                        let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
+                    }
+                    let _ = d.shutdown();
+                }
+                last_signature.clear();
+                pending_removals.clear();
+                manager.clear_lan_peers();
+                waiting_for_bind = false;
+                continue;
+            }
+            if daemon.is_none() {
+                daemon = ServiceDaemon::new().ok();
+            }
+            let Some(d) = daemon.as_ref() else {
+                waiting_for_bind = true;
+                continue;
+            };
             let ad = manager.lan_advertised_info(unix_now_secs());
-            let mode_active = manager.snapshot().discovery_mode != DiscoveryMode::Off;
-            waiting_for_bind = mode_active && ad.is_none();
+            waiting_for_bind = ad.is_none();
             let should_browse = ad.as_ref().is_some_and(|info| info.mode != DiscoveryMode::Off);
             if should_browse && browse_rx.is_none() {
-                browse_rx = daemon.browse(SERVICE_TYPE_LOCAL).ok();
+                browse_rx = d.browse(SERVICE_TYPE_LOCAL).ok();
             } else if !should_browse && browse_rx.is_some() {
-                let _ = daemon.stop_browse(SERVICE_TYPE_LOCAL);
+                let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
                 browse_rx = None;
                 pending_removals.clear();
                 manager.clear_lan_peers();
@@ -114,10 +136,10 @@ fn run_mdns_loop(
                             // do not broadcast an mDNS Goodbye that flaps peers to Remote.
                             if let Some(prev) = registered_fullname.as_deref() {
                                 if prev != fullname {
-                                    let _ = daemon.unregister(prev);
+                                    let _ = d.unregister(prev);
                                 }
                             }
-                            if daemon.register(service_info).is_ok() {
+                            if d.register(service_info).is_ok() {
                                 registered_fullname = Some(fullname);
                                 last_signature = sig;
                             }
@@ -126,7 +148,7 @@ fn run_mdns_loop(
                 }
                 None => {
                     if let Some(prev) = registered_fullname.take() {
-                        let _ = daemon.unregister(&prev);
+                        let _ = d.unregister(&prev);
                     }
                     last_signature.clear();
                 }
@@ -179,13 +201,15 @@ fn run_mdns_loop(
             }
         }
     }
-    if let Some(prev) = registered_fullname.take() {
-        let _ = daemon.unregister(&prev);
+    if let Some(d) = daemon.take() {
+        if let Some(prev) = registered_fullname.take() {
+            let _ = d.unregister(&prev);
+        }
+        if browse_rx.is_some() {
+            let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
+        }
+        let _ = d.shutdown();
     }
-    if browse_rx.is_some() {
-        let _ = daemon.stop_browse(SERVICE_TYPE_LOCAL);
-    }
-    let _ = daemon.shutdown();
 }
 
 fn advert_signature(info: &LanAdvertisedInfo) -> String {

@@ -614,9 +614,18 @@ impl ProcessHandle {
 
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
-        // Actually kill the child process
-        if let Ok(guard) = self.child_pid.lock() {
-            if let Some(pid) = *guard {
+        // Copy and clear the PID under the lock before signaling so the UI
+        // thread never blocks on Windows `taskkill` while holding the mutex.
+        let pid = self.child_pid.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(pid) = pid {
+            #[cfg(windows)]
+            {
+                let _ = std::thread::Builder::new()
+                    .name("databeam-kill-pid".to_string())
+                    .spawn(move || kill_pid(pid));
+            }
+            #[cfg(not(windows))]
+            {
                 kill_pid(pid);
             }
         }

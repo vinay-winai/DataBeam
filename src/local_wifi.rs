@@ -213,6 +213,9 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
         let prev = run_cmd("nmcli", &["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
             .ok()
             .and_then(|out| parse_nmcli_active_ssid(&out));
+        let existed = run_cmd("nmcli", &["-t", "-f", "NAME", "connection", "show"])
+            .ok()
+            .is_some_and(|out| out.lines().any(|line| line.trim() == info.ssid));
         run_cmd(
             "nmcli",
             &["dev", "wifi", "connect", &info.ssid, "password", &info.password],
@@ -220,7 +223,8 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
         .map_err(|err| format!("Could not join direct Wi-Fi ({err})."))?;
         return Ok(LocalWifiSession {
             hotspot_ssid: info.ssid.clone(),
-            profile_name: info.ssid.clone(),
+            // Only delete a profile we created; never remove a pre-existing saved network.
+            profile_name: if existed { String::new() } else { info.ssid.clone() },
             previous_ssid: prev.filter(|s| s != &info.ssid),
             host_ip: info.host_ip.clone(),
         });
@@ -228,17 +232,18 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
 
     #[cfg(target_os = "macos")]
     {
-        let prev = run_cmd("networksetup", &["-getairportnetwork", "en0"])
+        let iface = detect_macos_wifi_interface().unwrap_or_else(|| "en0".to_string());
+        let prev = run_cmd("networksetup", &["-getairportnetwork", &iface])
             .ok()
             .and_then(|out| parse_networksetup_current_ssid(&out));
         run_cmd(
             "networksetup",
-            &["-setairportnetwork", "en0", &info.ssid, &info.password],
+            &["-setairportnetwork", &iface, &info.ssid, &info.password],
         )
         .map_err(|err| format!("Could not join direct Wi-Fi ({err})."))?;
         return Ok(LocalWifiSession {
             hotspot_ssid: info.ssid.clone(),
-            profile_name: info.ssid.clone(),
+            profile_name: iface,
             previous_ssid: prev.filter(|s| s != &info.ssid),
             host_ip: info.host_ip.clone(),
         });
@@ -249,6 +254,27 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
         let _ = info;
         Err("Direct Wi-Fi switching is not supported on this OS.".into())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_wifi_interface() -> Option<String> {
+    let out = run_cmd("networksetup", &["-listallhardwareports"]).ok()?;
+    let mut is_wifi = false;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(port) = trimmed.strip_prefix("Hardware Port:") {
+            let lower = port.trim().to_ascii_lowercase();
+            is_wifi = lower.contains("wi-fi") || lower.contains("airport");
+        } else if is_wifi {
+            if let Some(dev) = trimmed.strip_prefix("Device:") {
+                let dev = dev.trim();
+                if !dev.is_empty() {
+                    return Some(dev.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Restores the previous Wi-Fi network (if captured) and removes only DataBeam's temporary profile.
@@ -270,7 +296,9 @@ pub fn restore_previous(session: &LocalWifiSession) {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = run_cmd("nmcli", &["connection", "delete", "id", &session.profile_name]);
+        if !session.profile_name.is_empty() {
+            let _ = run_cmd("nmcli", &["connection", "delete", "id", &session.profile_name]);
+        }
         if let Some(prev) = session
             .previous_ssid
             .as_deref()
@@ -287,7 +315,8 @@ pub fn restore_previous(session: &LocalWifiSession) {
             .as_deref()
             .filter(|s| !s.is_empty() && *s != session.hotspot_ssid)
         {
-            let _ = run_cmd("networksetup", &["-setairportnetwork", "en0", prev]);
+            let iface = if session.profile_name.is_empty() { "en0" } else { session.profile_name.as_str() };
+            let _ = run_cmd("networksetup", &["-setairportnetwork", iface, prev]);
         }
     }
 

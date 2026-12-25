@@ -18,7 +18,13 @@ pub(super) fn relay_dns_endpoint(line: &str) -> Option<String> {
     {
         return None;
     }
-    if !matches!(
+    let in_pool = {
+        let pool = crate::croc_relays::current_pool();
+        pool.relays.iter().chain(pool.esm_relays.iter()).any(|ep| {
+            parse_endpoint_host_port(ep).is_some_and(|(h, _)| h.eq_ignore_ascii_case(host))
+        })
+    };
+    if !in_pool && !matches!(
         host,
         "1.getcroc.com"
             | "2.getcroc.com"

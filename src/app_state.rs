@@ -955,24 +955,28 @@ impl DataBeamApp {
         // Apply a finished off-thread load first (unless the directory has
         // since changed, in which case the result is stale and dropped).
         if self.history_load_in_flight {
-            let ready = self.history_load_rx.as_ref().and_then(|rx| {
-                rx.try_recv().ok()
-            });
-            if let Some((loaded_gen, loaded_dir, receives, sends)) = ready {
-                self.history_load_rx = None;
-                self.history_load_in_flight = false;
-                if loaded_dir == directory {
-                    self.cached_receive_history = receives;
-                    self.cached_send_history = sends;
-                    self.history_cache_dir = Some(directory.to_path_buf());
-                    // Preserve any invalidation that arrived while this load ran.
-                    if loaded_gen == self.history_cache_generation {
-                        self.history_cache_dirty = false;
+            match self.history_load_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok((loaded_gen, loaded_dir, receives, sends))) => {
+                    self.history_load_rx = None;
+                    self.history_load_in_flight = false;
+                    if loaded_dir == directory {
+                        self.cached_receive_history = receives;
+                        self.cached_send_history = sends;
+                        self.history_cache_dir = Some(directory.to_path_buf());
+                        // Preserve any invalidation that arrived while this load ran.
+                        if loaded_gen == self.history_cache_generation {
+                            self.history_cache_dirty = false;
+                        }
+                        self.history_cache_loaded_at = Some(Instant::now());
                     }
-                    self.history_cache_loaded_at = Some(Instant::now());
                 }
-            } else {
-                return; // Load in flight: keep rendering the stale cache.
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
+                    self.history_load_rx = None;
+                    self.history_load_in_flight = false;
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                    return; // Load in flight: keep rendering the stale cache.
+                }
             }
         }
         let dir_changed = self.history_cache_dir.as_deref() != Some(directory);
@@ -1060,25 +1064,32 @@ impl DataBeamApp {
         let age = std::time::Duration::from_secs(u64::from(self.transfer_cleanup_days) * 86_400);
         let Some(cutoff) = now.checked_sub(age) else { return; };
         let seconds = cutoff.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        if let Some(history) = Self::croc_history_path() {
-            croc_history::clear_expired(&history, seconds);
-        }
-        if let Some(send_dir) = Self::send_history_path() {
-            croc_history::clear_expired_sends(&send_dir, seconds);
-        }
         let present = self.eazysendme_code_ticket_map.len();
         self.eazysendme_code_ticket_map.retain(|_, entry| entry.timestamp == 0 || entry.timestamp > seconds);
         let mut kept: std::collections::HashSet<_> = self.eazysendme_code_ticket_map.values()
             .filter_map(|entry| native_ticket_to_hex_hash(&entry.ticket)).collect();
-        if let Some(history) = Self::croc_history_path() {
-            kept.extend(croc_history::entries(&history).iter().filter_map(|entry|
-                entry.ticket.as_deref().and_then(native_ticket_to_hex_hash)));
-        }
-        blob_cleanup::clear_expired(self.sendme_blob_scan_roots(), &kept, cutoff);
-        self.invalidate_history_cache();
         if present != self.eazysendme_code_ticket_map.len() {
             self.mark_settings_dirty();
         }
+        let history_path = Self::croc_history_path();
+        let send_dir = Self::send_history_path();
+        let scan_roots = self.sendme_blob_scan_roots();
+        let run_cleanup = move || {
+            if let Some(history) = &history_path {
+                croc_history::clear_expired(history, seconds);
+                kept.extend(croc_history::entries(history).iter().filter_map(|entry|
+                    entry.ticket.as_deref().and_then(native_ticket_to_hex_hash)));
+            }
+            if let Some(dir) = &send_dir {
+                croc_history::clear_expired_sends(dir, seconds);
+            }
+            blob_cleanup::clear_expired(scan_roots, &kept, cutoff);
+        };
+        #[cfg(test)]
+        run_cleanup();
+        #[cfg(not(test))]
+        backend::spawn_worker(run_cleanup);
+        self.invalidate_history_cache();
     }
 
     pub(crate) fn apply_blob_cleanup_scan(&mut self, scan: blob_cleanup::Scan) {
@@ -1627,8 +1638,6 @@ impl DataBeamApp {
         self.sendme_last_activity = None;
         self.sendme_active_transfers = 0;
         self.picker_block_until = 0.0;
-        self.picker_in_flight = false;
-        self.picker_rx = None;
         self.reset_sendme_stream_progress();
         self.last_done_speed_sample = None;
     }

@@ -117,7 +117,20 @@ impl PairingUiState {
 
     pub(crate) fn shutdown(&mut self) {
         self.cancel_pending_local_wifi();
-        self.restore_local_wifi();
+        if let Some(session) = self.active_local_wifi.take() {
+            // Join bounded on exit so the OS restores the previous Wi-Fi profile
+            // before the process terminates.
+            let handle = std::thread::spawn(move || {
+                crate::local_wifi::restore_previous(&session);
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
         self.mdns.take();
         if let Some(mgr) = self.manager.take() {
             mgr.shutdown();
@@ -340,43 +353,51 @@ impl DataBeamApp {
     pub(crate) fn poll_pairing(&mut self, ctx: &egui::Context) {
         self.prune_expired_incoming_offers();
         if let Some(rx) = self.pairing.local_wifi_rx.as_ref() {
-            if let Ok((req_id, item, res)) = rx.try_recv() {
-                self.pairing.local_wifi_rx = None;
-                self.pairing.local_wifi_connecting = false;
-                let still_valid = req_id == self.pairing.local_wifi_req_id
-                    && self
-                        .pairing
-                        .incoming_queue
-                        .iter()
-                        .any(|p| p.dedup_key() == item.dedup_key());
-                match res {
-                    Ok(session) => {
-                        if !still_valid || self.transfer_state == TransferState::Running {
-                            std::thread::spawn(move || {
-                                crate::local_wifi::restore_previous(&session);
-                            });
-                            if still_valid {
-                                self.show_toast("Finish or stop the active transfer before accepting.".into(), WARNING);
-                            }
-                        } else {
-                            self.pairing.active_local_wifi = Some(session);
-                            self.accept_incoming_offer(item.clone(), false);
-                            if self.transfer_state == TransferState::Running {
-                                self.record_accepted_offer(&item);
-                                self.pairing.incoming_queue.retain(|p| p.dedup_key() != item.dedup_key());
+            match rx.try_recv() {
+                Ok((req_id, item, res)) => {
+                    self.pairing.local_wifi_rx = None;
+                    self.pairing.local_wifi_connecting = false;
+                    let still_valid = req_id == self.pairing.local_wifi_req_id
+                        && self
+                            .pairing
+                            .incoming_queue
+                            .iter()
+                            .any(|p| p.dedup_key() == item.dedup_key());
+                    match res {
+                        Ok(session) => {
+                            if !still_valid || self.transfer_state == TransferState::Running {
+                                std::thread::spawn(move || {
+                                    crate::local_wifi::restore_previous(&session);
+                                });
+                                if still_valid {
+                                    self.show_toast("Finish or stop the active transfer before accepting.".into(), WARNING);
+                                }
                             } else {
-                                self.pairing.restore_local_wifi();
+                                self.pairing.active_local_wifi = Some(session);
+                                self.accept_incoming_offer(item.clone(), false);
+                                if self.transfer_state == TransferState::Running {
+                                    self.record_accepted_offer(&item);
+                                    self.pairing.incoming_queue.retain(|p| p.dedup_key() != item.dedup_key());
+                                } else {
+                                    self.pairing.restore_local_wifi();
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        if still_valid {
-                            self.show_toast(format!("{err} You can still tap Accept."), WARNING);
+                        Err(err) => {
+                            if still_valid {
+                                self.show_toast(format!("{err} You can still tap Accept."), WARNING);
+                            }
                         }
                     }
                 }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(200));
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pairing.local_wifi_rx = None;
+                    self.pairing.local_wifi_connecting = false;
+                    self.show_toast("Direct Wi-Fi connection helper stopped unexpectedly. You can still tap Accept.".into(), WARNING);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
             }
         }
         if !matches!(self.transfer_state, TransferState::Running) && self.pairing.active_local_wifi.is_some() {
@@ -663,7 +684,7 @@ impl DataBeamApp {
         if auto {
             self.show_toast(format!("Auto-accepted {} from {}", prompt.summary, prompt.peer_name), SUCCESS);
         }
-        self.start_receive_inner(false, None, false);
+        self.start_receive_inner(false, None, false, prompt.peer_vpn);
     }
 
     pub(crate) fn start_host_modal(&mut self, ctx: &egui::Context) {

@@ -326,7 +326,18 @@ impl DataBeamApp {
         if busy {
             if let Some(entry_id) = self.history_review_entry.clone() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(300));
-                if let Some(review) = croc_history::pending_review(&directory, &entry_id) {
+                let fresh = self.pending_review_cache.as_ref().is_some_and(|(cached_id, at, _)| {
+                    cached_id == &entry_id && at.elapsed() < std::time::Duration::from_secs(1)
+                });
+                if !fresh {
+                    let found = croc_history::pending_review(&directory, &entry_id).is_some();
+                    self.pending_review_cache = Some((entry_id.clone(), std::time::Instant::now(), found));
+                }
+                let has_review = self
+                    .pending_review_cache
+                    .as_ref()
+                    .is_some_and(|(cached_id, _, found)| cached_id == &entry_id && *found);
+                if let Some(review) = has_review.then(|| croc_history::pending_review(&directory, &entry_id)).flatten() {
                     let mut open = true;
                     let mut answer = None;
                     egui::Window::new("Review updated Croc files").open(&mut open)
@@ -436,9 +447,10 @@ impl DataBeamApp {
                             (binary, resume_relay, resume_relay_password)
                         };
                         let review_entry = entry.id.clone();
+                        let entry_ready_to_save = entry.ready_to_save;
                         self.refresh_vpn_status();
                         let verify_sas = self.croc_verify_sas_receive;
-                        let apply_peer_vpn = !entry.ready_to_save && parsed.peer_vpn;
+                        let apply_peer_vpn = !entry_ready_to_save && parsed.peer_vpn;
                         let (wait_secs, _) =
                             self.effective_wait_for_direction(false, true, apply_peer_vpn);
                         let wait_duration = std::time::Duration::from_secs(wait_secs);
@@ -481,7 +493,7 @@ impl DataBeamApp {
                                 self.transfer_start_time = Some(self.animation_time);
                                 self.history_resume = None;
                                 self.cached_resume_can_change_code = None;
-                                self.history_review_entry = Some(review_entry);
+                                self.history_review_entry = (!entry_ready_to_save).then_some(review_entry);
                                 self.invalidate_history_cache();
                             }
                             Err(error) => {

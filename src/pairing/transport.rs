@@ -690,6 +690,11 @@ impl PairingManager {
         self.trigger_reconcile();
     }
 
+    pub fn discovery_mode(&self) -> DiscoveryMode {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.discovery_mode
+    }
+
     pub fn snapshot(&self) -> PairingSnapshot {
         let (snap, wake) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

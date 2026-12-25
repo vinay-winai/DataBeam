@@ -98,7 +98,11 @@ impl GuideMonitor {
                 self.pending = Some(rx);
                 let wake = ctx.clone();
                 crate::backend::spawn_worker(move || {
-                    let result = fetch_revision();
+                    let result = if crate::app_update::has_internet_route() {
+                        fetch_revision()
+                    } else {
+                        Err("Offline".to_string())
+                    };
                     let _ = tx.send(result);
                     wake.request_repaint();
                 });
