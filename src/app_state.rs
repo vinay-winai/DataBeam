@@ -866,10 +866,10 @@ impl DataBeamApp {
     }
 
     pub(crate) fn effective_receive_folder(&self) -> Option<PathBuf> {
-        self.receive_output_dir.clone().or_else(|| {
-            static STARTUP_CWD: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-            STARTUP_CWD.get_or_init(|| std::env::current_dir().ok()).clone()
-        })
+        // Share the Downloads fallback with native engines so Finder launches
+        // (cwd = `/` on macOS) and updater relaunches (cwd = `/Applications`)
+        // never write temp receive folders outside the user's Downloads dir.
+        self.effective_native_receive_folder()
     }
 
     pub(crate) fn cached_download_dir() -> Option<PathBuf> {

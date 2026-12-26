@@ -1615,7 +1615,7 @@ impl DataBeamApp {
                 let has_draft = draft.is_some();
                 let folder = draft.map(|entry| entry.destination.clone())
                     .or_else(|| self.receive_output_dir.clone())
-                    .or_else(|| (self.selected_tool != SelectedTool::Croc).then(Self::cached_download_dir).flatten());
+                    .or_else(Self::cached_download_dir);
                 let dir_text = folder.as_ref()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| "Current directory".into());

@@ -1177,7 +1177,7 @@ impl DataBeamApp {
         let Some(prompt) = self.pairing.incoming_queue.front() else { return; };
         let p = Palette::for_ctx(ctx);
         let (mut accept, mut decline, mut join_wifi) = (false, false, false);
-        let title = if prompt.paired { "Incoming transfer" } else { "Incoming LAN transfer (unpaired)" };
+        let title = if prompt.paired { "Incoming transfer" } else { "Incoming LAN transfer" };
         let wifi_opt = prompt.local_wifi.clone();
         let needs_hotspot_join = wifi_opt.as_ref().is_some_and(|w| {
             self.pairing
@@ -1186,54 +1186,214 @@ impl DataBeamApp {
                 .is_none_or(|s| s.hotspot_ssid != w.ssid || s.host_ip != w.host_ip)
         });
         let connecting_wifi = self.pairing.local_wifi_connecting;
+        let scrim_alpha = if p.dark { 150 } else { 90 };
+        egui::Area::new(egui::Id::new("incoming_offer_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(ctx.screen_rect().min)
+            .show(ctx, |ui| {
+                let rect = ctx.screen_rect();
+                ui.allocate_response(rect.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, scrim_alpha),
+                );
+            });
+        let modal_frame = egui::Frame::new()
+            .fill(p.bg_card)
+            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+            .corner_radius(egui::CornerRadius::same(14))
+            .inner_margin(egui::Margin::same(18))
+            .shadow(egui::Shadow {
+                offset: [0, 10],
+                blur: 28,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, if p.dark { 140 } else { 45 }),
+            });
         egui::Window::new(title)
+            .id(egui::Id::new("incoming_offer_modal"))
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(400.0)
+            .fixed_size(Vec2::new(392.0, 0.0))
+            .frame(modal_frame)
             .show(ctx, |ui| {
-                let badge = if prompt.paired { "Paired" } else { "Unpaired LAN" };
-                ui.label(RichText::new(format!("From: {} ({badge})", prompt.peer_name)).strong());
-                ui.label(format!("Engine: {}", prompt.engine.label()));
-                ui.label(format!("Payload: {}", prompt.summary));
-                if prompt.total_bytes > 0 {
-                    ui.label(format!("Size: {}", backend::format_size_unit(prompt.total_bytes)));
-                }
+                let full_w = ui.available_width();
                 let rem = INCOMING_OFFER_TTL.saturating_sub(prompt.received_at.elapsed()).as_secs();
-                ui.label(RichText::new(format!("Expires in {}:{:02}", rem / 60, rem % 60)).size(11.0).color(p.text_muted));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(16.5).strong().color(p.text_primary));
+                    let (badge, badge_color) = if prompt.paired {
+                        ("Paired", p.success_text)
+                    } else {
+                        ("Unpaired", p.warning_text)
+                    };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            badge_color.r(),
+                            badge_color.g(),
+                            badge_color.b(),
+                            if p.dark { 28 } else { 24 },
+                        ))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(badge_color.r(), badge_color.g(), badge_color.b(), 72),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(255))
+                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(badge).size(10.5).strong().color(badge_color));
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}:{:02} left", rem / 60, rem % 60))
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    });
+                });
+                ui.add_space(12.0);
+                egui::Frame::new()
+                    .fill(p.bg_input)
+                    .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(full_w - 26.0);
+                        egui::Grid::new("incoming_offer_details")
+                            .num_columns(2)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("From").size(12.0).color(p.text_muted));
+                                ui.label(RichText::new(&prompt.peer_name).size(12.5).strong().color(p.text_primary));
+                                ui.end_row();
+                                ui.label(RichText::new("Engine").size(12.0).color(p.text_muted));
+                                ui.label(RichText::new(prompt.engine.label()).size(12.5).color(p.text_secondary));
+                                ui.end_row();
+                                ui.label(RichText::new("Payload").size(12.0).color(p.text_muted));
+                                ui.label(RichText::new(&prompt.summary).size(12.5).color(p.text_secondary));
+                                ui.end_row();
+                                if prompt.total_bytes > 0 {
+                                    ui.label(RichText::new("Size").size(12.0).color(p.text_muted));
+                                    ui.label(
+                                        RichText::new(backend::format_size_unit(prompt.total_bytes))
+                                            .size(12.5)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
                 if prompt.engine == OfferEngine::Croc && prompt.uses_custom_relay {
-                    ui.label(RichText::new("Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting.").size(11.0).color(p.warning_text));
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            p.warning_text.r(),
+                            p.warning_text.g(),
+                            p.warning_text.b(),
+                            if p.dark { 22 } else { 20 },
+                        ))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(p.warning_text.r(), p.warning_text.g(), p.warning_text.b(), 64),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(full_w - 22.0);
+                            ui.label(
+                                RichText::new("Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting.")
+                                    .size(11.0)
+                                    .color(p.warning_text),
+                            );
+                        });
                 }
                 if needs_hotspot_join {
                     if let Some(wifi) = wifi_opt.as_ref() {
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
                         let msg = if prompt.paired {
-                            format!("Direct Wi-Fi available ({}). Joining temporarily pauses regular Wi-Fi.", wifi.ssid)
+                            format!("Direct Wi-Fi available ({}). Joining pauses regular Wi-Fi during the transfer.", wifi.ssid)
                         } else {
-                            format!("Unpaired device's direct Wi-Fi ({}). Joining temporarily pauses regular Wi-Fi.", wifi.ssid)
+                            format!("Unpaired device's direct Wi-Fi ({}). Joining pauses regular Wi-Fi during the transfer.", wifi.ssid)
                         };
-                        ui.label(RichText::new(msg).size(11.0).color(SENDME_COLOR));
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(
+                                SENDME_COLOR.r(),
+                                SENDME_COLOR.g(),
+                                SENDME_COLOR.b(),
+                                if p.dark { 24 } else { 18 },
+                            ))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(SENDME_COLOR.r(), SENDME_COLOR.g(), SENDME_COLOR.b(), 72),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(full_w - 22.0);
+                                ui.label(RichText::new(msg).size(11.0).color(p.text_secondary));
+                            });
                     }
                 }
-                ui.add_space(8.0);
+                ui.add_space(14.0);
                 let busy = self.transfer_state == TransferState::Running || connecting_wifi;
                 if needs_hotspot_join {
                     let lbl = if connecting_wifi { "Joining direct Wi-Fi..." } else { "Join direct Wi-Fi" };
-                    if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, lbl, SENDME_COLOR, Vec2::new(ui.available_width(), 34.0))).inner.clicked() {
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            widgets::accent_button_sized(ui, lbl, SENDME_COLOR, Vec2::new(full_w, 36.0))
+                        })
+                        .inner
+                        .clicked()
+                    {
                         join_wifi = true;
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
+                    let gap = 8.0;
+                    let decline_w = 104.0;
+                    let alt_w = (full_w - decline_w - gap).max(160.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        if widgets::accent_button_sized(ui, "Decline", p.bg_button_muted, Vec2::new(decline_w, 32.0)).clicked() {
+                            decline = true;
+                        }
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                widgets::accent_button_sized(ui, "Accept without hotspot", p.bg_button_muted, Vec2::new(alt_w, 32.0))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            accept = true;
+                        }
+                    });
+                } else {
+                    let gap = 8.0;
+                    let half = (full_w - gap) * 0.5;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        if widgets::accent_button_sized(ui, "Decline", p.bg_button_muted, Vec2::new(half, 34.0)).clicked() {
+                            decline = true;
+                        }
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                widgets::accent_button_sized(ui, "Accept", SENDME_COLOR, Vec2::new(half, 34.0))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            accept = true;
+                        }
+                    });
                 }
-                ui.horizontal(|ui| {
-                    if widgets::ghost_button(ui, "Decline").clicked() { decline = true; }
-                    if needs_hotspot_join {
-                        if ui.add_enabled_ui(!busy, |ui| widgets::tone_button(ui, "Accept without hotspot", None, theme::SemanticTone::Secondary, widgets::ButtonSize::Standard)).inner.clicked() { accept = true; }
-                    } else if ui.add_enabled_ui(!busy, |ui| widgets::accent_button_sized(ui, "Accept", SENDME_COLOR, Vec2::new(112.0, 32.0))).inner.clicked() {
-                        accept = true;
-                    }
-                });
                 if self.transfer_state == TransferState::Running {
-                    ui.label(RichText::new("Finish or stop the active transfer before accepting.").size(10.5).color(p.text_muted));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Finish or stop the active transfer before accepting.")
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
                 }
             });
         if join_wifi {

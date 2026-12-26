@@ -124,13 +124,13 @@ internal fun MainActivity.showQuickActions(){
     val isPro=AppSettings.isProProfile(this)
     if(tab=="receive"){
         sectionLabel("RECEIVE")
-        sheetAction("Receive with code",if(isPro)"Croc relay" else "Standard transfer code",R.drawable.ic_receive,MainActivity.ButtonTone.INFO){
+        sheetAction("Receive via Croc relay",if(isPro)"Transfer code" else "Standard transfer code",R.drawable.ic_receive,MainActivity.ButtonTone.INFO){
             runCatching{quickAction(8)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
-        sheetAction("EasySendMe",if(isPro)"Short code + Sendme speed" else "Receive with an -esm code",R.drawable.ic_send){
+        sheetAction("EasySendMe",if(isPro)"Short -esm code · Sendme P2P" else "Receive with an -esm code",R.drawable.ic_receive){
             runCatching{quickAction(7)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
-        sheetAction("Sendme ticket",if(isPro)"Direct P2P & broadcast" else "Paste a Sendme ticket",R.drawable.ic_globe){
+        sheetAction("Sendme ticket",if(isPro)"Paste a Sendme ticket · P2P" else "Paste a Sendme ticket",R.drawable.ic_ticket){
             runCatching{quickAction(6)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
     }else{
