@@ -74,22 +74,23 @@ fn generated_random_code_detector_skips_custom_codes() {
 #[test]
 fn croc_codes_match_current_web_relay_routing() {
     let pool = crate::croc_relays::CrocRelayPool::default();
-    for (code, legacy_endpoint) in [
-        ("stew-skate-blog", "4.getcroc.com:9009"),
-        ("maker-decal-from", "4.getcroc.com:9009"),
-        ("databeam-test-60787ae3cac17f94", "1.getcroc.com:9009"),
+    for code in [
+        "stew-skate-blog",
+        "maker-decal-from",
+        "databeam-test-60787ae3cac17f94",
     ] {
         let candidates = pool.receive_candidates(code);
         assert!(
-            candidates.contains(&legacy_endpoint.to_string()),
-            "{code} receive candidates {candidates:?} missed legacy {legacy_endpoint}"
+            candidates.contains(&pool.primary_relay(code).to_string()),
+            "{code} receive candidates {candidates:?} missed primary {}",
+            pool.primary_relay(code)
         );
         assert_eq!(
             super::croc_relay_for_code(code),
             pool.primary_relay(code),
         );
     }
-    // Auto-generated random codes satisfy 4-, 5-, and 6-relay routing.
+    // Auto-generated random codes satisfy 8- and 9-relay routing.
     for _ in 0..25 {
         let code = super::random_croc_code();
         assert!(pool.is_compat_intersection_code(&code), "expected cross-pool compat for {code}");

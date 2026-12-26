@@ -3,9 +3,9 @@
 **Please join this group to participate in Google Play closed testing.**
 https://groups.google.com/g/databeam-closed-test
 
-## DataBeam 1.4.0 released
+## DataBeam 1.4.1 released
 
-`v1.4.0` (Desktop & Android `versionCode` 825, superseding `1.2.0`; `1.3.0` skipped) adds **Paired Devices** (`LAN` + WAN `iroh`, `Pin + MRU-10`), **Everyone on LAN** (with 15-minute auto-revert, Quick actions Discovery pill/radar warning icon, Accept/Decline, and unpaired peer dedup), **Direct Wi-Fi hotspot** handoff (`LocalOnlyHotspot` sender switch card, `Join direct Wi-Fi` prioritized above Auto-accept, centered button icon, Android loopback bridge, and non-concurrent STA+AP warning), rebases Croc onto **`v11.7.5-databeam`** with faster LAN direct probes for text & small files and PQ receive link support, adds Android **Follow system / Light / Dark / Original** themes & top toasts, redacts `--pass` in logs, hardens Desktop/Android/Sendme perf and reliability (non-blocking aged cleanup, fixed `LanDiscovery` thread leak, reduced idle wakeups), and syncs `croc-relays.json` to **9 live relays** (rev 7, `override_public_relays: false`).
+`v1.4.1` (Desktop & Android `versionCode` 826, superseding `1.4.0`) fixes **direct Wi-Fi hotspot handoff** on macOS and Linux, fixes **Desktop Croc's default save folder** (now `~/Downloads` instead of the app's working directory), improves **`Everyone on LAN` discovery** (fresh scan on switch, `"Listening for nearby devices on LAN..."` hint while empty, and cleaner Android re-registration), redesigns the **Desktop incoming transfer offer modal**, **pixel-snaps Desktop icons** for sharp rendering on standard-DPI displays, updates **Android Receive quick actions** (`Receive via Croc relay`, `EasySendMe`, `Sendme ticket`), simplifies **Sendme sender completion** timing, hides stale send codes/QR dialogs on non-running sends, aligns Desktop paired send labels to `(Remote)`, adds a **macOS `/Applications` update hint** and permissions guide, adds the **Play Store update link** (and hides off-store APK links for Play installs), marks Wi-Fi/location manifest features optional, and updates `croc-relays.json` to rev 8.
 
 ## DataBeam for Android
 

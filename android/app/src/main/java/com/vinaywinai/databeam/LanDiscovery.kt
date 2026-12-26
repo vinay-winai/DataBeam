@@ -36,6 +36,7 @@ class LanDiscovery(private val context: Context) {
         private const val PERIODIC_REDISCOVER_MS = 45_000L
         private const val LOSS_REDISCOVER_COOLDOWN_MS = 25_000L
         private const val STATIC_PEER_REFRESH_MS = 300_000L
+        private const val UNREGISTER_FALLBACK_MS = 500L
         private const val MAX_SERVICE_INFO_CALLBACKS = 32
         private const val MAX_RESOLVE_RETRIES = 3
         private const val UDP_BEACON_PORT = 41729
@@ -75,6 +76,10 @@ class LanDiscovery(private val context: Context) {
     private var activeDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var pendingStopDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var activeRegListener: NsdManager.RegistrationListener? = null
+    private var unregisterInFlight = false
+    private var pendingReg: Pair<NsdServiceInfo, String>? = null
+    private var pendingUnregFallback: Runnable? = null
+    private var regGen = 0L
     private var registeredName: String? = null
     private var lastAdSignature = ""
     private var lastRediscoverAtMs = 0L
@@ -208,9 +213,16 @@ class LanDiscovery(private val context: Context) {
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 synchronized(this@LanDiscovery) {
                     if (activeRegListener === this) {
-                        activeRegListener = null
-                        registeredName = null
-                        lastAdSignature = ""
+                        if (pendingReg != null) {
+                            finishUnregisterAndRegisterPendingLocked()
+                        } else {
+                            cancelPendingUnregFallbackLocked()
+                            activeRegListener = null
+                            unregisterInFlight = false
+                            registeredName = null
+                            lastAdSignature = ""
+                            isReady = false
+                        }
                     }
                 }
             }
@@ -218,8 +230,7 @@ class LanDiscovery(private val context: Context) {
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
                 synchronized(this@LanDiscovery) {
                     if (activeRegListener === this) {
-                        activeRegListener = null
-                        registeredName = null
+                        finishUnregisterAndRegisterPendingLocked()
                     }
                 }
             }
@@ -227,9 +238,7 @@ class LanDiscovery(private val context: Context) {
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 synchronized(this@LanDiscovery) {
                     if (activeRegListener === this) {
-                        activeRegListener = null
-                        registeredName = null
-                        lastAdSignature = ""
+                        finishUnregisterAndRegisterPendingLocked()
                     }
                 }
             }
@@ -278,7 +287,6 @@ class LanDiscovery(private val context: Context) {
         }.toString().toByteArray(StandardCharsets.UTF_8)
         updateUdpBeacon(payloadBytes, sigChanged = sig != lastAdSignature)
         if (sig == lastAdSignature && activeRegListener != null) return
-        unregisterIfNeeded(manager)
         val info = NsdServiceInfo().apply {
             serviceName = instanceName
             serviceType = SERVICE_TYPE
@@ -287,16 +295,26 @@ class LanDiscovery(private val context: Context) {
                 setAttribute(k, txt.optString(k))
             }
         }
-        val listener = newRegistrationListener()
-        activeRegListener = listener
-        lastAdSignature = sig
-        runCatching { manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
-            .onFailure {
-                if (activeRegListener === listener) {
-                    activeRegListener = null
-                    lastAdSignature = ""
-                }
+        val old = activeRegListener
+        if (old != null) {
+            // Queue the replacement until onServiceUnregistered (with a short fallback) so
+            // older AOSP NsdService stacks do not race same-name unregister/register calls.
+            pendingReg = info to sig
+            lastAdSignature = sig
+            if (!unregisterInFlight) {
+                unregisterInFlight = true
+                registeredName = null
+                scheduleUnregFallbackLocked(old)
+                runCatching { manager.unregisterService(old) }
+                    .onFailure {
+                        if (activeRegListener === old) {
+                            finishUnregisterAndRegisterPendingLocked()
+                        }
+                    }
             }
+            return
+        }
+        registerServiceLocked(manager, info, sig)
     }
 
     @Synchronized
@@ -878,12 +896,78 @@ class LanDiscovery(private val context: Context) {
     }.getOrDefault(emptySet())
 
     private fun unregisterIfNeeded(manager: NsdManager) {
+        regGen++
+        cancelPendingUnregFallbackLocked()
+        val alreadyUnregistering = unregisterInFlight
+        pendingReg = null
+        unregisterInFlight = false
         val old = activeRegListener
         activeRegListener = null
         registeredName = null
         lastAdSignature = ""
-        if (old != null) {
+        if (old != null && !alreadyUnregistering) {
             runCatching { manager.unregisterService(old) }
+        }
+    }
+
+    private fun registerServiceLocked(manager: NsdManager, info: NsdServiceInfo, sig: String) {
+        regGen++
+        val listener = newRegistrationListener()
+        activeRegListener = listener
+        unregisterInFlight = false
+        registeredName = null
+        lastAdSignature = sig
+        runCatching { manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onFailure {
+                if (activeRegListener === listener) {
+                    activeRegListener = null
+                    lastAdSignature = ""
+                    isReady = false
+                }
+            }
+    }
+
+    private fun scheduleUnregFallbackLocked(expected: NsdManager.RegistrationListener) {
+        cancelPendingUnregFallbackLocked()
+        val task = object : Runnable {
+            override fun run() {
+                synchronized(this@LanDiscovery) {
+                    if (pendingUnregFallback !== this) return
+                    pendingUnregFallback = null
+                    if (activeRegListener === expected && unregisterInFlight) {
+                        finishUnregisterAndRegisterPendingLocked()
+                    }
+                }
+            }
+        }
+        pendingUnregFallback = task
+        mainHandler.postDelayed(task, UNREGISTER_FALLBACK_MS)
+    }
+
+    private fun cancelPendingUnregFallbackLocked() {
+        pendingUnregFallback?.let(mainHandler::removeCallbacks)
+        pendingUnregFallback = null
+    }
+
+    private fun finishUnregisterAndRegisterPendingLocked() {
+        cancelPendingUnregFallbackLocked()
+        val next = pendingReg
+        pendingReg = null
+        activeRegListener = null
+        unregisterInFlight = false
+        registeredName = null
+        val manager = nsd
+        if (active && next != null && manager != null) {
+            val expectedGen = ++regGen
+            mainHandler.post {
+                synchronized(this@LanDiscovery) {
+                    if (active && activeRegListener == null && regGen == expectedGen) {
+                        registerServiceLocked(manager, next.first, next.second)
+                    }
+                }
+            }
+        } else if (next != null) {
+            lastAdSignature = ""
         }
     }
 

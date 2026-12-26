@@ -107,16 +107,25 @@ class RelayRecoveryTest {
         assertTrue(RelayRecovery.failureMessage("SAS initialization/reveal timed out",1).contains("timed out"))
     }
     @Test fun cloudflareManifestValidationAndCrossPoolRoutingWorkCleanly() {
+        val sixRelays = listOf(
+            "1.getcroc.com:9009",
+            "2.getcroc.com:9009",
+            "3.getcroc.com:9009",
+            "4.getcroc.com:9009",
+            "croc.fyrastack.com:9009",
+            "relay.crocapp.dev:9009",
+        )
         val pool = RelayRecovery.parseManifest(
             """{"version":1,"revision":2,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6]}""",
         )
-        assertEquals(RelayRecovery.DEFAULT_RELAYS, pool.relays)
+        assertEquals(sixRelays, pool.relays)
         assertEquals("3.getcroc.com:9009", pool.primaryRelay("goodboy"))
-        // New auto-generated codes satisfy 4-, 5-, and 6-relay pools.
+        // New auto-generated codes satisfy the active 8- and 9-relay default pool.
+        val defaultPool = RelayRecovery.RelayPool()
         repeat(25) {
             val code = RelayRecovery.newCode()
-            assertTrue(code, pool.isCompatIntersectionCode(code))
-            assertEquals(1, pool.receiveCandidates(code).size)
+            assertTrue(code, defaultPool.isCompatIntersectionCode(code))
+            assertEquals(1, defaultPool.receiveCandidates(code).size)
         }
         // Index-4 (croc.fyrastack.com) codes keep multi-pool fallback candidates.
         val fyrCode = (0..200).map { "android-compat-$it-code" }
@@ -147,7 +156,17 @@ class RelayRecoveryTest {
     @Test fun dohTxtDiscoveryParsesQuotedAndUnquotedResponsesAndDerivesCompatSizes() {
         val cfJson = """{"Status":0,"Answer":[{"name":"relays.getcroc.com","type":16,"TTL":60,"data":"\"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009\""}]}" """.trim()
         val cfPool = RelayRecovery.parseDohTxtResponse(cfJson, 2L)
-        assertEquals(RelayRecovery.DEFAULT_RELAYS, cfPool.relays)
+        assertEquals(
+            listOf(
+                "1.getcroc.com:9009",
+                "2.getcroc.com:9009",
+                "3.getcroc.com:9009",
+                "4.getcroc.com:9009",
+                "croc.fyrastack.com:9009",
+                "relay.crocapp.dev:9009",
+            ),
+            cfPool.relays,
+        )
         assertEquals(listOf(4, 5, 6), cfPool.compatPoolSizes)
 
         val googleJson = """{"Status":0,"Answer":[{"name":"relays.getcroc.com.","type":16,"TTL":60,"data":"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009,7.example.org:9009"}]}"""
@@ -319,15 +338,15 @@ class RelayRecoveryTest {
 
         val defaultPool = RelayRecovery.RelayPool()
         assertEquals(listOf("129.225.84.238:9009"), defaultPool.esmRelays)
-        assertEquals(4L, defaultPool.esmRevision)
+        assertEquals(8L, defaultPool.esmRevision)
         val staleManifest = RelayRecovery.parseManifest(
-            """{"version":1,"revision":3,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6],"esm_relays":[]}""",
+            """{"version":1,"revision":7,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6],"esm_relays":[]}""",
         )
         val keptDefault = RelayRecovery.mergePoolSources(dns, staleManifest, defaultPool)
         assertEquals(listOf("129.225.84.238:9009"), keptDefault.esmRelays)
         val rolledBack = RelayRecovery.mergePoolSources(
             dns,
-            RelayRecovery.parseManifest("""{"version":1,"revision":5,"relays":["1.getcroc.com:9009"],"esm_relays":[]}"""),
+            RelayRecovery.parseManifest("""{"version":1,"revision":9,"relays":["1.getcroc.com:9009"],"esm_relays":[]}"""),
             defaultPool,
         )
         assertTrue(rolledBack.esmRelays.isEmpty())
@@ -373,14 +392,14 @@ class RelayRecoveryTest {
         // Without prev/min_compat, pools >8 bound default compat to [N-1, N].
         assertEquals(listOf(23, 24), dns24.compatPoolSizes)
 
-        // Jumping 6 -> 24 from default pool records actual observed prevPoolSize = 6.
-        val jumped = RelayRecovery.mergePoolSources(dns24, RelayRecovery.parseManifest("""{"version":1,"revision":3,"relays":["1.getcroc.com:9009"]}"""), RelayRecovery.RelayPool())
-        assertEquals(6, jumped.prevPoolSize)
-        assertEquals(listOf(6, 24), jumped.compatPoolSizes)
+        // Jumping 9 -> 24 from default pool records actual observed prevPoolSize = 9.
+        val jumped = RelayRecovery.mergePoolSources(dns24, RelayRecovery.parseManifest("""{"version":1,"revision":7,"relays":["1.getcroc.com:9009"]}"""), RelayRecovery.RelayPool())
+        assertEquals(9, jumped.prevPoolSize)
+        assertEquals(listOf(9, 24), jumped.compatPoolSizes)
 
         // Fresh manifest prev_pool_size hint guides even fresh installs without overriding DoH.
         val prevHint = RelayRecovery.parseManifest(
-            """{"version":1,"revision":5,"prev_pool_size":10,"relays":["1.getcroc.com:9009"],"esm_relays":["129.225.84.238:9009"]}""",
+            """{"version":1,"revision":9,"prev_pool_size":10,"relays":["1.getcroc.com:9009"],"esm_relays":["129.225.84.238:9009"]}""",
         )
         val hinted = RelayRecovery.mergePoolSources(dns24, prevHint, RelayRecovery.RelayPool())
         assertEquals(24, hinted.relays.size)
@@ -388,7 +407,7 @@ class RelayRecoveryTest {
         assertEquals(listOf(10, 24), hinted.compatPoolSizes)
 
         val exactHint = RelayRecovery.parseManifest(
-            """{"version":1,"revision":5,"prev_pool_size":24,"relays":["1.getcroc.com:9009"]}""",
+            """{"version":1,"revision":9,"prev_pool_size":24,"relays":["1.getcroc.com:9009"]}""",
         )
         val exact = RelayRecovery.mergePoolSources(dns24, exactHint, RelayRecovery.RelayPool())
         assertEquals(24, exact.prevPoolSize)
@@ -396,7 +415,7 @@ class RelayRecoveryTest {
 
         // Default (override_public_relays omitted/false) keeps DoH authoritative even on higher manifest revision, while min_compat_pool_size retires older sizes.
         val minManifest = RelayRecovery.parseManifest(
-            """{"version":1,"revision":5,"relays":["1.getcroc.com:9009"],"min_compat_pool_size":20,"esm_relays":["129.225.84.238:9009"]}""",
+            """{"version":1,"revision":9,"relays":["1.getcroc.com:9009"],"min_compat_pool_size":20,"esm_relays":["129.225.84.238:9009"]}""",
         )
         val merged = RelayRecovery.mergePoolSources(dns24, minManifest, RelayRecovery.RelayPool())
         assertEquals(24, merged.relays.size)
@@ -405,7 +424,7 @@ class RelayRecoveryTest {
 
         // Emergency override takes over when override_public_relays=true and hands back control when cleared.
         val overrideManifest = RelayRecovery.parseManifest(
-            """{"version":1,"revision":6,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2]}""",
+            """{"version":1,"revision":10,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2]}""",
         )
         val overridden = RelayRecovery.mergePoolSources(dns24, overrideManifest, merged)
         assertTrue(overridden.overridePublicRelays)
@@ -413,7 +432,7 @@ class RelayRecoveryTest {
         assertEquals(listOf(2), overridden.compatPoolSizes)
 
         val cleared = RelayRecovery.parseManifest(
-            """{"version":1,"revision":7,"override_public_relays":false,"relays":["1.getcroc.com:9009"]}""",
+            """{"version":1,"revision":11,"override_public_relays":false,"relays":["1.getcroc.com:9009"]}""",
         )
         val restored = RelayRecovery.mergePoolSources(dns24, cleared, overridden)
         assertFalse(restored.overridePublicRelays)
@@ -422,17 +441,17 @@ class RelayRecoveryTest {
 
         // A4: ESM-only revision bump must NOT inflate public revision and block later public updates.
         val esmBump = RelayRecovery.parseManifest(
-            """{"version":1,"revision":7,"esm_revision":50,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}""",
+            """{"version":1,"revision":11,"esm_revision":50,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}""",
         )
         val afterEsm = RelayRecovery.mergePoolSources(dns24, esmBump, restored)
-        assertEquals(7L, afterEsm.revision)
+        assertEquals(11L, afterEsm.revision)
         assertEquals(50L, afterEsm.esmRevision)
         val laterPublic = RelayRecovery.parseManifest(
-            """{"version":1,"revision":8,"esm_revision":50,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2],"esm_relays":["144.225.84.238:9009"]}""",
+            """{"version":1,"revision":12,"esm_revision":50,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2],"esm_relays":["144.225.84.238:9009"]}""",
         )
         val afterPublic = RelayRecovery.mergePoolSources(dns24, laterPublic, afterEsm)
         assertTrue(afterPublic.overridePublicRelays)
-        assertEquals(8L, afterPublic.revision)
+        assertEquals(12L, afterPublic.revision)
         assertEquals(50L, afterPublic.esmRevision)
     }
 

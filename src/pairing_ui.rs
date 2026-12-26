@@ -966,7 +966,9 @@ impl DataBeamApp {
             return;
         }
         let Some(snapshot) = self.pairing.snapshot.as_ref() else { return; };
-        if self.pairing.store.peers.is_empty() && snapshot.lan_peers.is_empty() {
+        let is_empty = snapshot.lan_peers.is_empty()
+            && (!self.pairing.store.wan_enabled || self.pairing.store.peers.is_empty());
+        if is_empty && self.pairing.store.discovery_mode != DiscoveryMode::EveryoneOnLan {
             return;
         }
         let p = Palette::for_ui(ui);
@@ -985,11 +987,19 @@ impl DataBeamApp {
                 });
             });
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                clicked_target = render_peer_buttons(ui, snapshot, &self.pairing.store, can_send);
-            });
-            if !can_send {
-                ui.label(RichText::new("Select files or enter text first, then click a device to send directly.").size(10.0).color(p.text_muted));
+            if is_empty {
+                ui.label(
+                    RichText::new("Listening for nearby devices on LAN...")
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    clicked_target = render_peer_buttons(ui, snapshot, &self.pairing.store, can_send);
+                });
+                if !can_send {
+                    ui.label(RichText::new("Select files or enter text first, then click a device to send directly.").size(10.0).color(p.text_muted));
+                }
             }
         });
         ui.add_space(6.0);
@@ -1217,7 +1227,8 @@ impl DataBeamApp {
             .resizable(false)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size(Vec2::new(392.0, 0.0))
+            .min_width(392.0)
+            .max_width(392.0)
             .frame(modal_frame)
             .show(ctx, |ui| {
                 let full_w = ui.available_width();
@@ -1262,6 +1273,7 @@ impl DataBeamApp {
                     .show(ui, |ui| {
                         ui.set_min_width(full_w - 26.0);
                         egui::Grid::new("incoming_offer_details")
+                            .striped(false)
                             .num_columns(2)
                             .spacing([14.0, 6.0])
                             .show(ui, |ui| {

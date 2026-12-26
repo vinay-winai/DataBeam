@@ -6,18 +6,32 @@ on:
       - main
       - develop
     paths-ignore:
-      - 'docs/**'
+      - 'docs/screenshots/**'
+      - 'docs/gallery-data/**'
+      - 'docs/*.html'
+      - 'docs/*.css'
+      - 'docs/favicon.ico'
       - 'release-notes/**'
       - 'investigations/**'
       - 'android/**'
-      - '**.md'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'AGENTS.md'
+      - 'THIRD_PARTY_NOTICES.md'
   pull_request:
     paths-ignore:
-      - 'docs/**'
+      - 'docs/screenshots/**'
+      - 'docs/gallery-data/**'
+      - 'docs/*.html'
+      - 'docs/*.css'
+      - 'docs/favicon.ico'
       - 'release-notes/**'
       - 'investigations/**'
       - 'android/**'
-      - '**.md'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'AGENTS.md'
+      - 'THIRD_PARTY_NOTICES.md'
 
 permissions:
   contents: read

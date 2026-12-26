@@ -24,7 +24,7 @@ object RelayRecovery {
     private const val KEY_MANIFEST = "manifest"
     private const val KEY_CHECKED_AT_WALL_MS = "checked_at_wall_ms"
     private const val KEY_RETRY_AFTER_WALL_MS = "retry_after_wall_ms"
-    private const val DEFAULT_REVISION = 4L
+    private const val DEFAULT_REVISION = 8L
     internal const val CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
     private const val RETRY_INTERVAL_MS = 5L * 60L * 1000L
     internal const val EARLY_REFRESH_COOLDOWN_MS = RETRY_INTERVAL_MS
@@ -88,6 +88,9 @@ object RelayRecovery {
         "4.getcroc.com:9009",
         "croc.fyrastack.com:9009",
         "relay.crocapp.dev:9009",
+        "croc1.neveda.com.br:9009",
+        "croc.hashpwn.net:9009",
+        "croc2.hashpwn.net:9009",
     )
 
     val DEFAULT_ESM_RELAYS = listOf(
@@ -98,7 +101,7 @@ object RelayRecovery {
         val version: Int = 1,
         val revision: Long = DEFAULT_REVISION,
         val relays: List<String> = DEFAULT_RELAYS,
-        val compatPoolSizes: List<Int> = listOf(4, 5, 6),
+        val compatPoolSizes: List<Int> = listOf(8, 9),
         val overridePublicRelays: Boolean = false,
         val minCompatPoolSize: Int? = null,
         val prevPoolSize: Int? = null,

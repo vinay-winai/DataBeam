@@ -123,15 +123,19 @@ fn parse_windows_current_ssid(output: &str) -> Option<String> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn unescape_nmcli_field(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
         } else {
             out.push(ch);
         }
+    }
+    if escaped {
+        out.push('\\');
     }
     out
 }
@@ -139,24 +143,19 @@ fn unescape_nmcli_field(raw: &str) -> String {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn split_nmcli_fields(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
-    let mut current = String::new();
+    let mut start = 0usize;
     let mut escaped = false;
-    for ch in line.chars() {
+    for (idx, ch) in line.char_indices() {
         if escaped {
-            current.push(ch);
             escaped = false;
         } else if ch == '\\' {
             escaped = true;
         } else if ch == ':' {
-            fields.push(std::mem::take(&mut current));
-        } else {
-            current.push(ch);
+            fields.push(unescape_nmcli_field(&line[start..idx]));
+            start = idx + 1;
         }
     }
-    if escaped {
-        current.push('\\');
-    }
-    fields.push(current);
+    fields.push(unescape_nmcli_field(&line[start..]));
     fields
 }
 
@@ -238,17 +237,64 @@ fn parse_macos_route_on_link(output: &str, expected_iface: &str) -> bool {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("interface:") {
             matched_iface = rest.trim() == expected_iface;
-        } else if trimmed.starts_with("gateway:") {
-            has_gateway = true;
+        } else if let Some(gw) = trimmed.strip_prefix("gateway:") {
+            // BSD routing tables print `gateway: link#<ifindex>` for direct L2 subnet routes.
+            if !gw.trim().starts_with("link#") {
+                has_gateway = true;
+            }
         }
     }
     matched_iface && !has_gateway
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_setairportnetwork_failed(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("could not find network")
+        || lower.contains("failed to join")
+        || lower.contains("error:")
+}
+
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn parse_linux_route_on_link(output: &str) -> bool {
+fn parse_nmcli_wifi_device_for_connection(output: &str, connection_name: &str) -> Option<String> {
+    for line in output.lines() {
+        let fields = split_nmcli_fields(line);
+        if fields.len() < 3 || fields[1].trim() != "wifi" {
+            continue;
+        }
+        let dev = fields[0].trim();
+        let conn = fields[2].trim();
+        if !dev.is_empty() && conn == connection_name {
+            return Some(dev.to_string());
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_linux_route_on_link(output: &str, expected_iface: Option<&str>) -> bool {
     let trimmed = output.trim();
-    !trimmed.is_empty() && !trimmed.contains(" via ") && trimmed.contains(" dev ")
+    if trimmed.is_empty() || trimmed.contains(" via ") {
+        return false;
+    }
+    let mut tokens = trimmed.split_whitespace();
+    let mut dev = None;
+    while let Some(tok) = tokens.next() {
+        if tok == "dev" {
+            dev = tokens.next();
+            break;
+        }
+    }
+    let Some(dev) = dev else {
+        return false;
+    };
+    if let Some(expected) = expected_iface {
+        return dev == expected;
+    }
+    // Without a known Wi-Fi device name, still reject common point-to-point VPN interfaces.
+    !["wg", "tun", "tap", "ppp", "utun"]
+        .iter()
+        .any(|prefix| dev.starts_with(prefix))
 }
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -263,15 +309,10 @@ fn tcp_endpoint_reachable(host_ip: &str, port: u16, timeout: std::time::Duration
 fn wait_for_macos_hotspot_ready(iface: &str, host_ip: &str, timeout: std::time::Duration) -> (bool, bool) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let route_out = run_cmd("route", &["-n", "get", host_ip]).ok();
-        let on_iface = route_out
-            .as_deref()
-            .and_then(parse_macos_route_interface)
-            .is_some_and(|dev| dev == iface);
-        let on_link = route_out
-            .as_deref()
-            .is_some_and(|out| parse_macos_route_on_link(out, iface));
-        if on_iface && tcp_endpoint_reachable(host_ip, 9009, std::time::Duration::from_millis(800)) {
+        let on_link = run_cmd("route", &["-n", "get", host_ip])
+            .ok()
+            .is_some_and(|out| parse_macos_route_on_link(&out, iface));
+        if on_link && tcp_endpoint_reachable(host_ip, 9009, std::time::Duration::from_millis(800)) {
             return (true, true);
         }
         if std::time::Instant::now() >= deadline {
@@ -282,13 +323,17 @@ fn wait_for_macos_hotspot_ready(iface: &str, host_ip: &str, timeout: std::time::
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_linux_hotspot_ready(host_ip: &str, timeout: std::time::Duration) -> (bool, bool) {
+fn wait_for_linux_hotspot_ready(
+    wifi_iface: Option<&str>,
+    host_ip: &str,
+    timeout: std::time::Duration,
+) -> (bool, bool) {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let on_link = run_cmd("ip", &["-o", "route", "get", host_ip])
             .ok()
-            .is_some_and(|out| parse_linux_route_on_link(&out));
-        if tcp_endpoint_reachable(host_ip, 9009, std::time::Duration::from_millis(800)) {
+            .is_some_and(|out| parse_linux_route_on_link(&out, wifi_iface));
+        if on_link && tcp_endpoint_reachable(host_ip, 9009, std::time::Duration::from_millis(800)) {
             return (true, true);
         }
         if std::time::Instant::now() >= deadline {
@@ -380,9 +425,9 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
             Some((name, uuid)) if name != info.ssid => (Some(name), Some(uuid)),
             _ => (None, None),
         };
-        let existed = run_cmd("nmcli", &["-t", "-f", "NAME", "connection", "show"])
+        let confirmed_absent = run_cmd("nmcli", &["-t", "-f", "NAME", "connection", "show"])
             .ok()
-            .is_some_and(|out| nmcli_profile_exists(&out, &info.ssid));
+            .is_some_and(|out| !nmcli_profile_exists(&out, &info.ssid));
         let first = run_cmd(
             "nmcli",
             &["dev", "wifi", "connect", &info.ssid, "password", &info.password],
@@ -402,17 +447,23 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
                 return Err(format!("Could not join direct Wi-Fi ({err})."));
             }
         }
+        let wifi_iface = run_cmd("nmcli", &["-t", "-f", "DEVICE,TYPE,CONNECTION", "dev", "status"])
+            .ok()
+            .and_then(|out| parse_nmcli_wifi_device_for_connection(&out, &info.ssid));
         let session = LocalWifiSession {
             hotspot_ssid: info.ssid.clone(),
-            // Only delete a profile we created; never remove a pre-existing saved network.
-            profile_name: if existed { String::new() } else { info.ssid.clone() },
+            // Only delete a profile when a successful query confirmed it did not exist beforehand.
+            profile_name: if confirmed_absent { info.ssid.clone() } else { String::new() },
             previous_ssid: prev_name,
             previous_connection_id: prev_uuid,
             added_preferred_network: false,
             host_ip: info.host_ip.clone(),
         };
-        let (reachable, on_link) =
-            wait_for_linux_hotspot_ready(&info.host_ip, std::time::Duration::from_secs(12));
+        let (reachable, on_link) = wait_for_linux_hotspot_ready(
+            wifi_iface.as_deref(),
+            &info.host_ip,
+            std::time::Duration::from_secs(12),
+        );
         if !reachable && !on_link {
             restore_previous(&session);
             return Err(format!(
@@ -438,22 +489,23 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
             .is_some_and(|list| !list.iter().any(|s| s == &info.ssid));
         let already_connected_ssid = prev.as_deref() == Some(info.ssid.as_str());
         let already_ready = {
-            let route_on_iface = run_cmd("route", &["-n", "get", &info.host_ip])
+            let route_on_link = run_cmd("route", &["-n", "get", &info.host_ip])
                 .ok()
-                .as_deref()
-                .and_then(parse_macos_route_interface)
-                .is_some_and(|dev| dev == iface);
-            route_on_iface && tcp_endpoint_reachable(&info.host_ip, 9009, std::time::Duration::from_millis(800))
+                .is_some_and(|out| parse_macos_route_on_link(&out, &iface));
+            route_on_link && tcp_endpoint_reachable(&info.host_ip, 9009, std::time::Duration::from_millis(800))
         };
         // Avoid re-running `networksetup -setairportnetwork` if the hotspot is already
-        // reachable on the Wi-Fi interface; macOS releases DHCP on every reconnect.
+        // directly reachable on the Wi-Fi interface; macOS releases DHCP on every reconnect.
         let skipped_connect = already_ready && (already_connected_ssid || prev.is_none());
         if !skipped_connect {
-            run_cmd(
+            let out = run_cmd(
                 "networksetup",
                 &["-setairportnetwork", &iface, &info.ssid, &info.password],
             )
             .map_err(|err| format!("Could not join direct Wi-Fi ({err})."))?;
+            if macos_setairportnetwork_failed(&out) {
+                return Err(format!("Could not join direct Wi-Fi ({}).", out.trim()));
+            }
         }
         let session = LocalWifiSession {
             hotspot_ssid: info.ssid.clone(),
@@ -467,7 +519,19 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
             let (reachable, on_link) =
                 wait_for_macos_hotspot_ready(&iface, &info.host_ip, std::time::Duration::from_secs(15));
             if !reachable && !on_link {
-                restore_previous(&session);
+                // Always restore when previous_ssid is known; when previous_ssid is redacted,
+                // only skip the power-cycle fallback if we confirmed the hotspot wasn't added.
+                let confirmed_not_added = !session.added_preferred_network
+                    || run_cmd("networksetup", &["-listpreferredwirelessnetworks", &iface])
+                        .ok()
+                        .is_some_and(|out| {
+                            !parse_macos_preferred_networks(&out)
+                                .iter()
+                                .any(|s| s == &info.ssid)
+                        });
+                if session.previous_ssid.is_some() || !confirmed_not_added {
+                    restore_previous(&session);
+                }
                 return Err(format!(
                     "Timed out waiting for direct Wi-Fi route to {}.",
                     info.host_ip
@@ -622,14 +686,28 @@ mod tests {
         assert_eq!(parse_macos_preferred_networks(prefs), vec!["Home-5G", "AndroidShare_8538"]);
 
         let route_direct = "   route to: 10.153.123.2\ndestination: 10.153.123.2\n  interface: en0\n      flags: <UP,HOST,DONE,LLINFO,IFSCOPE>\n";
+        let route_link_gw = "   route to: 10.153.123.2\ndestination: 10.153.123.0\n    gateway: link#11\n  interface: en0\n";
         let route_gw = "   route to: 10.153.123.2\ndestination: default\n    gateway: 192.168.1.1\n  interface: en0\n";
         assert_eq!(parse_macos_route_interface(route_direct).as_deref(), Some("en0"));
         assert!(parse_macos_route_on_link(route_direct, "en0"));
+        assert!(parse_macos_route_on_link(route_link_gw, "en0"));
         assert!(!parse_macos_route_on_link(route_gw, "en0"));
         assert!(!parse_macos_route_on_link(route_direct, "en1"));
+        assert!(macos_setairportnetwork_failed("Could not find network AndroidShare_1234.\n"));
+        assert!(!macos_setairportnetwork_failed(""));
 
-        assert!(parse_linux_route_on_link("10.153.123.2 dev wlan0 src 10.153.123.163 uid 1000"));
-        assert!(!parse_linux_route_on_link("10.153.123.2 via 192.168.1.1 dev wlan0 src 192.168.1.20"));
+        assert_eq!(
+            parse_nmcli_wifi_device_for_connection("wlan0:wifi:Home\nwlan1:wifi:AndroidShare_1234\n", "AndroidShare_1234").as_deref(),
+            Some("wlan1")
+        );
+        assert_eq!(
+            parse_nmcli_wifi_device_for_connection("wlan0:wifi:Home\nwlan1:wifi:Phone transfer\n", "AndroidShare_1234"),
+            None
+        );
+        assert!(parse_linux_route_on_link("10.153.123.2 dev wlan0 src 10.153.123.163 uid 1000", Some("wlan0")));
+        assert!(!parse_linux_route_on_link("10.153.123.2 dev wg0 src 10.2.0.2 uid 1000", Some("wlan0")));
+        assert!(!parse_linux_route_on_link("10.153.123.2 dev wg0 src 10.2.0.2 uid 1000", None));
+        assert!(!parse_linux_route_on_link("10.153.123.2 via 192.168.1.1 dev wlan0 src 192.168.1.20", Some("wlan0")));
     }
 
     #[test]

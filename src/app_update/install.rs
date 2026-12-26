@@ -335,11 +335,11 @@ fn is_macos_tcc_protected_folder(path: &Path) -> bool {
     let parts: Vec<std::path::Component<'_>> = path.components().collect();
     if parts.len() >= 4
         && matches!(parts[0], std::path::Component::RootDir)
-        && parts[1].as_os_str() == "Users"
-        && matches!(
-            parts[3].as_os_str().to_str(),
-            Some("Desktop" | "Documents" | "Downloads")
-        )
+        && parts[1].as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case("Users"))
+        && parts[3]
+            .as_os_str()
+            .to_str()
+            .is_some_and(|s| ["Desktop", "Documents", "Downloads"].iter().any(|f| s.eq_ignore_ascii_case(f)))
     {
         return true;
     }
@@ -355,13 +355,34 @@ fn is_macos_tcc_protected_folder(path: &Path) -> bool {
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn is_macos_applications_folder(path: &Path) -> bool {
+    let parts: Vec<std::path::Component<'_>> = path.components().collect();
+    if parts.len() >= 2
+        && matches!(parts[0], std::path::Component::RootDir)
+        && parts[1].as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case("Applications"))
+    {
+        return true;
+    }
+    parts.len() >= 4
+        && matches!(parts[0], std::path::Component::RootDir)
+        && parts[1].as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case("Users"))
+        && parts[3].as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case("Applications"))
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn macos_tcc_rename_hint(source: &Path, destination: &Path, error: &std::io::Error) -> Option<&'static str> {
-    let is_perm = error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(1);
+    #[cfg(unix)]
+    let is_eperm = error.raw_os_error() == Some(1);
+    #[cfg(not(unix))]
+    let is_eperm = false;
+    let is_perm = error.kind() == std::io::ErrorKind::PermissionDenied || is_eperm;
     if !is_perm {
         return None;
     }
     if is_macos_tcc_protected_folder(source) || is_macos_tcc_protected_folder(destination) {
         Some("Move DataBeam.app to /Applications and update from there, or grant access in System Settings -> Privacy & Security -> Files and Folders.")
+    } else if is_macos_applications_folder(source) || is_macos_applications_folder(destination) {
+        Some("Check that your macOS user has write permission to DataBeam.app in Applications (or install manually from GitHub Releases).")
     } else {
         Some("Try moving DataBeam.app to /Applications and updating from there, or check System Settings -> Privacy & Security -> Files and Folders.")
     }
@@ -957,9 +978,9 @@ mod tests {
         assert!(!is_macos_tcc_protected_folder(Path::new("/Applications/DataBeam.app")));
 
         let desktop_hint = macos_tcc_rename_hint(
-            Path::new("/Users/alice/Desktop/DataBeam.app"),
-            Path::new("/Users/alice/Desktop/.databeam-update-1/previous"),
-            &eperm,
+            Path::new("/Users/alice/desktop/DataBeam.app"),
+            Path::new("/Users/alice/desktop/.databeam-update-1/previous"),
+            &if cfg!(unix) { eperm } else { std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied") },
         )
         .unwrap();
         assert!(desktop_hint.starts_with("Move DataBeam.app to /Applications"));
@@ -970,7 +991,7 @@ mod tests {
             &perm_denied,
         )
         .unwrap();
-        assert!(apps_hint.starts_with("Try moving DataBeam.app to /Applications"));
+        assert!(apps_hint.contains("write permission to DataBeam.app in Applications"));
 
         assert!(macos_tcc_rename_hint(
             Path::new("/Users/alice/Desktop/DataBeam.app"),

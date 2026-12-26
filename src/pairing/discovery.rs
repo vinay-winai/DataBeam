@@ -8,7 +8,7 @@ use crate::pairing::identity::{hex_encode, unix_now_secs, DiscoveryMode};
 use crate::pairing::protocol::SERVICE_TYPE_LOCAL;
 use crate::pairing::transport::{LanAdvertisedInfo, PairingManager};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -63,10 +63,12 @@ fn run_mdns_loop(
 ) {
     let mut daemon: Option<ServiceDaemon> = None;
     let mut browse_rx = None;
+    let mut last_mode = DiscoveryMode::Off;
     let mut registered_fullname: Option<String> = None;
     let mut last_signature = String::new();
     let mut last_reconcile = Instant::now() - Duration::from_secs(60);
     let mut waiting_for_bind = false;
+    let mut known_peers: HashSet<String> = HashSet::new();
     let mut pending_removals: HashMap<String, Instant> = HashMap::new();
     let own_prefix = format!("{instance_id}.");
 
@@ -98,6 +100,8 @@ fn run_mdns_loop(
                     let _ = d.shutdown();
                 }
                 last_signature.clear();
+                last_mode = DiscoveryMode::Off;
+                known_peers.clear();
                 pending_removals.clear();
                 manager.clear_lan_peers();
                 waiting_for_bind = false;
@@ -112,14 +116,29 @@ fn run_mdns_loop(
             };
             let ad = manager.lan_advertised_info(unix_now_secs());
             waiting_for_bind = ad.is_none();
-            let should_browse = ad.as_ref().is_some_and(|info| info.mode != DiscoveryMode::Off);
-            if should_browse && browse_rx.is_none() {
+            let current_mode = ad.as_ref().map(|info| info.mode).unwrap_or(DiscoveryMode::Off);
+            let entered_everyone = current_mode == DiscoveryMode::EveryoneOnLan
+                && last_mode != DiscoveryMode::EveryoneOnLan;
+            let should_browse = current_mode != DiscoveryMode::Off;
+            if should_browse && (browse_rx.is_none() || entered_everyone) {
+                if let Some(old_rx) = browse_rx.take() {
+                    drain_mdns_events(&old_rx, &own_prefix, &manager, &mut known_peers, &mut pending_removals);
+                    let deadline = Instant::now() + LAN_LOST_DEBOUNCE;
+                    for name in &known_peers {
+                        pending_removals.entry(name.clone()).or_insert(deadline);
+                    }
+                    let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
+                }
                 browse_rx = d.browse(SERVICE_TYPE_LOCAL).ok();
             } else if !should_browse && browse_rx.is_some() {
                 let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
                 browse_rx = None;
+                known_peers.clear();
                 pending_removals.clear();
                 manager.clear_lan_peers();
+            }
+            if ad.is_some() {
+                last_mode = current_mode;
             }
             let desired = ad.filter(|info| {
                 info.mode != DiscoveryMode::Off
@@ -155,38 +174,7 @@ fn run_mdns_loop(
             }
         }
         if let Some(rx) = browse_rx.as_ref() {
-            while let Ok(event) = rx.try_recv() {
-                match event {
-                    ServiceEvent::ServiceFound(_, fullname) if !fullname.starts_with(&own_prefix) => {
-                        pending_removals.remove(&fullname);
-                    }
-                    ServiceEvent::ServiceResolved(resolved) => {
-                        let fullname = resolved.get_fullname();
-                        if fullname.starts_with(&own_prefix) {
-                            continue;
-                        }
-                        pending_removals.remove(fullname);
-                        let props: HashMap<String, String> = resolved
-                            .get_properties()
-                            .iter()
-                            .map(|p| (p.key().to_string(), p.val_str().to_string()))
-                            .collect();
-                        let ips: Vec<IpAddr> = resolved
-                            .get_addresses()
-                            .iter()
-                            .map(|s| s.to_ip_addr())
-                            .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
-                            .collect();
-                        if !ips.is_empty() && resolved.get_port() > 0 {
-                            manager.update_lan_peer_from_txt(fullname, &ips, resolved.get_port(), &props);
-                        }
-                    }
-                    ServiceEvent::ServiceRemoved(_, fullname) if !fullname.starts_with(&own_prefix) => {
-                        pending_removals.insert(fullname, Instant::now() + LAN_LOST_DEBOUNCE);
-                    }
-                    _ => {}
-                }
-            }
+            drain_mdns_events(rx, &own_prefix, &manager, &mut known_peers, &mut pending_removals);
             if !pending_removals.is_empty() {
                 let now = Instant::now();
                 let expired: Vec<String> = pending_removals
@@ -196,6 +184,7 @@ fn run_mdns_loop(
                     .collect();
                 for name in expired {
                     pending_removals.remove(&name);
+                    known_peers.remove(&name);
                     manager.remove_lan_peer(&name);
                 }
             }
@@ -209,6 +198,48 @@ fn run_mdns_loop(
             let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
         }
         let _ = d.shutdown();
+    }
+}
+
+fn drain_mdns_events(
+    rx: &mdns_sd::Receiver<ServiceEvent>,
+    own_prefix: &str,
+    manager: &Arc<PairingManager>,
+    known_peers: &mut HashSet<String>,
+    pending_removals: &mut HashMap<String, Instant>,
+) {
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            ServiceEvent::ServiceFound(_, fullname) if !fullname.starts_with(own_prefix) => {
+                pending_removals.remove(&fullname);
+            }
+            ServiceEvent::ServiceResolved(resolved) => {
+                let fullname = resolved.get_fullname();
+                if fullname.starts_with(own_prefix) {
+                    continue;
+                }
+                pending_removals.remove(fullname);
+                let props: HashMap<String, String> = resolved
+                    .get_properties()
+                    .iter()
+                    .map(|p| (p.key().to_string(), p.val_str().to_string()))
+                    .collect();
+                let ips: Vec<IpAddr> = resolved
+                    .get_addresses()
+                    .iter()
+                    .map(|s| s.to_ip_addr())
+                    .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
+                    .collect();
+                if !ips.is_empty() && resolved.get_port() > 0 {
+                    known_peers.insert(fullname.to_string());
+                    manager.update_lan_peer_from_txt(fullname, &ips, resolved.get_port(), &props);
+                }
+            }
+            ServiceEvent::ServiceRemoved(_, fullname) if !fullname.starts_with(own_prefix) => {
+                pending_removals.insert(fullname, Instant::now() + LAN_LOST_DEBOUNCE);
+            }
+            _ => {}
+        }
     }
 }
 

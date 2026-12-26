@@ -1130,6 +1130,191 @@ mod tests {
         assert_eq!(data_sources.len(), 1, "should skip file with backslash");
         assert!(data_sources[0].0.contains("good.txt"));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_window_cancels_superseded_generation_and_emits_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingHandle(Arc<AtomicUsize>);
+        impl crate::core::types::EventEmitter for CountingHandle {
+            fn emit_event(&self, event: &str) -> Result<(), String> {
+                if event == "transfer-completed" {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            fn emit_event_with_payload(&self, _event: &str, _payload: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let completed = Arc::new(AtomicUsize::new(0));
+        let handle: AppHandle = Some(Arc::new(CountingHandle(Arc::clone(&completed))));
+        let cycle = Arc::new(TransferCycle::default());
+        let tracker = Arc::new(tokio::sync::Mutex::new(ProgressTracker {
+            pending_requests: std::collections::HashSet::new(),
+            transfers: std::collections::HashMap::new(),
+            completed_bytes: 0,
+            started_at: None,
+            resume: super::super::sender_progress::SenderProgress::new(vec![]),
+        }));
+        let latest = Arc::new(std::sync::Mutex::new(Some(1u64)));
+
+        // Request 1 completes payload and starts waiting on gen 1.
+        let (epoch, gen1) = {
+            let mut st = cycle.state.lock().unwrap();
+            st.requests = 1;
+            st.finished = 1;
+            st.payload_completed = true;
+            st.generation = 1;
+            (st.epoch, st.generation)
+        };
+        let wait1 = tokio::spawn({
+            let (cycle, tracker, latest, handle) =
+                (Arc::clone(&cycle), Arc::clone(&tracker), Arc::clone(&latest), handle.clone());
+            async move {
+                maybe_complete_after_quiet_window(&cycle, &tracker, &latest, &handle, 1, epoch, gen1, true).await;
+            }
+        });
+
+        // At 200ms a follow-up non-payload request arrives and exits without starting payload.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let gen2 = {
+            let mut st = cycle.state.lock().unwrap();
+            st.requests += 1;
+            st.generation += 1;
+            st.finished += 1;
+            st.generation
+        };
+        let wait2 = tokio::spawn({
+            let (cycle, tracker, latest, handle) =
+                (Arc::clone(&cycle), Arc::clone(&tracker), Arc::clone(&latest), handle.clone());
+            async move {
+                maybe_complete_after_quiet_window(&cycle, &tracker, &latest, &handle, 1, epoch, gen2, true).await;
+            }
+        });
+
+        // At 500ms wait1 wakes and sees gen2 != gen1, so completion must NOT fire yet.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        wait1.await.unwrap();
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+
+        // At 700ms wait2 finishes the quiet window and emits transfer-completed once.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait2.await.unwrap();
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[derive(Clone)]
+struct TransferState {
+    started: bool,
+    count_toward_payload: bool,
+    total_size: u64,
+    last_offset: u64,
+    item_index: u64,
+}
+
+struct ProgressTracker {
+    pending_requests: std::collections::HashSet<(u64, u64)>,
+    transfers: std::collections::HashMap<(u64, u64), TransferState>,
+    completed_bytes: u64,
+    started_at: Option<Instant>,
+    resume: super::sender_progress::SenderProgress,
+}
+
+#[derive(Default)]
+struct CycleState {
+    requests: usize,
+    finished: usize,
+    started: bool,
+    payload_completed: bool,
+    pending_failure: Option<&'static str>,
+    epoch: u64,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct TransferCycle {
+    state: std::sync::Mutex<CycleState>,
+}
+
+impl TransferCycle {
+    fn reset_locked(state: &mut CycleState) {
+        state.requests = 0;
+        state.finished = 0;
+        state.started = false;
+        state.payload_completed = false;
+        state.pending_failure = None;
+        state.epoch = state.epoch.wrapping_add(1);
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    fn record_failure_locked(state: &mut CycleState, event: &'static str) {
+        if state.pending_failure.is_none() || event == "transfer-interrupted" {
+            state.pending_failure = Some(event);
+        }
+    }
+
+    fn drain_failure_locked(state: &mut CycleState) -> Option<&'static str> {
+        if state.pending_failure.is_some() && state.finished >= state.requests {
+            let ev = state.pending_failure.take();
+            Self::reset_locked(state);
+            ev
+        } else {
+            None
+        }
+    }
+
+    fn mark_started(&self, epoch: u64) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch != epoch {
+            return true;
+        }
+        let prev = st.started;
+        st.started = true;
+        prev
+    }
+}
+
+async fn maybe_complete_after_quiet_window(
+    cycle: &Arc<TransferCycle>,
+    progress_tracker_task: &Arc<tokio::sync::Mutex<ProgressTracker>>,
+    latest_receiver: &Arc<std::sync::Mutex<Option<u64>>>,
+    app_handle_task: &AppHandle,
+    connection_id: u64,
+    request_epoch: u64,
+    gen_before_wait: u64,
+    complete_on_first_receiver: bool,
+) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Always acquire progress_tracker before cycle.state to avoid lock cycles.
+    let tracker = progress_tracker_task.lock().await;
+    let has_active_transfers = tracker.transfers.iter().any(|((peer, _), state)| {
+        state.count_toward_payload && (!complete_on_first_receiver || *peer == connection_id)
+    });
+    let current = !complete_on_first_receiver
+        || *latest_receiver.lock().unwrap() == Some(connection_id);
+    let completed = {
+        let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.epoch != request_epoch
+            || !st.payload_completed
+            || st.pending_failure.is_some()
+            || st.generation != gen_before_wait
+            || st.finished < st.requests
+            || has_active_transfers
+            || !current
+        {
+            false
+        } else {
+            TransferCycle::reset_locked(&mut st);
+            true
+        }
+    };
+    drop(tracker);
+    if completed {
+        emit_event(app_handle_task, "transfer-completed");
+    }
 }
 
 async fn show_provide_progress_with_logging(
@@ -1149,79 +1334,6 @@ async fn show_provide_progress_with_logging(
     let connections: Arc<Mutex<std::collections::HashMap<u64, String>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
     let total_bytes = total_file_size.max(1);
-
-    #[derive(Clone)]
-    struct TransferState {
-        started: bool,
-        count_toward_payload: bool,
-        total_size: u64,
-        last_offset: u64,
-        item_index: u64,
-    }
-
-    struct ProgressTracker {
-        pending_requests: std::collections::HashSet<(u64, u64)>,
-        transfers: std::collections::HashMap<(u64, u64), TransferState>,
-        completed_bytes: u64,
-        started_at: Option<Instant>,
-        resume: super::sender_progress::SenderProgress,
-    }
-
-    #[derive(Default)]
-    struct CycleState {
-        requests: usize,
-        finished: usize,
-        started: bool,
-        payload_completed: bool,
-        pending_failure: Option<&'static str>,
-        epoch: u64,
-        generation: u64,
-        last_request: Option<Instant>,
-    }
-
-    #[derive(Default)]
-    struct TransferCycle {
-        state: std::sync::Mutex<CycleState>,
-    }
-
-    impl TransferCycle {
-        fn reset_locked(state: &mut CycleState) {
-            state.requests = 0;
-            state.finished = 0;
-            state.started = false;
-            state.payload_completed = false;
-            state.pending_failure = None;
-            state.epoch = state.epoch.wrapping_add(1);
-            state.generation = state.generation.wrapping_add(1);
-            state.last_request = None;
-        }
-
-        fn record_failure_locked(state: &mut CycleState, event: &'static str) {
-            if state.pending_failure.is_none() || event == "transfer-interrupted" {
-                state.pending_failure = Some(event);
-            }
-        }
-
-        fn drain_failure_locked(state: &mut CycleState) -> Option<&'static str> {
-            if state.pending_failure.is_some() && state.finished >= state.requests {
-                let ev = state.pending_failure.take();
-                Self::reset_locked(state);
-                ev
-            } else {
-                None
-            }
-        }
-
-        fn mark_started(&self, epoch: u64) -> bool {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.epoch != epoch {
-                return true;
-            }
-            let prev = st.started;
-            st.started = true;
-            prev
-        }
-    }
 
     fn snapshot_progress(tracker: &ProgressTracker, total_bytes: u64) -> (u64, f64) {
         if let Some((done, speed)) = tracker.resume.snapshot() {
@@ -1303,7 +1415,6 @@ async fn show_provide_progress_with_logging(
                             let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.requests += 1;
                             st.generation = st.generation.wrapping_add(1);
-                            st.last_request = Some(Instant::now());
                             st.epoch
                         } else {
                             0
@@ -1556,48 +1667,17 @@ async fn show_provide_progress_with_logging(
                                                     emit_event(&app_handle_task, ev);
                                                 }
                                             } else if should_wait && completed >= active && current_receiver() {
-                                                let mut wait = Duration::from_millis(500);
-                                                loop {
-                                                    tokio::time::sleep(wait).await;
-
-                                                    // Always acquire progress_tracker before cycle.state to avoid lock cycles.
-                                                    let tracker = progress_tracker_task.lock().await;
-                                                    let has_active_transfers = tracker.transfers.iter().any(|((peer, _), state)| {
-                                                        state.count_toward_payload
-                                                            && (!complete_on_first_receiver || *peer == connection_id)
-                                                    });
-                                                    let decision = {
-                                                        let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
-                                                        if st.epoch != request_epoch
-                                                            || !st.payload_completed
-                                                            || st.pending_failure.is_some()
-                                                            || st.generation != gen_before_wait
-                                                            || st.finished < st.requests
-                                                            || has_active_transfers
-                                                            || !current_receiver()
-                                                        {
-                                                            Err(None)
-                                                        } else if let Some(remaining) = st
-                                                            .last_request
-                                                            .and_then(|time| Duration::from_millis(500).checked_sub(time.elapsed()))
-                                                            .filter(|rem| !rem.is_zero())
-                                                        {
-                                                            Err(Some(remaining))
-                                                        } else {
-                                                            TransferCycle::reset_locked(&mut st);
-                                                            Ok(())
-                                                        }
-                                                    };
-                                                    drop(tracker);
-                                                    match decision {
-                                                        Ok(()) => {
-                                                            emit_event(&app_handle_task, "transfer-completed");
-                                                            break;
-                                                        }
-                                                        Err(Some(remaining)) => wait = remaining,
-                                                        Err(None) => break,
-                                                    }
-                                                }
+                                                maybe_complete_after_quiet_window(
+                                                    &cycle,
+                                                    &progress_tracker_task,
+                                                    &latest_receiver,
+                                                    &app_handle_task,
+                                                    connection_id,
+                                                    request_epoch,
+                                                    gen_before_wait,
+                                                    complete_on_first_receiver,
+                                                )
+                                                .await;
                                             }
                                         }
                                     }

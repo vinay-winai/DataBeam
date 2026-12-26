@@ -169,13 +169,24 @@ impl UiIcon {
 /// Draw crisp vector icons with `ui.painter()` so bundled fonts never show missing-glyph boxes.
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
     let ppp = painter.pixels_per_point().max(1.0);
-    let snap = |v: f32| (v * ppp).round() / ppp;
     let size_px = (rect.width().min(rect.height()) * ppp).round().max(10.0);
     let s = rect.width().min(rect.height()) / 24.0;
-    let ox = snap(rect.center().x - 12.0 * s);
-    let oy = snap(rect.center().y - 12.0 * s);
-    let pt = |x: f32, y: f32| Pos2::new(ox + x * s, oy + y * s);
-    let st = Stroke::new(((1.8 * s).max(1.0) * ppp).round().max(1.0) / ppp, color);
+    let st_px = ((1.8 * s).max(1.0) * ppp).round().max(1.0);
+    // Center odd-pixel strokes at k + 0.5 and even-pixel strokes at k so
+    // horizontal and vertical lines land squarely on physical pixels at 1x/1.25x/2x.
+    let half_px = if (st_px as i32) % 2 == 1 { 0.5 } else { 0.0 };
+    let ox_px = (rect.center().x * ppp - 12.0 * s * ppp).round();
+    let oy_px = (rect.center().y * ppp - 12.0 * s * ppp).round();
+    let pt = |x: f32, y: f32| {
+        Pos2::new(
+            (ox_px + (x * s * ppp).round() + half_px) / ppp,
+            (oy_px + (y * s * ppp).round() + half_px) / ppp,
+        )
+    };
+    let pt_px = |px: f32, py: f32, bx: f32, by: f32| {
+        Pos2::new((bx + px + half_px) / ppp, (by + py + half_px) / ppp)
+    };
+    let st = Stroke::new(st_px / ppp, color);
     let fill_px = |x0: f32, y0: f32, x1: f32, y1: f32, bx: f32, by: f32| {
         painter.rect_filled(
             Rect::from_min_max(
@@ -195,19 +206,91 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
 
     match icon {
         UiIcon::Home => {
-            poly(&[(3.5, 11.5), (12.0, 4.0), (20.5, 11.5)]);
-            poly(&[(6.0, 10.5), (6.0, 20.0), (18.0, 20.0), (18.0, 10.5)]);
-            poly(&[(10.0, 20.0), (10.0, 14.2), (14.0, 14.2), (14.0, 20.0)]);
+            let cx = (12.0 * s * ppp).round();
+            let roof_x = (8.5 * s * ppp).round();
+            let wall_x = (6.0 * s * ppp).round();
+            let door_x = (2.0 * s * ppp).round().max(st_px + 1.0);
+            let roof_top = (4.0 * s * ppp).round();
+            let roof_y = (11.5 * s * ppp).round();
+            let wall_top = (10.5 * s * ppp).round();
+            let bot_y = (20.0 * s * ppp).round();
+            let door_top = (14.2 * s * ppp).round();
+            painter.add(egui::Shape::line(
+                vec![
+                    pt_px(cx - roof_x, roof_y, ox_px, oy_px),
+                    pt_px(cx, roof_top, ox_px, oy_px),
+                    pt_px(cx + roof_x, roof_y, ox_px, oy_px),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    pt_px(cx - wall_x, wall_top, ox_px, oy_px),
+                    pt_px(cx - wall_x, bot_y, ox_px, oy_px),
+                    pt_px(cx + wall_x, bot_y, ox_px, oy_px),
+                    pt_px(cx + wall_x, wall_top, ox_px, oy_px),
+                ],
+                st,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    pt_px(cx - door_x, bot_y, ox_px, oy_px),
+                    pt_px(cx - door_x, door_top, ox_px, oy_px),
+                    pt_px(cx + door_x, door_top, ox_px, oy_px),
+                    pt_px(cx + door_x, bot_y, ox_px, oy_px),
+                ],
+                st,
+            ));
         }
-        UiIcon::Send => {
-            line((12.0, 16.0), (12.0, 5.0));
-            poly(&[(7.0, 10.0), (12.0, 5.0), (17.0, 10.0)]);
-            poly(&[(5.0, 18.0), (5.0, 20.0), (19.0, 20.0), (19.0, 18.0)]);
-        }
-        UiIcon::Receive => {
-            line((12.0, 5.0), (12.0, 16.0));
-            poly(&[(7.0, 11.0), (12.0, 16.0), (17.0, 11.0)]);
-            poly(&[(5.0, 18.0), (5.0, 20.0), (19.0, 20.0), (19.0, 18.0)]);
+        UiIcon::Send | UiIcon::Receive => {
+            let t = st_px;
+            let mut w = (size_px * 0.78).round().max(9.0);
+            if w > size_px {
+                w = size_px.floor();
+            }
+            // Match width parity with stroke width so the shaft sits on exact whole pixels.
+            if (w as i32) % 2 != (t as i32) % 2 {
+                w = if w + 1.0 <= size_px { w + 1.0 } else { (w - 1.0).max(7.0) };
+            }
+            let total_h = (size_px - 1.0).max(11.0).floor();
+            let bx = (rect.center().x * ppp - w * 0.5).round();
+            let by = (rect.center().y * ppp - total_h * 0.5).round();
+            let sx = (w - t) * 0.5;
+            let cx_pos = (bx + sx + t * 0.5) / ppp;
+            let tray_h = (size_px * 0.22).round().max(t + 1.0).min((total_h * 0.30).floor());
+            let tray_top = total_h - tray_h;
+            fill_px(0.0, tray_top, t, total_h, bx, by);
+            fill_px(w - t, tray_top, w, total_h, bx, by);
+            fill_px(0.0, total_h - t, w, total_h, bx, by);
+            let gap = (t * 1.5).round().max(2.0);
+            let arrow_bottom = (tray_top - gap).max(5.0);
+            let wing = ((w - t) * 0.5 - t)
+                .floor()
+                .max(3.0)
+                .min(((arrow_bottom - t) * 0.5).floor().max(2.0));
+            if matches!(icon, UiIcon::Send) {
+                let tip_y = t * 0.5;
+                fill_px(sx, t, sx + t, arrow_bottom, bx, by);
+                painter.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx_pos - wing / ppp, (by + tip_y + wing) / ppp),
+                        Pos2::new(cx_pos, (by + tip_y) / ppp),
+                        Pos2::new(cx_pos + wing / ppp, (by + tip_y + wing) / ppp),
+                    ],
+                    st,
+                ));
+            } else {
+                let tip_y = arrow_bottom - t * 0.5;
+                fill_px(sx, 0.0, sx + t, (arrow_bottom - t).max(1.0), bx, by);
+                painter.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx_pos - wing / ppp, (by + tip_y - wing) / ppp),
+                        Pos2::new(cx_pos, (by + tip_y) / ppp),
+                        Pos2::new(cx_pos + wing / ppp, (by + tip_y - wing) / ppp),
+                    ],
+                    st,
+                ));
+            }
         }
         UiIcon::File => {
             poly(&[(6.0, 3.5), (14.5, 3.5), (18.5, 7.5), (18.5, 20.5), (6.0, 20.5), (6.0, 3.5)]);
@@ -217,9 +300,16 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             poly(&[(3.5, 6.5), (9.5, 6.5), (11.5, 8.5), (20.5, 8.5), (20.5, 19.0), (3.5, 19.0), (3.5, 6.5)]);
         }
         UiIcon::Text => {
-            line((5.0, 6.5), (19.0, 6.5));
-            line((5.0, 12.0), (19.0, 12.0));
-            line((5.0, 17.5), (13.0, 17.5));
+            let t = st_px;
+            let w = (size_px * 0.68).round().max(8.0);
+            let short_w = (w * 0.58).round().max(4.0);
+            let h = (size_px * 0.58).round().max(7.0);
+            let bx = (rect.center().x * ppp - w * 0.5).round();
+            let by = (rect.center().y * ppp - h * 0.5).round();
+            let mid = ((h - t) * 0.5).round();
+            fill_px(0.0, 0.0, w, t, bx, by);
+            fill_px(0.0, mid, w, mid + t, bx, by);
+            fill_px(0.0, h - t, short_w, h, bx, by);
         }
         UiIcon::Qr => {
             let gap = if size_px >= 22.0 { 3.0 } else { 2.0 };
@@ -348,7 +438,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             let total_h = (size_px - 1.0).max(11.0).floor();
             let bx = (rect.center().x * ppp - lid_w * 0.5).round();
             let by = (rect.center().y * ppp - total_h * 0.5).round();
-            let can_inset = (t * 2.0).min((lid_w - 7.0 * t) * 0.5).max(t);
+            let can_inset = (t * 2.0).min(((lid_w - 7.0 * t) * 0.5).floor()).max(t);
             let can_l = can_inset;
             let can_r = lid_w - can_inset;
             let lid_y = (t * 2.0).round();
@@ -907,23 +997,30 @@ pub fn accent_button_sized(
     color: Color32,
     size: Vec2,
 ) -> egui::Response {
+    let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text));
 
     if ui.is_rect_visible(rect) {
-        let pressed = response.is_pointer_button_down_on();
-        let hovered = response.hovered();
-        let enabled = ui.is_enabled();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let hovered = enabled && response.hovered();
+        let is_light_fill =
+            (color.r() as u32 * 299 + color.g() as u32 * 587 + color.b() as u32 * 114) > 170_000;
         let bg = if !enabled {
-            darken(color, 18)
+            if is_light_fill { darken(color, 10) } else { darken(color, 18) }
         } else if pressed {
             darken(color, 20)
         } else if hovered {
-            lighten(color, 22)
+            if is_light_fill { darken(color, 14) } else { lighten(color, 22) }
         } else {
             color
         };
-        let draw_rect = if pressed && enabled {
+        let draw_rect = if pressed {
             rect.translate(egui::vec2(0.0, 1.0))
         } else {
             rect
@@ -936,7 +1033,11 @@ pub fn accent_button_sized(
             BUTTON_ROUNDING
         };
         ui.painter().rect_filled(draw_rect, radius, bg);
-        let text_color = contrast_text_color(bg);
+        let text_color = if enabled {
+            contrast_text_color(bg)
+        } else {
+            Palette::for_ui(ui).text_muted
+        };
         ui.painter().text(
             draw_rect.center(),
             egui::Align2::CENTER_CENTER,

@@ -124,10 +124,10 @@ internal fun MainActivity.showQuickActions(){
     val isPro=AppSettings.isProProfile(this)
     if(tab=="receive"){
         sectionLabel("RECEIVE")
-        sheetAction("Receive via Croc relay",if(isPro)"Transfer code" else "Standard transfer code",R.drawable.ic_receive,MainActivity.ButtonTone.INFO){
+        sheetAction("Receive via Croc relay",if(isPro)"Transfer code · direct or relay" else "Standard transfer code",R.drawable.ic_receive,MainActivity.ButtonTone.INFO){
             runCatching{quickAction(8)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
-        sheetAction("EasySendMe",if(isPro)"Short -esm code · Sendme P2P" else "Receive with an -esm code",R.drawable.ic_receive){
+        sheetAction("EasySendMe",if(isPro)"Short -esm code · Croc + Sendme" else "Receive with an -esm code",R.drawable.ic_receive){
             runCatching{quickAction(7)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
         sheetAction("Sendme ticket",if(isPro)"Paste a Sendme ticket · P2P" else "Paste a Sendme ticket",R.drawable.ic_ticket){
@@ -264,9 +264,6 @@ internal fun MainActivity.showUpdateDialog(update:AppUpdateInfo){
         builder
             .setMessage("Installed version: v$installed\n\nOpen Google Play to check for updates (Play Store rollouts may lag slightly behind GitHub Releases).")
             .setPositiveButton("Open Play Store"){_,_->openPlayStore()}
-            .setNeutralButton("Open GitHub Releases"){_,_->
-                openExternalUrl(update.url,"Could not open release page")
-            }
     }else{
         builder
             .setMessage("Installed version: v$installed\n\nDownload the signed Android APK from GitHub Releases, or open Google Play if you installed through the Play Store.")

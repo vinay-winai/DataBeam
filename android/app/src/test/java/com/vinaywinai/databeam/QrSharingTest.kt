@@ -84,11 +84,11 @@ class QrSharingTest {
             QrSharing.shareQrValue("amber-river-cloud","Croc",true),
         )
         assertEquals(
-            "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009",
+            "https://getcroc.com/?code=goodboy&relay=croc2.hashpwn.net%3A9009",
             QrSharing.shareQrValue("goodboy","Croc",true),
         )
         assertEquals(
-            "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009&vpn=1",
+            "https://getcroc.com/?code=goodboy&relay=croc2.hashpwn.net%3A9009&vpn=1",
             QrSharing.shareQrValue("goodboy","Croc",true,localVpn=true),
         )
         val expectedCustomRelay=QrSharing.encodeQueryComponent(RelayRecovery.relay("custom+123"))

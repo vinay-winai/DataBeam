@@ -24,7 +24,9 @@ fn desktop_header_keeps_history_engine_and_settings_visible_when_narrow() {
             for shape in &output.shapes {
                 collect_test_labels_inner(&shape.shape, &mut labels, Some(&mut paths));
             }
-            assert!(paths >= 11, "header should draw vector icons for brand, tabs, history, help, and settings (got {paths})");
+            // Home (3), Send arrowhead (1), Receive arrowhead (1), History (3), Help (1), Settings (1);
+            // Send/Receive shafts and trays now use pixel-snapped rect_filled shapes instead of paths.
+            assert!(paths >= 10, "header should draw vector icons for brand, tabs, history, help, and settings (got {paths})");
             let bounds = |name: &str| labels.iter().find(|(text, _)| text.ends_with(name))
                 .unwrap_or_else(|| panic!("missing {name} at width {width} (vpn={vpn_on}), header labels: {labels:?}")).1;
             let engine = bounds("EasySendMe");
@@ -181,11 +183,11 @@ fn croc_browser_qr_payload_prepends_getcroc_url_only_for_browser_send() {
     );
     assert_eq!(
         super::qr_payload_for_transfer(SelectedTool::Croc, true, "goodboy", false),
-        "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009"
+        "https://getcroc.com/?code=goodboy&relay=croc2.hashpwn.net%3A9009"
     );
     assert_eq!(
         super::qr_payload_for_transfer(SelectedTool::Croc, true, "goodboy", true),
-        "https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009&vpn=1"
+        "https://getcroc.com/?code=goodboy&relay=croc2.hashpwn.net%3A9009&vpn=1"
     );
     let expected_custom = format!(
         "https://getcroc.com/?code=custom%2B123&relay={}",

@@ -2057,11 +2057,11 @@ class MainActivity:ComponentActivity() {
         sendToPairedDevice.visibility=if(running && !receiving && !browserSendActive && ticket.text.isNotEmpty() && !s.optBoolean("troubleshooting") && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF)View.VISIBLE else View.GONE
         copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE
         copyBrowserLink.visibility=if(browserSendActive && !s.optBoolean("troubleshooting"))View.VISIBLE else View.GONE
-        if(!running || receiving || ticket.text.isEmpty() || s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
+        if(!running || receiving || ticket.text.isEmpty() || s.optBoolean("troubleshooting")){qrDialog?.dismiss();qrDialog=null}
         relayNotice.text=s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
         crocFallback.visibility=if(s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
-        val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();if(!s.optBoolean("browserSend"))setSendCodeQuietly(replacement);lastReplacement=replacement}
+        val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();qrDialog=null;if(!s.optBoolean("browserSend"))setSendCodeQuietly(replacement);lastReplacement=replacement}
         openReceived.visibility=if(receiving && s.optString("status")=="complete" && ((s.optJSONObject("published")?.length() ?: 0)>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0))View.VISIBLE else View.GONE
         setTextIfChanged(receivedText,if(receiving)s.optString("text") else "");receivedText.visibility=if(receivedText.text.isEmpty())View.GONE else View.VISIBLE;receivedTextTitle.visibility=receivedText.visibility
         copyReceivedText.visibility=receivedText.visibility

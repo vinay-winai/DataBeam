@@ -814,10 +814,19 @@ internal fun MainActivity.refreshPairingSendBar() {
     if (!hasPairingSendBar()) return
     val cfg = PairingStore.load(this)
     val items = if (cfg.discoveryMode == PairingStore.DiscoveryMode.OFF) emptyList() else buildOfferTargetItems(cfg)
-    val show = tab == "send" && !browserSend && !configurationLocked() && items.isNotEmpty()
+    val everyoneListening = cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN && items.isEmpty()
+    val show = tab == "send" && !browserSend && !configurationLocked() && (items.isNotEmpty() || everyoneListening)
     pairingSendBar.visibility = if (show) View.VISIBLE else View.GONE
     if (!show) return
     pairingSendList.removeAllViews()
+    if (everyoneListening) {
+        pairingSendList.addView(TextView(this).apply {
+            text = "Listening for nearby devices on LAN..."
+            textSize = 12f
+            setTextColor(ThemeTokens.textMuted)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        return
+    }
     for ((kind, id, label) in items) {
         val (displayName, badgeText, badgeTone) = when {
             label.endsWith(" (LAN)") -> Triple(label.removeSuffix(" (LAN)"), "LAN", MainActivity.ButtonTone.SUCCESS)
@@ -1455,9 +1464,12 @@ internal fun MainActivity.showDiscoveryModePicker(onChanged: (() -> Unit)? = nul
     AlertDialog.Builder(this)
         .setTitle("Discovery mode")
         .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), modes.indexOf(cfg.discoveryMode)) { d, idx ->
-            PairingStore.saveDiscoveryMode(this, modes[idx])
-            syncPairingConfig()
-            refreshPairingSnapshot(force = true)
+            val prevMode = PairingStore.load(this).discoveryMode
+            val nextMode = modes[idx]
+            PairingStore.saveDiscoveryMode(this, nextMode)
+            val enteredEveryone = nextMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN &&
+                prevMode != PairingStore.DiscoveryMode.EVERYONE_ON_LAN
+            syncPairingConfig(forceRediscover = enteredEveryone)
             d.dismiss()
             onChanged?.invoke()
         }

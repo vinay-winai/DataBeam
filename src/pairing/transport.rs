@@ -1399,9 +1399,9 @@ impl PairingManager {
                             rid,
                             peer.name,
                             ack.accepted,
-                            ack.reason,
+                            ack.reason.clone(),
                             false,
-                            (!ack.accepted).then(|| "Peer declined or rejected offer.".into()),
+                            (!ack.accepted).then(|| rejected_offer_message(&ack.reason)),
                         ));
                         return;
                     }
@@ -1432,9 +1432,9 @@ impl PairingManager {
                                     rid,
                                     peer.name,
                                     false,
-                                    ack.reason,
+                                    ack.reason.clone(),
                                     true,
-                                    Some("Peer declined or rejected offer.".into()),
+                                    Some(rejected_offer_message(&ack.reason)),
                                 ))
                         };
                         call_wake(wake);
@@ -2006,6 +2006,14 @@ where
     let res = f(ep.clone(), target).await;
     let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
     res
+}
+
+fn rejected_offer_message(reason: &str) -> String {
+    if reason == "unauthorized" {
+        "Offer rejected - this device may have been unpaired on the other side. Remove and re-pair if needed.".into()
+    } else {
+        "Peer declined or rejected offer.".into()
+    }
 }
 
 async fn send_offer_over(

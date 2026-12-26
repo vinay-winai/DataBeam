@@ -2924,11 +2924,6 @@ impl DataBeamApp {
                         (hotspot_relay.or(parsed.relay), None, is_hotspot)
                     }
                 };
-                if no_local {
-                    // Refresh snapshot after temporary hotspot DHCP completes so croc starts on
-                    // the new epoch, and avoid fast-failing when the OS promotes default route.
-                    self.refresh_vpn_status();
-                }
                 let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
                 let result = Self::croc_history_path()
                     .zip(self.effective_receive_folder())
@@ -2951,6 +2946,7 @@ impl DataBeamApp {
                                 pake_mode: parsed.pake_mode,
                                 alternate_relay_wait: Some(alternate_wait),
                                 reconnect_timeout: Some(wait_duration),
+                                // Avoid fast-failing when the OS promotes the hotspot default route after DHCP.
                                 network_watch: Some(self.croc_network_watch(!no_local)),
                                 ..Default::default()
                             },

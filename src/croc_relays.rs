@@ -13,17 +13,20 @@ const DOH_TXT_URLS: [&str; 3] = [
     "https://8.8.8.8/resolve?name=relays.getcroc.com&type=TXT",
     "https://dns.google/resolve?name=relays.getcroc.com&type=TXT",
 ];
-pub const DEFAULT_CROC_PUBLIC_RELAYS: [&str; 6] = [
+pub const DEFAULT_CROC_PUBLIC_RELAYS: [&str; 9] = [
     "1.getcroc.com:9009",
     "2.getcroc.com:9009",
     "3.getcroc.com:9009",
     "4.getcroc.com:9009",
     "croc.fyrastack.com:9009",
     "relay.crocapp.dev:9009",
+    "croc1.neveda.com.br:9009",
+    "croc.hashpwn.net:9009",
+    "croc2.hashpwn.net:9009",
 ];
 pub const DEFAULT_CROC_ESM_RELAYS: [&str; 1] = ["129.225.84.238:9009"];
-const DEFAULT_COMPAT_POOL_SIZES: [usize; 3] = [4, 5, 6];
-const DEFAULT_MANIFEST_REVISION: u64 = 4;
+const DEFAULT_COMPAT_POOL_SIZES: [usize; 2] = [8, 9];
+const DEFAULT_MANIFEST_REVISION: u64 = 8;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub(crate) const EARLY_REFRESH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
@@ -1089,13 +1092,18 @@ mod tests {
 
     #[test]
     fn sha256_mod_matches_full_big_endian_modulo() {
-        // Test cases verified against full big-endian SHA-256 modulo 4, 5 & 6.
+        // Test cases verified against full big-endian SHA-256 modulo 8 & 9 (and legacy 4, 5 & 6).
         let pool = CrocRelayPool::default();
-        assert_eq!(pool.relays.len(), 6);
-        assert_eq!(pool.primary_relay("goodboy"), "3.getcroc.com:9009");
-        // Existing 4-relay codes keep 4-relay routing in receive_candidates.
+        assert_eq!(pool.relays.len(), 9);
+        assert_eq!(pool.primary_relay("goodboy"), "croc2.hashpwn.net:9009");
+        let legacy = parse_manifest(
+            r#"{"version":1,"revision":4,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.primary_relay("goodboy"), "3.getcroc.com:9009");
+        // Existing 4-relay codes keep 4-relay routing in receive_candidates on legacy pool.
         for code in ["stew-skate-blog", "maker-decal-from"] {
-            let candidates = pool.receive_candidates(code);
+            let candidates = legacy.receive_candidates(code);
             assert!(candidates.contains(&"4.getcroc.com:9009".to_string()));
         }
         // Verify index 5 (relay.crocapp.dev:9009) and index 4 (croc.fyrastack.com:9009) are reachable.
@@ -1122,22 +1130,23 @@ mod tests {
 
         fs::write(
             &file,
-            r#"{"version":1,"revision":4,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009"],"compat_pool_sizes":[4,5,6],"esm_relays":["144.225.80.238:9009"]}"#,
+            r#"{"version":1,"revision":8,"relays":["1.getcroc.com:9009","2.getcroc.com:9009","3.getcroc.com:9009","4.getcroc.com:9009","croc.fyrastack.com:9009","relay.crocapp.dev:9009","croc1.neveda.com.br:9009","croc.hashpwn.net:9009","croc2.hashpwn.net:9009"],"compat_pool_sizes":[8,9],"min_compat_pool_size":8,"esm_relays":["144.225.80.238:9009"]}"#,
         )
         .unwrap();
         let loaded = load_cached_pool(&file).unwrap();
-        assert_eq!(loaded.revision, 4);
-        assert_eq!(loaded.relays.len(), 6);
-        assert_eq!(loaded.compat_pool_sizes, vec![4, 5, 6]);
+        assert_eq!(loaded.revision, 8);
+        assert_eq!(loaded.relays.len(), 9);
+        assert_eq!(loaded.compat_pool_sizes, vec![8, 9]);
         assert_eq!(loaded.esm_relays, vec!["144.225.80.238:9009"]);
     }
 
     #[test]
     fn doh_txt_discovery_parses_quoted_and_unquoted_and_derives_compat_sizes() {
-        let cf_json = r#"{"Status":0,"Answer":[{"name":"relays.getcroc.com","type":16,"TTL":60,"data":"\"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009\""}]}"#;
+        let cf_json = r#"{"Status":0,"Answer":[{"name":"relays.getcroc.com","type":16,"TTL":60,"data":"\"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009,croc1.neveda.com.br:9009,croc.hashpwn.net:9009,croc2.hashpwn.net:9009\""}]}"#;
         let cf_pool = parse_doh_txt_response(cf_json, DEFAULT_MANIFEST_REVISION).unwrap();
         let mut expected_doh = CrocRelayPool::default();
         expected_doh.esm_relays.clear();
+        expected_doh.min_compat_pool_size = None;
         assert_eq!(cf_pool, expected_doh);
 
         let google_json = r#"{"Status":0,"Answer":[{"name":"relays.getcroc.com.","type":16,"TTL":60,"data":"v=croc1;relays=1.getcroc.com:9009,2.getcroc.com:9009,3.getcroc.com:9009,4.getcroc.com:9009,croc.fyrastack.com:9009,relay.crocapp.dev:9009,7.example.org:9009"}]}"#;
@@ -1231,8 +1240,8 @@ mod tests {
         );
         assert!(changed);
         assert_eq!(calls, 1);
-        assert_eq!(pool_lock.read().unwrap().relays.len(), 7);
-        assert_eq!(load_cached_pool(&file).unwrap().relays.len(), 7);
+        assert_eq!(pool_lock.read().unwrap().relays.len(), 10);
+        assert_eq!(load_cached_pool(&file).unwrap().relays.len(), 10);
 
         // Within the 5-minute cooldown, repeated failures do not query DoH again.
         let skipped = refresh_pool_early_with(
@@ -1278,17 +1287,17 @@ mod tests {
 
         let current = CrocRelayPool::default();
         let manifest = parse_manifest(
-            r#"{"version":1,"revision":4,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
+            r#"{"version":1,"revision":8,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
         )
         .unwrap();
         let mut dns_pool = CrocRelayPool::default();
-        dns_pool.relays.push("7.example.org:9009".to_string());
+        dns_pool.relays.push("10.example.org:9009".to_string());
         dns_pool.compat_pool_sizes = default_compat_pool_sizes(dns_pool.relays.len());
 
         let merged = merge_pool_sources(&current, Ok(dns_pool.clone()), Ok(manifest)).unwrap();
-        assert_eq!(merged.relays.len(), 7);
+        assert_eq!(merged.relays.len(), 10);
         assert_eq!(merged.esm_relays, vec!["144.225.80.238:9009"]);
-        assert_eq!(merged.esm_revision, 4);
+        assert_eq!(merged.esm_revision, 8);
 
         // If manifest temporarily fails, DoH updates keep cached esm_relays.
         let doh_only = merge_pool_sources(&merged, Ok(dns_pool), Err("offline".into())).unwrap();
@@ -1296,12 +1305,12 @@ mod tests {
 
         // Clearing esm_relays with a higher revision rolls back cleanly to empty.
         let cleared_manifest = parse_manifest(
-            r#"{"version":1,"revision":5,"relays":["1.getcroc.com:9009"],"esm_relays":[]}"#,
+            r#"{"version":1,"revision":9,"relays":["1.getcroc.com:9009"],"esm_relays":[]}"#,
         )
         .unwrap();
         let rolled_back = merge_pool_sources(&doh_only, Err("doh down".into()), Ok(cleared_manifest)).unwrap();
         assert!(rolled_back.esm_relays.is_empty());
-        assert_eq!(rolled_back.esm_revision, 5);
+        assert_eq!(rolled_back.esm_revision, 9);
 
         // EasySendMe candidates place esm_relays first and retain public pool fallback.
         let send_cands = merged.easy_sendme_send_candidates("custom-token-esm");
@@ -1322,14 +1331,14 @@ mod tests {
         // Without prev/min_compat, pools >8 bound default compat to [N-1, N].
         assert_eq!(dns_large.compat_pool_sizes, vec![23, 24]);
 
-        // Jumping 6 -> 24 from `current` records actual observed prev_pool_size = 6.
+        // Jumping 9 -> 24 from `current` records actual observed prev_pool_size = 9.
         let jumped = merge_pool_sources(&current, Ok(dns_large.clone()), Err("offline".into())).unwrap();
-        assert_eq!(jumped.prev_pool_size, Some(6));
-        assert_eq!(jumped.compat_pool_sizes, vec![6, 24]);
+        assert_eq!(jumped.prev_pool_size, Some(9));
+        assert_eq!(jumped.compat_pool_sizes, vec![9, 24]);
 
         // Fresh manifest prev_pool_size hint guides even fresh installs without overriding DoH.
         let prev_hint = parse_manifest(
-            r#"{"version":1,"revision":5,"prev_pool_size":10,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}"#,
+            r#"{"version":1,"revision":9,"prev_pool_size":10,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}"#,
         )
         .unwrap();
         let hinted = merge_pool_sources(&current, Ok(dns_large.clone()), Ok(prev_hint)).unwrap();
@@ -1339,7 +1348,7 @@ mod tests {
 
         // min_compat_pool_size retires older compat sizes without turning off DoH discovery.
         let min_manifest = parse_manifest(
-            r#"{"version":1,"revision":5,"relays":["1.getcroc.com:9009"],"min_compat_pool_size":20,"esm_relays":["144.225.84.238:9009"]}"#,
+            r#"{"version":1,"revision":9,"relays":["1.getcroc.com:9009"],"min_compat_pool_size":20,"esm_relays":["144.225.84.238:9009"]}"#,
         )
         .unwrap();
         let merged_min = merge_pool_sources(&current, Ok(dns_large.clone()), Ok(min_manifest)).unwrap();
@@ -1349,7 +1358,7 @@ mod tests {
 
         // Emergency override takes precedence over DoH and persists across a transient manifest failure.
         let override_manifest = parse_manifest(
-            r#"{"version":1,"revision":6,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2],"esm_relays":["144.225.80.238:9009"]}"#,
+            r#"{"version":1,"revision":10,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2],"esm_relays":["144.225.80.238:9009"]}"#,
         )
         .unwrap();
         let overridden = merge_pool_sources(&merged_min, Ok(dns_large.clone()), Ok(override_manifest)).unwrap();
@@ -1363,7 +1372,7 @@ mod tests {
 
         // Clearing override_public_relays hands control back to DoH immediately (without keeping override len 2 as prev).
         let clear_manifest = parse_manifest(
-            r#"{"version":1,"revision":7,"override_public_relays":false,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
+            r#"{"version":1,"revision":11,"override_public_relays":false,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
         )
         .unwrap();
         let restored = merge_pool_sources(&manifest_blip, Ok(dns_large.clone()), Ok(clear_manifest)).unwrap();
@@ -1373,27 +1382,27 @@ mod tests {
 
         // A6: ESM-only revision bump must NOT inflate public revision and block later public updates.
         let esm_bump = parse_manifest(
-            r#"{"version":1,"revision":7,"esm_revision":50,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}"#,
+            r#"{"version":1,"revision":11,"esm_revision":50,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.84.238:9009"]}"#,
         )
         .unwrap();
         let after_esm = merge_pool_sources(&restored, Ok(dns_large.clone()), Ok(esm_bump)).unwrap();
-        assert_eq!(after_esm.revision, 7);
+        assert_eq!(after_esm.revision, 11);
         assert_eq!(after_esm.esm_revision, 50);
         let later_public = parse_manifest(
-            r#"{"version":1,"revision":8,"esm_revision":50,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2],"esm_relays":["144.225.84.238:9009"]}"#,
+            r#"{"version":1,"revision":12,"esm_revision":50,"override_public_relays":true,"relays":["1.getcroc.com:9009","2.getcroc.com:9009"],"compat_pool_sizes":[2],"esm_relays":["144.225.84.238:9009"]}"#,
         )
         .unwrap();
         let after_public = merge_pool_sources(&after_esm, Ok(dns_large), Ok(later_public)).unwrap();
         assert!(after_public.override_public_relays);
-        assert_eq!(after_public.revision, 8);
+        assert_eq!(after_public.revision, 12);
         assert_eq!(after_public.esm_revision, 50);
         // Manifest-only path also keeps public revision independent from esm_revision.
         let esm_bump_only = parse_manifest(
-            r#"{"version":1,"revision":8,"esm_revision":99,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
+            r#"{"version":1,"revision":12,"esm_revision":99,"relays":["1.getcroc.com:9009"],"esm_relays":["144.225.80.238:9009"]}"#,
         )
         .unwrap();
         let after_only = merge_pool_sources(&after_public, Err("doh down".into()), Ok(esm_bump_only)).unwrap();
-        assert_eq!(after_only.revision, 8);
+        assert_eq!(after_only.revision, 12);
         assert_eq!(after_only.esm_revision, 99);
         // Explicit prev_pool_size equal to dns_len must be honored instead of inferring current.len().
         let same_size_hint = parse_manifest(
