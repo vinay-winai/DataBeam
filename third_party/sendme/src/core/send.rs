@@ -1556,37 +1556,47 @@ async fn show_provide_progress_with_logging(
                                                     emit_event(&app_handle_task, ev);
                                                 }
                                             } else if should_wait && completed >= active && current_receiver() {
-                                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                                let mut wait = Duration::from_millis(500);
+                                                loop {
+                                                    tokio::time::sleep(wait).await;
 
-                                                // Always acquire progress_tracker before cycle.state to avoid lock cycles.
-                                                let tracker = progress_tracker_task.lock().await;
-                                                let has_active_transfers = tracker.transfers.iter().any(|((peer, _), state)| {
-                                                    state.count_toward_payload
-                                                        && (!complete_on_first_receiver || *peer == connection_id)
-                                                });
-                                                let should_complete = {
-                                                    let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
-                                                    let last_request_recent = st
-                                                        .last_request
-                                                        .is_some_and(|time| time.elapsed() < Duration::from_millis(500));
-                                                    if st.epoch == request_epoch
-                                                        && st.payload_completed
-                                                        && st.pending_failure.is_none()
-                                                        && st.generation == gen_before_wait
-                                                        && st.finished >= st.requests
-                                                        && !has_active_transfers
-                                                        && !last_request_recent
-                                                        && current_receiver()
-                                                    {
-                                                        TransferCycle::reset_locked(&mut st);
-                                                        true
-                                                    } else {
-                                                        false
+                                                    // Always acquire progress_tracker before cycle.state to avoid lock cycles.
+                                                    let tracker = progress_tracker_task.lock().await;
+                                                    let has_active_transfers = tracker.transfers.iter().any(|((peer, _), state)| {
+                                                        state.count_toward_payload
+                                                            && (!complete_on_first_receiver || *peer == connection_id)
+                                                    });
+                                                    let decision = {
+                                                        let mut st = cycle.state.lock().unwrap_or_else(|e| e.into_inner());
+                                                        if st.epoch != request_epoch
+                                                            || !st.payload_completed
+                                                            || st.pending_failure.is_some()
+                                                            || st.generation != gen_before_wait
+                                                            || st.finished < st.requests
+                                                            || has_active_transfers
+                                                            || !current_receiver()
+                                                        {
+                                                            Err(None)
+                                                        } else if let Some(remaining) = st
+                                                            .last_request
+                                                            .and_then(|time| Duration::from_millis(500).checked_sub(time.elapsed()))
+                                                            .filter(|rem| !rem.is_zero())
+                                                        {
+                                                            Err(Some(remaining))
+                                                        } else {
+                                                            TransferCycle::reset_locked(&mut st);
+                                                            Ok(())
+                                                        }
+                                                    };
+                                                    drop(tracker);
+                                                    match decision {
+                                                        Ok(()) => {
+                                                            emit_event(&app_handle_task, "transfer-completed");
+                                                            break;
+                                                        }
+                                                        Err(Some(remaining)) => wait = remaining,
+                                                        Err(None) => break,
                                                     }
-                                                };
-                                                drop(tracker);
-                                                if should_complete {
-                                                    emit_event(&app_handle_task, "transfer-completed");
                                                 }
                                             }
                                         }
