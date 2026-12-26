@@ -90,25 +90,6 @@ jobs:
           restore-keys: |
             croc-x86_64-pc-windows-msvc-1.27.4-
 
-      - name: Locate Go caches
-        id: go-env
-        if: steps.croc-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Go modules and build cache
-        if: steps.croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**') }}
-          restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-
-
       - name: Build patched Croc engine
         if: steps.croc-cache.outputs.cache-hit != 'true'
         run: python scripts/prepare_croc.py --target x86_64-pc-windows-msvc
@@ -184,25 +165,6 @@ jobs:
           key: croc-${{ matrix.rust_target }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
           restore-keys: |
             croc-${{ matrix.rust_target }}-1.27.4-
-
-      - name: Locate Go caches
-        id: go-env
-        if: steps.croc-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Go modules and build cache
-        if: steps.croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**') }}
-          restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-
 
       - name: Build patched Croc engine
         if: steps.croc-cache.outputs.cache-hit != 'true'
@@ -372,25 +334,6 @@ jobs:
           key: croc-${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
           restore-keys: |
             croc-${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}-1.27.4-
-
-      - name: Locate Go caches
-        id: go-env
-        if: steps.croc-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Go modules and build cache
-        if: steps.croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**') }}
-          restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-
 
       - name: Build patched Croc engine
         if: steps.croc-cache.outputs.cache-hit != 'true'
@@ -568,25 +511,6 @@ jobs:
           key: android-croc-arm64-1.27.4-ndk28.2.13676358-${{ hashFiles('android/croc-engine.json', 'android/scripts/build.py', 'patches/**') }}
           restore-keys: |
             android-croc-arm64-1.27.4-ndk28.2.13676358-
-
-      - name: Locate Go caches
-        id: go-env
-        if: steps.android-croc-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Go modules and build cache
-        if: steps.android-croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-android-${{ hashFiles('android/croc-engine.json', 'patches/**') }}
-          restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-android-
 
       - name: Build native Android engines
         shell: bash

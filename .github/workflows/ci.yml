@@ -64,25 +64,6 @@ jobs:
           restore-keys: |
             croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-
 
-      - name: Locate Go caches
-        id: go-env
-        if: steps.croc-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Go modules and build cache
-        if: steps.croc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**') }}
-          restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-1.27.4-
-
       - name: Build patched Croc payload and test keepalive handling
         if: steps.croc-cache.outputs.cache-hit != 'true'
         run: python scripts/prepare_croc.py --target host
