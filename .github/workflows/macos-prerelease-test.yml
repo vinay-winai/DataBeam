@@ -171,7 +171,7 @@ jobs:
           if openssl pkcs12 -help 2>&1 | grep -q -- '-legacy'; then
             legacy_flag=(-legacy)
           fi
-          openssl pkcs12 -export "${legacy_flag[@]}" \
+          openssl pkcs12 -export ${legacy_flag[@]+"${legacy_flag[@]}"} \
             -out "${work_dir}/test.p12" \
             -inkey "${work_dir}/key.pem" \
             -in "${work_dir}/cert.pem" \
