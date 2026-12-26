@@ -4,7 +4,7 @@ Repository instructions for automated agents working in DataBeam. See [CONTRIBUT
 
 ## Standing Rules
 
-- **Git & releases:** Commit locally only. Never push, tag, or publish a release unless explicitly asked.
+- **Git & releases:** Commit locally only. Never push, tag, or publish a release unless explicitly asked. Do **not** update `troubleshoot.md` `# News` to announce a new version (or push it to `main`) until that release is actually confirmed and ready to tag — live apps fetch `troubleshoot.md` directly from `main`.
 - **Full release flow (when explicitly requested):**
   1. Ensure checks are green, `troubleshoot.md` `# News` **replaces** the previous version entry with only the new release notes (never append/keep old version entries), and `release-notes/v<version>.md` matches the release.
   2. Rebuild native engines if `patches/`, `android/native/`, or `third_party/sendme/` changed (`python scripts/prepare_croc.py --target host` and `python android/scripts/build.py --sdk <path>` / `--croc-only`) before packaging. If any Croc patch changed server-side behavior (e.g. `src/tcp/`, `src/comm/`) or `deploy/oci-croc-relays/` changed, remind the user to update the OCI relays (ESM + personal).

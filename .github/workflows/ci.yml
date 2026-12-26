@@ -10,8 +10,14 @@ on:
       - 'release-notes/**'
       - 'investigations/**'
       - 'android/**'
-      - '*.md'
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'release-notes/**'
+      - 'investigations/**'
+      - 'android/**'
+      - '**.md'
 
 permissions:
   contents: read
