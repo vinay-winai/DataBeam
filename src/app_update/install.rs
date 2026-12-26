@@ -330,6 +330,52 @@ fn wait_for_exit(pid: u32, timeout: Duration) -> Result<(), String> {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn is_macos_tcc_protected_folder(path: &Path) -> bool {
+    let parts: Vec<std::path::Component<'_>> = path.components().collect();
+    if parts.len() >= 4
+        && matches!(parts[0], std::path::Component::RootDir)
+        && parts[1].as_os_str() == "Users"
+        && matches!(
+            parts[3].as_os_str().to_str(),
+            Some("Desktop" | "Documents" | "Downloads")
+        )
+    {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if ["Desktop", "Documents", "Downloads"]
+            .iter()
+            .any(|folder| path.starts_with(home.join(folder)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_tcc_rename_hint(source: &Path, destination: &Path, error: &std::io::Error) -> Option<&'static str> {
+    let is_perm = error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(1);
+    if !is_perm {
+        return None;
+    }
+    if is_macos_tcc_protected_folder(source) || is_macos_tcc_protected_folder(destination) {
+        Some("Move DataBeam.app to /Applications and update from there, or grant access in System Settings -> Privacy & Security -> Files and Folders.")
+    } else {
+        Some("Try moving DataBeam.app to /Applications and updating from there, or check System Settings -> Privacy & Security -> Files and Folders.")
+    }
+}
+
+fn format_rename_error(source: &Path, destination: &Path, error: &std::io::Error) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(hint) = macos_tcc_rename_hint(source, destination, error) {
+        return format!("{error}. {hint}");
+    }
+    let _ = (source, destination);
+    error.to_string()
+}
+
 fn rename_retry(source: &Path, destination: &Path) -> Result<(), String> {
     let mut last_error = None;
     for _ in 0..30 {
@@ -341,7 +387,7 @@ fn rename_retry(source: &Path, destination: &Path) -> Result<(), String> {
             }
         }
     }
-    Err(last_error.unwrap().to_string())
+    Err(format_rename_error(source, destination, &last_error.unwrap()))
 }
 
 /// Same-filesystem swap with restoration if staging cannot be installed.
@@ -897,5 +943,40 @@ mod tests {
         assert!(!failed_rollback.exists());
         assert!(!crashed_earlier.exists());
         assert!(other_app_failed.exists());
+    }
+
+    #[test]
+    fn macos_tcc_rename_hint_targets_protected_folders_and_eperm() {
+        let eperm = std::io::Error::from_raw_os_error(1);
+        let perm_denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+
+        assert!(is_macos_tcc_protected_folder(Path::new("/Users/alice/Desktop/DataBeam.app")));
+        assert!(is_macos_tcc_protected_folder(Path::new("/Users/alice/Documents/DataBeam.app")));
+        assert!(is_macos_tcc_protected_folder(Path::new("/Users/alice/Downloads/DataBeam.app")));
+        assert!(!is_macos_tcc_protected_folder(Path::new("/Applications/DataBeam.app")));
+
+        let desktop_hint = macos_tcc_rename_hint(
+            Path::new("/Users/alice/Desktop/DataBeam.app"),
+            Path::new("/Users/alice/Desktop/.databeam-update-1/previous"),
+            &eperm,
+        )
+        .unwrap();
+        assert!(desktop_hint.starts_with("Move DataBeam.app to /Applications"));
+
+        let apps_hint = macos_tcc_rename_hint(
+            Path::new("/Applications/DataBeam.app"),
+            Path::new("/Applications/.databeam-update-1/previous"),
+            &perm_denied,
+        )
+        .unwrap();
+        assert!(apps_hint.starts_with("Try moving DataBeam.app to /Applications"));
+
+        assert!(macos_tcc_rename_hint(
+            Path::new("/Users/alice/Desktop/DataBeam.app"),
+            Path::new("/Users/alice/Desktop/.databeam-update-1/previous"),
+            &not_found,
+        )
+        .is_none());
     }
 }

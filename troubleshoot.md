@@ -3,9 +3,9 @@
 **Please join this group to participate in Google Play closed testing.**
 https://groups.google.com/g/databeam-closed-test
 
-## DataBeam 1.4.0 released
+## DataBeam 1.4.1 released
 
-`v1.4.0` (Desktop & Android `versionCode` 825, superseding `1.2.0`; `1.3.0` skipped) adds **Paired Devices** (`LAN` + WAN `iroh`, `Pin + MRU-10`), **Everyone on LAN** (with 15-minute auto-revert, Quick actions Discovery pill/radar warning icon, Accept/Decline, and unpaired peer dedup), **Direct Wi-Fi hotspot** handoff (`LocalOnlyHotspot` sender switch card, `Join direct Wi-Fi` prioritized above Auto-accept, centered button icon, Android loopback bridge, and non-concurrent STA+AP warning), rebases Croc onto **`v11.7.5-databeam`** with faster LAN direct probes for text & small files and PQ receive link support, adds Android **Follow system / Light / Dark / Original** themes & top toasts, redacts `--pass` in logs, hardens Desktop/Android/Sendme perf and reliability (non-blocking aged cleanup, fixed `LanDiscovery` thread leak, reduced idle wakeups), and syncs `croc-relays.json` to **9 live relays** (rev 7, `override_public_relays: false`).
+`v1.4.1` (Desktop & Android `versionCode` 826, superseding `1.4.0`) fixes **macOS direct Wi-Fi hotspot handoff** (`route` + TCP `:9009` readiness wait, skipping redundant reconnects that drop DHCP, removing temporary `AndroidShare_*` preferred networks, redacted-SSID fallback, and refreshing network watch without fast-fail on post-DHCP default-route promotion), hardens **Linux `nmcli` hotspot handoff** (escaped `NAME` + `UUID` restore, rescan/retry on missing SSID, route + TCP `:9009` wait), adds a **macOS updater `/Applications` TCC hint** and permissions docs, pixel-snaps small Desktop **`Qr` / `Trash` icons**, aligns Desktop paired send buttons from `(WAN)` to `(Remote)`, adds the **Android Google Play update link** (explicitly targeting `com.android.vending`), marks Wi-Fi/location manifest features optional, updates the `v1.4.0` screenshot gallery & DashBeam comparison, and narrows `croc-relays.json` to **`[8, 9]`** (rev 8, `min_compat_pool_size: 8`).
 
 ## DataBeam for Android
 
@@ -30,9 +30,11 @@ The AArch64 AppImage also runs through DroidDeck on Android; it is separate from
 
 **v0.6.8 and earlier:** [Download the latest DataBeam from the website](https://wisesloth.pages.dev/DataBeam/) and install it manually once. The v0.6.7/v0.6.8 updater cannot find the new version-free download filenames. **v0.7.6 and later** can update through the app's Update button.
 
-## Updating on macOS (Keychain prompt)
+## macOS Permissions & Updating
 
-- After every update on macOS, Keychain may prompt for your device login password so the updated app binary can access DataBeam's saved storage encryption key. Enter your device login password and click **Always Allow** so DataBeam can unlock your saved settings and transfer history.
+- **Files and Folders:** Keep `DataBeam.app` in **`/Applications`** (running in-app updates from `~/Desktop`, `~/Documents`, or `~/Downloads` can fail with `Operation not permitted` due to macOS privacy/TCC restrictions on the update helper). Sending or saving files in `Desktop`, `Documents`, or `Downloads` may still ask for **Files and Folders** access once.
+- **Keychain (`Always Allow`):** After every update on macOS (while builds are ad-hoc signed), Keychain may prompt for your device login password so the updated app binary can access DataBeam's saved storage encryption key. Enter your device login password and click **Always Allow** so DataBeam can unlock your saved settings and transfer history.
+- **Incoming & Local Network (`croc` / `databeam`):** When macOS asks to allow **`croc`** (or `DataBeam`) to **accept incoming network connections** (Firewall) or find devices on your **Local Network** (macOS 15+/26+), click **Allow** — otherwise direct LAN transfers, Paired Devices discovery, and direct Wi-Fi hotspot transfers may fail or fall back to relays. Because builds are ad-hoc signed, Firewall/Local Network prompts may reappear after updates.
 
 ## Transfer issues
 

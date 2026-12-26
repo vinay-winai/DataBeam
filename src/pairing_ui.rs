@@ -286,7 +286,7 @@ fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &Pa
                 continue;
             }
             let display = disambiguated_peer_name(&peer.name, &peer.id, &counts);
-            if ui.add_enabled(enabled, egui::Button::new(format!("{display} (WAN)")).small()).clicked() {
+            if ui.add_enabled(enabled, egui::Button::new(format!("{display} (Remote)")).small()).clicked() {
                 clicked = Some(PendingOfferTarget::PairedPeer { peer_id: peer.id.clone(), name: peer.name.clone() });
             }
         }
