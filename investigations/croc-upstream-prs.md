@@ -2,20 +2,22 @@
 
 Tracks general Croc bug fixes submitted upstream from DataBeam's `11.7.5-databeam` patch stack (`patches/croc-v11.6.8-*.patch`) and the remaining parked PR batches. DataBeam already carries all Batch 1 fixes locally, so no engine rebuild is needed just for PR submission.
 
-## Live PRs (Batch 1 — Submitted 2026-12-25)
+## Batch 1 — Merged Upstream (2026-12-26)
 
-All 4 PRs were branched from upstream `schollz/croc` `main` (`2008063`) via fork `vinay-winai/croc`:
+All 4 PRs were branched from upstream `schollz/croc` `main` (`2008063`) via fork `vinay-winai/croc` and **all 4 are merged** on upstream `main` (latest tagged release is still `v11.7.5` from `2026-12-21`; drop these hunks from `patches/` when rebasing onto the next upstream release):
 
-- **#1556** — `fix(tcp): half-close write and drain pipelined room on bad password`
+- **#1556** — `fix(tcp): half-close write and drain pipelined room on bad password` — **Merged** `2026-12-26T05:27:58Z` (`e1b9762`)
   - https://github.com/schollz/croc/pull/1556
-- **#1557** — `fix(comm): preserve caller write deadline in readWithDeadlineInto`
+- **#1557** — `fix(comm): preserve caller write deadline in readWithDeadlineInto` — **Merged** `2026-12-26T05:26:38Z` (`c5d063e`)
   - https://github.com/schollz/croc/pull/1557
-- **#1558** — `fix(comm,tcp): avoid consuming partial frame headers on early room read timeout`
+- **#1558** — `fix(comm,tcp): avoid consuming partial frame headers on early room read timeout` — **Merged** `2026-12-26T05:27:54Z` (`11ada3f`)
   - https://github.com/schollz/croc/pull/1558
   - *Overlap note:* shares `comm_test.go` tail (line ~324) with `#1557` and nearby `tcp.go` lines (~523 vs ~532) with `#1556`.
-- **#1559** — `fix(utils): treat Windows ERROR_INVALID_NAME as non-existent in Exists`
+- **#1559** — `fix(utils): treat Windows ERROR_INVALID_NAME as non-existent in Exists` — **Merged** `2026-12-26T05:26:24Z` (`473c929`)
   - https://github.com/schollz/croc/pull/1559
   - *Test note:* Windows targeted tests (`TestExistsReturnsFalseForReceiveURL`, `TestReceiveLinkProxy`, `TestReceiveBrowserLinkInputs`) passed; unrelated pre-existing Windows test failures in `./src/utils` and `./src/cli` were noted honestly in the PR.
+
+*Upstream follow-ups to check before rebasing / submitting Batch 2:* `#1563` (`fix: distinguish relay timeouts and verify clean handshake shutdowns`), `#1562` (connection deadline test grouping), `#1552` (`--overwrite` with `--zip`), `#1550` (remembered custom relay vs default relay), `#1561`/`#1565` (wildcard send handling).
 
 ## Parked Batch 2 (`src/croc` / `src/tcp` Reliability)
 
