@@ -2059,11 +2059,12 @@ impl DataBeamApp {
             {
                 wants_croc = true;
             }
-            // Code/ticket — only a sender shares a code. Receiving already knows it, so the
-            // card (and its QR button) stays hidden for every engine while receiving, and a
-            // Croc sender only shows it once past the Preparing phase.
+            // Code/ticket — only an active sender shares a code. Receiving already knows it,
+            // dead/completed/cancelled sends cannot accept connections, and a Croc sender only
+            // shows it once past the Preparing phase.
             let show_code = self.transfer_code.is_some()
-                && self.view != AppView::Receive
+                && self.transfer_state == TransferState::Running
+                && self.active_transfer_is_send()
                 && !(self.selected_tool == SelectedTool::Croc
                     && self.view == AppView::Send
                     && self.transfer_phase == TransferPhase::Preparing);

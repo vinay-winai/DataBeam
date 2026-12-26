@@ -4711,6 +4711,63 @@ fn send_cards_still_show_the_share_code_and_qr_button() {
 }
 
 #[test]
+fn non_running_send_hides_share_code_qr_offer_and_closes_qr_popup() {
+    for state in [TransferState::Failed("Transfer cancelled".into()), TransferState::Completed] {
+        let mut app = DataBeamApp::default();
+        app.selected_tool = SelectedTool::Croc;
+        app.view = AppView::Send;
+        app.transfer_is_send = Some(true);
+        app.transfer_state = state.clone();
+        app.transfer_phase = TransferPhase::WaitingForReceiver;
+        app.transfer_code = Some("mailed-wanting-dir".to_string());
+        app.croc_qr_popup_open = true;
+        app.pairing.store.peers.push(crate::pairing::identity::PairedPeer {
+            id: "peer-1".into(),
+            name: "SM-M336BU".into(),
+            pair_psk: zeroize::Zeroizing::new([0u8; 32]),
+            role: crate::pairing::identity::PairRole::Initiator,
+            policy: crate::pairing::identity::PeerPolicy::Ask,
+            pinned: false,
+            paired_at_secs: 0,
+            last_wan_used_secs: 0,
+            last_rx_counter: 0,
+            last_tx_counter: 0,
+        });
+        app.pairing.snapshot = Some(crate::pairing::transport::PairingSnapshot {
+            discovery_mode: crate::pairing::identity::DiscoveryMode::PairedOnly,
+            everyone_remaining_secs: 0,
+            wan_enabled: true,
+            lan_ready: true,
+            lan_port: 0,
+            active_wan_peer_ids: Vec::new(),
+            active_wan_endpoint_count: 0,
+            lan_peers: Vec::new(),
+        });
+
+        let labels = transfer_card_labels(&mut app);
+        for hidden in ["Share this code:", "Show QR", "Offer to:"] {
+            assert!(
+                !labels.iter().any(|(text, _)| text.contains(hidden)),
+                "{state:?} send must hide {hidden:?}: {labels:?}"
+            );
+        }
+        let ctx = egui::Context::default();
+        let row_out = ctx.run(egui::RawInput::default(), |ui_ctx| {
+            egui::CentralPanel::default().show(ui_ctx, |ui| {
+                app.show_pairing_active_send_row(ui);
+            });
+            app.render_popups(ui_ctx);
+        });
+        let row_labels = extract_test_labels(&row_out);
+        assert!(
+            !row_labels.iter().any(|(text, _)| text.contains("Offer to:")),
+            "{state:?} send must hide direct active offer row: {row_labels:?}"
+        );
+        assert!(!app.croc_qr_popup_open, "{state:?} must close stale QR popup");
+    }
+}
+
+#[test]
 fn croc_send_hides_the_code_only_while_preparing() {
     let mut app = DataBeamApp::default();
     app.selected_tool = SelectedTool::Croc;

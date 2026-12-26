@@ -3122,7 +3122,14 @@ impl DataBeamApp {
 
     pub(crate) fn render_popups(&mut self, ctx: &egui::Context) {
         if self.croc_qr_popup_open {
-            self.render_croc_qr_popup(ctx);
+            if self.transfer_state != TransferState::Running
+                || !self.active_transfer_is_send()
+                || self.transfer_code.is_none()
+            {
+                self.croc_qr_popup_open = false;
+            } else {
+                self.render_croc_qr_popup(ctx);
+            }
         }
         if self.croc_text_popup_open {
             self.render_croc_text_popup(ctx);

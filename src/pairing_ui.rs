@@ -599,6 +599,9 @@ impl DataBeamApp {
     }
 
     fn current_offer_draft(&self) -> Option<OfferDraft> {
+        if self.transfer_state != TransferState::Running {
+            return None;
+        }
         let code = self.transfer_code.clone()?;
         if self.selected_tool == SelectedTool::Croc && (self.transfer_phase == TransferPhase::Preparing || self.croc_browser_send) {
             return None;

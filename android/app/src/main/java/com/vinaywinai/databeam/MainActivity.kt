@@ -1302,6 +1302,7 @@ class MainActivity:ComponentActivity() {
         updateQuickEdgeVisibility()
         quickBack.isEnabled=!locked;quickBack.alpha=if(locked).45f else 1f
         for(panel in listOf(enginePanel,sendPanel,receivePanel)){enableTree(panel,!locked);panel.alpha=if(locked).55f else 1f}
+        refreshPairingSendBar()
         updateValidationAndPrimary(state)
         settingsConfiguration.forEach{enableTree(it,!locked);it.alpha=if(locked).45f else 1f}
         val canChangeEngines=!locked && !TransferService.isBusy()
@@ -2056,7 +2057,7 @@ class MainActivity:ComponentActivity() {
         sendToPairedDevice.visibility=if(running && !receiving && !browserSendActive && ticket.text.isNotEmpty() && !s.optBoolean("troubleshooting") && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF)View.VISIBLE else View.GONE
         copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE
         copyBrowserLink.visibility=if(browserSendActive && !s.optBoolean("troubleshooting"))View.VISIBLE else View.GONE
-        if(s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
+        if(!running || receiving || ticket.text.isEmpty() || s.optBoolean("troubleshooting")){qrDialog?.dismiss()}
         relayNotice.text=s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
         crocFallback.visibility=if(s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked

@@ -814,7 +814,7 @@ internal fun MainActivity.refreshPairingSendBar() {
     if (!hasPairingSendBar()) return
     val cfg = PairingStore.load(this)
     val items = if (cfg.discoveryMode == PairingStore.DiscoveryMode.OFF) emptyList() else buildOfferTargetItems(cfg)
-    val show = tab == "send" && !browserSend && items.isNotEmpty()
+    val show = tab == "send" && !browserSend && !configurationLocked() && items.isNotEmpty()
     pairingSendBar.visibility = if (show) View.VISIBLE else View.GONE
     if (!show) return
     pairingSendList.removeAllViews()
