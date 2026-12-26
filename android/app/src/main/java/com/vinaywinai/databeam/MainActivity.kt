@@ -2007,7 +2007,7 @@ class MainActivity:ComponentActivity() {
             if(!s.optBoolean("browserSend") && s.optString("mode")!="Sendme" && selectedMode()==s.optString("mode") && s.optString("code").isNotEmpty())setSendCodeQuietly(s.optString("code"))
         }
         showedRetainedSelection=sources.isNotEmpty()
-        setTextIfChanged(transferDirection,"${s.optString("mode")} · ${if(receiving)"Receive on this phone" else "Send from this phone"}")
+        setTextIfChanged(transferDirection,"${s.optString("mode")} · ${if(receiving)"Receive on this device" else "Send from this device"}")
         sendCode.isEnabled=!running && !stopping;clearSendCode.isEnabled=!running && !stopping;clearReceiveCode.isEnabled=!running && !stopping;sendCodeActions.isEnabled=!running && !stopping
         for(index in 0 until sendCodeActions.childCount)sendCodeActions.getChildAt(index).isEnabled=!running && !stopping
         updateRecentVisibility()

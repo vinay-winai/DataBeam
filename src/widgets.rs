@@ -186,6 +186,8 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
     let pt_px = |px: f32, py: f32, bx: f32, by: f32| {
         Pos2::new((bx + px + half_px) / ppp, (by + py + half_px) / ppp)
     };
+    let c = rect.center();
+    let pt_c = |x: f32, y: f32| Pos2::new(c.x + (x - 12.0) * s, c.y + (y - 12.0) * s);
     let st = Stroke::new(st_px / ppp, color);
     let fill_px = |x0: f32, y0: f32, x1: f32, y1: f32, bx: f32, by: f32| {
         painter.rect_filled(
@@ -352,14 +354,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             painter.rect_stroke(Rect::from_min_max(pt(15.5, 9.5), pt(21.0, 19.5)), CornerRadius::same(1), st, StrokeKind::Middle);
         }
         UiIcon::Broadcast => {
-            let center = pt(12.0, 12.0);
-            painter.circle_filled(center, (1.8 * s).max(1.3), color);
+            painter.circle_filled(c, (1.8 * s).max(1.3), color);
             for (radius, half_arc) in [(5.0 * s, 0.8_f32), (8.6 * s, 0.85_f32)] {
                 for base in [0.0_f32, std::f32::consts::PI] {
                     let pts: Vec<_> = (0..=10)
                         .map(|i| {
                             let a = base - half_arc + (i as f32 / 10.0) * (half_arc * 2.0);
-                            center + Vec2::new(a.cos(), a.sin()) * radius
+                            c + Vec2::new(a.cos(), a.sin()) * radius
                         })
                         .collect();
                     painter.add(egui::Shape::line(pts, st));
@@ -367,39 +368,36 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             }
         }
         UiIcon::Radar => {
-            let center = pt(12.0, 12.0);
             let outer = 8.8 * s;
             let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 88);
             let mut wedge = Vec::with_capacity(14);
-            wedge.push(center);
+            wedge.push(c);
             for i in 0..=12 {
                 let a = (-75.0_f32 + i as f32 * 5.0).to_radians();
-                wedge.push(center + Vec2::new(a.cos(), a.sin()) * outer);
+                wedge.push(c + Vec2::new(a.cos(), a.sin()) * outer);
             }
             painter.add(egui::Shape::convex_polygon(wedge, fill, Stroke::NONE));
-            painter.circle_stroke(center, outer, st);
-            painter.circle_stroke(center, 4.8 * s, Stroke::new((1.15 * s).max(0.85), Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150)));
+            painter.circle_stroke(c, outer, st);
+            painter.circle_stroke(c, 4.8 * s, Stroke::new((1.15 * s).max(0.85), Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150)));
             let sweep = (-75.0_f32).to_radians();
-            painter.line_segment([center, center + Vec2::new(sweep.cos(), sweep.sin()) * outer], st);
+            painter.line_segment([c, c + Vec2::new(sweep.cos(), sweep.sin()) * outer], st);
             let trail = (-15.0_f32).to_radians();
-            painter.line_segment([center, center + Vec2::new(trail.cos(), trail.sin()) * outer], st);
-            painter.circle_filled(center, (1.8 * s).max(1.3), color);
+            painter.line_segment([c, c + Vec2::new(trail.cos(), trail.sin()) * outer], st);
+            painter.circle_filled(c, (1.8 * s).max(1.3), color);
         }
         UiIcon::History => {
-            let center = pt(12.0, 12.0);
             let pts: Vec<_> = (0..=18)
                 .map(|i| {
                     let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU * (0.78 / 18.0);
-                    center + Vec2::new(a.cos(), a.sin()) * (7.2 * s)
+                    c + Vec2::new(a.cos(), a.sin()) * (7.2 * s)
                 })
                 .collect();
             painter.add(egui::Shape::line(pts, st));
-            poly(&[(6.0, 6.0), (5.2, 10.2), (9.5, 9.6)]);
-            poly(&[(12.0, 7.8), (12.0, 12.2), (15.2, 14.0)]);
+            painter.add(egui::Shape::line(vec![pt_c(6.0, 6.0), pt_c(5.2, 10.2), pt_c(9.5, 9.6)], st));
+            painter.add(egui::Shape::line(vec![pt_c(12.0, 7.8), pt_c(12.0, 12.2), pt_c(15.2, 14.0)], st));
         }
         UiIcon::Settings => {
             // Continuous 8-tooth gear cog outline so it reads as Settings instead of a sun.
-            let c = pt(12.0, 12.0);
             let outer = 8.9 * s;
             let inner = 6.7 * s;
             let teeth = 8usize;
@@ -417,9 +415,15 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             painter.circle_stroke(c, 3.0 * s, st);
         }
         UiIcon::Help => {
-            painter.circle_stroke(pt(12.0, 12.0), 8.5 * s, st);
-            poly(&[(9.5, 9.2), (10.5, 7.4), (13.3, 7.4), (14.5, 9.0), (14.0, 10.8), (12.0, 12.0), (12.0, 13.6)]);
-            painter.circle_filled(pt(12.0, 16.7), (1.1 * s).max(0.9), color);
+            painter.circle_stroke(c, 8.5 * s, st);
+            painter.add(egui::Shape::line(
+                [(9.5, 9.2), (10.5, 7.4), (13.3, 7.4), (14.5, 9.0), (14.0, 10.8), (12.0, 12.0), (12.0, 13.6)]
+                    .into_iter()
+                    .map(|(x, y)| pt_c(x, y))
+                    .collect(),
+                st,
+            ));
+            painter.circle_filled(pt_c(12.0, 16.7), (1.1 * s).max(0.9), color);
         }
         UiIcon::Copy => {
             painter.rect_stroke(Rect::from_min_max(pt(9.0, 9.0), pt(19.0, 19.5)), CornerRadius::same(1), st, StrokeKind::Middle);
@@ -464,13 +468,14 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             }
         }
         UiIcon::Close => {
-            line((6.5, 6.5), (17.5, 17.5));
-            line((17.5, 6.5), (6.5, 17.5));
+            let arm = (5.5 * s).max(3.0 / ppp);
+            painter.line_segment([Pos2::new(c.x - arm, c.y - arm), Pos2::new(c.x + arm, c.y + arm)], st);
+            painter.line_segment([Pos2::new(c.x + arm, c.y - arm), Pos2::new(c.x - arm, c.y + arm)], st);
         }
         UiIcon::Info => {
-            painter.circle_stroke(pt(12.0, 12.0), 8.5 * s, st);
-            painter.circle_filled(pt(12.0, 8.0), (1.1 * s).max(0.9), color);
-            line((12.0, 11.2), (12.0, 16.8));
+            painter.circle_stroke(c, 8.5 * s, st);
+            painter.circle_filled(pt_c(12.0, 8.0), (1.1 * s).max(0.9), color);
+            painter.line_segment([pt_c(12.0, 11.2), pt_c(12.0, 16.8)], st);
         }
         UiIcon::Warning => {
             poly(&[(12.0, 4.2), (20.2, 18.8), (3.8, 18.8), (12.0, 4.2)]);
@@ -478,13 +483,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             painter.circle_filled(pt(12.0, 16.6), (1.0 * s).max(0.85), color);
         }
         UiIcon::Globe => {
-            painter.circle_stroke(pt(12.0, 12.0), 8.2 * s, st);
-            line((3.8, 12.0), (20.2, 12.0));
-            line((12.0, 3.8), (12.0, 20.2));
+            painter.circle_stroke(c, 8.2 * s, st);
+            painter.line_segment([pt_c(3.8, 12.0), pt_c(20.2, 12.0)], st);
+            painter.line_segment([pt_c(12.0, 3.8), pt_c(12.0, 20.2)], st);
             let mut pts = Vec::with_capacity(25);
             for i in 0..=24 {
                 let a = i as f32 * (std::f32::consts::TAU / 24.0);
-                pts.push(pt(12.0 + a.cos() * 3.8, 12.0 + a.sin() * 8.2));
+                pts.push(pt_c(12.0 + a.cos() * 3.8, 12.0 + a.sin() * 8.2));
             }
             painter.add(egui::Shape::line(pts, st));
         }
@@ -515,7 +520,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
         }
         UiIcon::More => {
             for x in [6.5, 12.0, 17.5] {
-                painter.circle_filled(pt(x, 12.0), (1.6 * s).max(1.2), color);
+                painter.circle_filled(pt_c(x, 12.0), (1.6 * s).max(1.2), color);
             }
         }
         UiIcon::Layers => {

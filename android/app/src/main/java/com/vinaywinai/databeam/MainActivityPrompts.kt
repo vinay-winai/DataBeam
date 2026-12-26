@@ -155,7 +155,7 @@ internal fun MainActivity.showQuickActions(){
     }
 
     sectionLabel("DEVICES")
-    sheetAction("Show pairing QR","Let another device pair with this phone",R.drawable.ic_qr,MainActivity.ButtonTone.SECONDARY){openPairHostDialog()}
+    sheetAction("Show pairing QR","Let another device pair with this device",R.drawable.ic_qr,MainActivity.ButtonTone.SECONDARY){openPairHostDialog()}
     sheetAction("Scan QR or enter code","Pair with a computer or phone",R.drawable.ic_scan){openPairJoinDialog()}
     refreshPairingSnapshot(force = true)
     val discoveryCfg=PairingStore.load(this)

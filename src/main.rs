@@ -1714,7 +1714,7 @@ impl DataBeamApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if accent_button_sized(ui, "⏹ Stop", ERROR, Vec2::new(75.0, 22.0))
+                            if accent_button_sized(ui, "Stop", ERROR, Vec2::new(62.0, 22.0))
                                 .clicked()
                             {
                                 self.cancel_transfer();

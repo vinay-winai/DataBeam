@@ -609,7 +609,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                                 isEnabled = true
                                 alpha = 1f
                             }
-                            showTopToast("$err You can still tap Accept.", 3_500L)
+                            showTopToast("$err You can still tap Accept without hotspot.", 3_500L)
                         },
                     )
                 }
