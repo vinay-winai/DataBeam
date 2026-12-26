@@ -262,24 +262,20 @@ fn tcp_endpoint_reachable(host_ip: &str, port: u16, timeout: std::time::Duration
 #[cfg(target_os = "macos")]
 fn wait_for_macos_hotspot_ready(iface: &str, host_ip: &str, timeout: std::time::Duration) -> (bool, bool) {
     let deadline = std::time::Instant::now() + timeout;
-    let mut saw_on_link = false;
     loop {
         let route_out = run_cmd("route", &["-n", "get", host_ip]).ok();
         let on_iface = route_out
             .as_deref()
             .and_then(parse_macos_route_interface)
             .is_some_and(|dev| dev == iface);
-        if route_out
+        let on_link = route_out
             .as_deref()
-            .is_some_and(|out| parse_macos_route_on_link(out, iface))
-        {
-            saw_on_link = true;
-        }
+            .is_some_and(|out| parse_macos_route_on_link(out, iface));
         if on_iface && tcp_endpoint_reachable(host_ip, 9009, std::time::Duration::from_millis(800)) {
             return (true, true);
         }
         if std::time::Instant::now() >= deadline {
-            return (false, saw_on_link);
+            return (false, on_link);
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
@@ -288,19 +284,15 @@ fn wait_for_macos_hotspot_ready(iface: &str, host_ip: &str, timeout: std::time::
 #[cfg(target_os = "linux")]
 fn wait_for_linux_hotspot_ready(host_ip: &str, timeout: std::time::Duration) -> (bool, bool) {
     let deadline = std::time::Instant::now() + timeout;
-    let mut saw_on_link = false;
     loop {
-        if run_cmd("ip", &["-o", "route", "get", host_ip])
+        let on_link = run_cmd("ip", &["-o", "route", "get", host_ip])
             .ok()
-            .is_some_and(|out| parse_linux_route_on_link(&out))
-        {
-            saw_on_link = true;
-        }
+            .is_some_and(|out| parse_linux_route_on_link(&out));
         if tcp_endpoint_reachable(host_ip, 9009, std::time::Duration::from_millis(800)) {
             return (true, true);
         }
         if std::time::Instant::now() >= deadline {
-            return (false, saw_on_link);
+            return (false, on_link);
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
@@ -439,9 +431,11 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
             .and_then(|out| parse_networksetup_current_ssid(&out));
         let preferred_before = run_cmd("networksetup", &["-listpreferredwirelessnetworks", &iface])
             .ok()
-            .map(|out| parse_macos_preferred_networks(&out))
-            .unwrap_or_default();
-        let already_preferred = preferred_before.iter().any(|s| s == &info.ssid);
+            .map(|out| parse_macos_preferred_networks(&out));
+        // Only remove the hotspot SSID on cleanup when a successful query confirmed it was absent.
+        let confirmed_absent = preferred_before
+            .as_ref()
+            .is_some_and(|list| !list.iter().any(|s| s == &info.ssid));
         let already_connected_ssid = prev.as_deref() == Some(info.ssid.as_str());
         let already_ready = {
             let route_on_iface = run_cmd("route", &["-n", "get", &info.host_ip])
@@ -466,7 +460,7 @@ pub fn connect_temporary(raw: &LocalWifiInfo) -> Result<LocalWifiSession, String
             profile_name: iface.clone(),
             previous_ssid: prev.filter(|s| s != &info.ssid),
             previous_connection_id: None,
-            added_preferred_network: !skipped_connect && !already_preferred,
+            added_preferred_network: !skipped_connect && confirmed_absent,
             host_ip: info.host_ip.clone(),
         };
         if !skipped_connect {
