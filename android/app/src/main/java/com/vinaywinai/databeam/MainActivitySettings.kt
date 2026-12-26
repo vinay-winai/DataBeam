@@ -576,7 +576,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                     val esmLines=esmList.map{"$it (ESM) · ${if(it in healthyEsm)"Reachable" else "Unreachable"}"}
                     val allLines=publicLines+esmLines
                     allLines.joinToString("\n")+"\n\n"+
-                    if(healthyPublic.isEmpty() && healthyEsm.isEmpty())"No public relay reachable. Use Sendme instead." else "Reachability from this phone; a transfer may still fail later."
+                    if(healthyPublic.isEmpty() && healthyEsm.isEmpty())"No public relay reachable. Use Sendme instead." else "Reachability from this device; a transfer may still fail later."
                 },{"Check failed: ${it.message}"})
                 results.text=relayResultColors(results.text)
             }

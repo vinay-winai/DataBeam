@@ -680,7 +680,14 @@ impl DataBeamApp {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                             if !self.croc_text_value.is_empty()
-                                && ui.small_button("×").on_hover_text("Clear text").clicked()
+                                && accent_icon_button(
+                                    ui,
+                                    UiIcon::Close,
+                                    p.bg_clear_btn,
+                                    Vec2::new(24.0, 22.0),
+                                    "Clear text",
+                                )
+                                .clicked()
                             {
                                 self.croc_text_value.clear();
                                 self.clear_send_sas_resume_token();
@@ -760,7 +767,14 @@ impl DataBeamApp {
                                 self.clear_send_sas_resume_token();
                             }
                             if !self.croc_custom_code.is_empty()
-                                && ui.small_button("×").on_hover_text("Clear code").clicked()
+                                && accent_icon_button(
+                                    ui,
+                                    UiIcon::Close,
+                                    p.bg_clear_btn,
+                                    Vec2::new(24.0, 22.0),
+                                    "Clear code",
+                                )
+                                .clicked()
                             {
                                 self.croc_custom_code.clear();
                                 self.clear_send_sas_resume_token();
@@ -936,11 +950,12 @@ impl DataBeamApp {
                             self.launch_picker(ui.ctx(), PickerRequest::SendmeBlobFolder);
                         }
                         if self.sendme_blob_custom_dir.is_some()
-                            && accent_button_sized(
+                            && accent_icon_button(
                                 ui,
-                                "×",
+                                UiIcon::Close,
                                 p.bg_clear_btn,
                                 Vec2::new(24.0, 22.0),
+                                "Clear folder",
                             )
                             .clicked()
                         {
@@ -1079,7 +1094,14 @@ impl DataBeamApp {
                             });
                         });
                         if !self.eazysendme_custom_code.is_empty()
-                            && ui.small_button("×").on_hover_text("Clear code").clicked()
+                            && accent_icon_button(
+                                ui,
+                                UiIcon::Close,
+                                p.bg_clear_btn,
+                                Vec2::new(24.0, 22.0),
+                                "Clear code",
+                            )
+                            .clicked()
                         {
                             self.eazysendme_custom_code.clear();
                         }
@@ -1241,7 +1263,16 @@ impl DataBeamApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if !send_locked && ui.small_button("×").clicked() {
+                                        if !send_locked
+                                            && accent_icon_button(
+                                                ui,
+                                                UiIcon::Close,
+                                                p.bg_clear_btn,
+                                                Vec2::new(22.0, 20.0),
+                                                "Remove item",
+                                            )
+                                            .clicked()
+                                        {
                                             to_remove.push(i);
                                         }
                                         let size_label = if let Some(size) = item.size {
@@ -1466,7 +1497,18 @@ impl DataBeamApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let running = self.transfer_state == TransferState::Running || self.transfer_state == TransferState::Completed;
                     if !self.receive_code.is_empty()
-                        && ui.add_enabled(!running, egui::Button::new("×").small()).on_hover_text("Clear code").clicked()
+                        && ui
+                            .add_enabled_ui(!running, |ui| {
+                                accent_icon_button(
+                                    ui,
+                                    UiIcon::Close,
+                                    p.bg_clear_btn,
+                                    Vec2::new(24.0, 22.0),
+                                    "Clear code",
+                                )
+                            })
+                            .inner
+                            .clicked()
                     {
                         self.receive_code.clear();
                     }
@@ -1646,11 +1688,12 @@ impl DataBeamApp {
                     if (has_draft || self.receive_output_dir.is_some())
                         && ui
                             .add_enabled_ui(!receive_running, |ui| {
-                                accent_button_sized(
+                                accent_icon_button(
                                     ui,
-                                    "×",
+                                    UiIcon::Close,
                                     p.bg_clear_btn,
                                     Vec2::new(24.0, 22.0),
+                                    "Clear folder",
                                 )
                             })
                             .inner

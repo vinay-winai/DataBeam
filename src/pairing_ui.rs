@@ -385,7 +385,7 @@ impl DataBeamApp {
                         }
                         Err(err) => {
                             if still_valid {
-                                self.show_toast(format!("{err} You can still tap Accept."), WARNING);
+                                self.show_toast(format!("{err} You can still tap Accept without hotspot."), WARNING);
                             }
                         }
                     }
@@ -393,7 +393,7 @@ impl DataBeamApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pairing.local_wifi_rx = None;
                     self.pairing.local_wifi_connecting = false;
-                    self.show_toast("Direct Wi-Fi connection helper stopped unexpectedly. You can still tap Accept.".into(), WARNING);
+                    self.show_toast("Direct Wi-Fi connection helper stopped unexpectedly. You can still tap Accept without hotspot.".into(), WARNING);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(200));

@@ -36,6 +36,20 @@ pub fn format_host_port(host_ip: &str, port: u16) -> String {
     }
 }
 
+fn format_cmd_error(program: &str, status: std::process::ExitStatus, detail: &str) -> String {
+    let trimmed = detail.trim();
+    let clean = trimmed
+        .strip_prefix("Error: ")
+        .or_else(|| trimmed.strip_prefix("error: "))
+        .unwrap_or(trimmed)
+        .trim_end_matches('.');
+    if clean.is_empty() {
+        format!("{program} exited with {status}")
+    } else {
+        clean.chars().take(160).collect()
+    }
+}
+
 fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -51,7 +65,7 @@ fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
-        Err(format!("{program} exited with {}: {}", out.status, detail.chars().take(160).collect::<String>()))
+        Err(format_cmd_error(program, out.status, detail))
     }
 }
 
