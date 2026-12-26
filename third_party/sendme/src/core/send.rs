@@ -7,7 +7,11 @@ use super::{
 };
 use anyhow::Context;
 use data_encoding::HEXLOWER;
-use iroh::{address_lookup::pkarr::PkarrPublisher, endpoint::presets, Endpoint, RelayMode};
+use iroh::{
+    address_lookup::pkarr::PkarrPublisher,
+    endpoint::{presets, AckFrequencyConfig, QuicTransportConfig, VarInt},
+    Endpoint, RelayMode,
+};
 use iroh_blobs::{
     api::{
         blobs::{AddPathOptions, ImportMode},
@@ -113,6 +117,21 @@ fn emit_event_with_payload<T: Serialize>(app_handle: &AppHandle, event_name: &st
         }
     }
 }
+/// Packets the receiver may receive before sending an immediate ACK. QUIC's
+/// default is 1 (every second packet); without UDP segmentation offload
+/// (macOS, iOS) each ACK costs a syscall on both ends.
+const ACK_ELICITING_THRESHOLD: u32 = 9;
+
+/// Asks receivers to acknowledge every tenth packet. Peers without the QUIC
+/// ACK frequency extension ignore this request.
+fn share_transport_config() -> QuicTransportConfig {
+    let mut ack_frequency = AckFrequencyConfig::default();
+    ack_frequency.ack_eliciting_threshold(VarInt::from_u32(ACK_ELICITING_THRESHOLD));
+    QuicTransportConfig::builder()
+        .ack_frequency_config(Some(ack_frequency))
+        .build()
+}
+
 pub async fn start_share(
     paths: Vec<PathBuf>,
     payload_root: String,
@@ -129,7 +148,8 @@ pub async fn start_share(
         .dns_resolver(super::network::build_resilient_dns_resolver())
         .alpns(vec![iroh_blobs::protocol::ALPN.to_vec(), PEER_STATUS_ALPN.to_vec()])
         .secret_key(secret_key)
-        .relay_mode(relay_mode.clone());
+        .relay_mode(relay_mode.clone())
+        .transport_config(share_transport_config());
 
     if options.ticket_type == AddrInfoOptions::Id {
         builder = builder.address_lookup(PkarrPublisher::n0_dns());
@@ -180,8 +200,10 @@ pub async fn start_share(
             super::storage::open_send_store(&dir_name, requested_blob_dir.as_deref(), move |dir| {
                 let sources = Arc::clone(&sources);
                 async move {
-                    super::storage::load_store_with(&dir, |opts| opts.with_source_files(sources))
-                        .await
+                    super::storage::load_store_with(&dir, |opts| {
+                        super::storage::send_store_options(opts).with_source_files(sources)
+                    })
+                    .await
                 }
             })
             .await?
@@ -190,7 +212,9 @@ pub async fn start_share(
         let (store, blobs_data_dir2) = super::storage::open_send_store(
             &dir_name,
             requested_blob_dir.as_deref(),
-            |dir| async move { super::storage::load_store_with(&dir, |opts| opts).await },
+            |dir| async move {
+                super::storage::load_store_with(&dir, super::storage::send_store_options).await
+            },
         )
         .await?;
         setup_blobs_dir = Some(blobs_data_dir2.clone());

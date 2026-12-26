@@ -152,6 +152,18 @@ pub fn store_options(dir: &Path) -> FsStoreOptions {
     FsStoreOptions::new(dir).with_runtime(shared_store_runtime().clone())
 }
 
+/// Configure an ephemeral send store to reference every non-empty file in place
+/// and commit import metadata on the time limit alone.
+///
+/// Empty files remain inlined (`0 <= 0`), Android `descriptor-sources` already
+/// stays `External`, and `EntityManager` recycles idle file handles.
+pub fn send_store_options(opts: FsStoreOptions) -> FsStoreOptions {
+    let mut opts = opts;
+    opts.inline.max_data_inlined = 0;
+    opts.batch.max_write_batch = usize::MAX;
+    opts
+}
+
 /// Load a `FsStore` under `dir` using the shared blob-store runtime.
 pub async fn load_store_with<F>(dir: &Path, configure: F) -> anyhow::Result<FsStore>
 where
@@ -450,5 +462,18 @@ mod shared_runtime_tests {
         assert_eq!(data.as_ref(), &[3u8; 256]);
         reopened.shutdown().await?;
         Ok(())
+    }
+
+    #[test]
+    fn send_store_options_disables_data_inlining_and_count_commits() {
+        let defaults = store_options(Path::new("unused"));
+        assert!(defaults.is_inlined_data(1024));
+        assert_eq!(defaults.batch.max_write_batch, 1000);
+
+        let send = send_store_options(defaults);
+        assert_eq!(send.inline.max_data_inlined, 0);
+        assert!(send.is_inlined_data(0));
+        assert!(!send.is_inlined_data(1));
+        assert_eq!(send.batch.max_write_batch, usize::MAX);
     }
 }
