@@ -77,7 +77,7 @@ No GUI, `eframe`, `egui`, tray, `GuideMonitor`, auto-updater, or `PairingManager
 
 ### A. Protocol & Client Lifecycle
 1. **Strict `stdout` purity:** Every non-JSON byte on `stdout` breaks MCP clients. All logs/warnings go strictly to `stderr`. Verify `croc` subprocess stdio is piped (`Stdio::piped()`), never inherited.
-2. **Oversized/malformed frames:** Cap incoming JSON-RPC line length at **`2 MiB`** (reject oversized lines with `-32600` or drain safely and error without OOM). Handle invalid UTF-8 and malformed JSON with `-32700` without crashing the server loop.
+2. **Oversized/malformed frames:** Cap incoming encoded JSON-RPC line length at **`50 MiB`** (accommodates the `8 MiB` decoded `send_text` limit even under worst-case 6-char `\u00xx` JSON escaping = `48 MiB`, plus request envelope overhead; reject oversized lines with `-32600` or drain safely and error without OOM). Handle invalid UTF-8 and malformed JSON with `-32700` without crashing the server loop.
 3. **JSON-RPC notifications & ordering:** Notifications (requests without `id`, e.g. `notifications/initialized`) produce **no** response. Unknown methods return `-32601`; unknown tools or bad params return `-32602`; runtime failures return tool result with `isError: true` (per MCP spec, distinct from protocol errors).
 4. **Client timeout protection:** MCP clients often abort synchronous `tools/call` after 30–60 s. Returning a `transfer_id` quickly (never blocking on full multi-GB transfers) prevents deadlocks and client retries starting duplicate transfers.
 5. **EOF / Crash / Signal teardown:** On stdin EOF (client closed/crashed) or `SIGINT`/`SIGTERM`, immediately run `cancel_on_exit()` on every active `ProcessHandle` and cancel all Sendme tasks so zero orphan `croc.exe` / `croc` processes remain.
@@ -127,7 +127,7 @@ No GUI, `eframe`, `egui`, tray, `GuideMonitor`, auto-updater, or `PairingManager
 ## 6. Verification & Test Plan
 
 - **Unit tests (`cargo test --locked`):**
-  - JSON-RPC framing (`initialize`, `notifications/initialized` silent, `ping`, `tools/list`, unknown method `-32601`, bad params `-32602`, invalid JSON `-32700`, oversized >2 MiB line rejection, invalid UTF-8).
+  - JSON-RPC framing (`initialize`, `notifications/initialized` silent, `ping`, `tools/list`, unknown method `-32601`, bad params `-32602`, invalid JSON `-32700`, max-size escaped `8 MiB` `send_text` payload acceptance, oversized `>50 MiB` encoded line rejection, invalid UTF-8).
   - Security checks: denylisted paths (`~/.ssh`, `settings.json`, UNC `\\host\share`, `..` traversal), leading-`-` code/flag injection, `>8 MiB` `send_text` cap, `confirm_sas: true` rejected in Phase 1, `--pass` redaction in `transfer_status` errors/logs, locked custom-relay fail-closed behavior.
   - Job lifecycle: max-4 concurrency cap, eviction of finished jobs, `cancel_transfer`, clean `cancel_on_exit()` on EOF.
 - **Integration tests (isolated `DATABEAM_SETTINGS_FILE`):**
