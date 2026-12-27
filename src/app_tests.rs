@@ -5277,3 +5277,163 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
     );
     app.app_updater.installing = false;
 }
+
+#[test]
+fn basic_mode_fresh_install_vs_legacy_upgrade_and_random_code_default() {
+    use crate::UiMode;
+    // Fresh install (no settings file) enters Basic onboarding with random code ON.
+    let env_fresh = TestSettingsEnv::new();
+    let mut fresh = DataBeamApp::default();
+    assert!(fresh.eazysendme_random_code);
+    fresh.load_user_settings();
+    assert_eq!(fresh.ui_mode, UiMode::Basic);
+    assert!(!fresh.onboarding_done);
+    assert_eq!(fresh.view, AppView::Send);
+    assert!(fresh.eazysendme_random_code);
+    drop(env_fresh);
+
+    // Existing legacy settings.json without ui_mode/onboarding_done upgrades to Advanced.
+    let env_legacy = TestSettingsEnv::new();
+    let path = DataBeamApp::settings_file_path().expect("settings path");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, r#"{"eazysendme_random_code": false}"#).unwrap();
+    let mut legacy = DataBeamApp::default();
+    legacy.load_user_settings();
+    assert_eq!(legacy.ui_mode, UiMode::Advanced);
+    assert!(legacy.onboarding_done);
+    assert!(!legacy.eazysendme_random_code);
+    drop(env_legacy);
+}
+
+#[test]
+fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
+    use crate::UiMode;
+    let _env = TestSettingsEnv::new();
+    let mut app = DataBeamApp::default();
+    let relay = SavedCustomCrocRelay {
+        id: "r1".to_string(),
+        endpoint: "10.0.0.9:9109".to_string(),
+        password: "secret".to_string(),
+    };
+    app.croc_saved_relays.push(relay);
+    app.croc_active_relay_id = Some("r1".to_string());
+    app.sync_custom_croc_relay_cache();
+    app.croc_verify_sas_send = true;
+    app.croc_verify_sas_receive = true;
+    app.view = AppView::Home;
+    app.apply_ui_mode(UiMode::Basic);
+
+    assert!(app.is_basic_mode());
+    assert!(app.onboarding_done);
+    assert_eq!(app.view, AppView::Send);
+    assert!(app.croc_active_relay_id.is_none());
+    assert_eq!(app.croc_saved_relays.len(), 1);
+    assert_eq!(app.croc_saved_relays[0].id, "r1");
+    assert!(app.croc_verify_sas_send);
+    assert!(app.croc_verify_sas_receive);
+    assert!(!app.basic_custom_code_expanded);
+}
+
+#[test]
+fn basic_error_texts_map_cleanly_without_engine_jargon() {
+    let banned = ["croc", "sendme", "easysendme", "derp", "doh", "iroh", "tailcat", "-esm", "2fa", "sas", "pake", "ticket", "broadcast"];
+    let cases = [
+        ("Not enough disk space", "Not enough storage space on this device."),
+        ("Relay DNS lookup failed", "No internet connection. Connect and try again."),
+        ("wrong password", "Code not found or expired. Check it and try again."),
+        ("EOF connection reset", "Connection dropped. Try again."),
+        ("timed out waiting for peer", "Couldn't connect. Make sure both devices are online and try again."),
+        ("mystery failure", "Something went wrong. Please try again."),
+    ];
+    for (raw, expected) in cases {
+        let mapped = DataBeamApp::basic_error_text(raw);
+        assert_eq!(mapped, expected);
+        let lower = mapped.to_ascii_lowercase();
+        for term in banned {
+            assert!(!lower.contains(term), "Basic error leaked '{term}': {mapped}");
+        }
+    }
+    // Verify the normalized mismatch text produced by fail_transfer -> explain_croc_failure.
+    let _env = TestSettingsEnv::new();
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.fail_transfer("wrong password".to_string());
+    if let TransferState::Failed(stored) = &app.transfer_state {
+        assert_eq!(
+            DataBeamApp::basic_error_text(stored),
+            "Code not found or expired. Check it and try again."
+        );
+    } else {
+        panic!("expected Failed transfer state");
+    }
+    assert!(crate::easy_sendme_code("1234-ocean-monkey").is_none());
+    assert!(crate::normalize_sendme_ticket("1234-ocean-monkey").is_none());
+}
+
+#[test]
+fn basic_mode_ui_renders_clean_copy_without_engine_jargon() {
+    use crate::{theme, ThemeMode, UiMode};
+    let _env = TestSettingsEnv::new();
+    let ctx = egui::Context::default();
+    theme::configure_fonts(&ctx);
+    theme::apply_theme_mode(&ctx, ThemeMode::Dark);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 760.0));
+    let mut app = DataBeamApp::default();
+    app.apply_ui_mode(UiMode::Basic);
+
+    let capture = |f: &mut dyn FnMut(&egui::Context)| -> String {
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            texts.clear();
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let out = ctx.run(input, |c| f(c));
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    texts.push(t.galley.text().to_owned());
+                }
+            }
+        }
+        texts.join(" | ")
+    };
+
+    let banned = ["easysendme", "croc", "sendme", "derp", "2fa", "sas", "broadcast", "relays", "advanced", "-esm"];
+    let check_clean = |surface: &str, text: &str, allow_advanced: bool| {
+        let lower = text.to_ascii_lowercase();
+        for term in banned {
+            if allow_advanced && term == "advanced" {
+                continue;
+            }
+            assert!(!lower.contains(term), "Basic {surface} leaked '{term}' in: {text}");
+        }
+    };
+
+    let onboarding = capture(&mut |c| app.show_onboarding_chooser(c));
+    assert!(onboarding.contains("Basic") && onboarding.contains("Recommended") && onboarding.contains("Advanced"));
+
+    let send = capture(&mut |c| {
+        app.view = AppView::Send;
+        egui::CentralPanel::default().show(c, |ui| app.show_send(ui));
+    });
+    assert!(send.contains("Use a custom code"));
+    check_clean("Send", &send, false);
+
+    let receive = capture(&mut |c| {
+        app.view = AppView::Receive;
+        egui::CentralPanel::default().show(c, |ui| app.show_receive(ui));
+    });
+    assert!(receive.contains("Enter code"));
+    check_clean("Receive", &receive, false);
+
+    let history = capture(&mut |c| {
+        app.view = AppView::History;
+        egui::CentralPanel::default().show(c, |ui| app.show_history_page(ui));
+    });
+    assert!(history.contains("Incoming") && history.contains("Outgoing"));
+    check_clean("History", &history, false);
+
+    let settings = capture(&mut |c| {
+        app.view = AppView::Settings;
+        egui::CentralPanel::default().show(c, |ui| app.show_settings_page(ui, c));
+    });
+    assert!(settings.contains("App mode") && settings.contains("Save folder") && settings.contains("Help & About"));
+}

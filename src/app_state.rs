@@ -48,6 +48,9 @@ impl DataBeamApp {
         let mut app = Self::default();
         let compat_cleared = app.apply_storage_compat_break_if_needed();
         app.load_user_settings();
+        if app.is_basic_mode() && app.view == AppView::Home {
+            app.view = AppView::Send;
+        }
         if app.theme_mode == ThemeMode::System {
             app.theme_watcher.ensure_started(&cc.egui_ctx);
         }
@@ -558,11 +561,17 @@ impl DataBeamApp {
         if draft.tool == SelectedTool::Croc {
             self.croc_use_custom_code = !draft.browser && draft.custom_code.is_some();
             if !draft.browser {
-                self.croc_custom_code = draft.custom_code.unwrap_or_default();
+                self.croc_custom_code = draft.custom_code.clone().unwrap_or_default();
+            }
+            if self.is_basic_mode() {
+                self.basic_custom_code_expanded = !draft.browser && draft.custom_code.is_some();
             }
         } else if draft.tool == SelectedTool::EazySendme {
             self.eazysendme_random_code = draft.custom_code.is_none();
-            self.eazysendme_custom_code = draft.custom_code.unwrap_or_default();
+            self.eazysendme_custom_code = draft.custom_code.clone().unwrap_or_default();
+            if self.is_basic_mode() {
+                self.basic_custom_code_expanded = draft.custom_code.is_some();
+            }
         } else {
             self.sendme_one_shot = !draft.broadcast;
         }
@@ -614,7 +623,14 @@ impl DataBeamApp {
                 loaded
             }
             Err(err) => {
-                if err.kind() != std::io::ErrorKind::NotFound {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    self.ui_mode = UiMode::Basic;
+                    self.onboarding_done = false;
+                    self.eazysendme_random_code = true;
+                    if self.view == AppView::Home {
+                        self.view = AppView::Send;
+                    }
+                } else {
                     self.settings_load_blocked = true;
                     self.show_toast(
                         format!("Could not read saved settings ({err}); existing file was preserved."),
@@ -707,6 +723,8 @@ impl DataBeamApp {
             self.croc_active_relay_id = Some(migrated_id);
         }
         self.sync_custom_croc_relay_cache();
+        self.ui_mode = settings.ui_mode;
+        self.onboarding_done = settings.onboarding_done;
         self.native_engines_always_expanded = settings.native_engines_always_expanded;
         self.eazysendme_custom_code = settings.eazysendme_custom_code;
         self.eazysendme_random_code = settings.eazysendme_random_code;
@@ -728,6 +746,59 @@ impl DataBeamApp {
         self.connection_delay_mode = settings.connection_delay_mode;
         self.receive_thirty_sec_transfers_remaining = settings.receive_thirty_sec_transfers_remaining.min(3);
         self.send_thirty_sec_transfers_remaining = settings.send_thirty_sec_transfers_remaining.min(3);
+    }
+
+    pub(crate) fn is_basic_mode(&self) -> bool {
+        self.ui_mode == UiMode::Basic
+    }
+
+    pub(crate) fn apply_ui_mode(&mut self, mode: UiMode) {
+        self.ui_mode = mode;
+        self.onboarding_done = true;
+        self.basic_custom_code_expanded = false;
+        if mode == UiMode::Basic {
+            if self.view == AppView::Home {
+                self.view = AppView::Send;
+            }
+            if self.history_return_view == AppView::Home {
+                self.history_return_view = AppView::Send;
+            }
+            if self.settings_return_view == AppView::Home {
+                self.settings_return_view = AppView::Send;
+            }
+            self.cancel_custom_croc_relay_verification();
+            self.croc_active_relay_id = None;
+            self.sync_custom_croc_relay_cache();
+            self.always_unwrap = true;
+            self.croc_copy_to_clipboard = true;
+            self.connection_delay_mode = ConnectionDelayMode::Auto;
+            self.eazysendme_auto_retry = true;
+            self.transfer_cleanup_days = default_transfer_cleanup_days();
+            self.transfer_history_cap = true;
+            if self.transfer_state != TransferState::Running
+                && !(self.selected_tool == SelectedTool::Croc && (self.croc_text_mode || self.croc_browser_send))
+            {
+                self.selected_tool = SelectedTool::EazySendme;
+            }
+        }
+        self.mark_settings_dirty();
+    }
+
+    pub(crate) fn basic_error_text(raw: &str) -> &'static str {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("no space") || lower.contains("disk space") || lower.contains("storage") {
+            "Not enough storage space on this device."
+        } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("offline") || lower.contains("no internet") || lower.contains("network is unreachable") {
+            "No internet connection. Connect and try again."
+        } else if lower.contains("wrong password") || lower.contains("not found") || lower.contains("expired") || lower.contains("invalid ticket") || lower.contains("bad code") || lower.contains("mismatch") || lower.contains("encryption verification") {
+            "Code not found or expired. Check it and try again."
+        } else if lower.contains("eof") || lower.contains("connection reset") || lower.contains("network changed") {
+            "Connection dropped. Try again."
+        } else if lower.contains("timed out") || lower.contains("timeout") {
+            "Couldn't connect. Make sure both devices are online and try again."
+        } else {
+            "Something went wrong. Please try again."
+        }
     }
 
     pub(crate) fn trim_eazy_ticket_map(map: &mut HashMap<String, EazyCacheEntry>) {
@@ -769,6 +840,8 @@ impl DataBeamApp {
         self.sync_custom_croc_relay_cache();
         let legacy_compat_relay = self.custom_croc_relay().unwrap_or_default();
         let settings = UserSettings {
+            ui_mode: self.ui_mode,
+            onboarding_done: self.onboarding_done,
             croc_recent_codes: self.croc_recent_codes.clone(),
             eazysendme_recent_codes: self.eazysendme_recent_codes.clone(),
             croc_receive_recent_codes: self.croc_receive_recent_codes.clone(),
@@ -1179,7 +1252,7 @@ impl DataBeamApp {
         }
         self.sendme_blob_cleanup_dirs.retain(|root| !scan.empty.contains(root) || active.as_ref() == Some(root));
         if before != self.sendme_blob_cleanup_dirs { self.mark_settings_dirty(); }
-        if scan.show_prompt {
+        if scan.show_prompt && !self.is_basic_mode() {
             self.cleanup_targets.clear();
             self.cleanup_bytes = 0;
             for (path, size) in scan.targets {

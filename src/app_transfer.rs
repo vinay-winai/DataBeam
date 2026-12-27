@@ -175,14 +175,16 @@ impl DataBeamApp {
         self.transfer_log.push(message);
         if let Some(code) = replacement {
             self.transfer_code = None; self.croc_qr_popup_open = false;
-            if self.selected_tool == SelectedTool::EazySendme {
-                if !self.eazysendme_random_code {
-                    self.eazysendme_custom_code = strip_easy_sendme_wire_suffix(&code).to_owned();
+            if !self.is_basic_mode() {
+                if self.selected_tool == SelectedTool::EazySendme {
+                    if !self.eazysendme_random_code {
+                        self.eazysendme_custom_code = strip_easy_sendme_wire_suffix(&code).to_owned();
+                    }
+                } else if !self.croc_browser_send {
+                    self.croc_custom_code = code;
                 }
-            } else if !self.croc_browser_send {
-                self.croc_custom_code = code;
+                self.mark_settings_dirty();
             }
-            self.mark_settings_dirty();
         }
     }
 
@@ -1854,10 +1856,18 @@ impl DataBeamApp {
                                                 let confirm_sas = std::mem::take(&mut self.eazysendme_confirm_sas);
                                                 let opts = CrocSendOptions {
                                                     paths: Vec::new(),
-                                                    custom_code: Some(if self.eazysendme_random_code {
-                                                        new_easy_sendme_code(&backend::random_croc_code())
-                                                    } else {
-                                                        new_easy_sendme_code(&self.eazysendme_custom_code)
+                                                    custom_code: Some({
+                                                        let selected = if self.is_basic_mode() {
+                                                            self.eazysendme_active_custom_code.as_deref()
+                                                        } else if !self.eazysendme_random_code {
+                                                            Some(self.eazysendme_custom_code.as_str())
+                                                        } else {
+                                                            None
+                                                        };
+                                                        match selected.filter(|s| !s.trim().is_empty()) {
+                                                            Some(c) => new_easy_sendme_code(c),
+                                                            None => new_easy_sendme_code(&backend::random_croc_code()),
+                                                        }
                                                     }),
                                                     text_mode: true,
                                                     text_value: Some(code.clone()),
@@ -2589,9 +2599,10 @@ impl DataBeamApp {
         let mut croc_custom_code_validated = None;
         let mut croc_text_validated = None;
         let mut croc_relay_config = None;
+        let is_basic = self.is_basic_mode();
         match self.selected_tool {
             SelectedTool::Croc => {
-                if !self.croc_browser_send {
+                if !self.croc_browser_send && !is_basic {
                     match self.active_custom_croc_relay_and_password() {
                         Ok(cfg) => croc_relay_config = cfg,
                         Err(error) => {
@@ -2600,7 +2611,11 @@ impl DataBeamApp {
                         }
                     }
                 }
-                let wants_custom = self.croc_use_custom_code && !self.croc_browser_send;
+                let wants_custom = !self.croc_browser_send && if is_basic {
+                    self.basic_custom_code_expanded && !self.croc_custom_code.trim().is_empty()
+                } else {
+                    self.croc_use_custom_code
+                };
                 let custom_code = if wants_custom {
                     let trimmed = self.croc_custom_code.trim();
                     if trimmed.is_empty() {
@@ -2616,15 +2631,25 @@ impl DataBeamApp {
                 };
                 if let Some(code) = &custom_code {
                     if code.to_ascii_lowercase().ends_with("esm") {
-                        self.show_toast("Choose a Croc code that ends with something other than esm.".into(), WARNING);
+                        self.show_toast(if is_basic {
+                            "Choose a code that doesn't end with esm.".into()
+                        } else {
+                            "Choose a Croc code that ends with something other than esm.".into()
+                        }, WARNING);
                         return;
                     }
                     if code.chars().count() <= 6 {
                         self.show_toast(
-                            "Croc code should be more than 6 characters".to_string(),
+                            if is_basic {
+                                "Use at least 7 characters.".to_string()
+                            } else {
+                                "Croc code should be more than 6 characters".to_string()
+                            },
                             WARNING,
                         );
-                        self.croc_use_custom_code = true;
+                        if !is_basic {
+                            self.croc_use_custom_code = true;
+                        }
                         return;
                     }
                 }
@@ -2639,18 +2664,27 @@ impl DataBeamApp {
                 croc_custom_code_validated = custom_code;
             }
             SelectedTool::EazySendme => {
-                if !self.eazysendme_random_code && self.eazysendme_custom_code.trim().is_empty() {
+                let easy_uses_custom = if is_basic {
+                    self.basic_custom_code_expanded && !self.eazysendme_custom_code.trim().is_empty()
+                } else {
+                    !self.eazysendme_random_code
+                };
+                if !is_basic && !self.eazysendme_random_code && self.eazysendme_custom_code.trim().is_empty() {
                     self.show_toast("Custom code phrase is not entered".to_string(), WARNING);
                     return;
                 }
-                if !self.eazysendme_random_code
+                if easy_uses_custom
                     && easy_sendme_code(&new_easy_sendme_code(&self.eazysendme_custom_code)).is_none()
                 {
-                    self.show_toast("Enter an EasySendMe code with at least 7 characters and no spaces or URLs.".to_string(), WARNING);
+                    self.show_toast(if is_basic {
+                        "Use at least 7 characters with no spaces.".to_string()
+                    } else {
+                        "Enter an EasySendMe code with at least 7 characters and no spaces or URLs.".to_string()
+                    }, WARNING);
                     return;
                 }
                 if self.get_tool_binary(&Tool::Croc).is_none() {
-                    self.show_toast("Croc not found".to_string(), ERROR);
+                    self.show_toast(if is_basic { "Something went wrong. Please try again." } else { "Croc not found" }.to_string(), ERROR);
                     return;
                 }
             }
@@ -2658,7 +2692,7 @@ impl DataBeamApp {
         }
 
         let (wait_duration, verify_sas, allow_peer_vpn_wait) =
-            self.init_transfer_session(true, is_auto, self.croc_verify_sas_send, false);
+            self.init_transfer_session(true, is_auto, !is_basic && self.croc_verify_sas_send, false);
         let croc_confirm_sas = !self.croc_browser_send && verify_sas;
         let known_total = self.known_total_size().filter(|_| !self.skip_duplicate_files);
 
@@ -2741,8 +2775,14 @@ impl DataBeamApp {
                     local_vpn: self.vpn_detected,
                     local_vpn_flag: Some(std::sync::Arc::clone(&self.local_vpn_flag)),
                 };
-                let code = (!self.eazysendme_random_code).then(|| self.eazysendme_custom_code.trim().to_owned());
-                if !self.eazysendme_random_code {
+                let uses_custom = if is_basic {
+                    self.basic_custom_code_expanded && !self.eazysendme_custom_code.trim().is_empty()
+                } else {
+                    !self.eazysendme_random_code
+                };
+                let code = uses_custom.then(|| self.eazysendme_custom_code.trim().to_owned());
+                self.eazysendme_active_custom_code = code.clone();
+                if uses_custom {
                     let full_code = new_easy_sendme_code(&self.eazysendme_custom_code);
                     if Self::record_recent_custom_code(&mut self.eazysendme_recent_codes, &full_code) {
                         self.mark_settings_dirty();
@@ -2774,8 +2814,20 @@ impl DataBeamApp {
             return;
         }
         self.refresh_vpn_status();
-        let easy_code = easy_sendme_code(&self.receive_code).map(str::to_owned);
-        let effective_tool = if easy_code.is_some() { SelectedTool::EazySendme } else { self.selected_tool };
+        let is_basic = self.is_basic_mode();
+        let trimmed_receive = self.receive_code.trim();
+        let easy_code = easy_sendme_code(trimmed_receive).map(str::to_owned);
+        let effective_tool = if easy_code.is_some() {
+            SelectedTool::EazySendme
+        } else if is_basic && !trimmed_receive.is_empty() {
+            if normalize_sendme_ticket(trimmed_receive).is_some() {
+                SelectedTool::Sendme
+            } else {
+                SelectedTool::Croc
+            }
+        } else {
+            self.selected_tool
+        };
         let allow_lan_croc = self.allows_offline_lan_croc(effective_tool, false) || self.pairing.active_local_wifi.is_some();
         if !self.check_not_updating_and_online(online_verified, allow_lan_croc, effective_tool, is_auto) {
             return;
@@ -2790,15 +2842,15 @@ impl DataBeamApp {
         }) {
             return;
         }
-        if easy_code.is_some() && self.selected_tool != SelectedTool::EazySendme {
+        if effective_tool != self.selected_tool {
             let supplied = std::mem::take(&mut self.receive_code);
-            self.switch_tool(SelectedTool::EazySendme);
+            self.switch_tool(effective_tool);
             self.receive_code = supplied;
         }
         if self.selected_tool == SelectedTool::EazySendme && !self.receive_code.trim().is_empty() {
             let code = new_easy_sendme_code(&self.receive_code);
             if easy_sendme_code(&code).is_none() {
-                self.show_toast("Enter the sender’s EasySendMe code.".to_owned(), WARNING);
+                self.show_toast(if is_basic { "Enter a valid code." } else { "Enter the sender’s EasySendMe code." }.to_owned(), WARNING);
                 return;
             }
             self.receive_code = code;
@@ -2842,11 +2894,15 @@ impl DataBeamApp {
                 self.show_toast(reason, WARNING);
                 return;
             }
-            match self.active_custom_croc_relay_and_password() {
-                Ok(cfg) => cfg,
-                Err(error) => {
-                    self.show_toast(error, WARNING);
-                    return;
+            if is_basic {
+                None
+            } else {
+                match self.active_custom_croc_relay_and_password() {
+                    Ok(cfg) => cfg,
+                    Err(error) => {
+                        self.show_toast(error, WARNING);
+                        return;
+                    }
                 }
             }
         } else {
@@ -2869,7 +2925,7 @@ impl DataBeamApp {
             .then(|| parse_croc_receive_input(&self.receive_code));
         let peer_vpn = peer_vpn_override || croc_input.as_ref().is_some_and(|parsed| parsed.peer_vpn);
         let (wait_duration, verify_sas, allow_peer_vpn_wait) =
-            self.init_transfer_session(false, is_auto, self.croc_verify_sas_receive, peer_vpn);
+            self.init_transfer_session(false, is_auto, !is_basic && self.croc_verify_sas_receive, peer_vpn);
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
             self.ticket_verification_deadline = Some(Instant::now() + wait_duration);
             self.ticket_verification_status = if cached_ticket.is_some() {

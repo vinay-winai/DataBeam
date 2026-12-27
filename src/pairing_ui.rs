@@ -259,7 +259,7 @@ fn disambiguated_peer_name(name: &str, id: &str, counts: &std::collections::Hash
     }
 }
 
-fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &PairedDevicesStore, enabled: bool) -> Option<PendingOfferTarget> {
+fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &PairedDevicesStore, enabled: bool, is_basic: bool) -> Option<PendingOfferTarget> {
     let mut clicked = None;
     let mut shown = HashSet::new();
     let counts = peer_name_counts(&store.peers);
@@ -269,9 +269,10 @@ fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &Pa
                 if !shown.insert(pid.as_str()) {
                     continue;
                 }
-                format!("{} (LAN)", disambiguated_peer_name(&lp.display_name, pid, &counts))
+                let name = disambiguated_peer_name(&lp.display_name, pid, &counts);
+                if is_basic { name } else { format!("{name} (LAN)") }
             }
-            None => format!("{} (Unpaired LAN)", lp.display_name),
+            None => if is_basic { format!("{} (Not paired)", lp.display_name) } else { format!("{} (Unpaired LAN)", lp.display_name) },
         };
         if ui.add_enabled(enabled, egui::Button::new(display).small()).clicked() {
             clicked = Some(match &lp.paired_peer_id {
@@ -285,8 +286,9 @@ fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &Pa
             if shown.contains(peer.id.as_str()) {
                 continue;
             }
-            let display = disambiguated_peer_name(&peer.name, &peer.id, &counts);
-            if ui.add_enabled(enabled, egui::Button::new(format!("{display} (Remote)")).small()).clicked() {
+            let name = disambiguated_peer_name(&peer.name, &peer.id, &counts);
+            let label = if is_basic { name } else { format!("{name} (Remote)") };
+            if ui.add_enabled(enabled, egui::Button::new(label).small()).clicked() {
                 clicked = Some(PendingOfferTarget::PairedPeer { peer_id: peer.id.clone(), name: peer.name.clone() });
             }
         }
@@ -811,49 +813,52 @@ impl DataBeamApp {
 
     pub(crate) fn show_pairing_settings_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = Palette::for_ui(ui);
-        egui::CollapsingHeader::new("Paired devices").default_open(false).show(ui, |ui| {
+        let is_basic = self.is_basic_mode();
+        egui::CollapsingHeader::new(if is_basic { "My devices" } else { "Paired devices" }).default_open(false).show(ui, |ui| {
             if self.pairing.load_blocked {
                 ui.label(RichText::new("Paired devices storage could not be decrypted. Existing file preserved.").size(11.0).color(p.warning_text));
                 return;
             }
             let mut changed = false;
-            ui.horizontal(|ui| {
-                ui.label("Device name");
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.pairing.store.device_name).desired_width(200.0).hint_text("My PC"));
-                if resp.lost_focus() {
-                    let clean = sanitize_display_text(&self.pairing.store.device_name, MAX_NAME_CHARS);
-                    self.pairing.store.device_name = if clean.is_empty() { default_device_name() } else { clean };
+            if !is_basic {
+                ui.horizontal(|ui| {
+                    ui.label("Device name");
+                    let resp = ui.add(egui::TextEdit::singleline(&mut self.pairing.store.device_name).desired_width(200.0).hint_text("My PC"));
+                    if resp.lost_focus() {
+                        let clean = sanitize_display_text(&self.pairing.store.device_name, MAX_NAME_CHARS);
+                        self.pairing.store.device_name = if clean.is_empty() { default_device_name() } else { clean };
+                        changed = true;
+                    }
+                });
+
+                self.render_discovery_mode_control(ui);
+
+                let prev_wan = self.pairing.store.wan_enabled;
+                widgets::checkbox(
+                    ui,
+                    &mut self.pairing.store.wan_enabled,
+                    "Allow remote discovery (up to 10 active slots)",
+                    ACCENT_BLUE,
+                )
+                .on_hover_text("When off, Paired Devices stays strictly LAN-only with zero relay or Pkarr traffic. Uses per-pair daily rotating keys.");
+                if prev_wan != self.pairing.store.wan_enabled {
                     changed = true;
                 }
-            });
-
-            self.render_discovery_mode_control(ui);
-
-            let prev_wan = self.pairing.store.wan_enabled;
-            widgets::checkbox(
-                ui,
-                &mut self.pairing.store.wan_enabled,
-                "Allow remote discovery (up to 10 active slots)",
-                ACCENT_BLUE,
-            )
-            .on_hover_text("When off, Paired Devices stays strictly LAN-only with zero relay or Pkarr traffic. Uses per-pair daily rotating keys.");
-            if prev_wan != self.pairing.store.wan_enabled {
-                changed = true;
-            }
-            ui.label(RichText::new("Find paired devices over the internet (pinned + most recently used). No global device ID is stored.").size(10.5).color(p.text_muted));
-            if changed {
-                self.persist_pairing_store();
-                self.sync_pairing_manager();
+                ui.label(RichText::new("Find paired devices over the internet (pinned + most recently used). No global device ID is stored.").size(10.5).color(p.text_muted));
+                if changed {
+                    self.persist_pairing_store();
+                    self.sync_pairing_manager();
+                }
             }
 
             ui.add_space(6.0);
             let mut open_host = false;
             ui.horizontal_wrapped(|ui| {
-                if widgets::tone_button(ui, "Pair new device", Some(widgets::UiIcon::Qr), theme::SemanticTone::Info, widgets::ButtonSize::Small).clicked() { open_host = true; }
-                if widgets::tone_button(ui, "Enter pairing code", Some(widgets::UiIcon::Scan), theme::SemanticTone::Secondary, widgets::ButtonSize::Small).clicked() {
+                if widgets::tone_button(ui, if is_basic { "Add a device" } else { "Pair new device" }, Some(widgets::UiIcon::Qr), theme::SemanticTone::Info, widgets::ButtonSize::Small).clicked() { open_host = true; }
+                if widgets::tone_button(ui, if is_basic { "Enter code" } else { "Enter pairing code" }, Some(widgets::UiIcon::Scan), theme::SemanticTone::Secondary, widgets::ButtonSize::Small).clicked() {
                     self.pairing.modal = Some(PairingModalState::JoinEntry { code_input: String::new(), error: None, connecting: false });
                 }
-                if !self.pairing.store.peers.is_empty()
+                if !is_basic && !self.pairing.store.peers.is_empty()
                     && widgets::tone_button(ui, "Reset all pairings", Some(widgets::UiIcon::Trash), theme::SemanticTone::Destructive, widgets::ButtonSize::Small).clicked()
                 {
                     self.pairing.reset_confirm_open = true;
@@ -865,7 +870,7 @@ impl DataBeamApp {
 
             ui.add_space(6.0);
             if self.pairing.store.peers.is_empty() {
-                ui.label(RichText::new("No paired devices yet.").size(11.0).color(p.text_muted));
+                ui.label(RichText::new(if is_basic { "No devices added yet." } else { "No paired devices yet." }).size(11.0).color(p.text_muted));
             } else {
                 let wan_slot_ids: HashSet<String> = select_wan_listener_peers(&self.pairing.store.peers, MAX_WAN_LISTENER_SLOTS)
                     .into_iter().map(|peer| peer.id).collect();
@@ -874,7 +879,7 @@ impl DataBeamApp {
                 let mut peer_changed = false;
 
                 let peer_count = self.pairing.store.peers.len();
-                if self.pairing.store.wan_enabled && peer_count > 0 {
+                if !is_basic && self.pairing.store.wan_enabled && peer_count > 0 {
                     ui.label(RichText::new("Pin keeps a device in the 10 active remote slots.").size(10.5).color(p.text_muted));
                     ui.add_space(2.0);
                 }
@@ -897,17 +902,19 @@ impl DataBeamApp {
                         ui.horizontal(|ui| {
                             paint_status_dot(ui, dot);
                             ui.strong(display_name);
-                            let tc = p.tone(badge_tone);
-                            egui::Frame::NONE
-                                .fill(tc.fill)
-                                .stroke(egui::Stroke::new(1.0_f32, tc.border))
-                                .corner_radius(PILL_ROUNDING)
-                                .inner_margin(egui::Margin::symmetric(7, 2))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(badge_label).size(10.0).strong().color(tc.text));
-                                });
+                            if !is_basic {
+                                let tc = p.tone(badge_tone);
+                                egui::Frame::NONE
+                                    .fill(tc.fill)
+                                    .stroke(egui::Stroke::new(1.0_f32, tc.border))
+                                    .corner_radius(PILL_ROUNDING)
+                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(badge_label).size(10.0).strong().color(tc.text));
+                                    });
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if widgets::tone_button(ui, "Unpair", Some(widgets::UiIcon::Trash), theme::SemanticTone::Destructive, widgets::ButtonSize::Small).clicked() {
+                                if widgets::tone_button(ui, if is_basic { "Remove" } else { "Unpair" }, Some(widgets::UiIcon::Trash), theme::SemanticTone::Destructive, widgets::ButtonSize::Small).clicked() {
                                     revoke_id = Some(peer.id.clone());
                                 }
                             });
@@ -915,14 +922,14 @@ impl DataBeamApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let is_auto = peer.policy == PeerPolicy::AutoAccept;
-                            if widgets::toggle_switch(ui, is_auto, "Auto-accept")
+                            if widgets::toggle_switch(ui, is_auto, if is_basic { "Always accept" } else { "Auto-accept" })
                                 .on_hover_text(if is_auto { "On: accepts incoming files automatically" } else { "Off: asks before receiving files" })
                                 .clicked()
                             {
                                 peer.policy = if is_auto { PeerPolicy::Ask } else { PeerPolicy::AutoAccept };
                                 peer_changed = true;
                             }
-                            if self.pairing.store.wan_enabled {
+                            if !is_basic && self.pairing.store.wan_enabled {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let label = if peer.pinned { "Pinned" } else { "Pin" };
                                     let tone = if peer.pinned { theme::SemanticTone::Info } else { theme::SemanticTone::Ghost };
@@ -977,28 +984,33 @@ impl DataBeamApp {
         } else {
             !self.send_items.is_empty()
         };
+        let is_basic = self.is_basic_mode();
         let mut clicked_target = None;
         let mut open_pair = false;
         card_frame(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Send to device").strong().size(12.0).color(p.text_primary));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if tone_button(ui, "Pair", Some(UiIcon::Qr), SemanticTone::Info, ButtonSize::Small).clicked() { open_pair = true; }
-                });
+                if !is_basic {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if tone_button(ui, "Pair", Some(UiIcon::Qr), SemanticTone::Info, ButtonSize::Small).clicked() { open_pair = true; }
+                    });
+                }
             });
             ui.add_space(4.0);
             if is_empty {
                 ui.label(
-                    RichText::new("Listening for nearby devices on LAN...")
+                    RichText::new(if is_basic { "Looking for nearby devices..." } else { "Listening for nearby devices on LAN..." })
                         .size(11.0)
                         .color(p.text_muted),
                 );
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    clicked_target = render_peer_buttons(ui, snapshot, &self.pairing.store, can_send);
+                    clicked_target = render_peer_buttons(ui, snapshot, &self.pairing.store, can_send, is_basic);
                 });
                 if !can_send {
-                    ui.label(RichText::new("Select files or enter text first, then click a device to send directly.").size(10.0).color(p.text_muted));
+                    ui.label(RichText::new(if is_basic { "Open DataBeam on the other device to receive." } else { "Select files or enter text first, then click a device to send directly." }).size(10.0).color(p.text_muted));
+                } else if is_basic {
+                    ui.label(RichText::new("Open DataBeam on the other device to receive.").size(10.0).color(p.text_muted));
                 }
             }
         });
@@ -1030,7 +1042,7 @@ impl DataBeamApp {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Offer to:").size(11.0).color(Palette::for_ui(ui).text_muted));
-            clicked = render_peer_buttons(ui, snapshot, &self.pairing.store, true);
+            clicked = render_peer_buttons(ui, snapshot, &self.pairing.store, true, self.is_basic_mode());
         });
         if let Some(target) = clicked {
             self.dispatch_offer_to_target(target, draft);
@@ -1324,7 +1336,9 @@ impl DataBeamApp {
                 if needs_hotspot_join {
                     if let Some(wifi) = wifi_opt.as_ref() {
                         ui.add_space(8.0);
-                        let msg = if prompt.paired {
+                        let msg = if self.is_basic_mode() {
+                            "Temporarily connects directly for faster speed.".to_string()
+                        } else if prompt.paired {
                             format!("Direct Wi-Fi available ({}). Joining pauses regular Wi-Fi during the transfer.", wifi.ssid)
                         } else {
                             format!("Unpaired device's direct Wi-Fi ({}). Joining pauses regular Wi-Fi during the transfer.", wifi.ssid)
@@ -1351,7 +1365,8 @@ impl DataBeamApp {
                 ui.add_space(14.0);
                 let busy = self.transfer_state == TransferState::Running || connecting_wifi;
                 if needs_hotspot_join {
-                    let lbl = if connecting_wifi { "Joining direct Wi-Fi..." } else { "Join direct Wi-Fi" };
+                    let is_basic = self.is_basic_mode();
+                    let lbl = if connecting_wifi { "Connecting..." } else if is_basic { "Use fast direct Wi-Fi" } else { "Join direct Wi-Fi" };
                     if ui
                         .add_enabled_ui(!busy, |ui| {
                             widgets::accent_button_sized(ui, lbl, SENDME_COLOR, Vec2::new(full_w, 36.0))
@@ -1372,7 +1387,7 @@ impl DataBeamApp {
                         }
                         if ui
                             .add_enabled_ui(!busy, |ui| {
-                                widgets::accent_button_sized(ui, "Accept without hotspot", p.bg_button_muted, Vec2::new(alt_w, 32.0))
+                                widgets::accent_button_sized(ui, if is_basic { "Use regular internet" } else { "Accept without hotspot" }, p.bg_button_muted, Vec2::new(alt_w, 32.0))
                             })
                             .inner
                             .clicked()

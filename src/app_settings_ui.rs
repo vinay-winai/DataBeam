@@ -14,22 +14,42 @@ impl DataBeamApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
+        let is_basic = self.is_basic_mode();
         ui.horizontal(|ui| {
             section_header_icon(ui, UiIcon::Settings, "Settings");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if tone_button(ui, "How to use DataBeam", Some(UiIcon::Help), SemanticTone::Info, ButtonSize::Small)
-                    .on_hover_text("Open guide on choosing engines, 2FA, resume, and tips")
-                    .clicked()
-                    && self.ensure_online_for_action()
-                {
-                    if let Err(error) = open::that(HOW_TO_USE_URL) {
-                        self.show_toast(format!("Could not open how-to guide: {error}"), ERROR);
+            if !is_basic {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if tone_button(ui, "How to use DataBeam", Some(UiIcon::Help), SemanticTone::Info, ButtonSize::Small)
+                        .on_hover_text("Open guide on choosing engines, 2FA, resume, and tips")
+                        .clicked()
+                        && self.ensure_online_for_action()
+                    {
+                        if let Err(error) = open::that(HOW_TO_USE_URL) {
+                            self.show_toast(format!("Could not open how-to guide: {error}"), ERROR);
+                        }
                     }
-                }
-            });
+                });
+            }
         });
         ui.add_space(6.0);
         card_frame(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("App mode").strong().color(p.text_primary));
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                        let basic_active = is_basic;
+                        if ui.selectable_label(basic_active, "Basic").clicked() && !basic_active {
+                            self.apply_ui_mode(UiMode::Basic);
+                        }
+                        if ui.selectable_label(!basic_active, "Advanced").clicked() && basic_active {
+                            self.apply_ui_mode(UiMode::Advanced);
+                        }
+                    });
+                });
+                ui.label(RichText::new("Basic keeps only everyday controls. Advanced shows all engines, routing, custom relays, and diagnostics.").size(11.0).color(p.text_muted));
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
                 egui::CollapsingHeader::new("Appearance").default_open(true).show(ui, |ui| {
                     let previous = self.theme_mode;
                     egui::ComboBox::from_label("Theme")
@@ -48,6 +68,57 @@ impl DataBeamApp {
                     }
                 });
                 self.show_pairing_settings_section(ui, ctx);
+                if is_basic {
+                    egui::CollapsingHeader::new("Save folder").show(ui, |ui| {
+                        let folder = self.receive_output_dir.clone().or_else(Self::cached_download_dir);
+                        let dir_text = folder.as_ref()
+                            .map(|path| path.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Downloads".to_string());
+                        ui.label(RichText::new(truncate_middle(&dir_text, 48)).size(11.5).color(p.text_secondary));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if let Some(dir) = folder {
+                                if tone_button(ui, "Open", Some(UiIcon::Folder), SemanticTone::Secondary, ButtonSize::Small).clicked() {
+                                    let _ = open::that(&dir);
+                                }
+                            }
+                            if ui.add_enabled(self.transfer_state != TransferState::Running, egui::Button::new("Change")).clicked() {
+                                self.launch_picker(ctx, PickerRequest::ReceiveFolder);
+                            }
+                        });
+                    });
+                    if tray::supported() {
+                        egui::CollapsingHeader::new("Keep running in background").show(ui, |ui| {
+                            let mut tray_toggle = self.minimize_to_tray;
+                            if widgets::checkbox(ui, &mut tray_toggle, "Keep running in system tray when closed", ACCENT_BLUE).changed() {
+                                self.set_minimize_to_tray(ctx, tray_toggle);
+                            }
+                        });
+                    }
+                    egui::CollapsingHeader::new("Help & About").show(ui, |ui| {
+                        ui.label(RichText::new(format!("DataBeam v{APP_VERSION}")).size(11.5).color(p.text_secondary));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if tone_button(ui, "How to use", Some(UiIcon::Help), SemanticTone::Info, ButtonSize::Small).clicked()
+                                && self.ensure_online_for_action()
+                            {
+                                let _ = open::that(HOW_TO_USE_URL);
+                            }
+                            let transfer_active = self.transfer_state == TransferState::Running
+                                || self.eazy_next_retry_time.is_some()
+                                || self.croc_update_phase != CrocUpdatePhase::Idle;
+                            let update_label = if self.app_updater.installing { "Updating..." }
+                                else if self.app_updater.busy() { "Checking..." }
+                                else if self.app_updater.available.is_some() { "Update available" }
+                                else { "Check for updates" };
+                            if ui.add_enabled(!transfer_active && !self.app_updater.busy() && !self.app_updater.installing, egui::Button::new(update_label)).clicked() {
+                                self.updater_manual_click = true;
+                                self.app_updater.install(ctx);
+                            }
+                        });
+                    });
+                    return;
+                }
                 egui::CollapsingHeader::new("Files and storage").show(ui, |ui| {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
                         if Self::settings_checkbox(

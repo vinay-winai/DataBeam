@@ -329,8 +329,22 @@ struct SavedCustomCrocRelay {
     password: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum UiMode {
+    Basic,
+    Advanced,
+}
+
+fn default_ui_mode_legacy() -> UiMode {
+    UiMode::Advanced
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UserSettings {
+    #[serde(default = "default_ui_mode_legacy")]
+    ui_mode: UiMode,
+    #[serde(default = "default_true")]
+    onboarding_done: bool,
     #[serde(default)]
     croc_recent_codes: Vec<String>,
     #[serde(default)]
@@ -624,8 +638,12 @@ struct DataBeamApp {
     tray_debug_log: bool,
 
     // EazySendme
+    ui_mode: UiMode,
+    onboarding_done: bool,
+    basic_custom_code_expanded: bool,
     eazysendme_custom_code: String,
     eazysendme_random_code: bool,
+    eazysendme_active_custom_code: Option<String>,
     transfer_cleanup_days: u32,
     transfer_history_cap: bool,
     last_transfer_cleanup: Option<std::time::Instant>,
@@ -1202,8 +1220,12 @@ impl Default for DataBeamApp {
             sendme_sender_payload_complete: false,
             last_done_speed_sample: None,
             initialized_once: false,
+            ui_mode: UiMode::Advanced,
+            onboarding_done: true,
+            basic_custom_code_expanded: false,
             eazysendme_custom_code: String::new(),
-            eazysendme_random_code: false,
+            eazysendme_random_code: true,
+            eazysendme_active_custom_code: None,
             transfer_cleanup_days: default_transfer_cleanup_days(),
             transfer_history_cap: true,
             last_transfer_cleanup: None,
@@ -1589,8 +1611,17 @@ impl DataBeamApp {
         self.show_engine_info_modal(ctx);
 
         let p = Palette::for_ctx(ctx);
+        if !self.onboarding_done {
+            self.show_onboarding_chooser(ctx);
+            return;
+        }
         self.show_top_bar(ctx);
 
+        let show_footer = !self.is_basic_mode()
+            || self.app_updater.available.is_some()
+            || self.app_updater.busy()
+            || self.app_updater.installing;
+        if show_footer {
         egui::TopBottomPanel::bottom("app_update_footer")
             .frame(egui::Frame::NONE.fill(p.bg_panel).inner_margin(egui::Margin::symmetric(12, 5)))
             .show(ctx, |ui| {
@@ -1635,9 +1666,10 @@ impl DataBeamApp {
                     });
                 });
             });
+        }
 
         // ── Status Bar ──────────────────────────────────────
-        if self.transfer_state == TransferState::Running {
+        if self.transfer_state == TransferState::Running && !self.is_basic_mode() {
             egui::TopBottomPanel::bottom("status_bar")
                 .frame(
                     egui::Frame::NONE

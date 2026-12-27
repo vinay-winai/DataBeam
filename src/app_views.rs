@@ -5,16 +5,107 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 impl DataBeamApp {
+    pub(crate) fn show_onboarding_chooser(&mut self, ctx: &egui::Context) {
+        let p = Palette::for_ctx(ctx);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(p.bg_window).inner_margin(egui::Margin::symmetric(28, 24)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(28.0);
+                        ui.label(RichText::new("Choose how DataBeam looks").size(24.0).strong().color(p.text_primary));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("You can switch anytime in Settings.").size(13.0).color(p.text_secondary));
+                        ui.add_space(24.0);
+                    });
+                    let card_w = (ui.available_width()).min(460.0);
+                    let pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
+                    let mut picked: Option<UiMode> = None;
+                    for (mode, title, badge, body, emphasized) in [
+                        (
+                            UiMode::Basic,
+                            "Basic",
+                            Some("Recommended"),
+                            "Just send and receive files in a few clicks. Everything technical runs automatically in the background.",
+                            true,
+                        ),
+                        (
+                            UiMode::Advanced,
+                            "Advanced",
+                            None,
+                            "Full engine picker, routing options, custom relays, 2FA code words, and diagnostics.",
+                            false,
+                        ),
+                    ] {
+                        ui.horizontal(|ui| {
+                            if pad > 0.0 {
+                                ui.add_space(pad);
+                            }
+                            let stroke = if emphasized {
+                                egui::Stroke::new(1.5_f32, EAZYSENDME_COLOR)
+                            } else {
+                                egui::Stroke::new(1.0_f32, p.border_subtle)
+                            };
+                            let inner_w = (card_w - 36.0).max(180.0);
+                            let resp = egui::Frame::NONE
+                                .fill(p.bg_card)
+                                .stroke(stroke)
+                                .corner_radius(CARD_ROUNDING)
+                                .inner_margin(egui::Margin::symmetric(18, 16))
+                                .show(ui, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(inner_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_width(inner_w);
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(title).size(18.0).strong().color(p.text_primary));
+                                                if let Some(badge_text) = badge {
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        egui::Frame::NONE
+                                                            .fill(EAZYSENDME_COLOR)
+                                                            .corner_radius(PILL_ROUNDING)
+                                                            .inner_margin(egui::Margin::symmetric(9, 2))
+                                                            .show(ui, |ui| {
+                                                                ui.label(RichText::new(badge_text).size(11.0).strong().color(contrast_text_color(EAZYSENDME_COLOR)));
+                                                            });
+                                                    });
+                                                }
+                                            });
+                                            ui.add_space(6.0);
+                                            ui.add(egui::Label::new(RichText::new(body).size(12.5).color(p.text_secondary)).wrap());
+                                        },
+                                    );
+                                })
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                picked = Some(mode);
+                            }
+                        });
+                        ui.add_space(12.0);
+                    }
+                    if let Some(mode) = picked {
+                        self.apply_ui_mode(mode);
+                        self.persist_user_settings();
+                    }
+                });
+            });
+    }
+
     pub(crate) fn show_top_bar(&mut self, ctx: &egui::Context) {
         // ── Top Bar ─────────────────────────────────────────
         let p = Palette::for_ctx(ctx);
+        let is_basic = self.is_basic_mode();
         let narrow = ctx.available_rect().width() < WINDOW_MIN_W;
-        let vpn_height = match (self.vpn_status_badge().is_some(), narrow) {
+        let show_vpn = !is_basic && self.vpn_status_badge().is_some();
+        let vpn_height = match (show_vpn, narrow) {
             (true, true) => 46.0,
             (true, false) => 26.0,
             (false, _) => 0.0,
         };
-        let min_height = if narrow { 70.0 } else { 42.0 } + vpn_height;
+        let min_height = if narrow && !is_basic { 70.0 } else { 42.0 } + vpn_height;
         egui::TopBottomPanel::top("top_bar")
             .min_height(min_height)
             .frame(
@@ -23,12 +114,16 @@ impl DataBeamApp {
                     .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ctx, |ui| {
-                let (engine_color, engine_name) = match self.selected_tool {
-                    SelectedTool::Croc => (CROC_COLOR, "Croc"),
-                    SelectedTool::Sendme => (SENDME_COLOR, "Sendme"),
-                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "EasySendMe"),
+                let (engine_color, engine_name) = if is_basic {
+                    (EAZYSENDME_COLOR, "")
+                } else {
+                    match self.selected_tool {
+                        SelectedTool::Croc => (CROC_COLOR, "Croc"),
+                        SelectedTool::Sendme => (SENDME_COLOR, "Sendme"),
+                        SelectedTool::EazySendme => (EAZYSENDME_COLOR, "EasySendMe"),
+                    }
                 };
-                let mut tools_on_second_row = true;
+                let mut tools_on_second_row = !is_basic;
                 ui.horizontal_wrapped(|ui| {
                     let accent = engine_color;
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -45,11 +140,19 @@ impl DataBeamApp {
                         ui.set_style(style);
 
                         let transfer_running = self.transfer_state == TransferState::Running;
-                        for (label, icon, view) in &[
-                            ("Home", UiIcon::Home, AppView::Home),
-                            ("Send", UiIcon::Send, AppView::Send),
-                            ("Receive", UiIcon::Receive, AppView::Receive),
-                        ] {
+                        let tabs: &[(&str, UiIcon, AppView)] = if is_basic {
+                            &[
+                                ("Send", UiIcon::Send, AppView::Send),
+                                ("Receive", UiIcon::Receive, AppView::Receive),
+                            ]
+                        } else {
+                            &[
+                                ("Home", UiIcon::Home, AppView::Home),
+                                ("Send", UiIcon::Send, AppView::Send),
+                                ("Receive", UiIcon::Receive, AppView::Receive),
+                            ]
+                        };
+                        for (label, icon, view) in tabs {
                             let active = self.view == *view;
                             let return_to_active = (self.view == AppView::History
                                 && self.history_return_view == *view)
@@ -113,7 +216,7 @@ impl DataBeamApp {
                             ui,
                             UiIcon::History,
                             if history_active { SemanticTone::Info } else { SemanticTone::Secondary },
-                            "Transfer history",
+                            if is_basic { "History" } else { "Transfer history" },
                             header_icon_size,
                         ).clicked() {
                             if self.view != AppView::History {
@@ -130,47 +233,59 @@ impl DataBeamApp {
                                 self.view = AppView::History;
                             } else {
                                 self.view = match self.history_return_view {
-                                    AppView::History | AppView::Settings => AppView::Home,
+                                    AppView::History | AppView::Settings => if is_basic { AppView::Send } else { AppView::Home },
+                                    AppView::Home if is_basic => AppView::Send,
                                     other => other,
                                 };
                             }
                         }
 
-                        let unread_news = self.troubleshoot_news.has_unread();
-                        let troubleshoot_button = icon_button(
-                            ui,
-                            UiIcon::Help,
-                            SemanticTone::Secondary,
+                        if !is_basic {
+                            let unread_news = self.troubleshoot_news.has_unread();
+                            let troubleshoot_button = icon_button(
+                                ui,
+                                UiIcon::Help,
+                                SemanticTone::Secondary,
+                                if unread_news {
+                                    "New troubleshooting guide or release news"
+                                } else {
+                                    "Open troubleshooting guide and release news"
+                                },
+                                header_icon_size,
+                            );
                             if unread_news {
-                                "New troubleshooting guide or release news"
-                            } else {
-                                "Open troubleshooting guide and release news"
-                            },
-                            header_icon_size,
-                        );
-                        if unread_news {
-                            notification_dot(ui, &troubleshoot_button);
-                        }
-                        if troubleshoot_button.clicked() && self.ensure_online_for_action() {
-                            match open::that(troubleshoot::GUIDE_URL) {
-                                Ok(()) => {
-                                    if self.troubleshoot_news.mark_read() {
-                                        self.mark_settings_dirty();
+                                notification_dot(ui, &troubleshoot_button);
+                            }
+                            if troubleshoot_button.clicked() && self.ensure_online_for_action() {
+                                match open::that(troubleshoot::GUIDE_URL) {
+                                    Ok(()) => {
+                                        if self.troubleshoot_news.mark_read() {
+                                            self.mark_settings_dirty();
+                                        }
                                     }
+                                    Err(error) => self.show_toast(
+                                        format!("Could not open troubleshooting guide: {error}"), ERROR,
+                                    ),
                                 }
-                                Err(error) => self.show_toast(
-                                    format!("Could not open troubleshooting guide: {error}"), ERROR,
-                                ),
                             }
                         }
                     });
 
-                    let tools_width = status_badge_width(ui, engine_name)
-                        + ui.spacing().item_spacing.x
-                        + 26.0;
-                    if ui.available_size_before_wrap().x >= tools_width {
-                        self.show_header_tools(ui, engine_name, engine_color);
-                        tools_on_second_row = false;
+                    if is_basic {
+                        let settings_width = 28.0;
+                        let space = ui.available_size_before_wrap().x - settings_width - ui.spacing().item_spacing.x;
+                        if space > 0.0 {
+                            ui.add_space(space);
+                        }
+                        self.show_settings_icon_button(ui, settings_width, true);
+                    } else {
+                        let tools_width = status_badge_width(ui, engine_name)
+                            + ui.spacing().item_spacing.x
+                            + 26.0;
+                        if ui.available_size_before_wrap().x >= tools_width {
+                            self.show_header_tools(ui, engine_name, engine_color);
+                            tools_on_second_row = false;
+                        }
                     }
                 });
                 if tools_on_second_row {
@@ -178,24 +293,16 @@ impl DataBeamApp {
                         self.show_header_tools(ui, engine_name, engine_color);
                     });
                 }
-                if let Some(badge) = self.vpn_status_badge() {
-                    ui.add_space(2.0);
-                    status_badge(ui, &badge, WARNING);
+                if show_vpn {
+                    if let Some(badge) = self.vpn_status_badge() {
+                        ui.add_space(2.0);
+                        status_badge(ui, &badge, WARNING);
+                    }
                 }
             });
     }
 
-    pub(crate) fn show_header_tools(&mut self, ui: &mut egui::Ui, engine: &str, color: Color32) {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.spacing_mut().button_padding.x = 7.0;
-        let settings_width = 28.0;
-        let gap = ui.spacing().item_spacing.x;
-        let space = ui.available_size_before_wrap().x - status_badge_width(ui, engine)
-            - settings_width - 2.0 * gap;
-        if space > 0.0 {
-            ui.add_space(space);
-        }
-        status_badge(ui, engine, color);
+    fn show_settings_icon_button(&mut self, ui: &mut egui::Ui, settings_width: f32, is_basic: bool) {
         let settings_active = self.view == AppView::Settings;
         let settings_resp = icon_button(
             ui,
@@ -213,11 +320,26 @@ impl DataBeamApp {
                 self.view = AppView::Settings;
             } else {
                 self.view = match self.settings_return_view {
-                    AppView::Settings | AppView::History => AppView::Home,
+                    AppView::Settings | AppView::History => if is_basic { AppView::Send } else { AppView::Home },
+                    AppView::Home if is_basic => AppView::Send,
                     other => other,
                 };
             }
         }
+    }
+
+    pub(crate) fn show_header_tools(&mut self, ui: &mut egui::Ui, engine: &str, color: Color32) {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().button_padding.x = 7.0;
+        let settings_width = 28.0;
+        let gap = ui.spacing().item_spacing.x;
+        let space = ui.available_size_before_wrap().x - status_badge_width(ui, engine)
+            - settings_width - 2.0 * gap;
+        if space > 0.0 {
+            ui.add_space(space);
+        }
+        status_badge(ui, engine, color);
+        self.show_settings_icon_button(ui, settings_width, false);
     }
 
     pub(crate) fn croc_history_path() -> Option<PathBuf> {
@@ -1011,7 +1133,33 @@ impl DataBeamApp {
             ui.add_space(8.0);
         }
         section_header_icon(ui, UiIcon::Send, "Send");
-        self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
+        let is_basic = self.is_basic_mode();
+        if is_basic {
+            let send_locked = self.transfer_state == TransferState::Running;
+            if self.transfer_state == TransferState::Idle {
+                ui.add_space(4.0);
+                ui.add_enabled_ui(!send_locked, |ui| {
+                    ui.horizontal(|ui| {
+                        let is_text = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
+                        let files_color = if !is_text { EAZYSENDME_COLOR } else { p.bg_button_muted };
+                        let text_color = if is_text { EAZYSENDME_COLOR } else { p.bg_button_muted };
+                        if accent_button_sized(ui, "Files", files_color, Vec2::new(82.0, 28.0)).clicked() && is_text {
+                            self.croc_text_mode = false;
+                            if !self.croc_browser_send {
+                                self.selected_tool = SelectedTool::EazySendme;
+                            }
+                        }
+                        if accent_button_sized(ui, "Text", text_color, Vec2::new(82.0, 28.0)).clicked() && !is_text {
+                            self.send_items.clear();
+                            self.croc_text_mode = true;
+                            self.selected_tool = SelectedTool::Croc;
+                        }
+                    });
+                });
+            }
+        } else {
+            self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
+        }
         if self.selected_tool == SelectedTool::Croc && self.croc_browser_send {
             ui.add_space(6.0);
             card_frame(ui, |ui| {
@@ -1029,12 +1177,65 @@ impl DataBeamApp {
         let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
         let croc_text_conflict = croc_text_mode && !self.send_items.is_empty();
 
-        if self.selected_tool == SelectedTool::Croc {
+        if self.selected_tool == SelectedTool::Croc && !is_basic {
             self.show_croc_send_setup(ui, send_locked);
             ui.add_space(6.0);
         }
 
-        if self.selected_tool == SelectedTool::EazySendme {
+        if is_basic && croc_text_mode {
+            card_frame(ui, |ui| {
+                ui.label(RichText::new("Text to send").color(p.text_secondary).size(12.0));
+                ui.add_space(3.0);
+                ui.add_enabled_ui(!send_locked, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.croc_text_value)
+                            .id(egui::Id::new("basic_text_payload_input"))
+                            .desired_rows(4)
+                            .desired_width(ui.available_width())
+                            .hint_text("Type or paste text to send"),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        if is_basic && !self.croc_browser_send && matches!(self.selected_tool, SelectedTool::EazySendme | SelectedTool::Croc) {
+            ui.add_enabled_ui(!send_locked, |ui| {
+                let toggle_label = if self.basic_custom_code_expanded { "Hide custom code" } else { "Use a custom code" };
+                if tone_button(ui, toggle_label, None, SemanticTone::Ghost, ButtonSize::Small).clicked() {
+                    self.basic_custom_code_expanded = !self.basic_custom_code_expanded;
+                }
+                if self.basic_custom_code_expanded {
+                    ui.add_space(4.0);
+                    let code_buf = if self.selected_tool == SelectedTool::Croc {
+                        &mut self.croc_custom_code
+                    } else {
+                        &mut self.eazysendme_custom_code
+                    };
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        changed = ui.add(
+                            egui::TextEdit::singleline(code_buf)
+                                .id(egui::Id::new("basic_custom_code_input"))
+                                .desired_width(220.0)
+                                .hint_text("Custom code (optional)"),
+                        ).changed();
+                        if !code_buf.is_empty()
+                            && accent_icon_button(ui, UiIcon::Close, p.bg_clear_btn, Vec2::new(24.0, 22.0), "Clear code").clicked()
+                        {
+                            code_buf.clear();
+                            changed = true;
+                        }
+                    });
+                    if changed {
+                        self.mark_settings_dirty();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        if !is_basic && self.selected_tool == SelectedTool::EazySendme {
             card_frame(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1301,7 +1502,7 @@ impl DataBeamApp {
         });
         // Removing the old bottom buttons block entirely
 
-        if self.selected_tool == SelectedTool::Sendme {
+        if !is_basic && self.selected_tool == SelectedTool::Sendme {
             ui.add_space(4.0);
             ui.add_enabled_ui(!send_locked, |ui| {
                 if toggle_button_sized(
@@ -1322,7 +1523,7 @@ impl DataBeamApp {
                     );
                 }
             });
-        } else if self.selected_tool == SelectedTool::EazySendme {
+        } else if !is_basic && self.selected_tool == SelectedTool::EazySendme {
             self.eazysendme_auto_retry_checkbox(ui, send_locked);
         }
 
@@ -1332,12 +1533,27 @@ impl DataBeamApp {
         // ── Transfer action ──
         match &self.transfer_state {
             TransferState::Idle => {
-                let (color, label) = match self.selected_tool {
-                    SelectedTool::Croc => (
-                        CROC_COLOR,
-                        if croc_text_mode {
-                            "Send Text".to_string()
-                        } else {
+                let (color, label) = if is_basic {
+                    (EAZYSENDME_COLOR, "Send".to_string())
+                } else {
+                    match self.selected_tool {
+                        SelectedTool::Croc => (
+                            CROC_COLOR,
+                            if croc_text_mode {
+                                "Send Text".to_string()
+                            } else {
+                                format!(
+                                    "Send{}",
+                                    if self.send_items.len() > 1 {
+                                        format!(" {} items", self.send_items.len())
+                                    } else {
+                                        String::new()
+                                    }
+                                )
+                            },
+                        ),
+                        SelectedTool::Sendme => (
+                            SENDME_COLOR,
                             format!(
                                 "Send{}",
                                 if self.send_items.len() > 1 {
@@ -1345,31 +1561,20 @@ impl DataBeamApp {
                                 } else {
                                     String::new()
                                 }
-                            )
-                        },
-                    ),
-                    SelectedTool::Sendme => (
-                        SENDME_COLOR,
-                        format!(
-                            "Send{}",
-                            if self.send_items.len() > 1 {
-                                format!(" {} items", self.send_items.len())
-                            } else {
-                                String::new()
-                            }
+                            ),
                         ),
-                    ),
-                    SelectedTool::EazySendme => (
-                        EAZYSENDME_COLOR,
-                        format!(
-                            "EasySendMe{}",
-                            if self.send_items.len() > 1 {
-                                format!(" {} items", self.send_items.len())
-                            } else {
-                                String::new()
-                            }
+                        SelectedTool::EazySendme => (
+                            EAZYSENDME_COLOR,
+                            format!(
+                                "EasySendMe{}",
+                                if self.send_items.len() > 1 {
+                                    format!(" {} items", self.send_items.len())
+                                } else {
+                                    String::new()
+                                }
+                            ),
                         ),
-                    ),
+                    }
                 };
                 if croc_text_conflict {
                     ui.label(
@@ -1378,7 +1583,17 @@ impl DataBeamApp {
                             .color(p.error_text),
                     );
                 }
-                let enabled = if self.selected_tool == SelectedTool::EazySendme {
+                let enabled = if is_basic {
+                    if !self.basic_custom_code_expanded || self.croc_browser_send {
+                        true
+                    } else if self.selected_tool == SelectedTool::Croc {
+                        self.croc_custom_code.trim().is_empty()
+                            || self.croc_custom_code.trim().chars().count() >= 7
+                    } else {
+                        self.eazysendme_custom_code.trim().is_empty()
+                            || self.eazysendme_custom_code.trim().chars().count() >= 7
+                    }
+                } else if self.selected_tool == SelectedTool::EazySendme {
                     self.eazysendme_random_code
                         || self.eazysendme_custom_code.trim().is_empty()
                         || self.eazysendme_custom_code.trim().chars().count() >= 7
@@ -1391,9 +1606,9 @@ impl DataBeamApp {
                         self.start_send(false);
                     }
                 });
-                if !enabled && self.selected_tool == SelectedTool::EazySendme {
+                if !enabled && (is_basic || self.selected_tool == SelectedTool::EazySendme) {
                     ui.label(
-                        RichText::new("Code too short (min 7 chars)")
+                        RichText::new(if is_basic { "Use at least 7 characters." } else { "Code too short (min 7 chars)" })
                             .color(p.error_text)
                             .size(10.0),
                     );
@@ -1480,16 +1695,23 @@ impl DataBeamApp {
     pub(crate) fn show_receive(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_ui(ui);
         section_header_icon(ui, UiIcon::Receive, "Receive");
-        self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
+        let is_basic = self.is_basic_mode();
+        if !is_basic {
+            self.show_sendme_modes(ui, self.transfer_state == TransferState::Running);
+        }
         ui.add_space(4.0);
 
         // ── Code input ──
         card_frame(ui, |ui| {
-            let (label, hint) = match self.selected_tool {
-                SelectedTool::Croc | SelectedTool::EazySendme => {
-                    ("Code Phrase", "e.g. 1234-ocean-monkey")
+            let (label, hint) = if is_basic {
+                ("Enter code", "Paste or type a code")
+            } else {
+                match self.selected_tool {
+                    SelectedTool::Croc | SelectedTool::EazySendme => {
+                        ("Code Phrase", "e.g. 1234-ocean-monkey")
+                    }
+                    SelectedTool::Sendme => ("Ticket", "paste ticket here"),
                 }
-                SelectedTool::Sendme => ("Ticket", "paste ticket here"),
             };
             ui.label(RichText::new(label).color(p.text_primary).strong().size(13.0));
             ui.add_space(3.0);
@@ -1524,39 +1746,40 @@ impl DataBeamApp {
             });
 
             // Recent codes kept separate for Croc vs EazySendme receivers
-            let receive_recent = match self.selected_tool {
-                SelectedTool::Croc => Some(("croc_receive_recent", &mut self.croc_receive_recent_codes)),
-                SelectedTool::EazySendme => Some(("eazysendme_receive_recent", &mut self.eazysendme_receive_recent_codes)),
-                SelectedTool::Sendme => None,
-            };
-            if let Some((recent_id, recent_list)) = receive_recent {
-                let receive_running = self.transfer_state == TransferState::Running;
-                match ui
-                    .add_enabled_ui(!receive_running, |ui| {
-                        show_recent_codes_ui(
-                            ui,
-                            egui::Id::new(recent_id),
-                            "Recent codes",
-                            recent_list,
-                            true,
-                        )
-                    })
-                    .inner
-                {
-                    Some(RecentCodeAction::Pick(code)) => self.receive_code = code,
-                    Some(RecentCodeAction::Clear) => {
-                        recent_list.clear();
-                        self.mark_settings_dirty();
+            if !is_basic {
+                let receive_recent = match self.selected_tool {
+                    SelectedTool::Croc => Some(("croc_receive_recent", &mut self.croc_receive_recent_codes)),
+                    SelectedTool::EazySendme => Some(("eazysendme_receive_recent", &mut self.eazysendme_receive_recent_codes)),
+                    SelectedTool::Sendme => None,
+                };
+                if let Some((recent_id, recent_list)) = receive_recent {
+                    let receive_running = self.transfer_state == TransferState::Running;
+                    match ui
+                        .add_enabled_ui(!receive_running, |ui| {
+                            show_recent_codes_ui(
+                                ui,
+                                egui::Id::new(recent_id),
+                                "Recent codes",
+                                recent_list,
+                                true,
+                            )
+                        })
+                        .inner
+                    {
+                        Some(RecentCodeAction::Pick(code)) => self.receive_code = code,
+                        Some(RecentCodeAction::Clear) => {
+                            recent_list.clear();
+                            self.mark_settings_dirty();
+                        }
+                        None => {}
                     }
-                    None => {}
                 }
-            }
 
-            if self.selected_tool == SelectedTool::Croc {
-                self.show_custom_relay_active_row(ui, 6.0, 4.0);
-            }
-            ui.add_space(3.0);
-            if self.selected_tool == SelectedTool::EazySendme {
+                if self.selected_tool == SelectedTool::Croc {
+                    self.show_custom_relay_active_row(ui, 6.0, 4.0);
+                }
+                ui.add_space(3.0);
+                if self.selected_tool == SelectedTool::EazySendme {
                 let code_key = self.easy_receive_code().to_owned();
                 let (icon, msg, color) = if !code_key.is_empty() {
                     let active_ticket = self.eazysendme_ticket.clone();
@@ -1631,16 +1854,18 @@ impl DataBeamApp {
                         .size(10.0),
                 );
             }
-            if matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme) {
+            if !is_basic && matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme) {
                 let locked = self.transfer_state == TransferState::Running;
                 ui.add_space(3.0);
                 self.render_sas_verify_checkbox(ui, false, !locked);
+            }
             }
         });
 
         ui.add_space(6.0);
 
         // ── Output dir ──
+        if !is_basic {
         card_frame(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -1706,6 +1931,7 @@ impl DataBeamApp {
                 });
             });
         });
+        }
         if self.selected_tool == SelectedTool::Croc && self.croc_received_text.is_some() {
             ui.add_space(6.0);
             let copied = self.croc_text_copied_until.is_some_and(|until| self.animation_time < until);
@@ -1718,7 +1944,7 @@ impl DataBeamApp {
             if actions.expand { self.croc_text_popup_open = true; }
         }
 
-        if self.selected_tool == SelectedTool::EazySendme {
+        if !is_basic && self.selected_tool == SelectedTool::EazySendme {
             let receive_locked = !matches!(
                 self.transfer_state,
                 TransferState::Idle | TransferState::Failed(_) | TransferState::Completed
@@ -1801,12 +2027,14 @@ impl DataBeamApp {
         let mut wants_croc = false;
 
         let p = Palette::for_ui(ui);
+        let is_basic = self.is_basic_mode();
         card_frame(ui, |ui| {
             match &self.transfer_state {
                 TransferState::Idle => {}
                 TransferState::Running => {
-                    let accent = self.engine_color();
-                    let sendme_serve_mode = self.selected_tool == SelectedTool::Sendme
+                    let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
+                    let sendme_serve_mode = !is_basic
+                        && self.selected_tool == SelectedTool::Sendme
                         && self.view == AppView::Send
                         && !self.sendme_one_shot;
                     let effective_progress = self.effective_progress();
@@ -1820,40 +2048,57 @@ impl DataBeamApp {
                         done = ((effective_progress as f64) * total as f64) as u64;
                     }
                     ui.horizontal_wrapped(|ui| {
-                        let phase = (self.animation_time * 3.0) as usize % 4;
-                        ui.label(
-                            RichText::new(["◐", "◓", "◑", "◒"][phase])
-                                .color(accent)
-                                .monospace(),
-                        );
+                        if !is_basic {
+                            let phase = (self.animation_time * 3.0) as usize % 4;
+                            ui.label(
+                                RichText::new(["◐", "◓", "◑", "◒"][phase])
+                                    .color(accent)
+                                    .monospace(),
+                            );
+                        }
 
-                        let status_text = match self.transfer_phase {
-                            _ if self.ticket_verification_deadline.is_some() => "Checking if ticket is valid…",
-                            TransferPhase::Preparing => if self.croc_status_detail.is_empty() { "Preparing…" } else { self.croc_status_detail },
-                            TransferPhase::WaitingForReceiver => {
-                                if sendme_serve_mode {
-                                    "Broadcast mode: waiting for receivers…"
-                                } else {
-                                    "Waiting for receiver…"
+                        let status_text = if is_basic {
+                            match self.transfer_phase {
+                                _ if self.ticket_verification_deadline.is_some() => "Connecting...",
+                                TransferPhase::Preparing | TransferPhase::EazySharingTicket => "Preparing...",
+                                TransferPhase::WaitingForReceiver | TransferPhase::EazyWaitingForPeer => "Waiting for the other device...",
+                                TransferPhase::Transferring => {
+                                    if self.view == AppView::Receive {
+                                        if effective_progress >= 0.999 { "Saving..." } else { "Receiving..." }
+                                    } else {
+                                        "Sending..."
+                                    }
                                 }
                             }
-                            TransferPhase::Transferring => {
-                                if self.view == AppView::Receive {
-                                    if effective_progress >= 0.999 {
-                                        "Building and verifying content…"
-                                    } else {
-                                        "Downloading…"
-                                    }
-                                } else {
+                        } else {
+                            match self.transfer_phase {
+                                _ if self.ticket_verification_deadline.is_some() => "Checking if ticket is valid…",
+                                TransferPhase::Preparing => if self.croc_status_detail.is_empty() { "Preparing…" } else { self.croc_status_detail },
+                                TransferPhase::WaitingForReceiver => {
                                     if sendme_serve_mode {
-                                        "Broadcast mode active…"
+                                        "Broadcast mode: waiting for receivers…"
                                     } else {
-                                        "Uploading on sender…"
+                                        "Waiting for receiver…"
                                     }
                                 }
+                                TransferPhase::Transferring => {
+                                    if self.view == AppView::Receive {
+                                        if effective_progress >= 0.999 {
+                                            "Building and verifying content…"
+                                        } else {
+                                            "Downloading…"
+                                        }
+                                    } else {
+                                        if sendme_serve_mode {
+                                            "Broadcast mode active…"
+                                        } else {
+                                            "Uploading on sender…"
+                                        }
+                                    }
+                                }
+                                TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
+                                TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
                             }
-                            TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
-                            TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
                         };
                         ui.label(RichText::new(status_text).color(accent).strong().size(13.0));
 
@@ -1865,19 +2110,28 @@ impl DataBeamApp {
                                     .size(11.0),
                             );
                         }
-                        Self::render_transfer_route_labels(
-                            ui,
-                            p,
-                            self.sendme_route,
-                            self.selected_tool,
-                            self.croc_route,
-                            false,
-                        );
-                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
-                            status_badge(ui, &peer_badge, WARNING);
+                        if !is_basic {
+                            Self::render_transfer_route_labels(
+                                ui,
+                                p,
+                                self.sendme_route,
+                                self.selected_tool,
+                                self.croc_route,
+                                false,
+                            );
+                            if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                                status_badge(ui, &peer_badge, WARNING);
+                            }
+                        }
+                        if is_basic {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if accent_button_sized(ui, "Cancel", p.bg_button_muted, Vec2::new(72.0, 24.0)).clicked() {
+                                    self.cancel_transfer();
+                                }
+                            });
                         }
                     });
-                    if matches!(
+                    if !is_basic && matches!(
                         self.transfer_phase,
                         TransferPhase::Preparing | TransferPhase::WaitingForReceiver
                     ) {
@@ -1885,7 +2139,7 @@ impl DataBeamApp {
                             ui.label(RichText::new(notice).color(p.text_secondary).size(11.0));
                         }
                     }
-                    if self.ticket_verification_deadline.is_some() && !self.ticket_verification_status.is_empty() {
+                    if !is_basic && self.ticket_verification_deadline.is_some() && !self.ticket_verification_status.is_empty() {
                         ui.label(RichText::new(self.ticket_verification_status).color(p.text_secondary).size(12.0));
                     }
                     ui.add_space(4.0);
@@ -2073,7 +2327,8 @@ impl DataBeamApp {
                     ui.horizontal_wrapped(|ui| {
                         let (xr, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
                         paint_icon(ui.painter(), xr, UiIcon::Close, p.error_text);
-                        ui.label(RichText::new(e).color(p.error_text).size(12.0));
+                        let shown_error = if is_basic { Self::basic_error_text(e) } else { e.as_str() };
+                        ui.label(RichText::new(shown_error).color(p.error_text).size(12.0));
                         // NOTE: failure-path elapsed is shown here for consistency;
                         // the original request was the Elapsed label in the
                         // Completed body row next to Avg speed.
@@ -2084,13 +2339,16 @@ impl DataBeamApp {
                                     .size(11.0),
                             );
                         }
-                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
-                            status_badge(ui, &peer_badge, WARNING);
+                        if !is_basic {
+                            if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                                status_badge(ui, &peer_badge, WARNING);
+                            }
                         }
                     });
                 }
             }
 
+            if !is_basic {
             if let Some(message) = &self.croc_relay_notice {
                 ui.add_space(6.0);
                 ui.label(RichText::new(message).color(p.warning_text).size(12.0));
@@ -2101,6 +2359,7 @@ impl DataBeamApp {
                 && tone_button(ui, "Use Croc instead", Some(UiIcon::Send), SemanticTone::Info, ButtonSize::Small).clicked()
             {
                 wants_croc = true;
+            }
             }
             // Code/ticket — only an active sender shares a code. Receiving already knows it,
             // dead/completed/cancelled sends cannot accept connections, and a Croc sender only
@@ -2114,11 +2373,15 @@ impl DataBeamApp {
             if show_code {
                 if let Some(code) = &self.transfer_code.clone() {
                     ui.add_space(6.0);
-                    let (label, color) = match self.selected_tool {
-                        SelectedTool::Croc => ("Share this code:", CROC_COLOR),
-                        SelectedTool::Sendme => ("Share this ticket:", SENDME_COLOR),
-                        SelectedTool::EazySendme => ("EasySendMe code:", EAZYSENDME_COLOR),
-                    };
+                        let (label, color) = if is_basic {
+                            ("Share this code:", EAZYSENDME_COLOR)
+                        } else {
+                            match self.selected_tool {
+                                SelectedTool::Croc => ("Share this code:", CROC_COLOR),
+                                SelectedTool::Sendme => ("Share this ticket:", SENDME_COLOR),
+                                SelectedTool::EazySendme => ("EasySendMe code:", EAZYSENDME_COLOR),
+                            }
+                        };
                     let browser_send = self.selected_tool == SelectedTool::Croc
                         && self.croc_browser_send
                         && self.active_transfer_is_send();
@@ -2156,14 +2419,14 @@ impl DataBeamApp {
                             self.copy_browser_link_button(ui, link, color);
                         }
                     });
-                    if self.active_transfer_is_send() && !browser_send {
+                    if !is_basic && self.active_transfer_is_send() && !browser_send {
                         self.show_pairing_active_send_row(ui);
                     }
                 }
             }
 
             // Logs (collapsed)
-            if !self.transfer_log.is_empty() {
+            if !is_basic && !self.transfer_log.is_empty() {
                 ui.add_space(6.0);
                 if tone_button(ui, "Copy Log", Some(UiIcon::Copy), SemanticTone::Ghost, ButtonSize::Small)
                     .clicked()

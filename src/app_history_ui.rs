@@ -6,7 +6,8 @@ use egui::RichText;
 impl DataBeamApp {
     pub(crate) fn show_history_page(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_ui(ui);
-        section_header_icon(ui, UiIcon::History, "Transfer history");
+        let is_basic = self.is_basic_mode();
+        section_header_icon(ui, UiIcon::History, if is_basic { "History" } else { "Transfer history" });
         let Some(directory) = Self::croc_history_path() else {
             ui.label("Transfer history is unavailable.");
             return;
@@ -20,14 +21,15 @@ impl DataBeamApp {
                 ui.selectable_value(
                     &mut self.history_tab,
                     croc_history::HistoryDirection::Receive,
-                    "Receive",
+                    if is_basic { "Incoming" } else { "Receive" },
                 );
                 ui.selectable_value(
                     &mut self.history_tab,
                     croc_history::HistoryDirection::Send,
-                    "Send",
+                    if is_basic { "Outgoing" } else { "Send" },
                 );
             });
+            if !is_basic {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for status in [
@@ -59,6 +61,7 @@ impl DataBeamApp {
                         }
                     });
             });
+            }
         });
         ui.add_space(6.0);
 
@@ -85,7 +88,7 @@ impl DataBeamApp {
                 }
                 let mut any_matching = false;
                 for (index, (entry, title)) in self.cached_receive_history.iter().enumerate() {
-                    if !croc_history::item_matches(entry, self.history_status_filter, self.history_engine_filter) {
+                    if !is_basic && !croc_history::item_matches(entry, self.history_status_filter, self.history_engine_filter) {
                         continue;
                     }
                     any_matching = true;
@@ -94,14 +97,20 @@ impl DataBeamApp {
                             ui.label(RichText::new(title).strong());
                             let status = if entry.complete { "Received" }
                                 else if entry.ready_to_save { "Ready to save" }
-                                else { "Interrupted" };
+                                else { "Paused" };
                             if entry.is_text {
                                 let size_part = if entry.total > 0 {
                                     format!(" · {}", backend::format_size_unit(entry.total))
                                 } else {
                                     String::new()
                                 };
-                                ui.label(format!("{} · {status}{size_part}", entry.mode.label()));
+                                if is_basic {
+                                    ui.label(format!("{status}{size_part}"));
+                                } else {
+                                    ui.label(format!("{} · {status}{size_part}", entry.mode.label()));
+                                }
+                            } else if is_basic {
+                                ui.label(format!("{status} · {} of {}", backend::format_size_unit(entry.done), backend::format_size_unit(entry.total)));
                             } else {
                                 ui.label(format!(
                                     "{} · {status} · {} of {}",
@@ -116,11 +125,12 @@ impl DataBeamApp {
                                     p,
                                     entry.completed_at,
                                     entry.elapsed_ms,
-                                    entry.route,
+                                    if is_basic { None } else { entry.route },
                                 );
                             }
                             if !entry.complete && !entry.error.is_empty() {
-                                ui.label(RichText::new(&entry.error).color(p.text_muted));
+                                let err_text = if is_basic { Self::basic_error_text(&entry.error) } else { entry.error.as_str() };
+                                ui.label(RichText::new(err_text).color(p.text_muted));
                             }
                             ui.add_space(4.0);
                             ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
@@ -128,24 +138,25 @@ impl DataBeamApp {
                                     if tone_button(ui, "View", None, SemanticTone::Info, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::ViewText(index));
                                     }
-                                    if tone_button(ui, "Copy text", Some(UiIcon::Copy), SemanticTone::Success, ButtonSize::Small).clicked() {
+                                    if tone_button(ui, if is_basic { "Copy" } else { "Copy text" }, Some(UiIcon::Copy), SemanticTone::Success, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::CopyText(index));
                                     }
                                 } else if entry.complete {
-                                    if tone_button(ui, "Open folder", Some(UiIcon::Folder), SemanticTone::Success, ButtonSize::Small).clicked() {
+                                    if tone_button(ui, if is_basic { "Open" } else { "Open folder" }, Some(UiIcon::Folder), SemanticTone::Success, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::OpenFolder(entry.location().to_path_buf()));
                                     }
-                                    if entry.wrapper.is_some() && tone_button(ui, "Unwrap", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
+                                    if !is_basic && entry.wrapper.is_some() && tone_button(ui, "Unwrap", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::Unwrap(index));
                                     }
-                                } else if tone_button(ui, "Resume", Some(UiIcon::Receive), SemanticTone::Primary, ButtonSize::Small).clicked() {
+                                } else if tone_button(ui, if is_basic { "Continue" } else { "Resume" }, Some(UiIcon::Receive), SemanticTone::Primary, ButtonSize::Small).clicked() {
                                     if entry.mode == croc_history::ReceiveMode::Croc {
                                         action = Some(HistoryAction::ResumeCroc(index));
                                     } else {
                                         action = Some(HistoryAction::ResumeNative(index));
                                     }
                                 }
-                                if link_button(ui, if entry.complete { "Remove from history" } else { "Discard partial files" }, SemanticTone::Destructive).clicked() {
+                                let rm_label = if is_basic { "Remove" } else if entry.complete { "Remove from history" } else { "Discard partial files" };
+                                if link_button(ui, rm_label, SemanticTone::Destructive).clicked() {
                                     action = Some(HistoryAction::DiscardReceive(index));
                                 }
                             }));
@@ -167,7 +178,7 @@ impl DataBeamApp {
                 }
                 let mut any_matching = false;
                 for (index, entry) in self.cached_send_history.iter().enumerate() {
-                    if !croc_history::item_matches(entry, self.history_status_filter, self.history_engine_filter) {
+                    if !is_basic && !croc_history::item_matches(entry, self.history_status_filter, self.history_engine_filter) {
                         continue;
                     }
                     any_matching = true;
@@ -175,22 +186,27 @@ impl DataBeamApp {
                         card_frame(ui, |ui| {
                             ui.label(RichText::new(&entry.title).strong());
                             let status = if entry.complete { "Sent" } else { "Incomplete" };
-                            let mode_note = if entry.broadcast { " · Broadcast" } else { "" };
+                            let mode_note = if !is_basic && entry.broadcast { " · Broadcast" } else { "" };
                             let size_part = if entry.total > 0 {
                                 format!(" · {}", backend::format_size_unit(entry.total))
                             } else {
                                 String::new()
                             };
-                            ui.label(format!("{}{mode_note} · {status}{size_part}", entry.mode.label()));
+                            if is_basic {
+                                ui.label(format!("{status}{size_part}"));
+                            } else {
+                                ui.label(format!("{}{mode_note} · {status}{size_part}", entry.mode.label()));
+                            }
                             Self::history_metadata_label(
                                 ui,
                                 p,
                                 entry.completed_at.or(Some(entry.updated)),
                                 entry.elapsed_ms,
-                                entry.route,
+                                if is_basic { None } else { entry.route },
                             );
                             if !entry.complete && !entry.error.is_empty() {
-                                ui.label(RichText::new(&entry.error).color(p.text_muted));
+                                let err_text = if is_basic { Self::basic_error_text(&entry.error) } else { entry.error.as_str() };
+                                ui.label(RichText::new(err_text).color(p.text_muted));
                             }
                             ui.add_space(4.0);
                             ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
@@ -198,14 +214,14 @@ impl DataBeamApp {
                                     if tone_button(ui, "View", None, SemanticTone::Info, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::ViewSendText(index));
                                     }
-                                    if tone_button(ui, "Copy text", Some(UiIcon::Copy), SemanticTone::Success, ButtonSize::Small).clicked() {
+                                    if tone_button(ui, if is_basic { "Copy" } else { "Copy text" }, Some(UiIcon::Copy), SemanticTone::Success, ButtonSize::Small).clicked() {
                                         action = Some(HistoryAction::CopySendText(index));
                                     }
                                 }
-                                if entry.can_resend() && tone_button(ui, "Resend", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Small).clicked() {
+                                if entry.can_resend() && tone_button(ui, if is_basic { "Send again" } else { "Resend" }, Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Small).clicked() {
                                     action = Some(HistoryAction::Resend(index));
                                 }
-                                if link_button(ui, "Remove from history", SemanticTone::Destructive).clicked() {
+                                if link_button(ui, if is_basic { "Remove" } else { "Remove from history" }, SemanticTone::Destructive).clicked() {
                                     action = Some(HistoryAction::DiscardSend(index));
                                 }
                             }));
@@ -396,7 +412,7 @@ impl DataBeamApp {
                                 .size(11.0),
                         );
                     }
-                    if !entry.ready_to_save {
+                    if !self.is_basic_mode() && !entry.ready_to_save {
                         ui.add_space(4.0);
                         self.render_sas_verify_checkbox(ui, false, !busy);
                     }
@@ -454,7 +470,7 @@ impl DataBeamApp {
                         };
                         let entry_ready_to_save = entry.ready_to_save;
                         self.refresh_vpn_status();
-                        let verify_sas = self.croc_verify_sas_receive;
+                        let verify_sas = !self.is_basic_mode() && self.croc_verify_sas_receive;
                         let apply_peer_vpn = !entry_ready_to_save && parsed.peer_vpn;
                         let (wait_secs, _) =
                             self.effective_wait_for_direction(false, true, apply_peer_vpn);
