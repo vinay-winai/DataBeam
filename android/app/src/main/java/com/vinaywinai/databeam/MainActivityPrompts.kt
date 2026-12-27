@@ -122,15 +122,20 @@ internal fun MainActivity.showQuickActions(){
     }
 
     val isPro=AppSettings.isProProfile(this)
-    if(tab=="receive"){
+    if(!isPro){
+        sectionLabel("SEND")
+        sheetAction("Send to web browser","Share a link anyone can open",R.drawable.ic_globe,MainActivity.ButtonTone.SECONDARY){
+            runCatching{quickAction(3)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
+    }else if(tab=="receive"){
         sectionLabel("RECEIVE")
-        sheetAction("Receive via Croc relay",if(isPro)"Transfer code · direct or relay" else "Standard transfer code",R.drawable.ic_receive,MainActivity.ButtonTone.INFO){
+        sheetAction("Receive via Croc relay","Transfer code · direct or relay",R.drawable.ic_receive,MainActivity.ButtonTone.INFO){
             runCatching{quickAction(8)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
-        sheetAction("EasySendMe",if(isPro)"Short -esm code · Croc + Sendme" else "Receive with an -esm code",R.drawable.ic_receive){
+        sheetAction("EasySendMe","Short -esm code · Croc + Sendme",R.drawable.ic_receive){
             runCatching{quickAction(7)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
-        sheetAction("Sendme ticket",if(isPro)"Paste a Sendme ticket · P2P" else "Paste a Sendme ticket",R.drawable.ic_ticket){
+        sheetAction("Sendme ticket","Paste a Sendme ticket · P2P",R.drawable.ic_ticket){
             runCatching{quickAction(6)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
     }else{
@@ -155,21 +160,22 @@ internal fun MainActivity.showQuickActions(){
     }
 
     sectionLabel("DEVICES")
-    sheetAction("Show pairing QR","Let another device pair with this device",R.drawable.ic_qr,MainActivity.ButtonTone.SECONDARY){openPairHostDialog()}
+    sheetAction("Show pairing QR",if(isPro)"Let another device pair with this device" else "Pair another phone or computer",R.drawable.ic_qr,MainActivity.ButtonTone.SECONDARY){openPairHostDialog()}
     sheetAction("Scan QR or enter code","Pair with a computer or phone",R.drawable.ic_scan){openPairJoinDialog()}
     refreshPairingSnapshot(force = true)
     val discoveryCfg=PairingStore.load(this)
     val isEveryone=discoveryCfg.discoveryMode==PairingStore.DiscoveryMode.EVERYONE_ON_LAN
     val discoverySub=when(discoveryCfg.discoveryMode){
         PairingStore.DiscoveryMode.OFF->"Not visible to nearby devices"
-        PairingStore.DiscoveryMode.PAIRED_ONLY->"Paired only"
+        PairingStore.DiscoveryMode.PAIRED_ONLY->if(isPro)"Paired only" else "My devices only"
         PairingStore.DiscoveryMode.EVERYONE_ON_LAN->{
             val rem=pairingState.snapshot.optLong("everyone_remaining_secs")
-            "Everyone on LAN · reverts in ${rem/60}:%02d".format(rem%60)
+            if(isPro)"Everyone on LAN · reverts in ${rem/60}:%02d".format(rem%60)
+            else "Everyone nearby · returns to My devices only in ${rem/60}:%02d".format(rem%60)
         }
     }
     sheetAction(
-        "Discovery mode",
+        if(isPro)"Discovery mode" else "Visible to nearby",
         discoverySub,
         if(isEveryone)R.drawable.ic_radar else R.drawable.ic_devices,
         if(isEveryone)MainActivity.ButtonTone.WARNING else MainActivity.ButtonTone.SECONDARY,
@@ -381,7 +387,11 @@ internal fun MainActivity.renderCrocPartialPrompt(state:JSONObject){
     val total=prompt.optLong("total")
     val saved=prompt.optLong("saved")
     val updated=prompt.optLong("updatedAt").takeIf{it>0L}?.let{"\nSaved ${formatTimestamp(it)}"}.orEmpty()
-    val detail=if(readyToSave)
+    val isBasic=AppSettings.isBasicProfile(this)
+    val detail=if(isBasic){
+        if(readyToSave)"$summary\n\nThis download is already finished and ready to save."
+        else "$summary\n\nYou already downloaded ${ProgressEvents.size(saved)} of ${ProgressEvents.size(total)}.$updated"
+    }else if(readyToSave)
         "$summary\n\nA completed download (${ProgressEvents.size(total)}) matching these file hashes is waiting in History → Incoming.$updated"
     else
         "$summary\n\nAn incomplete Croc receive matching these file hashes is in history (${ProgressEvents.size(saved)} of ${ProgressEvents.size(total)} saved).$updated"
@@ -391,12 +401,16 @@ internal fun MainActivity.renderCrocPartialPrompt(state:JSONObject){
     }
     crocPartialDialog?.dismiss()
     shownCrocPartialKey=key
-    crocPartialDialog=AlertDialog.Builder(this).setTitle("Continue previous transfer?").setMessage(detail)
-        .setPositiveButton(if(readyToSave)"Save previous" else "Continue previous"){_,_->choose("continue")}
-        .setNeutralButton("Start new"){_,_->choose("new")}
-        .setNegativeButton("Cancel"){_,_->choose("cancel")}
+    val builder=AlertDialog.Builder(this).setTitle("Continue previous transfer?").setMessage(detail)
+        .setPositiveButton(if(isBasic)(if(readyToSave)"Save download" else "Continue where I left off") else if(readyToSave)"Save previous" else "Continue previous"){_,_->choose("continue")}
         .setOnCancelListener{choose("cancel")}
-        .show()
+    if(isBasic){
+        builder.setNegativeButton("Start fresh"){_,_->choose("new")}
+    }else{
+        builder.setNeutralButton("Start new"){_,_->choose("new")}
+            .setNegativeButton("Cancel"){_,_->choose("cancel")}
+    }
+    crocPartialDialog=builder.show()
 }
 
 internal fun MainActivity.renderCrocReview(state:JSONObject){
@@ -436,6 +450,10 @@ internal fun MainActivity.renderCrocReview(state:JSONObject){
 
 internal fun MainActivity.renderSlowRelayPrompt(state:JSONObject){
     if(isFinishing || isDestroyed)return
+    if(AppSettings.isBasicProfile(this)){
+        slowRelayDialog?.dismiss();slowRelayDialog=null
+        return
+    }
     val id=state.optString("id")
     if(state.has("crocSasPrompt") || !state.optBoolean("slowRelayCrocHint") || state.optString("status")!="running" || !TransferService.isBusy() || AppSettings.engineEnabled(this,"Croc")){
         slowRelayDialog?.dismiss();slowRelayDialog=null

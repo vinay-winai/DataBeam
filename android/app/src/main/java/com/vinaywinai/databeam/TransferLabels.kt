@@ -219,4 +219,79 @@ object TransferLabels {
             CrocRestartAction.KEEP_WAITING
         }
     }
+
+    /** Plain, jargon-free status titles for Basic mode. */
+    fun basicTitle(s:JSONObject):String {
+        val receiving=s.optString("action")=="receive"
+        return when(s.optString("status")) {
+            "running"->when {
+                s.optBoolean("troubleshooting")->"Connecting…"
+                senderFinished(s)->"Sent"
+                s.optString("phase")=="Transferring"->if(receiving)"Receiving…" else "Sending…"
+                s.optString("phase")=="Waiting for receiver"->"Waiting for the other device…"
+                s.optString("phase") in listOf("Verifying files","Verifying and saving","Saving files")->"Saving files…"
+                else->"Connecting…"
+            }
+            "paused"->"Transfer paused"
+            "interrupted"->if(receiving)"Transfer paused" else "Sharing stopped"
+            "stopping"->if(receiving)"Pausing…" else "Stopping…"
+            "stopped"->"Sharing stopped"
+            "complete"->if(receiving)"Received" else "Sent"
+            else->"Connecting…"
+        }
+    }
+
+    /** Plain, jargon-free messages and ~7 core error texts for Basic mode. */
+    fun basicMessage(s:JSONObject):String {
+        val receiving=s.optString("action")=="receive"
+        return when(s.optString("status")) {
+            "complete"->if(receiving)"Download saved." else "Sent successfully."
+            "paused"->if(receiving)"Transfer paused. Tap Continue to finish." else "Sharing stopped. Tap Send again to restart."
+            "stopped"->if(receiving)"Transfer paused. Tap Continue to finish." else "Sharing stopped. Tap Send again to restart."
+            "interrupted"->basicErrorText(s)
+            "stopping"->if(receiving)"Saving progress so you can continue later." else "Stopping…"
+            "running"->when {
+                s.optBoolean("troubleshooting")->"Finding the best connection…"
+                senderFinished(s)->"Sent successfully."
+                s.optString("phase")=="Waiting for receiver"->
+                    if(s.optString("mode")=="Croc" && s.optBoolean("browserSend"))
+                        "Share this link or QR code with the other device."
+                    else
+                        "Open DataBeam on the other device, tap Receive, and enter this code."
+                s.optString("phase") in listOf("Verifying files","Verifying and saving","Saving files")->"Almost done — saving your files."
+                s.optString("phase")=="Transferring"->""
+                else->"Connecting…"
+            }
+            else->""
+        }
+    }
+
+    fun basicErrorText(s:JSONObject):String {
+        val receiving=s.optString("action")=="receive"
+        val lower=s.optString("message").lowercase()
+        return when {
+            lower.contains("not enough") && lower.contains("space")->
+                "Not enough storage space on this device."
+            lower.contains("dns") || lower.contains("lookup ") || lower.contains("offline") ||
+                lower.contains("unreachable") || lower.contains("no route")->
+                "No internet connection. Connect and try again."
+            lower.contains("wrong password") || lower.contains("incorrect password") ||
+                lower.contains("code mismatch") || lower.contains("invalid ticket") ||
+                lower.contains("room not found") || lower.contains("not found") ||
+                lower.contains("expired") || lower.contains("did not supply")->
+                "Code not found or expired. Check it and try again."
+            lower.contains("app closed") || lower.contains("app restarted") ||
+                lower.contains("stopped by android") || lower.contains("network changed") ||
+                lower.contains("background") || lower.contains("dropped") ||
+                lower.contains("eof") || lower.contains("connection reset") ||
+                lower.contains("stopped by the other")->
+                if(receiving)"Transfer paused. Tap Continue to finish." else "Sharing stopped. Tap Send again to restart."
+            lower.contains("timed out") || lower.contains("timeout") ||
+                lower.contains("did not join") || lower.contains("no response") ||
+                lower.contains("could not reach") || lower.contains("connection refused") ||
+                lower.contains("stopped sharing")->
+                "Couldn't connect. Make sure both devices are online and try again."
+            else->if(receiving)"Something went wrong. Please try again." else "Something went wrong. Tap Send again to retry."
+        }
+    }
 }

@@ -7,8 +7,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class SettingsProfile(val label:String) {
-    CASUAL("Casual"),
-    PRO("Pro");
+    CASUAL("Basic"),
+    PRO("Advanced");
 
     companion object {
         fun fromStored(value:String?)=entries.firstOrNull { it.name==value } ?: CASUAL
@@ -173,8 +173,15 @@ object AppSettings {
     }
     fun settingsProfile(c:Context)=SettingsProfile.fromStored(optStringOrNull(readStore(c),"settingsProfile"))
     fun isProProfile(c:Context)=settingsProfile(c)==SettingsProfile.PRO
+    fun isBasicProfile(c:Context)=!isProProfile(c)
+    /** True on upgraded installs (any saved preference exists) or once chosen on first run. */
+    fun hasChosenProfile(c:Context):Boolean {
+        val store=readStore(c)
+        return optBoolean(store,"profileChosen",false) || store.length()>0
+    }
     @Synchronized fun applySettingsProfile(c:Context,profile:SettingsProfile) {
         updateStore(c,sync=true,"Could not save settings profile"){settings->
+            settings.put("profileChosen",true)
             when(profile){
                 SettingsProfile.CASUAL->{
                     settings.put("settingsProfile",SettingsProfile.CASUAL.name)

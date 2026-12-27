@@ -75,6 +75,7 @@ object UiGauntletRegression {
             val savedNews = PrefsBackup(c.getSharedPreferences("troubleshoot-news", 0))
             val savedUpdate = PrefsBackup(c.getSharedPreferences("app-update", 0))
             try {
+                AppSettings.applySettingsProfile(c, SettingsProfile.PRO)
                 activity = runner.launchMainActivity()
             runner.waitForIdleSync()
             Thread.sleep(350)
@@ -306,7 +307,7 @@ object UiGauntletRegression {
                     dlg.dismiss()
                 }
 
-                // 4d. Slow relay transfer dialog (shown only when Croc is hidden in Casual/picker).
+                // 4d. Slow relay transfer dialog (shown only in Advanced when Croc is hidden in the engine picker).
                 AppSettings.setEngineEnabled(c, "Croc", false)
                 val slowState = JSONObject()
                     .put("id", "$nonce-slow")

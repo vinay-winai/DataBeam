@@ -1,0 +1,115 @@
+package com.vinaywinai.databeam
+
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class BasicProfileTest {
+    private val env = FakeAndroidTestEnv("databeam-basic-")
+
+    @Before fun setUp() {
+        env.installEngine()
+    }
+
+    @After fun tearDown() {
+        env.tearDown()
+    }
+
+    @Test fun profileLabelsAndFreshVsUpgradedDetection() {
+        assertEquals("Basic", SettingsProfile.CASUAL.label)
+        assertEquals("Advanced", SettingsProfile.PRO.label)
+
+        val fresh = env.newContext(reuseSingleDir = true)
+        assertFalse(AppSettings.hasChosenProfile(fresh))
+        assertTrue(AppSettings.isBasicProfile(fresh))
+
+        AppSettings.applySettingsProfile(fresh, SettingsProfile.CASUAL)
+        assertTrue(AppSettings.hasChosenProfile(fresh))
+        assertTrue(AppSettings.isBasicProfile(fresh))
+
+        // Upgraded installs with any existing setting skip the first-run chooser.
+        val envUpgraded = FakeAndroidTestEnv("databeam-basic-up-")
+        try {
+            envUpgraded.installEngine()
+            val upgraded = envUpgraded.newContext(reuseSingleDir = true)
+            AppSettings.setCleanupDays(upgraded, 30)
+            assertTrue(AppSettings.hasChosenProfile(upgraded))
+        } finally {
+            envUpgraded.tearDown()
+        }
+    }
+
+    @Test fun basicProfilePreservesCustomRelaysAndSasPreference() {
+        val ctx = env.newContext(reuseSingleDir = true)
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
+        val saved = AppSettings.upsertCustomRelay(ctx, null, "10.0.0.5:9109", "secret").getOrThrow()
+        AppSettings.setVerifySas(ctx, "send", true)
+        AppSettings.setVerifySas(ctx, "receive", true)
+
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.CASUAL)
+        assertTrue(AppSettings.isBasicProfile(ctx))
+        assertEquals("", AppSettings.relay(ctx))
+        assertEquals(listOf(saved.id), AppSettings.savedCustomRelays(ctx).map { it.id })
+        // Preserved for switching back to Advanced (ignored while Basic is active).
+        assertTrue(AppSettings.verifySas(ctx, "send"))
+        assertTrue(AppSettings.verifySas(ctx, "receive"))
+    }
+
+    @Test fun basicTransferLabelsContainNoEngineJargon() {
+        val banned = listOf("croc", "sendme", "easysendme", "derp", "doh", "iroh", "tailcat", "-esm", "2fa", "sas", "pake", "ticket", "broadcast")
+        val samples = listOf(
+            JSONObject().put("action", "send").put("mode", "EasySendMe").put("status", "running").put("phase", "Waiting for receiver"),
+            JSONObject().put("action", "send").put("mode", "Croc").put("status", "running").put("phase", "Waiting for receiver").put("browserSend", true),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "running").put("phase", "Resolving relay DNS"),
+            JSONObject().put("action", "receive").put("mode", "Sendme").put("status", "running").put("phase", "Opening transfer channels"),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "running").put("troubleshooting", true),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "running").put("phase", "Verifying files"),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "complete"),
+            JSONObject().put("action", "send").put("mode", "EasySendMe").put("status", "complete"),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "paused"),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "interrupted").put("message", "Timed out resolving Croc relay DNS"),
+            JSONObject().put("action", "receive").put("mode", "Sendme").put("status", "interrupted").put("message", "Invalid ticket or room not found"),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "interrupted").put("message", "Not enough storage space"),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "interrupted").put("message", "EOF connection reset"),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "interrupted").put("message", "Timed out waiting for peer"),
+            JSONObject().put("action", "receive").put("mode", "Croc").put("status", "interrupted").put("message", "unknown failure"),
+        )
+        for (sample in samples) {
+            val combined = "${TransferLabels.basicTitle(sample)} ${TransferLabels.basicMessage(sample)}".lowercase()
+            for (word in banned) {
+                assertFalse("Basic label leaked '$word': $combined", combined.contains(word))
+            }
+        }
+    }
+
+    @Test fun basicErrorTextsMapToExpectedPlainMessages() {
+        assertEquals(
+            "Not enough storage space on this device.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "Not enough disk space")),
+        )
+        assertEquals(
+            "No internet connection. Connect and try again.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "Relay DNS lookup failed")),
+        )
+        assertEquals(
+            "Code not found or expired. Check it and try again.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "wrong password")),
+        )
+        assertEquals(
+            "Transfer paused. Tap Continue to finish.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "network changed")),
+        )
+        assertEquals(
+            "Couldn't connect. Make sure both devices are online and try again.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "timed out waiting")),
+        )
+        assertEquals(
+            "Something went wrong. Please try again.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "mystery error")),
+        )
+    }
+}

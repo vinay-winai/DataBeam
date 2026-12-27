@@ -33,7 +33,7 @@ object UiControlsRegression {
         fun screenshot(name:String)=runner.saveScreenshot(c.cacheDir,name)
         try {
             check(TransferService.state(c).optString("status") !in listOf("running","stopping")){"A user transfer is active"}
-            AppSettings.applySettingsProfile(c,SettingsProfile.CASUAL)
+            AppSettings.applySettingsProfile(c,SettingsProfile.PRO)
             AppSettings.setEngineEnabled(c,"Croc",true);AppSettings.setEngineEnabled(c,"Sendme",true)
             for(m in EngineOptions.all)AppSettings.setCode(c,m,"")
             fun document(name:String)=c.insertDownloadsTextFixture(name,"generated fixture",created=created)
@@ -153,9 +153,13 @@ object UiControlsRegression {
                 for(description in listOf("Transfers & routing, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, expanded")){
                     check(find(settingsRoot()){it.contentDescription==description}!=null){"Expected only Relays open: $description"}
                 }
-                check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}==null){"Add custom relay should be hidden in Casual profile"}
+                check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}!=null){"Add custom relay button missing in Advanced"}
+                (field("settingsProfileSwitch") as Switch).isChecked=false
+                check(!AppSettings.isProProfile(c)){"Switching App mode off should enter Basic"}
+                check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}==null){"Add custom relay should be hidden in Basic mode"}
+                check(header("Relays & diagnostics, expanded")==null){"Relays section should be hidden in Basic mode"}
                 (field("settingsProfileSwitch") as Switch).isChecked=true
-                check(header("Relays & diagnostics, expanded")!=null){"Relays section should stay expanded after switching to Pro"}
+                check(header("Relays & diagnostics, expanded")!=null){"Relays section should stay expanded after switching to Advanced"}
                 check(find(settingsRoot()){it is RadioButton && it.text.toString()=="None (Auto public relays)"}!=null){"None relay radio missing"}
                 check(find(settingsRoot()){it is Button && it.text.toString()=="+ Add custom relay"}!=null){"Add custom relay button missing"}
             }
@@ -224,38 +228,47 @@ object UiControlsRegression {
                 check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_RELAY_KEEP_LAN)
                 check(AppSettings.defaultEngine(c)=="EasySendMe")
                 check(AppSettings.unwrapPayload(c)){"Always unwrap should default on"}
-                check(!AppSettings.isProProfile(c)){"Default settings profile should be Casual"}
+                check(!AppSettings.isProProfile(c)){"Default app mode should be Basic"}
                 check("preserve-this-recent-code" in AppSettings.recent(c,"Croc","receive"))
                 val root=settingsRoot()
-                for(description in listOf("Transfers & routing, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, collapsed")){
-                    check(find(root){it.contentDescription==description}!=null){"Reset did not restore collapsed section state: $description"}
-                }
-                val spinner=field("mode") as Spinner
-                check(spinner.count==1 && spinner.performClick()){"Single-engine selector click should handle tap cleanly"}
-                val pm=c.getSystemService(android.os.PowerManager::class.java)
-                val batteryUnrestricted=pm.isIgnoringBatteryOptimizations(c.packageName)
-                check((field("backgroundNotice") as View).visibility==View.GONE){"Casual profile should hide unrestricted battery warning"}
+                check(navigationButton(activity,"transfer").visibility==View.GONE){"Basic mode should hide Transfer tab"}
+                check(header("Transfers & routing, collapsed")==null){"Basic mode should hide Transfers & routing"}
+                check(header("Relays & diagnostics, collapsed")==null){"Basic mode should hide Relays & diagnostics"}
                 val profileSwitch=field("settingsProfileSwitch") as Switch
                 check(!profileSwitch.isChecked)
                 (field("settingsProfileInfo") as ImageButton).performClick()
             }
             runner.waitForIdleSync()
-            val profileMsg=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("sets Custom Croc relay to None while keeping your saved custom relays.")
-            check(profileMsg.isNotEmpty()){"Settings profile info message missing"}
+            val profileMsg=runner.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Switching back to Basic keeps your saved custom relays.")
+            check(profileMsg.isNotEmpty()){"App mode info message missing"}
             check(waitClickable("Close").performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
             runner.waitForIdleSync()
             main {
                 (field("settingsProfileSwitch") as Switch).isChecked=true
                 check(AppSettings.isProProfile(c))
-                check(AppSettings.modes(c)==EngineOptions.all){"Pro profile should enable all engines"}
-                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_DIRECT){"Pro profile should set Croc routing to Prefer Direct"}
+                check(AppSettings.modes(c)==EngineOptions.all){"Advanced mode should enable all engines"}
+                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_DIRECT){"Advanced mode should set Croc routing to Prefer Direct"}
+                val root=settingsRoot()
+                for(description in listOf("Transfers & routing, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, collapsed")){
+                    check(find(root){it.contentDescription==description}!=null){"Reset did not restore collapsed section state: $description"}
+                }
+                check(header("Background transfers, collapsed")!!.performClick())
+                check(find(settingsRoot()){it is TextView && it.text.toString()=="Notifications"}==null){"Redundant Notifications row should be removed in Advanced"}
+                val spinner=field("mode") as Spinner
+                check(spinner.count==3){"Advanced mode should show all 3 engines in selector"}
                 val noticeVis=(field("backgroundNotice") as View).visibility
-                check(noticeVis==View.GONE){"Battery warning should currently stay hidden in Pro profile too"}
+                check(noticeVis==View.GONE){"Battery warning should currently stay hidden in Advanced mode too"}
                 (field("settingsProfileSwitch") as Switch).isChecked=false
                 check(!AppSettings.isProProfile(c))
-                check(AppSettings.modes(c)==listOf("EasySendMe")){"Casual profile should restore default engines"}
-                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_RELAY_KEEP_LAN){"Casual profile should restore default Croc routing"}
-                check((field("backgroundNotice") as View).visibility==View.GONE){"Switching back to Casual should hide battery warning"}
+                check(AppSettings.modes(c)==listOf("EasySendMe")){"Basic mode should restore default engines"}
+                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_RELAY_KEEP_LAN){"Basic mode should restore default Croc routing"}
+                check((field("backgroundNotice") as View).visibility==View.GONE){"Switching back to Basic should hide battery warning"}
+                navigationButton(activity,"send").performClick()
+                check((field("basicCustomCodeToggle") as Button).visibility==View.VISIBLE){"Basic Send should expose collapsed Use a custom code toggle"}
+                check((field("sendCodeRow") as View).visibility==View.GONE){"Custom code input should start collapsed in Basic"}
+                navigationButton(activity,"settings").performClick()
+                (field("settingsProfileSwitch") as Switch).isChecked=true
+                check(AppSettings.isProProfile(c)){"Failed to restore Advanced mode for remaining checks"}
             }
             val historyDoneId=UUID.randomUUID().toString()
             val historyPartialId=UUID.randomUUID().toString()

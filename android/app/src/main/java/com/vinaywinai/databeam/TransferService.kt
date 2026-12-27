@@ -28,7 +28,7 @@ class TransferService : Service() {
         private val TRANSIENT_START_KEYS=listOf(
             "reviewCrocChanges","resumingCroc","crocReview","crocPartialPrompt","crocSasPrompt",
             "route","senderRoutes","timingConcurrent","firstPayloadDone",
-            "phase","relayNotice","suggestSendme","suggestCroc","slowRelayCrocHint","troubleshooting","codeRevision",
+            "phase","relayNotice","suggestSendme","suggestCroc","slowRelayCrocHint","troubleshooting","codeRevision","randomCode",
             "cacheInfo","awaitingCacheChoice","cachedReceiveBytes","crocExit",
         )
         private fun isDirectCrocEligible(c:JSONObject,output:File)=
@@ -820,7 +820,6 @@ class TransferService : Service() {
                             AppSettings.setVerifySas(this@TransferService,state.optString("action"),false)
                             if(state.optString("action")=="send"){
                                 state.put("text","").put("uris",JSONArray());state.remove("paths")
-                                if(!state.optBoolean("browserSend"))AppSettings.setCode(this@TransferService,state.optString("mode"),"")
                             } else state.optJSONObject("published")?.let{published->state.put("payloadNames",JSONArray(published.keys().asSequence().toList()))}
                         }
                         timing.pause(SystemClock.elapsedRealtime());timing.save(state)
@@ -1131,7 +1130,10 @@ class TransferService : Service() {
             synchronized(this){timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),false,initialRelayHint,isEasyCrocLookup)}
         }
         val oldCode=if(isBrowserCrocSend && allowRecovery) "" else c.optString("code")
-        if(action=="send" && oldCode.isEmpty())c.put("randomCode",true)
+        if(action=="send" && oldCode.isEmpty()){
+            c.put("randomCode",true)
+            synchronized(this){state.put("randomCode",true)}
+        }
         val code=when {
             RelayRecovery.shouldPickFastestCrocRelay(action, c.optString("mode"), customRelayInput, oldCode) -> {
                 synchronized(this){state.put("message","Selecting fastest Croc relay…")};persist()
@@ -1868,7 +1870,7 @@ class TransferService : Service() {
                 c.put("code",replacement).put("randomCode",true)
                 val (liveVpn,_,liveWaitMs)=computeBaseWait(synchronized(this){state.optBoolean("peerVpnDetected")})
                 NativeBridge.setLocalVpn(liveVpn)
-                synchronized(this){state.put("vpnDetected",liveVpn).put("connectionWaitMs",maxOf(state.optLong("connectionWaitMs",liveWaitMs),liveWaitMs)).remove("route");state.put("code",replacement).put("codeRevision",replacement).put("relayNotice",notice)}
+                synchronized(this){state.put("vpnDetected",liveVpn).put("connectionWaitMs",maxOf(state.optLong("connectionWaitMs",liveWaitMs),liveWaitMs)).remove("route");state.put("code",replacement).put("codeRevision",replacement).put("randomCode",true).put("relayNotice",notice)}
                 log("Generated replacement Croc code for $endpoint");update("running","Retrying with replacement code…")
                 return crocAttempt(c,action,text,false,null)
             }

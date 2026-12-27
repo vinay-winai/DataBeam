@@ -29,12 +29,16 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     sendmeEngineToggle=null;crocEngineToggle=null;easySendMeEngineToggle=null;defaultEngineButton=null
     val panel=settingsPanel
     panel.removeAllViews()
-    val topLinksRow=LinearLayout(this).apply{
-        orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
-        panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
-    }
-    actionButton(topLinksRow,"How to use DataBeam",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_globe){
-        openExternalUrl(MainActivity.HOW_TO_USE_URL,"Could not open how-to guide")
+    val isPro=AppSettings.isProProfile(this)
+    val isBasic=!isPro
+    if(!isBasic){
+        val topLinksRow=LinearLayout(this).apply{
+            orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL
+            panel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
+        }
+        actionButton(topLinksRow,"How to use DataBeam",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_globe){
+            openExternalUrl(MainActivity.HOW_TO_USE_URL,"Could not open how-to guide")
+        }
     }
     var resettingDefaults=false
     val profileCard=LinearLayout(this).apply{
@@ -48,12 +52,12 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         profileCard.addView(this)
     }
     profileHeader.addView(TextView(this).apply{
-        text="Settings profile";textSize=15f;setTextColor(ink)
+        text="App mode";textSize=15f;setTextColor(ink)
         setTypeface(typeface,android.graphics.Typeface.BOLD)
     },LinearLayout.LayoutParams(0,-2,1f))
-    settingsProfileInfo=infoButton(profileHeader,"About settings profile",44,38){
-        AlertDialog.Builder(this@showSettings).setTitle("Settings profile")
-            .setMessage("Pro shows all engines and sets Croc routing to Prefer Direct. Switching back to Casual resets transfer defaults and sets Custom Croc relay to None while keeping your saved custom relays.")
+    settingsProfileInfo=infoButton(profileHeader,"About app mode",44,38){
+        AlertDialog.Builder(this@showSettings).setTitle("App mode")
+            .setMessage("Basic keeps only everyday controls and handles everything else automatically. Advanced shows all engines, routing options, custom relays, 2FA code words, and diagnostics. Switching back to Basic keeps your saved custom relays.")
             .setPositiveButton("Close",null).show()
     }
     val profileRow=LinearLayout(this).apply{
@@ -61,21 +65,20 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         setPadding(0,dp(6),0,dp(2))
         profileCard.addView(this)
     }
-    val isPro=AppSettings.isProProfile(this)
     val casualLabel=TextView(this).apply{
-        text="Casual";textSize=15f;setTextColor(if(!isPro)accent else ThemeTokens.textMuted)
+        text="Basic";textSize=15f;setTextColor(if(!isPro)accent else ThemeTokens.textMuted)
         setPadding(0,dp(6),dp(12),dp(6))
         profileRow.addView(this)
     }
     var updatingProfile=false
     val profileSwitch=Switch(this).apply{
         isChecked=isPro
-        contentDescription="Settings profile"
+        contentDescription="App mode"
         profileRow.addView(this)
     }
     settingsProfileSwitch=profileSwitch
     val proLabel=TextView(this).apply{
-        text="Pro";textSize=15f;setTextColor(if(isPro)accent else ThemeTokens.textMuted)
+        text="Advanced";textSize=15f;setTextColor(if(isPro)accent else ThemeTokens.textMuted)
         setPadding(dp(12),dp(6),0,dp(6))
         profileRow.addView(this)
     }
@@ -84,7 +87,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     profileSwitch.setOnCheckedChangeListener{_,pro->
         if(!updatingProfile){
             runCatching{
-                require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before changing settings profile"}
+                require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before changing app mode"}
                 resettingDefaults=true
                 AppSettings.applySettingsProfile(this@showSettings,if(pro)SettingsProfile.PRO else SettingsProfile.CASUAL)
                 broadcastChoice.isChecked=AppSettings.broadcast(this@showSettings)
@@ -95,7 +98,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 showSettings()
             }.onFailure{
                 resettingDefaults=false
-                showTopToast(it.message ?: "Could not change settings profile",3_500L)
+                showTopToast(it.message ?: "Could not change app mode",3_500L)
                 updatingProfile=true
                 profileSwitch.isChecked=AppSettings.isProProfile(this@showSettings)
                 updatingProfile=false
@@ -166,11 +169,11 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             .show()
     }.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(4)}}
 
-    val pairing=section("pairing","Paired devices")
+    val pairing=section("pairing",if(isBasic)"My devices" else "Paired devices")
     renderPairingSettingsSection(pairing)
 
-    val storage=section("storage","Files and storage")
-    label(storage,"Download folder",topPad=8)
+    val storage=section("storage",if(isBasic)"Save folder" else "Files and storage")
+    if(!isBasic)label(storage,"Download folder",topPad=8)
     val locationRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}
     settingsFolder=TextView(this).apply{text=AppSettings.folderLabel(this@showSettings);setTextColor(accent);setPadding(0,dp(10),dp(8),dp(8));locationRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))}
     actionButton(locationRow,"Open",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_folder){openDownloadFolder(AppSettings.folder(this@showSettings))}.apply{
@@ -178,11 +181,31 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         (layoutParams as LinearLayout.LayoutParams).marginEnd=0
     }
     val folderActions=wrappingActionRow(storage)
-    settingsConfiguration.add(actionButton(folderActions,"Change folder…",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
-    settingsConfiguration.add(actionButton(folderActions,"Use default",MainActivity.ButtonTone.GHOST,MainActivity.ButtonSize.SMALL){AppSettings.setFolder(this,null);updateSaveLocation()})
-    label(storage,"Folder changes apply to new transfers.").textSize=12f
+    settingsConfiguration.add(actionButton(folderActions,if(isBasic)"Change" else "Change folder…",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){folderPicker.launch(AppSettings.folder(this).takeIf{it.isNotEmpty()}?.let(Uri::parse))})
+    if(!isBasic)settingsConfiguration.add(actionButton(folderActions,"Use default",MainActivity.ButtonTone.GHOST,MainActivity.ButtonSize.SMALL){AppSettings.setFolder(this,null);updateSaveLocation()})
+    if(!isBasic)label(storage,"Folder changes apply to new transfers.").textSize=12f
     settingsFolderWarning=label(storage,"").apply{textSize=12f;visibility=View.GONE}
     updateSaveLocation()
+    if(isBasic){
+        val helpAbout=section("help","Help & About")
+        actionButton(helpAbout,"How to use DataBeam",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){
+            openExternalUrl(MainActivity.HOW_TO_USE_URL,"Could not open how-to guide")
+        }.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(4)}}
+        AppUpdateChecker.availableUpdate(this,installedVersionName())?.let{update->
+            actionButton(helpAbout,"Update available · v${update.version}",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_receive){
+                showUpdateDialog(update)
+            }.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(6)}}
+        }
+        actionButton(helpAbout,"Privacy policy",MainActivity.ButtonTone.LINK,MainActivity.ButtonSize.LINK){
+            openExternalUrl(MainActivity.PRIVACY_POLICY_URL,"Could not open privacy policy")
+        }
+        @Suppress("DEPRECATION") val version=packageManager.getPackageInfo(packageName,0).versionName.orEmpty()
+        label(helpAbout,"v$version").apply{textSize=12f;contentDescription="Version $version";setTextColor(ThemeTokens.textMuted);setPadding(0,dp(8),0,dp(2))}
+        selectTab("settings")
+        lockConfiguration(configurationLocked(),force=true)
+        if(hasExpandedLowerSection)scrollToBottom()
+        return
+    }
     fun settingSwitch(parent:LinearLayout,title:String,checked:Boolean,onChanged:(Boolean)->Unit)=
         settingsConfiguration.add(Switch(this).apply{
             text=title;isChecked=checked;setTextColor(ink);parent.addView(this)
@@ -248,15 +271,6 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     settingsBatteryNote=label(bgSection,"Open Battery and choose Unrestricted.").apply{
         textSize=11.5f;setTextColor(ThemeTokens.textMuted);visibility=if(unrestricted())View.GONE else View.VISIBLE
     }
-    val (notifDot,notifStatus,notifBtn)=compactStatusRow("Notifications","Manage"){
-        val manager=getSystemService(NotificationManager::class.java)
-        val channel=manager.getNotificationChannel(TransferService.CHANNEL)
-        val intent=if(manager.areNotificationsEnabled() && channel?.importance==NotificationManager.IMPORTANCE_NONE)
-            Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_CHANNEL_ID,TransferService.CHANNEL)
-        else Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-        startActivity(intent.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName))
-    }
-    settingsNotifDot=notifDot;settingsNotifStatus=notifStatus;notificationsButton=notifBtn
     updateBackgroundStatus()
 
     groupHeading("ADVANCED")

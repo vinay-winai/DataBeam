@@ -49,7 +49,7 @@ internal class PairingSessionState {
     var lastSnapshotMs = 0L
     var snapshot = JSONObject()
     var lastLanSignature = ""
-    val settingsPeerStatusViews = mutableListOf<Triple<String, TextView, View>>()
+    val settingsPeerStatusViews = mutableListOf<Triple<String, TextView?, View>>()
     var hostDialog: Dialog? = null
     var hostStatusView: TextView? = null
     var hostQrView: ImageView? = null
@@ -516,13 +516,20 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
     val sizeText = ev.optLong("total_bytes").takeIf { it > 0 }?.let { "\nSize: ${ProgressEvents.size(it)}" }.orEmpty()
         val customRelayWarn = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
         val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
-        val badge = if (paired) "Paired" else "Unpaired LAN"
+        val isBasic = AppSettings.isBasicProfile(this)
+    val badge = if (paired) "Paired" else "Unpaired LAN"
     pairingState.displayedIncomingOffer = ev
-    val title = if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)"
+    val title = if (isBasic) {
+        if (paired) "Incoming files" else "Incoming files (nearby)"
+    } else if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)"
     var accepted = false
     val dialog = showPairedSheet(title, cancelable = false) { body, d ->
         body.addView(TextView(this).apply {
-            text = "From: ${ev.optString("peer_name")} ($badge)\nEngine: ${engineLabel(ev.optString("engine"))}\nPayload: ${ev.optString("summary")}$sizeText"
+            text = if (isBasic) {
+                "From: ${ev.optString("peer_name")}\n${ev.optString("summary")}$sizeText"
+            } else {
+                "From: ${ev.optString("peer_name")} ($badge)\nEngine: ${engineLabel(ev.optString("engine"))}\nPayload: ${ev.optString("summary")}$sizeText"
+            }
             textSize = 14f
             setTextColor(ThemeTokens.textSecondary)
             setLineSpacing(dp(3).toFloat(), 1f)
@@ -548,8 +555,11 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         var acceptBtnRef: Button? = null
         val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
         if (needsHotspotJoin) {
+            val joinLabel = if (isBasic) "Use fast direct Wi-Fi" else "Join direct Wi-Fi"
             body.addView(TextView(this).apply {
-                text = if (paired) {
+                text = if (isBasic) {
+                    "Faster direct Wi-Fi is available. Temporarily switches Wi-Fi for this transfer."
+                } else if (paired) {
                     "Direct Wi-Fi available (${localWifi.ssid}). Joining pauses regular Wi-Fi during this transfer."
                 } else {
                     "Unpaired device's direct Wi-Fi (${localWifi.ssid}). Joining pauses regular Wi-Fi during this transfer."
@@ -560,19 +570,19 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 background = cardSurface(ThemeTokens.tone(MainActivity.ButtonTone.INFO).fill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
             val joinInk = ThemeTokens.tone(MainActivity.ButtonTone.PRIMARY).ink
-            joinBtnRef = actionButton(body, "Join direct Wi-Fi", MainActivity.ButtonTone.PRIMARY, MainActivity.ButtonSize.STANDARD) {
+            joinBtnRef = actionButton(body, joinLabel, MainActivity.ButtonTone.PRIMARY, MainActivity.ButtonSize.STANDARD) {
                 val startJoin = {
                     joinBtnRef?.apply {
                         isEnabled = false
                         alpha = 0.6f
-                        text = "Joining direct Wi-Fi…"
-                        contentDescription = "Joining direct Wi-Fi…"
+                        text = if (isBasic) "Connecting…" else "Joining direct Wi-Fi…"
+                        contentDescription = text
                     }
                     acceptBtnRef?.apply {
                         isEnabled = false
                         alpha = 0.55f
                     }
-                    showTopToast("Connecting to ${localWifi.ssid}…", 2_400L)
+                    showTopToast(if (isBasic) "Connecting to direct Wi-Fi…" else "Connecting to ${localWifi.ssid}…", 2_400L)
                     LocalWifiHandoff.joinHotspot(
                         this,
                         localWifi,
@@ -591,7 +601,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                                 joinBtnRef?.apply {
                                     isEnabled = true
                                     alpha = 1f
-                                    setCenteredIconText(R.drawable.ic_broadcast, "Join direct Wi-Fi", joinInk, dp(18))
+                                    setCenteredIconText(R.drawable.ic_broadcast, joinLabel, joinInk, dp(18))
                                 }
                                 acceptBtnRef?.apply {
                                     isEnabled = true
@@ -603,13 +613,17 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                             joinBtnRef?.apply {
                                 isEnabled = true
                                 alpha = 1f
-                                setCenteredIconText(R.drawable.ic_broadcast, "Join direct Wi-Fi", joinInk, dp(18))
+                                setCenteredIconText(R.drawable.ic_broadcast, joinLabel, joinInk, dp(18))
                             }
                             acceptBtnRef?.apply {
                                 isEnabled = true
                                 alpha = 1f
                             }
-                            showTopToast("$err You can still tap Accept without hotspot.", 3_500L)
+                            showTopToast(
+                                if (isBasic) "Couldn't join direct Wi-Fi. Tap Use regular internet to continue."
+                                else "$err You can still tap Accept without hotspot.",
+                                3_500L,
+                            )
                         },
                     )
                 }
@@ -620,7 +634,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                     localWifiPermission.launch(LocalWifiHandoff.requiredHostPermissions())
                 }
             }.apply {
-                setCenteredIconText(R.drawable.ic_broadcast, "Join direct Wi-Fi", joinInk, dp(18))
+                setCenteredIconText(R.drawable.ic_broadcast, joinLabel, joinInk, dp(18))
                 (layoutParams as LinearLayout.LayoutParams).apply {
                     width = LinearLayout.LayoutParams.MATCH_PARENT
                     marginEnd = 0
@@ -639,7 +653,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
         }
         acceptBtnRef = if (needsHotspotJoin) {
-            actionButton(actions, "Accept without hotspot", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD) {
+            actionButton(actions, if (isBasic) "Use regular internet" else "Accept without hotspot", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD) {
                 if (acceptIncomingOffer(ev, auto = false)) {
                     accepted = true
                     recordAcceptedOffer(ev)
@@ -815,13 +829,17 @@ internal fun MainActivity.refreshPairingSendBar() {
     val cfg = PairingStore.load(this)
     val items = if (cfg.discoveryMode == PairingStore.DiscoveryMode.OFF) emptyList() else buildOfferTargetItems(cfg)
     val everyoneListening = cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN && items.isEmpty()
-    val show = tab == "send" && !browserSend && !configurationLocked() && (items.isNotEmpty() || everyoneListening)
+    val show = tab == "send" && !browserSend && !configurationLocked() && !isInlineTransferVisible() && (items.isNotEmpty() || everyoneListening)
     pairingSendBar.visibility = if (show) View.VISIBLE else View.GONE
     if (!show) return
     pairingSendList.removeAllViews()
+    val isBasic = AppSettings.isBasicProfile(this)
+    if (hasPairingSendPairButton()) {
+        pairingSendPairButton.visibility = if (isBasic) View.GONE else View.VISIBLE
+    }
     if (everyoneListening) {
         pairingSendList.addView(TextView(this).apply {
-            text = "Listening for nearby devices on LAN..."
+            text = if (isBasic) "Looking for nearby devices…" else "Listening for nearby devices on LAN..."
             textSize = 12f
             setTextColor(ThemeTokens.textMuted)
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
@@ -849,7 +867,7 @@ internal fun MainActivity.refreshPairingSendBar() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) })
         addDisambiguatedPeerName(row, displayName)
-        if (badgeText.isNotEmpty()) {
+        if (!isBasic && badgeText.isNotEmpty()) {
             val st = ThemeTokens.tone(badgeTone)
             row.addView(TextView(this).apply {
                 text = badgeText
@@ -865,6 +883,13 @@ internal fun MainActivity.refreshPairingSendBar() {
             })
         }
         pairingSendList.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+    }
+    if (isBasic) {
+        pairingSendList.addView(TextView(this).apply {
+            text = "Open DataBeam on the other device to receive."
+            textSize = 11.5f
+            setTextColor(ThemeTokens.textMuted)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
     }
 }
 
@@ -1083,6 +1108,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     initPairing()
     val cfg = PairingStore.load(this)
     val isPro = AppSettings.isProProfile(this)
+    val isBasic = !isPro
     if (cfg.loadBlocked) {
         label(container, "Paired devices storage could not be decrypted. Existing file preserved.", size = 12f)
             .setTextColor(ThemeTokens.warningText)
@@ -1102,70 +1128,71 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         }
         return
     }
-    label(container, "Device name", size = 12f)
-    val nameRow = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        container.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-    }
-    val nameInput = EditText(this).apply {
-        setSingleLine()
-        setText(cfg.deviceName)
-        setTextColor(ink)
-        textSize = 14f
-        background = cardSurface(ThemeTokens.bgInput, radiusDp = ThemeTokens.INPUT_RADIUS_DP)
-        setPadding(dp(12), dp(10), dp(12), dp(10))
-        nameRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-    }
-    actionButton(nameRow, "Save", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.SMALL, iconRes = R.drawable.ic_check) {
-        PairingStore.saveDeviceName(this, nameInput.text.toString())
-        syncPairingConfig()
-        showTopToast("Device name saved", 2_200L)
-    }.apply {
-        (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
-    }
-    val isEveryone = cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN
-    actionButton(
-        container,
-        "Discovery · ${cfg.discoveryMode.label}",
-        if (isEveryone) MainActivity.ButtonTone.WARNING else MainActivity.ButtonTone.SECONDARY,
-        MainActivity.ButtonSize.STANDARD,
-        iconRes = if (isEveryone) R.drawable.ic_radar else R.drawable.ic_devices,
-        singleLine = false,
-    ) {
-        showDiscoveryModePicker { showSettings("pairing") }
-    }.apply {
-        layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4) }
-    }
-    if (isEveryone) {
-        label(container, everyoneOnLanWarningText(), size = 12f)
-            .setTextColor(ThemeTokens.warningText)
-    }
-    container.addView(Switch(this).apply {
-        text = if (isPro) "Allow remote discovery (rotating daily keys, max 10 active slots)" else "Allow remote discovery"
-        isChecked = cfg.wanEnabled
-        setTextColor(ink)
-        setPadding(0, dp(10), 0, dp(4))
-        setOnCheckedChangeListener { _, checked ->
-            PairingStore.saveWanEnabled(this@renderPairingSettingsSection, checked)
-            syncPairingConfig()
-            showSettings("pairing")
+    if (isPro) {
+        label(container, "Device name", size = 12f)
+        val nameRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            container.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         }
-    })
-    label(
-        container,
-        if (isPro) "No global device ID is stored. LAN uses 5-minute rotating HMAC tags; remote uses per-pair daily rotating keys (pinned + most recently used)."
-        else "Find paired devices over the internet (up to 10 active). Turn off for local Wi-Fi only.",
-        size = 12f,
-    ).setTextColor(ThemeTokens.textMuted)
-    actionButton(container, "Pair new device (show QR)", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_qr) { openPairHostDialog() }.apply {
+        val nameInput = EditText(this).apply {
+            setSingleLine()
+            setText(cfg.deviceName)
+            setTextColor(ink)
+            textSize = 14f
+            background = cardSurface(ThemeTokens.bgInput, radiusDp = ThemeTokens.INPUT_RADIUS_DP)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            nameRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        }
+        actionButton(nameRow, "Save", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.SMALL, iconRes = R.drawable.ic_check) {
+            PairingStore.saveDeviceName(this, nameInput.text.toString())
+            syncPairingConfig()
+            showTopToast("Device name saved", 2_200L)
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        }
+        val isEveryone = cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN
+        actionButton(
+            container,
+            "Discovery · ${cfg.discoveryMode.label}",
+            if (isEveryone) MainActivity.ButtonTone.WARNING else MainActivity.ButtonTone.SECONDARY,
+            MainActivity.ButtonSize.STANDARD,
+            iconRes = if (isEveryone) R.drawable.ic_radar else R.drawable.ic_devices,
+            singleLine = false,
+        ) {
+            showDiscoveryModePicker { showSettings("pairing") }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4) }
+        }
+        if (isEveryone) {
+            label(container, everyoneOnLanWarningText(), size = 12f)
+                .setTextColor(ThemeTokens.warningText)
+        }
+        container.addView(Switch(this).apply {
+            text = "Allow remote discovery (rotating daily keys, max 10 active slots)"
+            isChecked = cfg.wanEnabled
+            setTextColor(ink)
+            setPadding(0, dp(10), 0, dp(4))
+            setOnCheckedChangeListener { _, checked ->
+                PairingStore.saveWanEnabled(this@renderPairingSettingsSection, checked)
+                syncPairingConfig()
+                showSettings("pairing")
+            }
+        })
+        label(
+            container,
+            "No global device ID is stored. LAN uses 5-minute rotating HMAC tags; remote uses per-pair daily rotating keys (pinned + most recently used).",
+            size = 12f,
+        ).setTextColor(ThemeTokens.textMuted)
+    }
+    actionButton(container, if (isBasic) "Add a device (show QR)" else "Pair new device (show QR)", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_qr) { openPairHostDialog() }.apply {
         layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(6) }
     }
-    actionButton(container, "Scan QR or paste pairing code", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_scan) { openPairJoinDialog() }.apply {
+    actionButton(container, if (isBasic) "Scan QR or enter code" else "Scan QR or paste pairing code", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_scan) { openPairJoinDialog() }.apply {
         layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4); bottomMargin = dp(6) }
     }
     if (cfg.peers.length() == 0) {
-        label(container, "No paired devices yet.", size = 13f).setTextColor(ThemeTokens.textMuted)
+        label(container, if (isBasic) "No devices added yet." else "No paired devices yet.", size = 13f).setTextColor(ThemeTokens.textMuted)
         return
     }
     val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
@@ -1173,7 +1200,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     pairingState.settingsPeerStatusViews.clear()
     val nameCounts = peerNameCounts(cfg.peers)
     val peerCount = cfg.peers.length()
-    if (cfg.wanEnabled && peerCount > 0) {
+    if (isPro && cfg.wanEnabled && peerCount > 0) {
         label(container, "Pin keeps a device in the 10 active remote slots.", size = 11.5f)
             .setTextColor(ThemeTokens.textMuted)
     }
@@ -1207,15 +1234,18 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         val dotView = View(this).apply { background = statusDotDrawable(dotColor) }
         titleRow.addView(dotView, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
         addDisambiguatedPeerName(titleRow, displayName)
-        val statusBadge = TextView(this).apply {
-            textSize = 10.5f
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
-            stylePeerStatusBadge(this, onLan, onWan)
+        var statusBadge: TextView? = null
+        if (!isBasic) {
+            statusBadge = TextView(this).apply {
+                textSize = 10.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                stylePeerStatusBadge(this, onLan, onWan)
+            }
+            titleRow.addView(statusBadge, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
         }
-        titleRow.addView(statusBadge, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
         pairingState.settingsPeerStatusViews.add(Triple(pid, statusBadge, dotView))
-        actionButton(titleRow, "Unpair", MainActivity.ButtonTone.DESTRUCTIVE, MainActivity.ButtonSize.SMALL, iconRes = R.drawable.ic_trash) {
+        actionButton(titleRow, if (isBasic) "Remove" else "Unpair", MainActivity.ButtonTone.DESTRUCTIVE, MainActivity.ButtonSize.SMALL, iconRes = R.drawable.ic_trash) {
             PairingStore.removePeer(this, pid)
             NativeBridge.pairingRevokePeer(pid)
             syncPairingConfig(); showSettings("pairing")
@@ -1228,7 +1258,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             cardBox.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
         }
         controlsRow.addView(TextView(this).apply {
-            text = "Auto-accept"
+            text = if (isBasic) "Always accept" else "Auto-accept"
             textSize = 13f
             setTextColor(if (isAuto) ThemeTokens.successText else ThemeTokens.textSecondary)
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
@@ -1244,7 +1274,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             }
         }, LinearLayout.LayoutParams(-2, -2))
         controlsRow.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
-        if (cfg.wanEnabled) {
+        if (!isBasic && cfg.wanEnabled) {
             actionButton(
                 controlsRow,
                 if (pinned) "Pinned" else "Pin",
@@ -1262,19 +1292,21 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             }
         }
     }
-    actionButton(container, "Reset all pairings", MainActivity.ButtonTone.DESTRUCTIVE, MainActivity.ButtonSize.SMALL, iconRes = R.drawable.ic_trash) {
-        AlertDialog.Builder(this)
-            .setTitle("Reset all pairings?")
-            .setMessage("Deletes every paired device secret immediately and closes all pairing listeners.")
-            .setPositiveButton("Reset all") { _, _ ->
-                PairingStore.resetAll(this)
-                NativeBridge.pairingResetAll()
-                syncPairingConfig(); showSettings("pairing")
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }.apply {
-        (layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+    if (!isBasic) {
+        actionButton(container, "Reset all pairings", MainActivity.ButtonTone.DESTRUCTIVE, MainActivity.ButtonSize.SMALL, iconRes = R.drawable.ic_trash) {
+            AlertDialog.Builder(this)
+                .setTitle("Reset all pairings?")
+                .setMessage("Deletes every paired device secret immediately and closes all pairing listeners.")
+                .setPositiveButton("Reset all") { _, _ ->
+                    PairingStore.resetAll(this)
+                    NativeBridge.pairingResetAll()
+                    syncPairingConfig(); showSettings("pairing")
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(10)
+        }
     }
 }
 
@@ -1449,21 +1481,33 @@ internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
             else -> Color.rgb(152, 162, 179)
         }
         dotView.background = statusDotDrawable(dotColor)
-        stylePeerStatusBadge(badgeView, onLan, onWan)
+        if (badgeView != null) stylePeerStatusBadge(badgeView, onLan, onWan)
     }
 }
 
 internal fun MainActivity.everyoneOnLanWarningText(): String {
     val rem = pairingState.snapshot.optLong("everyone_remaining_secs")
-    return "Unsafe on public Wi-Fi — use only around trusted people. Unpaired devices always require Accept/Decline. Auto-reverts in ${rem / 60}:%02d.".format(rem % 60)
+    return if (AppSettings.isBasicProfile(this)) {
+        "Only use around people you trust. Returns to My devices only in ${rem / 60}:%02d.".format(rem % 60)
+    } else {
+        "Unsafe on public Wi-Fi — use only around trusted people. Unpaired devices always require Accept/Decline. Auto-reverts in ${rem / 60}:%02d.".format(rem % 60)
+    }
 }
 
 internal fun MainActivity.showDiscoveryModePicker(onChanged: (() -> Unit)? = null) {
     val cfg = PairingStore.load(this)
     val modes = PairingStore.DiscoveryMode.entries
+    val isBasic = AppSettings.isBasicProfile(this)
+    val labels = modes.map { mode ->
+        if (isBasic) when (mode) {
+            PairingStore.DiscoveryMode.OFF -> "Off"
+            PairingStore.DiscoveryMode.PAIRED_ONLY -> "My devices only"
+            PairingStore.DiscoveryMode.EVERYONE_ON_LAN -> "Everyone nearby (15 min)"
+        } else mode.label
+    }.toTypedArray()
     AlertDialog.Builder(this)
-        .setTitle("Discovery mode")
-        .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), modes.indexOf(cfg.discoveryMode)) { d, idx ->
+        .setTitle(if (isBasic) "Visible to nearby" else "Discovery mode")
+        .setSingleChoiceItems(labels, modes.indexOf(cfg.discoveryMode)) { d, idx ->
             val prevMode = PairingStore.load(this).discoveryMode
             val nextMode = modes[idx]
             PairingStore.saveDiscoveryMode(this, nextMode)

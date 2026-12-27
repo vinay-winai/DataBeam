@@ -58,6 +58,7 @@ object ShareEntryRegression {
                 check(matches.any{it.activityInfo.name.endsWith(".ShareActivity") && it.loadLabel(context.packageManager).toString()=="Send with DataBeam"}){"Share target missing for $action"}
             }
             TransferService.saveState(context,JSONObject().put("id","share-test-prior").put("action","receive").put("mode","Sendme").put("status","complete"),sync=true)
+            AppSettings.applySettingsProfile(context,SettingsProfile.PRO)
             val text="Shared text\nUnicode: αβγ"
             var activity=openViaAlias(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text))
             fun checkText(a:Activity,expected:String=text){runner.runOnMainSync{

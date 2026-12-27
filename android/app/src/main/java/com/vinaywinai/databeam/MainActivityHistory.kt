@@ -60,7 +60,9 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
     val hasCompleted=all.any{it.optString("status")=="complete"}
     historyClearCompleted.visibility=if(hasCompleted)View.VISIBLE else View.GONE
     historyClearCompleted.isEnabled=!busy
-    val items=all.filter{HistoryFilter.matches(it.optString("status"),it.optString("mode"),historyStatusFilter,historyEngineFilter)}
+    val isBasic=AppSettings.isBasicProfile(this)
+    if(hasHistoryFiltersRow())historyFiltersRow.visibility=if(isBasic)View.GONE else View.VISIBLE
+    val items=if(isBasic)all else all.filter{HistoryFilter.matches(it.optString("status"),it.optString("mode"),historyStatusFilter,historyEngineFilter)}
     val signature=buildString{
         append(historyDirection).append('|').append(historyStatusFilter.name).append('|').append(historyEngineFilter.name).append('|').append(busy)
         for(item in items){
@@ -85,7 +87,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
     }
     for(entry in items){
         val mode=entry.optString("mode")
-        val state=TransferLabels.title(entry)
+        val state=if(isBasic)TransferLabels.basicTitle(entry) else TransferLabels.title(entry)
         val total=entry.optLong("total")
         val done=entry.optLong("done")
         val statusValue=entry.optString("status")
@@ -104,10 +106,22 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
             isText->entry.optString("textPreview").ifBlank{"Text receive"}
             else->{
                 val names=entry.optJSONArray("payloadNames")
-                wrapper.ifBlank{names?.optString(0).orEmpty().ifBlank{"$mode receive"}}
+                wrapper.ifBlank{names?.optString(0).orEmpty().ifBlank{if(isBasic)"Received files" else "$mode receive"}}
             }
         }
         val subText=when {
+            isBasic && historyDirection=="send"->{
+                val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
+                "$state$size"
+            }
+            isBasic && isText->{
+                val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
+                "$state$size"
+            }
+            isBasic->{
+                val progress=if(total>0)" · ${ProgressEvents.size(done)} of ${ProgressEvents.size(total)}" else ""
+                "$state$progress"
+            }
             historyDirection=="send"->{
                 val size=if(total>0)" · ${ProgressEvents.size(total)}" else ""
                 val broadcast=if(TransferLabels.broadcast(entry))" · Broadcast" else ""
@@ -123,7 +137,9 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 "$mode · $state$progress"
             }
         }
-        val metaList=if(historyDirection=="send"){
+        val metaList=if(isBasic){
+            entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()
+        }else if(historyDirection=="send"){
             historyDetailsWithFallback(entry)
         } else if(complete) details else emptyList()
         val card=LinearLayout(this).apply{
@@ -146,7 +162,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 })
             }
             if(!complete){
-                val msg=entry.optString("message").ifBlank{TransferLabels.interruptedMessage(entry)}
+                val msg=if(isBasic)TransferLabels.basicMessage(entry) else entry.optString("message").ifBlank{TransferLabels.interruptedMessage(entry)}
                 if(msg.isNotBlank()){
                     addView(TextView(this@refreshHistoryPanel).apply{
                         text=msg;textSize=12f;maxLines=4;setTextColor(ThemeTokens.warningText);setPadding(0,dp(2),0,0)
@@ -178,11 +194,11 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                         else alert("Saved text is no longer available")
                     }
                 }
-                if(canUnwrap)itemButton("Unwrap",MainActivity.ButtonTone.SECONDARY){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}
+                if(!isBasic && canUnwrap)itemButton("Unwrap",MainActivity.ButtonTone.SECONDARY){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}
                 if(historyDirection=="send"){
-                    itemButton("Clear",MainActivity.ButtonTone.DESTRUCTIVE){confirmRemoveSendHistory(entry){refreshHistoryPanel(true)}}
+                    itemButton(if(isBasic)"Remove" else "Clear",MainActivity.ButtonTone.DESTRUCTIVE){confirmRemoveSendHistory(entry){refreshHistoryPanel(true)}}
                 }else{
-                    itemButton("Clear",MainActivity.ButtonTone.DESTRUCTIVE){confirmRemoveCrocHistory(entry,complete){refreshHistoryPanel(true)}}
+                    itemButton(if(isBasic)"Remove" else "Clear",MainActivity.ButtonTone.DESTRUCTIVE){confirmRemoveCrocHistory(entry,complete){refreshHistoryPanel(true)}}
                 }
                 actionsRow.addView(View(this@refreshHistoryPanel),LinearLayout.LayoutParams(0,0,1f))
                 actionsRow.addView(TextView(this@refreshHistoryPanel).apply{
@@ -359,10 +375,12 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
         setText(draft ?: entry.optString("code"));isEnabled=canChange
     }
     var updatingDialogSas=false
+    val isBasic=AppSettings.isBasicProfile(this)
     val sasCheckbox=CheckBox(this).apply{
         text="Verify 2 code words before transfer (2FA)"
         isEnabled=!TransferService.isBusy()
         isChecked=verifySasReceiveChoice.isChecked
+        visibility=if(isBasic)View.GONE else View.VISIBLE
         setOnCheckedChangeListener{_,checked->
             if(updatingDialogSas)return@setOnCheckedChangeListener
             if(configurationLocked() || TransferService.isBusy()){
@@ -384,13 +402,13 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
     }
     crocHistoryDialog?.dismiss()
     crocHistoryId=entry.getString("id");crocHistoryInput=input
-    crocHistoryDialog=AlertDialog.Builder(this).setTitle("Resume Croc receive")
-        .setMessage(if(canChange)"Enter the sender’s current code. You’ll review any changes to the file list." else "Ask the sender to share the original files with the original code.")
-        .setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Resume"){_,_->
+    crocHistoryDialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Continue download" else "Resume Croc receive")
+        .setMessage(if(!canChange)"Ask the sender to share the original files with the original code." else if(isBasic)"Enter the sender’s current code to continue." else "Enter the sender’s current code. You’ll review any changes to the file list.")
+        .setView(panel).setNegativeButton("Cancel",null).setPositiveButton(if(isBasic)"Continue" else "Resume"){_,_->
             if(!ensureOnlineForTransfer(allowLanCroc))return@setPositiveButton
             runCatching{
                 val entered=crocResumeCode(input.text.toString())
-                start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",sasCheckbox.isChecked))
+                start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",!isBasic && sasCheckbox.isChecked))
             }.onFailure{alert(it.message ?: "Could not resume")}
         }.create().also{dialog->
             dialog.setOnDismissListener{if(crocHistoryDialog===dialog){crocHistoryDialog=null;crocHistoryId=null;crocHistoryInput=null}}
