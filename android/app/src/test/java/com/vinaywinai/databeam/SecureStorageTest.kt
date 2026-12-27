@@ -79,6 +79,7 @@ class SecureStorageTest {
         val rawPrefs = prefsBacking.getOrPut("settings") { mutableMapOf() }
         rawPrefs["code-Croc"] = "legacycustomcode99"
         rawPrefs["relay"] = "192.168.1.99:9009"
+        rawPrefs["settingsProfile"] = SettingsProfile.PRO.name
         rawPrefs["recent-Croc-send"] = "[\"legacycustomcode99\"]"
         rawPrefs["verifySasSend"] = true
 
@@ -217,6 +218,7 @@ class SecureStorageTest {
         assertFalse(AppSettings.verifySas(ctx, "receive"))
         assertEquals("", AppSettings.code(ctx, "Croc"))
         assertTrue(AppSettings.recent(ctx, "Croc", "send").isEmpty())
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
         assertEquals("custom.relay:9009", AppSettings.relay(ctx))
         assertFalse(TransferCleanup.ensureCompatEpoch(ctx))
     }
@@ -347,6 +349,7 @@ class SecureStorageTest {
 
     @Test fun savedCustomCrocRelaysMigrateValidatePasswordAndIsolateEasySendMe() {
         val ctx = fakeContext()
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
         AppSettings.setRelay(ctx, "192.168.1.50:9009")
         assertEquals("192.168.1.50:9009", AppSettings.relay(ctx))
         assertEquals(1, AppSettings.savedCustomRelays(ctx).size)
@@ -366,7 +369,7 @@ class SecureStorageTest {
         assertEquals("", AppSettings.relay(ctx))
         assertEquals(2, AppSettings.savedCustomRelays(ctx).size)
 
-        // Switching Pro -> Casual resets active custom relay to None while keeping saved relays & passwords.
+        // Switching Pro -> Casual overrides active relay to None while keeping saved relays & passwords for Advanced.
         AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
         AppSettings.selectCustomRelay(ctx, personal.id)
         assertEquals("10.0.0.5:9109", AppSettings.relay(ctx))
@@ -377,7 +380,7 @@ class SecureStorageTest {
         assertEquals("10.0.0.5:9109", preserved.endpoint)
         assertEquals("my-relay-secret", preserved.password)
         AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
-        assertEquals("", AppSettings.relay(ctx))
+        assertEquals("10.0.0.5:9109", AppSettings.relay(ctx))
         assertEquals(2, AppSettings.savedCustomRelays(ctx).size)
 
         // Known public and loopback relays allow blank password; loopback stays enabled for ESM tests.

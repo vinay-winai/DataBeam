@@ -5307,7 +5307,7 @@ fn basic_mode_fresh_install_vs_legacy_upgrade_and_random_code_default() {
 
 #[test]
 fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
-    use crate::UiMode;
+    use crate::{ConnectionDelayMode, CrocRoutePreference, UiMode};
     let _env = TestSettingsEnv::new();
     let mut app = DataBeamApp::default();
     let relay = SavedCustomCrocRelay {
@@ -5318,6 +5318,14 @@ fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
     app.croc_saved_relays.push(relay);
     app.croc_active_relay_id = Some("r1".to_string());
     app.sync_custom_croc_relay_cache();
+    app.croc_route_preference = CrocRoutePreference::AlwaysRelay;
+    app.skip_duplicate_files = true;
+    app.always_unwrap = false;
+    app.croc_copy_to_clipboard = false;
+    app.sendme_one_shot = false;
+    app.transfer_cleanup_days = 30;
+    app.transfer_history_cap = false;
+    app.connection_delay_mode = ConnectionDelayMode::ThirtySec;
     app.croc_verify_sas_send = true;
     app.croc_verify_sas_receive = true;
     app.view = AppView::Home;
@@ -5326,12 +5334,37 @@ fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
     assert!(app.is_basic_mode());
     assert!(app.onboarding_done);
     assert_eq!(app.view, AppView::Send);
-    assert!(app.croc_active_relay_id.is_none());
+    // Effective values in Basic always use safe defaults.
+    assert!(app.custom_croc_relay().is_none());
+    assert!(app.active_custom_croc_relay_and_password().unwrap().is_none());
+    assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::PreferRelayKeepLan);
+    assert!(!app.effective_skip_duplicate_files());
+    assert!(app.effective_always_unwrap());
+    assert!(app.effective_croc_copy_to_clipboard());
+    assert_eq!(app.effective_transfer_cleanup_days(), 7);
+    assert!(app.effective_transfer_history_cap());
+    assert_eq!(app.effective_connection_delay_mode(), ConnectionDelayMode::Auto);
+    assert!(app.effective_send_one_shot());
+    // Stored Advanced preferences stay intact for switching back.
+    assert_eq!(app.croc_active_relay_id.as_deref(), Some("r1"));
     assert_eq!(app.croc_saved_relays.len(), 1);
     assert_eq!(app.croc_saved_relays[0].id, "r1");
     assert!(app.croc_verify_sas_send);
     assert!(app.croc_verify_sas_receive);
     assert!(!app.basic_custom_code_expanded);
+    assert!(!app.basic_broadcast_mode);
+
+    app.apply_ui_mode(UiMode::Advanced);
+    app.selected_tool = SelectedTool::Sendme;
+    assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.9:9109"));
+    assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::AlwaysRelay);
+    assert!(app.effective_skip_duplicate_files());
+    assert!(!app.effective_always_unwrap());
+    assert!(!app.effective_croc_copy_to_clipboard());
+    assert_eq!(app.effective_transfer_cleanup_days(), 30);
+    assert!(!app.effective_transfer_history_cap());
+    assert_eq!(app.effective_connection_delay_mode(), ConnectionDelayMode::ThirtySec);
+    assert!(!app.effective_send_one_shot());
 }
 
 #[test]
@@ -5368,6 +5401,65 @@ fn basic_error_texts_map_cleanly_without_engine_jargon() {
     }
     assert!(crate::easy_sendme_code("1234-ocean-monkey").is_none());
     assert!(crate::normalize_sendme_ticket("1234-ocean-monkey").is_none());
+}
+
+#[test]
+fn basic_slow_and_down_sendme_relay_triggers_croc_backup() {
+    use crate::{CrocRoutePreference, SendmeRoute, Tool, ToolStatus, UiMode};
+    let _env = TestSettingsEnv::new();
+    assert!(DataBeamApp::is_sendme_relay_down_error("DERP relay lookup failed"));
+    assert!(DataBeamApp::is_sendme_relay_down_error("timed out waiting for iroh relay"));
+    assert!(!DataBeamApp::is_sendme_relay_down_error("wrong password"));
+    assert!(!DataBeamApp::is_sendme_relay_down_error("Transfer cancelled"));
+
+    let mut app = DataBeamApp::default();
+    app.tool_statuses = vec![ToolStatus {
+        tool: Tool::Croc,
+        available: true,
+        path: Some("croc".to_string()),
+        version: Some("11.7.5".to_string()),
+    }];
+    // Basic overrides any Advanced route preference to PreferRelayKeepLan.
+    for pref in [
+        CrocRoutePreference::Auto,
+        CrocRoutePreference::PreferDirect,
+        CrocRoutePreference::AlwaysRelay,
+        CrocRoutePreference::PreferRelayKeepLan,
+    ] {
+        app.croc_route_preference = pref;
+        app.apply_ui_mode(UiMode::Basic);
+        assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::PreferRelayKeepLan);
+        app.apply_ui_mode(UiMode::Advanced);
+        assert_eq!(app.effective_croc_route_preference(), pref);
+    }
+
+    app.apply_ui_mode(UiMode::Basic);
+    app.selected_tool = SelectedTool::EazySendme;
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.sendme_route = Some(SendmeRoute::Relay);
+    app.transfer_speed_bps = Some(120_000.0);
+
+    let t0 = std::time::Instant::now();
+    app.update_slow_relay_advisor(t0);
+    assert!(!app.slow_relay_croc_hint);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(119));
+    assert!(!app.slow_relay_croc_hint);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(120));
+    assert!(app.slow_relay_croc_hint);
+
+    // Switching back to fast speed before trigger resets window; resetting clears hint.
+    app.reset_transfer();
+    assert!(!app.slow_relay_croc_hint);
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::Transferring;
+    app.sendme_route = Some(SendmeRoute::Relay);
+    app.transfer_speed_bps = Some(120_000.0);
+    app.update_slow_relay_advisor(t0);
+    app.transfer_speed_bps = Some(900_000.0);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(60));
+    assert!(app.slow_relay_since.is_none());
+    assert!(!app.slow_relay_croc_hint);
 }
 
 #[test]

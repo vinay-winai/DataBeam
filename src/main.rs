@@ -641,6 +641,10 @@ struct DataBeamApp {
     ui_mode: UiMode,
     onboarding_done: bool,
     basic_custom_code_expanded: bool,
+    basic_broadcast_mode: bool,
+    active_send_one_shot: Option<bool>,
+    slow_relay_since: Option<Instant>,
+    slow_relay_croc_hint: bool,
     eazysendme_custom_code: String,
     eazysendme_random_code: bool,
     eazysendme_active_custom_code: Option<String>,
@@ -1223,6 +1227,10 @@ impl Default for DataBeamApp {
             ui_mode: UiMode::Advanced,
             onboarding_done: true,
             basic_custom_code_expanded: false,
+            basic_broadcast_mode: false,
+            active_send_one_shot: None,
+            slow_relay_since: None,
+            slow_relay_croc_hint: false,
             eazysendme_custom_code: String::new(),
             eazysendme_random_code: true,
             eazysendme_active_custom_code: None,
@@ -1471,7 +1479,7 @@ impl DataBeamApp {
         let was_running = self.transfer_state == TransferState::Running;
         self.poll_transfer();
         if let Some(code) = self.pending_croc_clipboard_code.take() {
-            if self.croc_copy_to_clipboard {
+            if self.effective_croc_copy_to_clipboard() {
                 ctx.copy_text(code);
             }
         }
@@ -1523,6 +1531,7 @@ impl DataBeamApp {
         self.maybe_trigger_croc_update_check(ctx);
         self.expire_ticket_verification(Instant::now());
         self.expire_sas_reject(Instant::now());
+        self.update_slow_relay_advisor(Instant::now());
         self.poll_pairing(ctx);
 
         let mut window_minimized = ctx.input(|i| i.viewport().minimized == Some(true));

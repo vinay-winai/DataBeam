@@ -43,20 +43,45 @@ class BasicProfileTest {
         }
     }
 
-    @Test fun basicProfilePreservesCustomRelaysAndSasPreference() {
+    @Test fun basicProfilePreservesAllAdvancedSettingsNonDestructively() {
         val ctx = env.newContext(reuseSingleDir = true)
         AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
         val saved = AppSettings.upsertCustomRelay(ctx, null, "10.0.0.5:9109", "secret").getOrThrow()
+        AppSettings.setCrocRoutePreference(ctx, CrocRoutePreference.ALWAYS_RELAY)
+        AppSettings.setSkipDuplicateFiles(ctx, true)
+        AppSettings.setBroadcast(ctx, true)
+        AppSettings.setUnwrapPayload(ctx, false)
+        AppSettings.setCleanupDays(ctx, 30)
+        AppSettings.setHistoryCapEnabled(ctx, false)
+        AppSettings.setConnectionDelayMode(ctx, ConnectionDelayMode.THIRTY_SEC)
         AppSettings.setVerifySas(ctx, "send", true)
         AppSettings.setVerifySas(ctx, "receive", true)
 
         AppSettings.applySettingsProfile(ctx, SettingsProfile.CASUAL)
         assertTrue(AppSettings.isBasicProfile(ctx))
+        // Effective values in Basic always use safe defaults.
         assertEquals("", AppSettings.relay(ctx))
+        assertEquals(CrocRoutePreference.PREFER_RELAY_KEEP_LAN, AppSettings.crocRoutePreference(ctx))
+        assertFalse(AppSettings.skipDuplicateFiles(ctx))
+        assertFalse(AppSettings.broadcast(ctx))
+        assertTrue(AppSettings.unwrapPayload(ctx))
+        assertEquals(7, AppSettings.cleanupDays(ctx))
+        assertTrue(AppSettings.historyCapEnabled(ctx))
+        assertEquals(ConnectionDelayMode.AUTO, AppSettings.connectionDelayMode(ctx))
         assertEquals(listOf(saved.id), AppSettings.savedCustomRelays(ctx).map { it.id })
-        // Preserved for switching back to Advanced (ignored while Basic is active).
         assertTrue(AppSettings.verifySas(ctx, "send"))
         assertTrue(AppSettings.verifySas(ctx, "receive"))
+
+        // Switching back to Advanced restores every saved preference verbatim.
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
+        assertEquals("10.0.0.5:9109", AppSettings.relay(ctx))
+        assertEquals(CrocRoutePreference.ALWAYS_RELAY, AppSettings.crocRoutePreference(ctx))
+        assertTrue(AppSettings.skipDuplicateFiles(ctx))
+        assertTrue(AppSettings.broadcast(ctx))
+        assertFalse(AppSettings.unwrapPayload(ctx))
+        assertEquals(30, AppSettings.cleanupDays(ctx))
+        assertFalse(AppSettings.historyCapEnabled(ctx))
+        assertEquals(ConnectionDelayMode.THIRTY_SEC, AppSettings.connectionDelayMode(ctx))
     }
 
     @Test fun basicTransferLabelsContainNoEngineJargon() {

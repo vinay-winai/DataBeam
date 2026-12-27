@@ -236,7 +236,7 @@ impl DataBeamApp {
         explained_error: &str,
         ticket_expired: bool,
     ) {
-        if self.connection_delay_mode == ConnectionDelayMode::ThirtySec {
+        if self.effective_connection_delay_mode() == ConnectionDelayMode::ThirtySec {
             return;
         }
         if Self::is_seven_sec_timeout_failure(
@@ -548,6 +548,7 @@ impl DataBeamApp {
     }
 
     pub(crate) fn update_native_receive_entry(&mut self, output: Option<(PathBuf, bool)>) {
+        let unwrap = self.effective_always_unwrap();
         let (Some(history), Some(entry)) = (Self::croc_history_path(), &mut self.native_receive_entry) else { return; };
         if entry.complete { return; }
         let done = self.transfer_done_bytes.unwrap_or(entry.done);
@@ -565,14 +566,14 @@ impl DataBeamApp {
         let result = match output {
             Some((path, wrapped)) => {
                 self.native_receive_draft = None;
-                croc_history::finish_native(&history, entry, blob_cleanup::absolute(&path), wrapped, self.always_unwrap)
+                croc_history::finish_native(&history, entry, blob_cleanup::absolute(&path), wrapped, unwrap)
             }
             None => entry.save_progress(&history),
         };
         if let Err(error) = result {
             self.show_toast(format!("Receive history: {error}"), ERROR);
         } else if finished {
-            if self.transfer_history_cap {
+            if self.effective_transfer_history_cap() {
                 let keep_id = self.native_receive_entry.as_ref().map(|e| e.id.as_str());
                 croc_history::cap_receives(&history, HISTORY_CAP_PER_DIRECTION, keep_id);
             }
@@ -1462,7 +1463,7 @@ impl DataBeamApp {
                                 {
                                     let mut wait = self.connection_wait_duration();
                                     if status == SENDME_METADATA_STATUS
-                                        && self.connection_delay_mode != ConnectionDelayMode::SevenSec
+                                        && self.effective_connection_delay_mode() != ConnectionDelayMode::SevenSec
                                     {
                                         wait = wait.max(std::time::Duration::from_secs(
                                             VPN_CONNECTION_TIMEOUT_SECS,
@@ -1523,7 +1524,7 @@ impl DataBeamApp {
                             }
                             TransferMsg::PeerVpn(active) => {
                                 self.peer_vpn_detected = active;
-                                if active && self.connection_delay_mode != ConnectionDelayMode::SevenSec {
+                                if active && self.effective_connection_delay_mode() != ConnectionDelayMode::SevenSec {
                                     if self.active_transfer_wait_secs < VPN_CONNECTION_TIMEOUT_SECS {
                                         self.active_transfer_wait_secs = VPN_CONNECTION_TIMEOUT_SECS;
                                     }
@@ -1875,9 +1876,9 @@ impl DataBeamApp {
                                                     confirm_sas,
                                                     sas_resume_token: None,
                                                     local_vpn: self.vpn_detected,
-                                                    allow_peer_vpn_wait: self.connection_delay_mode
+                                                    allow_peer_vpn_wait: self.effective_connection_delay_mode()
                                                         != ConnectionDelayMode::SevenSec,
-                                                    disable_clipboard: !self.croc_copy_to_clipboard,
+                                                    disable_clipboard: !self.effective_croc_copy_to_clipboard(),
                                                     relay_password: None,
                                                     easy_sendme: true,
                                                     relay: self.easy_sendme_croc_relay(),
@@ -1900,7 +1901,7 @@ impl DataBeamApp {
                                         if self.selected_tool == SelectedTool::Croc
                                             && self.active_transfer_is_send()
                                             && !self.croc_browser_send
-                                            && self.croc_copy_to_clipboard
+                                            && self.effective_croc_copy_to_clipboard()
                                             && self.active_custom_croc_relay_and_password()
                                                 .is_ok_and(|cfg| cfg.is_some_and(|(_, pass)| pass.is_some()))
                                         {
@@ -2118,7 +2119,7 @@ impl DataBeamApp {
                                     }
                                     if self.selected_tool == SelectedTool::Sendme
                                         && self.active_transfer_is_send()
-                                        && !self.sendme_one_shot
+                                        && !self.effective_send_one_shot()
                                     {
                                         self.update_send_history(true, None);
                                         self.invalidate_history_cache();
@@ -2166,8 +2167,18 @@ impl DataBeamApp {
                             TransferMsg::SendmeRecommendCroc(e) => {
                                 self.clear_verification_deadlines();
                                 if self.transfer_state != TransferState::Completed {
-                                    self.sendme_suggest_croc = true;
-                                    self.fail_transfer(e);
+                                    if self.is_basic_mode()
+                                        && self.active_transfer_is_send()
+                                        && self.selected_tool == SelectedTool::EazySendme
+                                        && self.transfer_code.is_none()
+                                        && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
+                                    {
+                                        self.switch_basic_send_to_croc_backup("Trying backup route...");
+                                        return;
+                                    } else {
+                                        self.sendme_suggest_croc = true;
+                                        self.fail_transfer(e);
+                                    }
                                 }
                             }
                             TransferMsg::Error(e) => {
@@ -2204,6 +2215,18 @@ impl DataBeamApp {
                                     // Serve mode: non-fatal per-cycle sender failure, restart cleanly.
                                     restart_sendme_serve = true;
                                     break;
+                                } else if self.is_basic_mode()
+                                    && self.active_transfer_is_send()
+                                    && matches!(self.selected_tool, SelectedTool::EazySendme | SelectedTool::Sendme)
+                                    && Self::is_sendme_relay_down_error(&e)
+                                    && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
+                                {
+                                    if self.transfer_code.is_none() {
+                                        self.switch_basic_send_to_croc_backup("Trying backup route...");
+                                        return;
+                                    }
+                                    self.sendme_suggest_croc = true;
+                                    self.fail_transfer(e);
                                 } else {
                                     self.fail_transfer(e);
                                 }
@@ -2538,7 +2561,7 @@ impl DataBeamApp {
         let wait_duration = self.begin_transfer_wait_budget(is_send, !is_auto, peer_vpn);
         self.local_vpn_flag
             .store(self.vpn_detected, std::sync::atomic::Ordering::Relaxed);
-        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
+        let allow_peer_vpn_wait = self.effective_connection_delay_mode() != ConnectionDelayMode::SevenSec;
         (wait_duration, verify_sas, allow_peer_vpn_wait)
     }
 
@@ -2694,7 +2717,7 @@ impl DataBeamApp {
         let (wait_duration, verify_sas, allow_peer_vpn_wait) =
             self.init_transfer_session(true, is_auto, !is_basic && self.croc_verify_sas_send, false);
         let croc_confirm_sas = !self.croc_browser_send && verify_sas;
-        let known_total = self.known_total_size().filter(|_| !self.skip_duplicate_files);
+        let known_total = self.known_total_size().filter(|_| !self.effective_skip_duplicate_files());
 
         match self.selected_tool {
             SelectedTool::Croc => {
@@ -2718,7 +2741,7 @@ impl DataBeamApp {
                     route_preference: if self.croc_browser_send {
                         CrocRoutePreference::Auto
                     } else {
-                        self.croc_route_preference
+                        self.effective_croc_route_preference()
                     },
                     text_value: croc_text_validated,
                     confirm_sas: croc_confirm_sas,
@@ -2727,10 +2750,10 @@ impl DataBeamApp {
                         .flatten(),
                     local_vpn: self.vpn_detected,
                     allow_peer_vpn_wait,
-                    disable_clipboard: !self.croc_copy_to_clipboard,
+                    disable_clipboard: !self.effective_croc_copy_to_clipboard(),
                     relay_password,
                     easy_sendme: false,
-                    skip_duplicates: self.skip_duplicate_files,
+                    skip_duplicates: self.effective_skip_duplicate_files(),
                     relay,
                     browser_send: self.croc_browser_send,
                     reconnect_timeout: Some(wait_duration),
@@ -2747,9 +2770,11 @@ impl DataBeamApp {
                 self.attach_transfer_stream(rx, handle);
             }
             SelectedTool::Sendme => {
+                let one_shot = self.effective_send_one_shot();
+                self.active_send_one_shot = Some(one_shot);
                 let opts = SendmeSendOptions {
                     paths: self.send_paths(),
-                    one_shot: self.sendme_one_shot,
+                    one_shot,
                     blob_dir: self.effective_sendme_send_blob_dir(),
                     local_vpn: self.vpn_detected,
                     local_vpn_flag: Some(std::sync::Arc::clone(&self.local_vpn_flag)),
@@ -2758,7 +2783,7 @@ impl DataBeamApp {
                 self.begin_send_history(None, None, known_total.unwrap_or(0), is_auto);
                 let (rx, handle) = backend::spawn_sendme_sender(
                     opts,
-                    self.skip_duplicate_files,
+                    self.effective_skip_duplicate_files(),
                     backend::NativeRelayModeOption::Default,
                 );
                 self.attach_transfer_stream(rx, handle);
@@ -2792,7 +2817,7 @@ impl DataBeamApp {
                 self.begin_send_history(None, code, known_total.unwrap_or(0), is_auto);
                 let (rx, handle) = backend::spawn_sendme_sender(
                     opts,
-                    self.skip_duplicate_files,
+                    self.effective_skip_duplicate_files(),
                     backend::NativeRelayModeOption::Default,
                 );
                 self.attach_transfer_stream(rx, handle);
@@ -2990,7 +3015,7 @@ impl DataBeamApp {
                             destination,
                             &binary,
                             None,
-                            self.always_unwrap,
+                            self.effective_always_unwrap(),
                             backend::CrocReceiveOptions {
                                 code: parsed.code,
                                 confirm_sas: verify_sas,

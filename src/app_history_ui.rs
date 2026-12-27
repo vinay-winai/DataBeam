@@ -476,7 +476,7 @@ impl DataBeamApp {
                             self.effective_wait_for_direction(false, true, apply_peer_vpn);
                         let wait_duration = std::time::Duration::from_secs(wait_secs);
                         let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);
-                        let allow_peer_vpn_wait = self.connection_delay_mode != ConnectionDelayMode::SevenSec;
+                        let allow_peer_vpn_wait = self.effective_connection_delay_mode() != ConnectionDelayMode::SevenSec;
                         let req = PendingCrocResume {
                             directory: directory.clone(),
                             entry_id: entry.id.clone(),
@@ -631,7 +631,7 @@ impl DataBeamApp {
             fresh_entry.destination.clone(),
             &req.binary,
             Some(fresh_entry),
-            self.always_unwrap,
+            self.effective_always_unwrap(),
             backend::CrocReceiveOptions {
                 code: code.clone(),
                 confirm_sas: req.verify_sas,

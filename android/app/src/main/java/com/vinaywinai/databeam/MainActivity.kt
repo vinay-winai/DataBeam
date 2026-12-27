@@ -1098,7 +1098,7 @@ class MainActivity:ComponentActivity() {
             text="Broadcast · keep sharing for multiple receivers";setTextColor(ink)
             buttonTintList=tintOf()
             isChecked=savedInstanceState?.getBoolean("broadcast") ?: if(current.optString("mode")=="Sendme" && current.optString("action")=="send" && current.optString("status") in listOf("running","stopping"))current.optBoolean("broadcast") else AppSettings.broadcast(this@MainActivity)
-            setOnCheckedChangeListener{_,checked->if(!configurationLocked())AppSettings.setBroadcast(this@MainActivity,checked)}
+            setOnCheckedChangeListener{_,checked->if(!configurationLocked() && !AppSettings.isBasicProfile(this@MainActivity))AppSettings.setBroadcast(this@MainActivity,checked)}
             sendPanel.addView(this)
         }
         verifySasSendChoice=sasCheckBox(sendPanel,isSend=true)
@@ -1728,13 +1728,15 @@ class MainActivity:ComponentActivity() {
         enginePanel.visibility=if(!isBasic && setupPage && (AppSettings.isProProfile(this) || temporaryEngine!=null))View.VISIBLE else View.GONE
         showTransferPage()
         if(selected!="Croc"){browserSend=false;quickCrocRelayKeepLan=false}
+        val basicGroupShare=isBasic && tab=="send" && selected=="Sendme" && broadcastChoice.isChecked && !inlineTransfer
         if(isBasic){
-            browserGuidance.text="Share files or text with anyone using a web browser. Tap Send to get a link or QR code."
+            browserGuidance.text=if(basicGroupShare)"Share one code with multiple people. Keeps sharing until you tap Cancel."
+                else "Share files or text with anyone using a web browser. Tap Send to get a link or QR code."
         }else{
             browserGuidance.text="Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR."
             android.text.util.Linkify.addLinks(browserGuidance,android.text.util.Linkify.WEB_URLS)
         }
-        browserGuidance.visibility=if(tab=="send" && selected=="Croc" && browserSend && !inlineTransfer)View.VISIBLE else View.GONE
+        browserGuidance.visibility=if(basicGroupShare || (tab=="send" && selected=="Croc" && browserSend && !inlineTransfer))View.VISIBLE else View.GONE
         if(codeMode!=selected){
             if(codeMode.isNotEmpty())flushPendingSendCodeSave()
             codeMode=selected;setSendCodeQuietly(AppSettings.code(this,selected))
@@ -1781,7 +1783,7 @@ class MainActivity:ComponentActivity() {
             updateRecentVisibility(selected,hideSendCode)
         }
         val croc=selectedMode()=="Croc"
-        contentSwitch.visibility=if(isBasic && !browserSend)View.VISIBLE else if(croc)View.VISIBLE else View.GONE
+        contentSwitch.visibility=if(isBasic && !browserSend && !basicGroupShare)View.VISIBLE else if(croc)View.VISIBLE else View.GONE
         val textMode=croc && sendKind=="text"
         updateShareSwitchChip()
         fileSelectionPanel.visibility=if(textMode)View.GONE else View.VISIBLE

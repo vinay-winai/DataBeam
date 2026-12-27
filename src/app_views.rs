@@ -1141,20 +1141,34 @@ impl DataBeamApp {
                 ui.add_enabled_ui(!send_locked, |ui| {
                     ui.horizontal(|ui| {
                         let is_text = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
-                        let files_color = if !is_text { EAZYSENDME_COLOR } else { p.bg_button_muted };
+                        let is_group = self.selected_tool == SelectedTool::Sendme && self.basic_broadcast_mode;
+                        let files_color = if !is_text && !is_group { EAZYSENDME_COLOR } else { p.bg_button_muted };
                         let text_color = if is_text { EAZYSENDME_COLOR } else { p.bg_button_muted };
-                        if accent_button_sized(ui, "Files", files_color, Vec2::new(82.0, 28.0)).clicked() && is_text {
+                        if accent_button_sized(ui, "Files", files_color, Vec2::new(82.0, 28.0)).clicked() && (is_text || is_group) {
                             self.croc_text_mode = false;
+                            self.basic_broadcast_mode = false;
                             if !self.croc_browser_send {
                                 self.selected_tool = SelectedTool::EazySendme;
                             }
                         }
                         if accent_button_sized(ui, "Text", text_color, Vec2::new(82.0, 28.0)).clicked() && !is_text {
                             self.send_items.clear();
+                            self.basic_broadcast_mode = false;
                             self.croc_text_mode = true;
                             self.selected_tool = SelectedTool::Croc;
                         }
                     });
+                    if !self.croc_browser_send && !(self.selected_tool == SelectedTool::Croc && self.croc_text_mode) {
+                        ui.add_space(4.0);
+                        let mut group_share = self.basic_broadcast_mode;
+                        if widgets::checkbox(ui, &mut group_share, "Send to multiple people", EAZYSENDME_COLOR).changed() {
+                            self.basic_broadcast_mode = group_share;
+                            self.selected_tool = if group_share { SelectedTool::Sendme } else { SelectedTool::EazySendme };
+                        }
+                        if self.basic_broadcast_mode {
+                            ui.label(RichText::new("Anyone with this code can download until you tap Cancel.").size(11.0).color(p.text_muted));
+                        }
+                    }
                 });
             }
         } else {
@@ -1584,7 +1598,7 @@ impl DataBeamApp {
                     );
                 }
                 let enabled = if is_basic {
-                    if !self.basic_custom_code_expanded || self.croc_browser_send {
+                    if !self.basic_custom_code_expanded || self.croc_browser_send || self.selected_tool == SelectedTool::Sendme {
                         true
                     } else if self.selected_tool == SelectedTool::Croc {
                         self.croc_custom_code.trim().is_empty()
@@ -2033,10 +2047,9 @@ impl DataBeamApp {
                 TransferState::Idle => {}
                 TransferState::Running => {
                     let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
-                    let sendme_serve_mode = !is_basic
-                        && self.selected_tool == SelectedTool::Sendme
+                    let sendme_serve_mode = self.selected_tool == SelectedTool::Sendme
                         && self.view == AppView::Send
-                        && !self.sendme_one_shot;
+                        && !self.effective_send_one_shot();
                     let effective_progress = self.effective_progress();
                     let total = self.transfer_total_bytes.unwrap_or(0);
                     let mut done = self.transfer_done_bytes.unwrap_or(0);
@@ -2061,10 +2074,14 @@ impl DataBeamApp {
                             match self.transfer_phase {
                                 _ if self.ticket_verification_deadline.is_some() => "Connecting...",
                                 TransferPhase::Preparing | TransferPhase::EazySharingTicket => "Preparing...",
-                                TransferPhase::WaitingForReceiver | TransferPhase::EazyWaitingForPeer => "Waiting for the other device...",
+                                TransferPhase::WaitingForReceiver | TransferPhase::EazyWaitingForPeer => {
+                                    if sendme_serve_mode { "Waiting for others to join..." } else { "Waiting for the other device..." }
+                                }
                                 TransferPhase::Transferring => {
                                     if self.view == AppView::Receive {
                                         if effective_progress >= 0.999 { "Saving..." } else { "Receiving..." }
+                                    } else if sendme_serve_mode {
+                                        "Sharing with multiple people..."
                                     } else {
                                         "Sending..."
                                     }
@@ -2242,16 +2259,28 @@ impl DataBeamApp {
                         }
                     } else if sendme_serve_mode {
                         let active = self.sendme_active_transfers;
-                        let transfer_word = if active == 1 { "transfer" } else { "transfers" };
-                        let status_line = match self.transfer_phase {
-                            TransferPhase::Preparing => "Preparing broadcast session...",
-                            TransferPhase::Transferring if active > 0 => "Broadcast mode active",
-                            _ => "Broadcast mode waiting for receivers...",
+                        let transfer_word = if active == 1 { "person" } else { "people" };
+                        let status_line = if is_basic {
+                            match self.transfer_phase {
+                                TransferPhase::Preparing => "Preparing...",
+                                TransferPhase::Transferring if active > 0 => "Sharing with multiple people",
+                                _ => "Anyone with this code can download until you tap Cancel.",
+                            }
+                        } else {
+                            match self.transfer_phase {
+                                TransferPhase::Preparing => "Preparing broadcast session...",
+                                TransferPhase::Transferring if active > 0 => "Broadcast mode active",
+                                _ => "Broadcast mode waiting for receivers...",
+                            }
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(status_line).size(10.0).color(p.text_secondary));
                             ui.label(
-                                RichText::new(format!("{} {} in progress", active, transfer_word))
+                                RichText::new(if is_basic {
+                                    format!("{active} {transfer_word} downloading")
+                                } else {
+                                    format!("{} {} in progress", active, if active == 1 { "transfer" } else { "transfers" })
+                                })
                                     .size(10.0)
                                     .color(p.text_muted),
                             );
@@ -2348,7 +2377,29 @@ impl DataBeamApp {
                 }
             }
 
-            if !is_basic {
+            if is_basic && self.slow_relay_croc_hint
+                && self.transfer_state == TransferState::Running
+                && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
+            {
+                ui.add_space(6.0);
+                if self.view == AppView::Send {
+                    ui.label(RichText::new("Transfer is slow on this connection.").color(p.warning_text).size(12.0));
+                    if tone_button(ui, "Try faster route", Some(UiIcon::Send), SemanticTone::Info, ButtonSize::Small).clicked() {
+                        wants_croc = true;
+                    }
+                } else {
+                    ui.label(RichText::new("Transfer is slow on this connection. Ask the sender to tap Try faster route and share the new code.").color(p.warning_text).size(12.0));
+                }
+            } else if is_basic && self.sendme_suggest_croc
+                && self.view == AppView::Send
+                && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
+            {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Couldn't connect on the regular route.").color(p.warning_text).size(12.0));
+                if tone_button(ui, "Try backup route", Some(UiIcon::Send), SemanticTone::Info, ButtonSize::Small).clicked() {
+                    wants_croc = true;
+                }
+            } else if !is_basic {
             if let Some(message) = &self.croc_relay_notice {
                 ui.add_space(6.0);
                 ui.label(RichText::new(message).color(p.warning_text).size(12.0));
@@ -2452,31 +2503,39 @@ impl DataBeamApp {
         } else if wants_croc {
             Some((
                 SelectedTool::Croc,
-                "Croc selected. Ask the sender to share a Croc code instead.",
+                if is_basic {
+                    "Trying backup route..."
+                } else {
+                    "Croc selected. Ask the sender to share a Croc code instead."
+                },
             ))
         } else {
             None
         };
         if let Some((target, toast)) = fallback {
-            let keep_items = if self.view == AppView::Send
-                && !(self.selected_tool == SelectedTool::Croc && self.croc_text_mode)
-            {
-                std::mem::take(&mut self.send_items)
+            if is_basic && wants_croc && self.view == AppView::Send {
+                self.switch_basic_send_to_croc_backup("New code ready - share it with the other device.");
             } else {
-                Vec::new()
-            };
-            self.reset_transfer();
-            self.switch_tool(target);
-            if !keep_items.is_empty() {
-                self.send_items = keep_items;
-                if target == SelectedTool::Croc {
-                    self.croc_text_mode = false;
+                let keep_items = if self.view == AppView::Send
+                    && !(self.selected_tool == SelectedTool::Croc && self.croc_text_mode)
+                {
+                    std::mem::take(&mut self.send_items)
+                } else {
+                    Vec::new()
+                };
+                self.reset_transfer();
+                self.switch_tool(target);
+                if !keep_items.is_empty() {
+                    self.send_items = keep_items;
+                    if target == SelectedTool::Croc {
+                        self.croc_text_mode = false;
+                    }
                 }
+                if self.view == AppView::Receive {
+                    self.receive_code.clear();
+                }
+                self.show_toast(toast.into(), WARNING);
             }
-            if self.view == AppView::Receive {
-                self.receive_code.clear();
-            }
-            self.show_toast(toast.into(), WARNING);
         }
         if wants_show_qr {
             self.croc_qr_popup_open = true;

@@ -252,10 +252,12 @@ object TransferLabels {
             "stopping"->if(receiving)"Saving progress so you can continue later." else "Stopping…"
             "running"->when {
                 s.optBoolean("troubleshooting")->"Finding the best connection…"
-                senderFinished(s)->"Sent successfully."
+                senderFinished(s)->if(broadcast(s))"Sent. Still sharing until you tap Cancel." else "Sent successfully."
                 s.optString("phase")=="Waiting for receiver"->
                     if(s.optString("mode")=="Croc" && s.optBoolean("browserSend"))
                         "Share this link or QR code with the other device."
+                    else if(broadcast(s))
+                        "Anyone with this code can download until you tap Cancel."
                     else
                         "Open DataBeam on the other device, tap Receive, and enter this code."
                 s.optString("phase") in listOf("Verifying files","Verifying and saving","Saving files")->"Almost done — saving your files."

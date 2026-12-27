@@ -127,6 +127,9 @@ internal fun MainActivity.showQuickActions(){
         sheetAction("Send to web browser","Share a link anyone can open",R.drawable.ic_globe,MainActivity.ButtonTone.SECONDARY){
             runCatching{quickAction(3)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
         }
+        sheetAction("Send to multiple people","Share one code with a group",R.drawable.ic_broadcast){
+            runCatching{quickAction(2)}.onFailure{alert(it.message ?: "Cannot change the active transfer")}
+        }
     }else if(tab=="receive"){
         sectionLabel("RECEIVE")
         sheetAction("Receive via Croc relay","Transfer code · direct or relay",R.drawable.ic_receive,MainActivity.ButtonTone.INFO){

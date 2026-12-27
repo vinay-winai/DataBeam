@@ -171,7 +171,12 @@ object AppSettings {
             }
         }
     }
-    fun settingsProfile(c:Context)=SettingsProfile.fromStored(optStringOrNull(readStore(c),"settingsProfile"))
+    private fun effectiveProfile(store:JSONObject):SettingsProfile {
+        if(store.has("settingsProfile")) return SettingsProfile.fromStored(optStringOrNull(store,"settingsProfile"))
+        val hasLegacyRelay=optString(store,"relay","").isNotBlank() || optString(store,"activeCustomCrocRelayId","").isNotBlank()
+        return if(hasLegacyRelay) SettingsProfile.PRO else SettingsProfile.CASUAL
+    }
+    fun settingsProfile(c:Context)=effectiveProfile(readStore(c))
     fun isProProfile(c:Context)=settingsProfile(c)==SettingsProfile.PRO
     fun isBasicProfile(c:Context)=!isProProfile(c)
     /** True on upgraded installs (any saved preference exists) or once chosen on first run. */
@@ -182,18 +187,12 @@ object AppSettings {
     @Synchronized fun applySettingsProfile(c:Context,profile:SettingsProfile) {
         updateStore(c,sync=true,"Could not save settings profile"){settings->
             settings.put("profileChosen",true)
-            when(profile){
-                SettingsProfile.CASUAL->{
-                    settings.put("settingsProfile",SettingsProfile.CASUAL.name)
-                    for(key in transferDefaultKeys) {
-                        if(key != "customCrocRelays") settings.remove(key)
-                    }
-                }
-                SettingsProfile.PRO->{
-                    settings.put("settingsProfile",SettingsProfile.PRO.name)
+            settings.put("settingsProfile",profile.name)
+            if(profile==SettingsProfile.PRO){
+                if(!settings.has("disabledEngines") && !settings.has("disabledEngine") && !settings.has("easySendMeEnabled")){
                     settings.put("disabledEngines",JSONArray())
-                    settings.remove("disabledEngine")
-                    settings.remove("easySendMeEnabled")
+                }
+                if(!settings.has("crocRoutePreference")){
                     settings.put("crocRoutePreference",CrocRoutePreference.PREFER_DIRECT.name)
                 }
             }
@@ -215,6 +214,7 @@ object AppSettings {
     }
     private fun disabledEngines(c:Context):Set<String> {
         val settings=readStore(c)
+        if(!isProProfile(settings)) return EngineOptions.hiddenByDefault
         optStringSetOrNull(settings,"disabledEngines")?.let{return it}
         if(!settings.has("disabledEngine") && !settings.has("easySendMeEnabled") && !settings.has("defaultEngine")){
             return EngineOptions.hiddenByDefault
@@ -224,6 +224,8 @@ object AppSettings {
             if(!optBoolean(settings,"easySendMeEnabled",true))add("EasySendMe")
         }
     }
+    private fun isProProfile(settings:JSONObject)=effectiveProfile(settings)==SettingsProfile.PRO
+    private fun isBasicProfile(settings:JSONObject)=!isProProfile(settings)
     fun modes(c:Context)=EngineOptions.modes(disabledEngines(c))
     fun engineEnabled(c:Context,engine:String)=engine in modes(c)
     @Synchronized fun setEngineEnabled(c:Context,engine:String,enabled:Boolean){
@@ -284,6 +286,7 @@ object AppSettings {
 
     fun activeCustomRelayId(c:Context):String? {
         val store=readStore(c)
+        if(isBasicProfile(store))return null
         val saved=parseSavedCustomRelays(store)
         if(saved.isEmpty())return null
         val explicit=optStringOrNull(store,"activeCustomCrocRelayId")?.trim()?.takeIf{it.isNotEmpty()}
@@ -400,6 +403,7 @@ object AppSettings {
 
     fun relay(c:Context):String {
         val store=readStore(c)
+        if(isBasicProfile(store))return ""
         val active=activeCustomRelay(c)
         if(active!=null) return active.endpoint
         if(!store.has("customCrocRelays")) return optString(store,"relay","").trim()
@@ -424,9 +428,17 @@ object AppSettings {
             }
         }
     }
-    fun crocRoutePreference(c:Context)=CrocRoutePreference.fromStored(optStringOrNull(readStore(c),"crocRoutePreference"))
+    fun crocRoutePreference(c:Context):CrocRoutePreference {
+        val store=readStore(c)
+        return if(isBasicProfile(store))CrocRoutePreference.PREFER_RELAY_KEEP_LAN
+        else CrocRoutePreference.fromStored(optStringOrNull(store,"crocRoutePreference"))
+    }
     fun setCrocRoutePreference(c:Context,value:CrocRoutePreference){updateStore(c,sync=false){it.put("crocRoutePreference",value.name)}}
-    fun connectionDelayMode(c:Context)=ConnectionDelayMode.fromStored(optStringOrNull(readStore(c),"connectionDelayMode"))
+    fun connectionDelayMode(c:Context):ConnectionDelayMode {
+        val store=readStore(c)
+        return if(isBasicProfile(store))ConnectionDelayMode.AUTO
+        else ConnectionDelayMode.fromStored(optStringOrNull(store,"connectionDelayMode"))
+    }
     fun setConnectionDelayMode(c:Context,value:ConnectionDelayMode){
         updateStore(c,sync=false){
             it.put("connectionDelayMode",value.name)
@@ -451,16 +463,23 @@ object AppSettings {
         }
         return consumed
     }
-    fun broadcast(c:Context)=optBoolean(readStore(c),"sendmeBroadcast",false)
+    fun broadcast(c:Context):Boolean {
+        val store=readStore(c)
+        return !isBasicProfile(store) && optBoolean(store,"sendmeBroadcast",false)
+    }
     fun setBroadcast(c:Context,value:Boolean){updateStore(c,sync=false){it.put("sendmeBroadcast",value)}}
     fun verifySas(c:Context,action:String)=optBoolean(readStore(c),if(action=="send")"verifySasSend" else "verifySasReceive",false)
     fun setVerifySas(c:Context,action:String,value:Boolean){
         if(action !in listOf("send","receive"))return
         updateStore(c,sync=false){it.put(if(action=="send")"verifySasSend" else "verifySasReceive",value)}
     }
-    fun skipDuplicateFiles(c:Context)=optBoolean(readStore(c),"skipDuplicateFiles",false)
+    fun skipDuplicateFiles(c:Context):Boolean {
+        val store=readStore(c)
+        return !isBasicProfile(store) && optBoolean(store,"skipDuplicateFiles",false)
+    }
     fun unwrapPayload(c:Context)=readStore(c).let{
-        if(it.has("unwrapPayload"))optBoolean(it,"unwrapPayload",true)
+        if(isBasicProfile(it))true
+        else if(it.has("unwrapPayload"))optBoolean(it,"unwrapPayload",true)
         else if(it.has("unwrapCroc") || it.has("unwrapSendme"))
             optBoolean(it,"unwrapCroc",false) || optBoolean(it,"unwrapSendme",false)
         else true
@@ -471,9 +490,16 @@ object AppSettings {
     fun unwrapCroc(c:Context)=unwrapPayload(c)
     fun unwrapSendme(c:Context)=unwrapPayload(c)
     fun setSkipDuplicateFiles(c:Context,value:Boolean){updateStore(c,sync=false){it.put("skipDuplicateFiles",value)}}
-    fun cleanupDays(c:Context)=optInt(readStore(c),"transferCleanupDays",7).takeIf{it==7 || it==30} ?: 0
+    fun cleanupDays(c:Context):Int {
+        val store=readStore(c)
+        return if(isBasicProfile(store))7
+        else optInt(store,"transferCleanupDays",7).takeIf{it==7 || it==30} ?: 0
+    }
     fun setCleanupDays(c:Context,days:Int){updateStore(c,sync=false){it.put("transferCleanupDays",days)}}
-    fun historyCapEnabled(c:Context)=optBoolean(readStore(c),"transferHistoryCap",true)
+    fun historyCapEnabled(c:Context):Boolean {
+        val store=readStore(c)
+        return if(isBasicProfile(store))true else optBoolean(store,"transferHistoryCap",true)
+    }
     fun setHistoryCapEnabled(c:Context,enabled:Boolean){updateStore(c,sync=false){it.put("transferHistoryCap",enabled)}}
     internal fun themeMode(c:Context)=ThemeTokens.Mode.fromWire(optString(readStore(c),"themeMode",ThemeTokens.Mode.DARK.wire))
     internal fun setThemeMode(c:Context,mode:ThemeTokens.Mode){updateStore(c,sync=false){it.put("themeMode",mode.wire)}}
