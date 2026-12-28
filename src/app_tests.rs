@@ -5591,3 +5591,299 @@ fn basic_mode_preserves_sas_custom_codes_and_guards_backup_and_relay_errors() {
     assert_eq!(app.selected_tool, SelectedTool::Sendme);
     assert!(app.basic_broadcast_mode);
 }
+
+#[test]
+fn basic_mode_reopened_send_history_and_backup_failover_e2e() {
+    use crate::{
+        croc_history, theme, CrocRoutePreference, SendDraft, ThemeMode, Tool, ToolStatus, UiMode,
+    };
+    let _env = TestSettingsEnv::new();
+    let ctx = egui::Context::default();
+    theme::configure_fonts(&ctx);
+    theme::apply_theme_mode(&ctx, ThemeMode::Dark);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 820.0));
+    let capture = |f: &mut dyn FnMut(&egui::Context)| -> String {
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            texts.clear();
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let out = ctx.run(input, |c| f(c));
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    texts.push(t.galley.text().to_owned());
+                }
+            }
+        }
+        texts.join(" | ")
+    };
+
+    let mut app = DataBeamApp::default();
+    app.tool_statuses = vec![ToolStatus {
+        tool: Tool::Croc,
+        available: true,
+        path: Some("croc".to_string()),
+        version: Some("11.7.5".to_string()),
+    }];
+    app.croc_route_preference = CrocRoutePreference::AlwaysRelay;
+    app.croc_verify_sas_send = true;
+    app.croc_verify_sas_receive = true;
+    app.eazysendme_custom_code = "adv-code-99".to_string();
+    app.reopened_send = Some(SendDraft {
+        tool: SelectedTool::EazySendme,
+        paths: vec![],
+        text: Some("interrupted text".to_string()),
+        custom_code: None,
+        browser: false,
+        broadcast: false,
+        sas_resume_token: None,
+    });
+
+    // Reopened interrupted send labels match Basic vs Advanced.
+    app.apply_ui_mode(UiMode::Basic);
+    let basic_send = capture(&mut |c| {
+        app.view = AppView::Send;
+        egui::CentralPanel::default().show(c, |ui| app.show_send(ui));
+    });
+    assert!(basic_send.contains("Send again"), "missing Basic 'Send again': {basic_send}");
+    assert!(basic_send.contains("Discard draft"), "missing Basic 'Discard draft': {basic_send}");
+    assert!(!basic_send.contains("Resend") && !basic_send.contains("Clear transfer card"));
+
+    app.apply_ui_mode(UiMode::Advanced);
+    let adv_send = capture(&mut |c| {
+        app.view = AppView::Send;
+        egui::CentralPanel::default().show(c, |ui| app.show_send(ui));
+    });
+    assert!(adv_send.contains("Resend"), "missing Advanced 'Resend': {adv_send}");
+    assert!(adv_send.contains("Clear transfer card"), "missing Advanced 'Clear transfer card': {adv_send}");
+
+    // Populated History cards render clean Basic copy and full Advanced details.
+    let recv_dir = DataBeamApp::croc_history_path().unwrap();
+    let send_dir = DataBeamApp::send_history_path().unwrap();
+    let work_dir = recv_dir.join(".databeam-croc-11111111111111111111111111111111");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let mut recv_entry: croc_history::ReceiveEntry = serde_json::from_value(serde_json::json!({
+        "id": "11111111111111111111111111111111",
+        "mode": "Croc",
+        "destination": recv_dir.to_string_lossy(),
+        "done": 1024,
+        "total": 4096,
+        "complete": false,
+        "ready_to_save": false,
+        "updated": 1700000000u64,
+        "name": "report.pdf",
+        "error": "wrong password"
+    }))
+    .unwrap();
+    recv_entry.save(&recv_dir).unwrap();
+    let mut send_entry = croc_history::SendEntry {
+        id: "22222222222222222222222222222222".to_string(),
+        mode: croc_history::TransferEngine::EasySendMe,
+        title: "notes.txt".to_string(),
+        paths: vec![],
+        text: Some("hello".to_string()),
+        code: None,
+        ticket: None,
+        broadcast: false,
+        browser: false,
+        total: 5,
+        complete: false,
+        updated: 1700000000,
+        updated_subsec_nanos: 0,
+        completed_at: None,
+        elapsed_ms: None,
+        route: None,
+        sas_resume_token: None,
+        error: "Custom relay x:9009 requires a relay password".to_string(),
+    };
+    croc_history::save_send(&send_dir, &mut send_entry).unwrap();
+    app.invalidate_history_cache();
+    let load_deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let _ = capture(&mut |c| {
+            app.view = AppView::History;
+            egui::CentralPanel::default().show(c, |ui| app.show_history_page(ui));
+        });
+        if (!app.history_cache_dirty && !app.history_load_in_flight)
+            || Instant::now() >= load_deadline
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(
+        !app.history_cache_dirty && !app.history_load_in_flight,
+        "Timed out waiting for async history cache load to finish"
+    );
+
+    app.apply_ui_mode(UiMode::Basic);
+    app.history_tab = croc_history::HistoryDirection::Receive;
+    let basic_recv_hist = capture(&mut |c| {
+        app.view = AppView::History;
+        egui::CentralPanel::default().show(c, |ui| app.show_history_page(ui));
+    });
+    assert!(basic_recv_hist.contains("Code not found or expired"), "{basic_recv_hist}");
+    assert!(basic_recv_hist.contains("Continue") && basic_recv_hist.contains("Remove"));
+    assert!(!basic_recv_hist.to_ascii_lowercase().contains("croc"));
+    assert!(!basic_recv_hist.to_ascii_lowercase().contains("wrong password"));
+
+    app.history_tab = croc_history::HistoryDirection::Send;
+    let basic_send_hist = capture(&mut |c| {
+        app.view = AppView::History;
+        egui::CentralPanel::default().show(c, |ui| app.show_history_page(ui));
+    });
+    assert!(basic_send_hist.contains("custom relay. Switch to Advanced"), "{basic_send_hist}");
+    assert!(!basic_send_hist.to_ascii_lowercase().contains("easysendme"));
+
+    app.apply_ui_mode(UiMode::Advanced);
+    app.history_tab = croc_history::HistoryDirection::Receive;
+    let adv_recv_hist = capture(&mut |c| {
+        app.view = AppView::History;
+        egui::CentralPanel::default().show(c, |ui| app.show_history_page(ui));
+    });
+    assert!(adv_recv_hist.contains("Croc") && adv_recv_hist.contains("wrong password"));
+
+    // Non-broadcast Basic backup failover switches to Croc without wiping Advanced settings.
+    app.apply_ui_mode(UiMode::Basic);
+    app.selected_tool = SelectedTool::EazySendme;
+    app.basic_broadcast_mode = false;
+    app.send_items = vec![crate::SendItem {
+        path: std::env::temp_dir().join("databeam-nonexistent-basic-backup.bin"),
+        size: Some(12),
+        is_dir: false,
+    }];
+    app.switch_basic_send_to_croc_backup("Trying backup route…");
+    assert_eq!(app.selected_tool, SelectedTool::Croc);
+    assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::PreferRelayKeepLan);
+    app.apply_ui_mode(UiMode::Advanced);
+    assert_eq!(app.croc_route_preference, CrocRoutePreference::AlwaysRelay);
+    assert!(app.croc_verify_sas_send && app.croc_verify_sas_receive);
+    assert_eq!(app.eazysendme_custom_code, "adv-code-99");
+}
+
+#[test]
+#[ignore = "requires DATABEAM_CROC_TEST_BINARY and spawns a local Croc relay"]
+fn basic_mode_live_transfer_e2e() {
+    use crate::{
+        backend::{croc_send, CrocSendOptions},
+        croc_history, CrocRoutePreference, UiMode,
+    };
+    use sha2::{Digest, Sha256};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let _env = TestSettingsEnv::new();
+    let binary = std::env::var("DATABEAM_CROC_TEST_BINARY").unwrap();
+    let listeners: Vec<TcpListener> = (0..3).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let ports: Vec<u16> = listeners.iter().map(|l| l.local_addr().unwrap().port()).collect();
+    drop(listeners);
+    let relay_addr = format!("127.0.0.1:{}", ports[0]);
+    let ports_arg = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
+    let relay = Command::new(&binary)
+        .args(["relay", "--host", "127.0.0.1", "--ports", &ports_arg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _relay = KillOnDrop(relay);
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::net::TcpStream::connect(&relay_addr).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "Local Croc relay on {relay_addr} did not start accepting connections within 5s"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut app = DataBeamApp::default();
+    app.croc_route_preference = CrocRoutePreference::AlwaysRelay;
+    app.croc_verify_sas_send = true;
+    app.croc_verify_sas_receive = true;
+    app.apply_ui_mode(UiMode::Basic);
+    assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::PreferRelayKeepLan);
+    let send_confirm_sas = !app.is_basic_mode() && app.croc_verify_sas_send;
+    let recv_confirm_sas = !app.is_basic_mode() && app.croc_verify_sas_receive;
+    assert!(!send_confirm_sas);
+    assert!(!recv_confirm_sas);
+
+    let root = tempfile::tempdir().unwrap();
+    let src_file = root.path().join("basic-live.bin");
+    let data: Vec<u8> = (0..262_144).map(|i| (i % 251) as u8).collect();
+    let expected_hash = Sha256::digest(&data);
+    std::fs::write(&src_file, &data).unwrap();
+    let dest = root.path().join("downloads");
+    std::fs::create_dir(&dest).unwrap();
+    let history = root.path().join("history");
+
+    let code = format!("basic-live-{:012x}", rand::random::<u64>());
+    let (_send_rx, sender) = croc_send(
+        CrocSendOptions {
+            paths: vec![src_file],
+            custom_code: Some(code.clone()),
+            relay: Some(relay_addr.clone()),
+            route_preference: app.effective_croc_route_preference(),
+            confirm_sas: send_confirm_sas,
+            ..Default::default()
+        },
+        &binary,
+    );
+    let _sender = crate::backend::CancelOnDrop(sender);
+    let (recv_rx, receiver) = croc_history::start(
+        history.clone(),
+        dest.clone(),
+        &binary,
+        None,
+        false,
+        crate::backend::CrocReceiveOptions {
+            code,
+            relay: Some(relay_addr),
+            confirm_sas: recv_confirm_sas,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _receiver = crate::backend::CancelOnDrop(receiver);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match recv_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            TransferMsg::Completed => break,
+            TransferMsg::Error(e) => panic!("Basic live Croc receive failed: {e}"),
+            _ => {}
+        }
+    }
+    let received_path = walk_find(&dest, "basic-live.bin").expect("missing received file");
+    assert_eq!(Sha256::digest(&std::fs::read(received_path).unwrap()), expected_hash);
+
+    // Switching back to Advanced preserves all original Advanced preferences.
+    app.apply_ui_mode(UiMode::Advanced);
+    assert_eq!(app.croc_route_preference, CrocRoutePreference::AlwaysRelay);
+    assert!(app.croc_verify_sas_send && app.croc_verify_sas_receive);
+
+    fn walk_find(dir: &std::path::Path, target: &str) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(target) {
+                return Some(p);
+            }
+            if p.is_dir() {
+                if let Some(found) = walk_find(&p, target) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+}

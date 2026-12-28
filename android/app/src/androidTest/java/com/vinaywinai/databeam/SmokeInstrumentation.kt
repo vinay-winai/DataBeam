@@ -26,6 +26,7 @@ class SmokeInstrumentation:Instrumentation(){
    args.getString("restart_e2e")?.let{RestartE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    args.getString("croc_sas_e2e")?.let{CrocSasE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    if(args.getString("ui_controls_test")=="true"){UiControlsRegression.run(this);return}
+   if(args.getString("basic_mode_test")=="true"){BasicModeRegression.run(this);return}
    if(args.getString("ui_gauntlet_test")=="true"){UiGauntletRegression.run(this);return}
    if(args.getString("storage_test")=="true"){StorageRegression.run(this);return}
    if(args.getString("share_test")=="true"){ShareEntryRegression.run(this);return}
@@ -48,6 +49,26 @@ class SmokeInstrumentation:Instrumentation(){
    }
    val c=targetContext
    val config=JSONObject(String(Base64.decode(args.getString("config"),Base64.DEFAULT)))
+   val runBasic=config.optBoolean("basicProfile")
+   val savedSettings=if(runBasic) PrefsBackup(c.getSharedPreferences("settings",0)) else null
+   val basicBanned=listOf("croc","sendme","easysendme","derp","2fa","sas","ticket","broadcast","pake")
+   fun checkBasicText(surface:String,text:String){
+    val lower=text.lowercase()
+    for(term in basicBanned){
+     check(!lower.contains(term)){"Basic $surface leaked '$term' in: $text"}
+    }
+   }
+   var finishCode:Int?=null
+   var finishResult=Bundle()
+   try {
+   if(runBasic){
+    AppSettings.applySettingsProfile(c,SettingsProfile.CASUAL)
+    check(AppSettings.isBasicProfile(c)){"Failed to enter Basic mode"}
+    if(config.optString("action")=="send" && config.optString("mode")=="Croc"){
+     config.put("crocRoutePreference",AppSettings.crocRoutePreference(c).name)
+    }
+    config.put("confirmSas",false)
+   }
    val activity=launchMainActivity()
    if(config.has("revisionFixtureCollision")){
     val tree=android.net.Uri.parse(config.getString("saveFolder"))
@@ -93,6 +114,16 @@ class SmokeInstrumentation:Instrumentation(){
    while(System.currentTimeMillis()<end){
     Thread.sleep(300)
     val s=TransferService.state(c)
+    if(runBasic){
+     checkBasicText("live-title",TransferLabels.basicTitle(s))
+     checkBasicText("live-message",TransferLabels.basicMessage(s))
+     check(!s.optBoolean("confirmSas")){"Basic transfer must not enable SAS"}
+     if(config.optString("action")=="send" && config.optString("mode")=="Croc"){
+      check(s.optString("crocRoutePreference").let{it.isEmpty() || it==CrocRoutePreference.PREFER_RELAY_KEEP_LAN.name}){
+       "Basic Croc route preference expected PREFER_RELAY_KEEP_LAN, got ${s.optString("crocRoutePreference")}"
+      }
+     }
+    }
     if(config.optBoolean("streamState")){
      val json=s.toString()
      if(json!=lastStreamedState){
@@ -143,7 +174,7 @@ class SmokeInstrumentation:Instrumentation(){
             }
             check(!TransferService.isBusy()){"Cancel did not stop TransferService"}
             check(!TransferService.state(c).has("crocPartialPrompt")){"Cancel left crocPartialPrompt behind"}
-            finish(0,Bundle().apply{putString("partial_cancelled","true")});return
+            finishCode=0;finishResult=Bundle().apply{putString("partial_cancelled","true")};break
         }
         continue
     }
@@ -232,6 +263,7 @@ class SmokeInstrumentation:Instrumentation(){
         runOnMainSync {
             activity.renderMain()
             val detail=activity.mainField("detail") as android.widget.TextView
+            if(runBasic)checkBasicText("complete-detail",detail.text.toString())
             if(AppSettings.isProProfile(c))check(detail.text.contains("Elapsed")){"Elapsed time not displayed"}
             check(!detail.text.contains("Share again")){"Completed card offered an expired payload"}
         }
@@ -277,12 +309,22 @@ class SmokeInstrumentation:Instrumentation(){
      if(path.isNotEmpty()) File(path).walkTopDown().filter{it.isFile}.forEach {f->
       out.putString("hash_${f.name}", f.inputStream().use(::sha256Hex))
      }
-     finish(if(s.optString("status")=="complete")0 else 1,out);return
+     if(runBasic)out.putString("basic_ok","true")
+     finishCode=if(s.optString("status")=="complete")0 else 1;finishResult=out;break
     }
    }
-   c.startService(Intent(c,TransferService::class.java).setAction("stop"))
-   val finalState=TransferService.state(c).toString()
-   finish(2,Bundle().apply{putString("error","Timeout");putString("state",finalState);putString("state_b64",Base64.encodeToString(finalState.toByteArray(Charsets.UTF_8),Base64.NO_WRAP))})
+   if(finishCode==null){
+    c.startService(Intent(c,TransferService::class.java).setAction("stop"))
+    val finalState=TransferService.state(c).toString()
+    finishCode=2;finishResult=Bundle().apply{putString("error","Timeout");putString("state",finalState);putString("state_b64",Base64.encodeToString(finalState.toByteArray(Charsets.UTF_8),Base64.NO_WRAP))}
+   }
+  } finally {
+   if(savedSettings!=null){
+    savedSettings.restore()
+    AppSettings.resetCacheForTests()
+   }
+  }
+  finish(finishCode ?: 2,finishResult)
   }catch(e:Throwable){finish(3,Bundle().apply{putString("error",e.stackTraceToString())})}
  }
 }
