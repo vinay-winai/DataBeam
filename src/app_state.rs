@@ -872,20 +872,24 @@ impl DataBeamApp {
             return;
         }
         let running = self.transfer_state == TransferState::Running;
-        if self.slow_relay_croc_hint {
-            if !running {
-                self.slow_relay_since = None;
-                self.slow_relay_croc_hint = false;
-            }
-            return;
-        }
+        let high_progress = matches!(
+            (self.transfer_done_bytes, self.transfer_total_bytes),
+            (Some(done), Some(total)) if total > 0 && (done as f64) / (total as f64) >= 0.5
+        );
         let eligible = running
+            && !self.basic_broadcast_mode
             && matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme)
             && self.transfer_phase == TransferPhase::Transferring
-            && self.sendme_route == Some(SendmeRoute::Relay);
+            && self.sendme_route == Some(SendmeRoute::Relay)
+            && !high_progress;
         let speed = self.transfer_speed_bps.unwrap_or(0.0);
         if !eligible || !speed.is_finite() || speed < 0.0 || speed >= SPEED_LIMIT_BPS {
             self.slow_relay_since = None;
+            self.slow_relay_croc_hint = false;
+            self.basic_slow_route_confirm = false;
+            return;
+        }
+        if self.slow_relay_croc_hint {
             return;
         }
         match self.slow_relay_since {
@@ -1913,6 +1917,7 @@ impl DataBeamApp {
         self.sendme_suggest_croc = false;
         self.slow_relay_since = None;
         self.slow_relay_croc_hint = false;
+        self.basic_slow_route_confirm = false;
         self.active_send_one_shot = None;
         self.basic_restored_tool = None;
         self.transfer_rx = None;

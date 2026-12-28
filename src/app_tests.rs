@@ -5463,10 +5463,43 @@ fn basic_slow_and_down_sendme_relay_triggers_croc_backup() {
     app.transfer_phase = TransferPhase::Transferring;
     app.sendme_route = Some(SendmeRoute::Relay);
     app.transfer_speed_bps = Some(120_000.0);
+    app.transfer_done_bytes = Some(40);
+    app.transfer_total_bytes = Some(100);
     app.update_slow_relay_advisor(t0);
     app.transfer_speed_bps = Some(900_000.0);
     app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(60));
     assert!(app.slow_relay_since.is_none());
+    assert!(!app.slow_relay_croc_hint);
+
+    // Unlatches once triggered if speed recovers, route upgrades to direct, progress >= 50%, or broadcast is on.
+    app.transfer_speed_bps = Some(120_000.0);
+    app.update_slow_relay_advisor(t0);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(120));
+    assert!(app.slow_relay_croc_hint);
+    app.transfer_speed_bps = Some(600_000.0);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(121));
+    assert!(!app.slow_relay_croc_hint);
+
+    app.transfer_speed_bps = Some(120_000.0);
+    app.update_slow_relay_advisor(t0);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(120));
+    assert!(app.slow_relay_croc_hint);
+    app.sendme_route = Some(SendmeRoute::Direct);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(121));
+    assert!(!app.slow_relay_croc_hint);
+
+    app.sendme_route = Some(SendmeRoute::Relay);
+    app.update_slow_relay_advisor(t0);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(120));
+    assert!(app.slow_relay_croc_hint);
+    app.transfer_done_bytes = Some(50);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(121));
+    assert!(!app.slow_relay_croc_hint);
+
+    app.transfer_done_bytes = Some(10);
+    app.basic_broadcast_mode = true;
+    app.update_slow_relay_advisor(t0);
+    app.update_slow_relay_advisor(t0 + std::time::Duration::from_secs(200));
     assert!(!app.slow_relay_croc_hint);
 }
 
@@ -5649,8 +5682,8 @@ fn basic_mode_reopened_send_history_and_backup_failover_e2e() {
         egui::CentralPanel::default().show(c, |ui| app.show_send(ui));
     });
     assert!(basic_send.contains("Send again"), "missing Basic 'Send again': {basic_send}");
-    assert!(basic_send.contains("Discard draft"), "missing Basic 'Discard draft': {basic_send}");
-    assert!(!basic_send.contains("Resend") && !basic_send.contains("Clear transfer card"));
+    assert!(basic_send.contains("Dismiss"), "missing Basic 'Dismiss': {basic_send}");
+    assert!(!basic_send.contains("Discard draft") && !basic_send.contains("Resend") && !basic_send.contains("Clear transfer card"));
 
     app.apply_ui_mode(UiMode::Advanced);
     let adv_send = capture(&mut |c| {

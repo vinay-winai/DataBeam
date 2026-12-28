@@ -371,6 +371,7 @@ class MainActivity:ComponentActivity() {
     internal var quickActionReturn:JSONObject?=null
     internal var quickCrocRelayKeepLan=false
     internal var slowRelayDialog:AlertDialog?=null
+    internal var slowRelaySwitchDialog:AlertDialog?=null
     internal var shownSlowRelayPromptId=""
     private lateinit var browserGuidance:TextView
     private lateinit var sendCodeHint:TextView
@@ -2252,6 +2253,37 @@ class MainActivity:ComponentActivity() {
             showTopToast("Ask the sender to tap Try faster route and share the new code.",3_500L)
             return
         }
+        val m=ProgressEvents.metrics(s)
+        if(s.optString("status")=="running" && !m.preparing && m.done>0L){
+            if(SlowRelayAdvisor.isHighProgress(s)){
+                showTopToast("Transfer is more than halfway done — keeping current route.",3_000L)
+                return
+            }
+            slowRelaySwitchDialog?.dismiss()
+            slowRelaySwitchDialog=AlertDialog.Builder(this)
+                .setTitle("Start over on another route?")
+                .setMessage("Switching stops this transfer and restarts from the beginning. The other device will need your new code.")
+                .setPositiveButton("Start over"){_,_->
+                    val cur=TransferService.state(this)
+                    if(AppSettings.isBasicProfile(this) && cur.optString("id")==saved.optString("id") && cur.optString("status")=="running" && !cur.optBoolean("broadcast")){
+                        if(SlowRelayAdvisor.isHighProgress(cur)){
+                            showTopToast("Transfer is more than halfway done — keeping current route.",3_000L)
+                        }else{
+                            executeBasicCrocSwitch(cur)
+                        }
+                    }
+                }
+                .setNegativeButton("Keep current",null)
+                .create().also{dialog->
+                    dialog.setCanceledOnTouchOutside(false)
+                    dialog.setOnDismissListener{if(slowRelaySwitchDialog===dialog)slowRelaySwitchDialog=null}
+                    dialog.show()
+                }
+            return
+        }
+        executeBasicCrocSwitch(saved)
+    }
+    private fun executeBasicCrocSwitch(saved:JSONObject){
         if(TransferService.isBusy()){
             pendingBasicCrocSwitch=saved
             slowRelayButton.isEnabled=false
@@ -2450,8 +2482,12 @@ class MainActivity:ComponentActivity() {
         relayNotice.text=if(isBasic)"" else s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(!isBasic && s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
         crocFallback.visibility=if(!isBasic && s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
-        val showBasicSlow=isBasic && running && !s.optBoolean("broadcast") && s.optBoolean("slowRelayCrocHint")
+        val showBasicSlow=isBasic && running && !s.optBoolean("broadcast") && s.optBoolean("slowRelayCrocHint") && !SlowRelayAdvisor.isHighProgress(s)
         val showBasicBackup=isBasic && !running && !receiving && !s.optBoolean("broadcast") && s.optBoolean("suggestCroc") && s.optString("code").isNotEmpty()
+        if(!showBasicSlow){
+            slowRelaySwitchDialog?.dismiss()
+            slowRelaySwitchDialog=null
+        }
         if(::slowRelayCard.isInitialized){
             val showCard=showBasicSlow || showBasicBackup
             slowRelayCard.visibility=if(showCard)View.VISIBLE else View.GONE
@@ -2461,9 +2497,11 @@ class MainActivity:ComponentActivity() {
                     slowRelayText.text=if(showBasicBackup){
                         "Couldn't connect on the regular route."
                     }else if(receiving){
-                        "Transfer is slow on this connection. Ask the sender to tap Try faster route and share the new code."
+                        if(!m.preparing && m.done>0L)"Transfer is slow on this connection. Switching restarts from the beginning — ask the sender only if you want to start over."
+                        else "Transfer is slow on this connection. Ask the sender to tap Try faster route and share the new code."
                     }else{
-                        "Transfer is slow on this connection."
+                        if(!m.preparing && m.done>0L)"Transfer is slow on this connection. Switching restarts from the beginning on another route."
+                        else "Transfer is slow on this connection."
                     }
                     slowRelayButton.text=if(showBasicBackup)"Try backup route" else "Try faster route"
                     slowRelayButton.visibility=if(showBasicBackup || !receiving)View.VISIBLE else View.GONE
@@ -2697,5 +2735,5 @@ class MainActivity:ComponentActivity() {
         }
     }
     override fun onPause(){flushPendingSendCodeSave();handler.removeCallbacks(ticker);super.onPause()}
-    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);handler.removeCallbacks(hideDialogTopToast);activeDialogToastView=null;clearPairingDialogs();if(!isChangingConfigurations){pairingState.lanDiscovery?.close();if(pairingState.initialized){runCatching{NativeBridge.pairingSetPaused(true);NativeBridge.pairingCancel()}}}else{pairingState.lanDiscovery?.close()};qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
+    override fun onDestroy(){handler.removeCallbacks(ticker);handler.removeCallbacks(hideTopToast);handler.removeCallbacks(hideDialogTopToast);activeDialogToastView=null;clearPairingDialogs();if(!isChangingConfigurations){pairingState.lanDiscovery?.close();if(pairingState.initialized){runCatching{NativeBridge.pairingSetPaused(true);NativeBridge.pairingCancel()}}}else{pairingState.lanDiscovery?.close()};qrDialog?.dismiss();qrDialog=null;slowRelayDialog?.dismiss();slowRelayDialog=null;slowRelaySwitchDialog?.dismiss();slowRelaySwitchDialog=null;updateDialog?.dismiss();updateDialog=null;engineInfoDialog?.dismiss();engineInfoDialog=null;cleanupDialog?.dismiss();quickPanel?.dismiss();quickPanel=null;resumeDialog?.dismiss();resumeDialog=null;reconnectDialog?.dismiss();reconnectDialog=null;customRelayDialog?.dismiss();customRelayDialog=null;crocHistoryDialog?.dismiss();crocSasDialog?.dismiss();crocReviewDialog?.dismiss();crocPartialDialog?.dismiss();super.onDestroy()}
 }

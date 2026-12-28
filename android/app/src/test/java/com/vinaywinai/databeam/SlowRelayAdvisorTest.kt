@@ -30,8 +30,48 @@ class SlowRelayAdvisorTest {
 
         assertTrue(advisor.update(121_000L, s, crocEnabled = false))
         assertTrue(s.optBoolean("slowRelayCrocHint"))
-        // Remains reported for the rest of this active session.
+        // Remains reported while still slow, relay-only, and below 50%.
         assertTrue(advisor.update(200_000L, s, crocEnabled = false))
+
+        // Unlatches when speed recovers >= 500 KiB/s.
+        s.put("speed", 500.0 * 1024.0)
+        assertFalse(advisor.update(205_000L, s, crocEnabled = false))
+        assertFalse(s.optBoolean("slowRelayCrocHint"))
+
+        // Re-triggers when slow again, then unlatches when route upgrades to direct.
+        s.put("speed", 100.0 * 1024.0)
+        assertFalse(advisor.update(210_000L, s, crocEnabled = false))
+        assertTrue(advisor.update(330_000L, s, crocEnabled = false))
+        assertTrue(s.optBoolean("slowRelayCrocHint"))
+        s.put("route", "direct")
+        assertFalse(advisor.update(335_000L, s, crocEnabled = false))
+        assertFalse(s.optBoolean("slowRelayCrocHint"))
+
+        // Suppressed and unlatched once progress reaches 50%.
+        s.put("route", "relay").put("done", 49L).put("total", 100L)
+        assertFalse(advisor.update(340_000L, s, crocEnabled = false))
+        assertTrue(advisor.update(460_000L, s, crocEnabled = false))
+        assertTrue(s.optBoolean("slowRelayCrocHint"))
+        s.put("done", 50L)
+        assertFalse(advisor.update(465_000L, s, crocEnabled = false))
+        assertFalse(s.optBoolean("slowRelayCrocHint"))
+    }
+
+    @Test
+    fun ignoresBroadcastAndUnlatchesWhenCrocEnabled() {
+        val advisor = SlowRelayAdvisor()
+        val s = receiveState(mode = "Sendme").put("action", "send").put("broadcast", true)
+            .put("senderRoutes", JSONObject().put("conn1", "relay"))
+        assertFalse(advisor.update(1_000L, s, crocEnabled = false))
+        assertFalse(advisor.update(200_000L, s, crocEnabled = false))
+        assertFalse(s.optBoolean("slowRelayCrocHint"))
+
+        s.put("broadcast", false)
+        assertFalse(advisor.update(210_000L, s, crocEnabled = false))
+        assertTrue(advisor.update(330_000L, s, crocEnabled = false))
+        assertTrue(s.optBoolean("slowRelayCrocHint"))
+        assertFalse(advisor.update(335_000L, s, crocEnabled = true))
+        assertFalse(s.optBoolean("slowRelayCrocHint"))
     }
 
     @Test

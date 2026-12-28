@@ -1134,7 +1134,7 @@ impl DataBeamApp {
                 }
                 ui.horizontal(|ui| {
                     restore = ui.button(if is_basic { "Send again" } else { "Resend" }).clicked();
-                    clear = ui.button(if is_basic { "Discard draft" } else { "Clear transfer card" }).clicked();
+                    clear = ui.button(if is_basic { "Dismiss" } else { "Clear transfer card" }).clicked();
                 });
             });
             if let Some(draft) = restore.then(|| draft.clone()) {
@@ -1663,8 +1663,13 @@ impl DataBeamApp {
                 self.show_transfer_status(ui);
                 ui.add_space(8.0);
                 let accent = self.engine_color();
-                if accent_button_sized(ui, "New Transfer", accent, Vec2::new(130.0, 32.0))
-                    .clicked()
+                if accent_button_sized(
+                    ui,
+                    if is_basic { "New transfer" } else { "New Transfer" },
+                    accent,
+                    Vec2::new(130.0, 32.0),
+                )
+                .clicked()
                 {
                     self.reset_transfer();
                 }
@@ -1674,11 +1679,23 @@ impl DataBeamApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let accent = self.engine_color();
-                    if accent_button_sized(ui, "Retry", accent, Vec2::new(92.0, 32.0)).clicked()
+                    if accent_button_sized(
+                        ui,
+                        if is_basic { "Send again" } else { "Retry" },
+                        accent,
+                        Vec2::new(if is_basic { 104.0 } else { 92.0 }, 32.0),
+                    )
+                    .clicked()
                     {
                         self.retry_send(false);
                     }
-                    if accent_button_sized(ui, "New", accent, Vec2::new(86.0, 32.0)).clicked()
+                    if accent_button_sized(
+                        ui,
+                        if is_basic { "New transfer" } else { "New" },
+                        accent,
+                        Vec2::new(if is_basic { 120.0 } else { 86.0 }, 32.0),
+                    )
+                    .clicked()
                     {
                         self.clear_send_sas_resume_token();
                         self.reset_transfer();
@@ -2020,7 +2037,7 @@ impl DataBeamApp {
                 ui.horizontal(|ui| {
                     if accent_button_sized(
                         ui,
-                        "New Transfer",
+                        if is_basic { "New transfer" } else { "New Transfer" },
                         self.engine_color(),
                         Vec2::new(130.0, 32.0),
                     )
@@ -2050,8 +2067,13 @@ impl DataBeamApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
-                    if accent_button_sized(ui, "New", accent, Vec2::new(86.0, 32.0))
-                        .clicked()
+                    if accent_button_sized(
+                        ui,
+                        if is_basic { "New transfer" } else { "New" },
+                        accent,
+                        Vec2::new(if is_basic { 120.0 } else { 86.0 }, 32.0),
+                    )
+                    .clicked()
                     {
                         self.reset_transfer();
                         self.receive_code.clear();
@@ -2431,19 +2453,51 @@ impl DataBeamApp {
                 }
             }
 
-            if is_basic && self.slow_relay_croc_hint
+            let slow_done = self.transfer_done_bytes.unwrap_or(0);
+            let slow_total = self.transfer_total_bytes.unwrap_or(0);
+            let slow_high_progress = slow_total > 0 && (slow_done as f64) / (slow_total as f64) >= 0.5;
+            let show_basic_slow = is_basic
+                && self.slow_relay_croc_hint
                 && self.transfer_state == TransferState::Running
                 && !self.basic_broadcast_mode
-                && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
-            {
+                && !slow_high_progress
+                && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available);
+            if !show_basic_slow {
+                self.basic_slow_route_confirm = false;
+            }
+            if show_basic_slow {
                 ui.add_space(6.0);
                 if self.view == AppView::Send {
-                    ui.label(RichText::new("Transfer is slow on this connection.").color(p.warning_text).size(12.0));
-                    if tone_button(ui, "Try faster route", Some(UiIcon::Send), SemanticTone::Info, ButtonSize::Small).clicked() {
-                        wants_croc = true;
+                    let msg = if slow_done > 0 {
+                        "Transfer is slow on this connection. Switching restarts from the beginning on another route."
+                    } else {
+                        "Transfer is slow on this connection."
+                    };
+                    ui.label(RichText::new(msg).color(p.warning_text).size(12.0));
+                    if slow_done > 0 && self.basic_slow_route_confirm {
+                        ui.horizontal(|ui| {
+                            if tone_button(ui, "Start over", Some(UiIcon::Send), SemanticTone::Warning, ButtonSize::Small).clicked() {
+                                self.basic_slow_route_confirm = false;
+                                wants_croc = true;
+                            }
+                            if tone_button(ui, "Keep current", None, SemanticTone::Ghost, ButtonSize::Small).clicked() {
+                                self.basic_slow_route_confirm = false;
+                            }
+                        });
+                    } else if tone_button(ui, "Try faster route", Some(UiIcon::Send), SemanticTone::Info, ButtonSize::Small).clicked() {
+                        if slow_done > 0 {
+                            self.basic_slow_route_confirm = true;
+                        } else {
+                            wants_croc = true;
+                        }
                     }
                 } else {
-                    ui.label(RichText::new("Transfer is slow on this connection. Ask the sender to tap Try faster route and share the new code.").color(p.warning_text).size(12.0));
+                    let msg = if slow_done > 0 {
+                        "Transfer is slow on this connection. Switching restarts from the beginning — ask the sender only if you want to start over."
+                    } else {
+                        "Transfer is slow on this connection. Ask the sender to tap Try faster route and share the new code."
+                    };
+                    ui.label(RichText::new(msg).color(p.warning_text).size(12.0));
                 }
             } else if is_basic && self.sendme_suggest_croc
                 && self.view == AppView::Send

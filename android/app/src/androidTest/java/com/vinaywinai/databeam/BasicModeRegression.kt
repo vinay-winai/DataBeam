@@ -578,6 +578,45 @@ object BasicModeRegression {
                 busyFlag.set(false)
             }
             main {
+                // Guardrail 0b: slow-relay hint hides at >= 50% progress, warns & confirms when done > 0.
+                navigationButton(activity, "send").performClick()
+                val slowId = UUID.randomUUID().toString()
+                sessions.add(slowId)
+                val highProgSlow = JSONObject().put("id", slowId)
+                    .put("action", "send").put("mode", "EasySendMe").put("status", "running")
+                    .put("phase", "Transferring").put("done", 60L).put("total", 100L)
+                    .put("slowRelayCrocHint", true)
+                TransferService.saveState(c, highProgSlow, sync = true)
+                busyFlag.set(true)
+                try {
+                    activity.renderMain()
+                    check((field("slowRelayCard") as View).visibility == View.GONE) {
+                        "Slow-relay card must stay hidden at >= 50% progress"
+                    }
+                    val lowProgSlow = JSONObject(highProgSlow.toString()).put("done", 20L)
+                    TransferService.saveState(c, lowProgSlow, sync = true)
+                    activity.renderMain()
+                    check((field("slowRelayCard") as View).visibility == View.VISIBLE) {
+                        "Slow-relay card should show below 50% progress"
+                    }
+                    val cardText = (field("slowRelayText") as TextView).text.toString()
+                    check(cardText.contains("restarts from the beginning")) {
+                        "Expected restart warning when done > 0, got: $cardText"
+                    }
+                    (activity as MainActivity).triggerBasicCrocSwitch(lowProgSlow)
+                    val dlg = field("slowRelaySwitchDialog") as AlertDialog
+                    check(dlg.isShowing) { "Expected confirmation dialog when switching with done > 0" }
+                    check(dlg.getButton(DialogInterface.BUTTON_POSITIVE).text.toString() == "Start over")
+                    check(dlg.getButton(DialogInterface.BUTTON_NEGATIVE).text.toString() == "Keep current")
+                    TransferService.saveState(c, highProgSlow, sync = true)
+                    activity.renderMain()
+                    check(field("slowRelaySwitchDialog") == null) {
+                        "Confirmation dialog should auto-dismiss once progress reaches 50%"
+                    }
+                } finally {
+                    busyFlag.set(false)
+                }
+
                 // Guardrail 1: broadcast send never silently fails over or exposes Try faster route.
                 navigationButton(activity, "send").performClick()
                 val broadcastSlow = JSONObject().put("id", UUID.randomUUID().toString())

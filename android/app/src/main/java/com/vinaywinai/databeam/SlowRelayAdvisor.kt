@@ -10,6 +10,14 @@ class SlowRelayAdvisor(
     companion object {
         const val DEFAULT_RELAY_WINDOW_MS = 120_000L
         const val DEFAULT_SPEED_LIMIT_BPS = 500.0 * 1024.0
+        const val MAX_PROGRESS_RATIO = 0.5
+
+        fun isHighProgress(state: JSONObject): Boolean {
+            if (state.optBoolean("preparing")) return false
+            val total = state.optLong("total")
+            val done = state.optLong("done")
+            return total > 0L && done.toDouble() / total.toDouble() >= MAX_PROGRESS_RATIO
+        }
     }
 
     private var slowSinceMs: Long? = null
@@ -19,27 +27,26 @@ class SlowRelayAdvisor(
     }
 
     fun update(nowMs: Long, state: JSONObject, crocEnabled: Boolean): Boolean {
-        if (crocEnabled) {
-            reset()
-            return false
-        }
         val running = state.optString("status") == "running"
-        if (state.optBoolean("slowRelayCrocHint")) {
-            return running
-        }
         val mode = state.optString("mode")
-        if (!running || mode !in listOf("Sendme", "EasySendMe") || state.optString("phase") != "Transferring") {
-            reset()
-            return false
-        }
-        if (!isRelayOnly(state)) {
-            reset()
-            return false
-        }
         val speed = state.optDouble("speed", 0.0)
-        if (!speed.isFinite() || speed < 0.0 || speed >= speedLimitBps) {
+        val eligible = !crocEnabled &&
+            running &&
+            !state.optBoolean("broadcast") &&
+            mode in listOf("Sendme", "EasySendMe") &&
+            state.optString("phase") == "Transferring" &&
+            isRelayOnly(state) &&
+            !isHighProgress(state) &&
+            speed.isFinite() && speed >= 0.0 && speed < speedLimitBps
+        if (!eligible) {
             reset()
+            if (state.optBoolean("slowRelayCrocHint")) {
+                state.put("slowRelayCrocHint", false)
+            }
             return false
+        }
+        if (state.optBoolean("slowRelayCrocHint")) {
+            return true
         }
         val started = slowSinceMs
         if (started == null) {
