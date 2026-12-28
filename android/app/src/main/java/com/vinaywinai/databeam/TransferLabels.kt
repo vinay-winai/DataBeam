@@ -276,7 +276,7 @@ object TransferLabels {
                 "Not enough storage space on this device."
             lower.contains("requires a relay password")->
                 "This transfer uses a custom relay. Switch to Advanced in Settings to continue."
-            lower.contains("different files") || lower.contains("verification failed")->
+            lower.contains("different files") || (lower.contains("verification failed") && !lower.contains("encryption verification") && !lower.contains("relay password"))->
                 "Files didn't match. Ask the sender to start a new transfer."
             lower.contains("another receiver")->
                 "This code is already being used by another device. Ask for a new code."
@@ -284,9 +284,10 @@ object TransferLabels {
                 lower.contains("unreachable") || lower.contains("no route")->
                 "No internet connection. Connect and try again."
             lower.contains("wrong password") || lower.contains("incorrect password") ||
-                lower.contains("code mismatch") || lower.contains("invalid ticket") ||
-                lower.contains("room not found") || lower.contains("not found") ||
-                lower.contains("expired") || lower.contains("did not supply")->
+                lower.contains("code mismatch") || lower.contains("encryption verification") ||
+                lower.contains("invalid ticket") || lower.contains("room not found") ||
+                lower.contains("not found") || lower.contains("expired") ||
+                lower.contains("did not supply")->
                 "Code not found or expired. Check it and try again."
             lower.contains("app closed") || lower.contains("app restarted") ||
                 lower.contains("stopped by android") || lower.contains("network changed") ||

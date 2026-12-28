@@ -222,9 +222,10 @@ internal fun MainActivity.historyDetailsWithFallback(entry:JSONObject):List<Stri
     crocHistoryDetails(entry).ifEmpty{entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()}
 internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObject)->String,onChanged:()->Unit){
     val mode=entry.optString("mode")
+    val isBasic=AppSettings.isBasicProfile(this)
     val active=entry.optString("status") in listOf("running","stopping")
-    val details=historyDetailsWithFallback(entry)
-    val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
+    val details=if(isBasic) entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList() else historyDetailsWithFallback(entry)
+    val summary=if(isBasic) listOf(TransferLabels.basicTitle(entry),TransferLabels.basicMessage(entry))+details else listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
     val isSendText=entry.optBoolean("isText") || entry.optString("text").isNotEmpty()
     if(isSendText){
         val id=entry.optString("id")
@@ -245,14 +246,14 @@ internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObj
                 copyTextToClipboard("Sent text",savedText)
             }
             if(!active && TransferLabels.hasSendPayload(entry) && mode in AppSettings.modes(this)){
-                dialog.setNeutralButton("Resend"){_,_->
+                dialog.setNeutralButton(if(isBasic)"Send again" else "Resend"){_,_->
                     runCatching{
                         check(!configurationLocked() && !TransferService.isBusy()){"Finish or end the active transfer first"}
                         restoreSendPayload(entry,allowCompleted=true)
-                    }.onFailure{alert(it.message ?: "Could not resend")}
+                    }.onFailure{alert(it.message ?: if(isBasic)"Could not start again" else "Could not resend")}
                 }
             }else if(!active && !TransferService.isBusy()){
-                dialog.setNeutralButton("Clear"){_,_->confirmRemoveSendHistory(entry,onChanged)}
+                dialog.setNeutralButton(if(isBasic)"Remove" else "Clear"){_,_->confirmRemoveSendHistory(entry,onChanged)}
             }
             dialog.show()
         }
@@ -262,15 +263,15 @@ internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObj
         .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
         .setNegativeButton("Close",null)
     if(!active && TransferLabels.hasSendPayload(entry) && mode in AppSettings.modes(this)){
-        dialog.setPositiveButton("Resend"){_,_->
+        dialog.setPositiveButton(if(isBasic)"Send again" else "Resend"){_,_->
             runCatching{
                 check(!configurationLocked() && !TransferService.isBusy()){"Finish or end the active transfer first"}
                 restoreSendPayload(entry,allowCompleted=true)
-            }.onFailure{alert(it.message ?: "Could not resend")}
+            }.onFailure{alert(it.message ?: if(isBasic)"Could not start again" else "Could not resend")}
         }
     }
     if(!active && !TransferService.isBusy()){
-        dialog.setNeutralButton("Clear"){_,_->confirmRemoveSendHistory(entry,onChanged)}
+        dialog.setNeutralButton(if(isBasic)"Remove" else "Clear"){_,_->confirmRemoveSendHistory(entry,onChanged)}
     }
     dialog.show()
 }
@@ -282,11 +283,13 @@ internal fun MainActivity.crocHistoryDetails(entry:JSONObject):List<String> = bu
 
 internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->Unit)?=null){
     val mode=entry.optString("mode")
+    val isBasic=AppSettings.isBasicProfile(this)
     val complete=entry.optString("status")=="complete"
     val active=entry.optString("status") in listOf("running","stopping") || entry.optBoolean("connectionRetained")
     val wrapper=TransferCleanup.receiveWrapper(entry)
     val availableFolder=wrapper.takeUnless{entry.optBoolean("crocMoved") || entry.optBoolean("nativeMoved")}.orEmpty()
-    val summary=listOf(TransferLabels.title(entry),TransferLabels.message(entry))+crocHistoryDetails(entry)
+    val details=if(isBasic) entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList() else crocHistoryDetails(entry)
+    val summary=if(isBasic) listOf(TransferLabels.basicTitle(entry),TransferLabels.basicMessage(entry))+details else listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
     if(entry.optBoolean("isText")){
         val id=entry.optString("id")
         runAsyncUi({TransferCleanup.readReceivedText(this,id)}){outcome->
@@ -304,17 +307,17 @@ internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->U
             if(savedText!=null)dialog.setPositiveButton("Copy text"){_,_->
                 copyTextToClipboard("Received text",savedText)
             }
-            if(!active && !TransferService.isBusy())dialog.setNeutralButton("Clear"){_,_->
+            if(!active && !TransferService.isBusy())dialog.setNeutralButton(if(isBasic)"Remove" else "Clear"){_,_->
                 confirmRemoveCrocHistory(entry,complete,onChanged)
             }
             dialog.show()
         }
         return
     }
-    val dialog=AlertDialog.Builder(this).setTitle(wrapper.ifBlank{"$mode receive"})
+    val dialog=AlertDialog.Builder(this).setTitle(wrapper.ifBlank{if(isBasic)"Download" else "$mode receive"})
         .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
         .setNegativeButton("Close",null)
-    if(!active)dialog.setPositiveButton(if(complete)"Open folder" else "Resume"){_,_->
+    if(!active)dialog.setPositiveButton(if(complete)"Open folder" else if(isBasic)"Continue" else "Resume"){_,_->
         runCatching{
             if(!complete)check(!configurationLocked() && !TransferService.isBusy()){"Finish or end the active transfer first"}
             when {
@@ -331,7 +334,7 @@ internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->U
         }
             .onFailure{alert(it.message ?: "Could not open transfer")}
     }
-    if(!active && !TransferService.isBusy())dialog.setNeutralButton(if(complete)"Clear" else "Discard partial files"){_,_->
+    if(!active && !TransferService.isBusy())dialog.setNeutralButton(if(isBasic)"Remove" else if(complete)"Clear" else "Discard partial files"){_,_->
         confirmRemoveCrocHistory(entry,complete,onChanged)
     }
     dialog.show()

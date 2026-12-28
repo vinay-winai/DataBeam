@@ -1119,6 +1119,7 @@ impl DataBeamApp {
 
     pub(crate) fn show_send(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_ui(ui);
+        let is_basic = self.is_basic_mode();
         if let Some(draft) = self.reopened_send.as_ref() {
             let mut restore = false;
             let mut clear = false;
@@ -1132,8 +1133,8 @@ impl DataBeamApp {
                     ui.label(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
                 }
                 ui.horizontal(|ui| {
-                    restore = ui.button("Resend").clicked();
-                    clear = ui.button("Clear transfer card").clicked();
+                    restore = ui.button(if is_basic { "Send again" } else { "Resend" }).clicked();
+                    clear = ui.button(if is_basic { "Discard draft" } else { "Clear transfer card" }).clicked();
                 });
             });
             if let Some(draft) = restore.then(|| draft.clone()) {
@@ -1148,7 +1149,6 @@ impl DataBeamApp {
             ui.add_space(8.0);
         }
         section_header_icon(ui, UiIcon::Send, "Send");
-        let is_basic = self.is_basic_mode();
         if is_basic {
             if self.transfer_state == TransferState::Idle
                 && !self.croc_text_mode

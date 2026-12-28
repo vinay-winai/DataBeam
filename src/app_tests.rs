@@ -5372,6 +5372,10 @@ fn basic_error_texts_map_cleanly_without_engine_jargon() {
     let banned = ["croc", "sendme", "easysendme", "derp", "doh", "iroh", "tailcat", "-esm", "2fa", "sas", "pake", "ticket", "broadcast"];
     let cases = [
         ("Not enough disk space", "Not enough storage space on this device."),
+        ("Custom relay requires a relay password", "This transfer uses a custom relay. Switch to Advanced in Settings to continue."),
+        ("Sender offered different files", "Files didn't match. Ask the sender to start a new transfer."),
+        ("File verification failed", "Files didn't match. Ask the sender to start a new transfer."),
+        ("Room already claimed by another receiver", "This code is already being used by another device. Ask for a new code."),
         ("Relay DNS lookup failed", "No internet connection. Connect and try again."),
         ("wrong password", "Code not found or expired. Check it and try again."),
         ("EOF connection reset", "Connection dropped. Try again."),

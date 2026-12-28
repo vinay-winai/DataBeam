@@ -927,7 +927,12 @@ private fun MainActivity.queueSendToDevice(kind: String, id: String, name: Strin
 
 internal fun MainActivity.openPairHostDialog() {
     if (PairingStore.load(this).loadBlocked) {
-        alert("Pairing storage could not be decrypted. Open Settings -> Paired devices to recover.")
+        val msg = if (AppSettings.isBasicProfile(this)) {
+            "Saved devices could not be opened. Open Settings → My devices to recover."
+        } else {
+            "Pairing storage could not be decrypted. Open Settings -> Paired devices to recover."
+        }
+        alert(msg)
         return
     }
     initPairing()
@@ -1050,7 +1055,12 @@ internal fun MainActivity.openPairHostDialog() {
 
 internal fun MainActivity.openPairJoinDialog(prefill: String? = null) {
     if (PairingStore.load(this).loadBlocked) {
-        alert("Pairing storage could not be decrypted. Open Settings -> Paired devices to recover.")
+        val msg = if (AppSettings.isBasicProfile(this)) {
+            "Saved devices could not be opened. Open Settings → My devices to recover."
+        } else {
+            "Pairing storage could not be decrypted. Open Settings -> Paired devices to recover."
+        }
+        alert(msg)
         return
     }
     initPairing()
@@ -1123,7 +1133,12 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     val isPro = AppSettings.isProProfile(this)
     val isBasic = !isPro
     if (cfg.loadBlocked) {
-        label(container, "Paired devices storage could not be decrypted. Existing file preserved.", size = 12f)
+        label(
+            container,
+            if (isBasic) "Saved devices could not be opened. Existing file kept."
+            else "Paired devices storage could not be decrypted. Existing file preserved.",
+            size = 12f,
+        )
             .setTextColor(ThemeTokens.warningText)
         button(container, "Discard unreadable pairing data", styled = false) {
             AlertDialog.Builder(this)
@@ -1336,19 +1351,20 @@ internal fun successSwitchTints(): Pair<android.content.res.ColorStateList, andr
 
 internal fun MainActivity.openActiveOfferPeerPicker() {
     initPairing()
+    val isBasic = AppSettings.isBasicProfile(this)
     if (currentOfferDraft(TransferService.state(this)) == null) {
-        showTopToast("Start sharing first so the code or ticket is ready.", 2_400L)
+        showTopToast(if (isBasic) "Start sharing first so your code is ready." else "Start sharing first so the code or ticket is ready.", 2_400L)
         return
     }
     val initialItems = buildOfferTargetItems(PairingStore.load(this))
     if (initialItems.isEmpty()) {
         showPairedSheet("Send to device") { sheet, d ->
             sheet.addView(TextView(this).apply {
-                text = "No paired or nearby devices found yet."
+                text = if (isBasic) "No saved or nearby devices found yet." else "No paired or nearby devices found yet."
                 textSize = 14f
                 setTextColor(ThemeTokens.textSecondary)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
-            button(sheet, "Pair now", emphasized = true) { d.dismiss(); openPairHostDialog() }
+            button(sheet, if (isBasic) "Add device" else "Pair now", emphasized = true) { d.dismiss(); openPairHostDialog() }
             button(sheet, "Close") { d.dismiss() }.apply { applyTone(MainActivity.ButtonTone.GHOST) }
         }
         return
@@ -1360,7 +1376,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             val items = buildOfferTargetItems(PairingStore.load(this))
             if (items.isEmpty()) {
                 targetsBox.addView(TextView(this).apply {
-                    text = "No paired or nearby devices found yet."
+                    text = if (isBasic) "No saved or nearby devices found yet." else "No paired or nearby devices found yet."
                     textSize = 13f
                     setTextColor(ThemeTokens.textMuted)
                 }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
@@ -1370,7 +1386,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
                 button(targetsBox, label) {
                     d.dismiss()
                     val activeDraft = currentOfferDraft(TransferService.state(this)) ?: run {
-                        showTopToast("Start sharing first so the code or ticket is ready.", 2_400L)
+                        showTopToast(if (isBasic) "Start sharing first so your code is ready." else "Start sharing first so the code or ticket is ready.", 2_400L)
                         return@button
                     }
                     dispatchPairingOffer(kind, id, label, activeDraft)
@@ -1391,7 +1407,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             hotspotCard.addView(this, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(10) })
         }
         val hotspotTitle = TextView(this).apply {
-            text = "Direct Wi-Fi hotspot"
+            text = if (isBasic) "Fast direct Wi-Fi" else "Direct Wi-Fi hotspot"
             textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             hotspotText.addView(this, LinearLayout.LayoutParams(-1, -2))
@@ -1404,7 +1420,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
         val hotspotSwitch = Switch(this).apply {
             thumbTintList = thumbTint
             trackTintList = trackTint
-            contentDescription = "Direct Wi-Fi hotspot"
+            contentDescription = if (isBasic) "Fast direct Wi-Fi" else "Direct Wi-Fi hotspot"
             hotspotCard.addView(this, LinearLayout.LayoutParams(-2, -2))
         }
         val staApConcurrent = LocalWifiHandoff.supportsConcurrentStaAp(this)
@@ -1415,10 +1431,10 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             hotspotCard.alpha = if (starting) 0.72f else 1f
             hotspotTitle.setTextColor(if (checked && !starting) ThemeTokens.successText else ink)
             hotspotSubtitle.text = when {
-                starting -> "Starting hotspot…"
-                checked -> "Ready — pick a proximate device below to send"
-                !staApConcurrent -> "May drop Wi-Fi before sending to unpaired devices"
-                else -> "Optional faster link for proximate devices"
+                starting -> if (isBasic) "Starting direct Wi-Fi…" else "Starting hotspot…"
+                checked -> if (isBasic) "Ready — pick a nearby device below to send" else "Ready — pick a proximate device below to send"
+                !staApConcurrent -> if (isBasic) "May briefly pause Wi-Fi for nearby devices" else "May drop Wi-Fi before sending to unpaired devices"
+                else -> if (isBasic) "Optional faster link for nearby devices" else "Optional faster link for proximate devices"
             }
             updatingSwitch = false
         }
@@ -1428,7 +1444,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             if (!checked) {
                 LocalWifiHandoff.stopHost()
                 applyHotspotUi(checked = false, starting = false)
-                showTopToast("Direct Wi-Fi hotspot stopped.", 2_200L)
+                showTopToast(if (isBasic) "Direct Wi-Fi stopped." else "Direct Wi-Fi hotspot stopped.", 2_200L)
                 return@setOnCheckedChangeListener
             }
             val startHotspot = {

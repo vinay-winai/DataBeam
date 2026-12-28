@@ -143,6 +143,14 @@ class BasicProfileTest {
             TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "sender offered different files")),
         )
         assertEquals(
+            "Files didn't match. Ask the sender to start a new transfer.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "file verification failed")),
+        )
+        assertEquals(
+            "Code not found or expired. Check it and try again.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "Transfer code mismatch or encryption verification failed.")),
+        )
+        assertEquals(
             "This code is already being used by another device. Ask for a new code.",
             TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "another receiver connected")),
         )

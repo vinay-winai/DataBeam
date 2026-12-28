@@ -301,17 +301,19 @@ internal fun MainActivity.showQr(){
         Bitmap.createBitmap(pixels,matrix.width,matrix.height,Bitmap.Config.ARGB_8888).also{cachedQrValue=value;cachedQrBitmap=it}
     }
     val image=ImageView(this).apply{setImageBitmap(bitmap);adjustViewBounds=true;setPadding(dp(12),dp(12),dp(12),dp(12));setBackgroundColor(Color.WHITE)}
-    qrDialog?.dismiss();qrDialog=AlertDialog.Builder(this).setTitle("${TransferService.state(this).optString("mode")} sharing QR").setView(image).setPositiveButton("Close",null).show()
+    val qrTitle=if(AppSettings.isBasicProfile(this))"Share QR" else "${TransferService.state(this).optString("mode")} sharing QR"
+    qrDialog?.dismiss();qrDialog=AlertDialog.Builder(this).setTitle(qrTitle).setView(image).setPositiveButton("Close",null).show()
 }
 
 internal fun MainActivity.showResume(){
+    val isBasic=AppSettings.isBasicProfile(this)
     val saved=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
     if(saved.optBoolean("nativeReadyToSave")){start(saved);return}
     if(!ensureOnlineForMode(saved.optString("mode"),false,saved.optString("relay").ifBlank{AppSettings.relay(this)}))return
     if(saved.optString("mode")=="Croc"){
         if(!saved.optBoolean("connectionRetained")){showCrocResume(saved);return}
-        val dialog=AlertDialog.Builder(this).setTitle("Resume Croc")
-            .setMessage("Choose Resume session to continue the paused connection if the sender never stopped sharing. Choose Sender restarted to close this paused connection and resume with the sender’s current code or QR.")
+        val dialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Continue download" else "Resume Croc")
+            .setMessage(if(isBasic)"Choose Continue to keep going if the sender never stopped sharing. Choose Sender restarted to enter their new code." else "Choose Resume session to continue the paused connection if the sender never stopped sharing. Choose Sender restarted to close this paused connection and resume with the sender’s current code or QR.")
             .setPositiveButton("Sender restarted"){_,_->
                 val id=saved.optString("id")
                 if(!TransferService.isBusy()){
@@ -326,23 +328,29 @@ internal fun MainActivity.showResume(){
                 }
             }
             .setNegativeButton("Cancel",null)
-            .setNeutralButton("Resume session"){_,_->resume(false)}
+            .setNeutralButton(if(isBasic)"Continue" else "Resume session"){_,_->resume(false)}
         resumeDialog=dialog.create().also{it.setOnDismissListener{resumeDialog=null};it.show()}
         return
     }
     val ticketMode=saved.optString("mode")=="Sendme"
     val canReconnect=ticketMode || EasyReceive.hasSavedTicket(saved,NativeBridge::hash)
-    val resumeMessage=if(ticketMode)
-        "Choose Resume session to reconnect with the saved ticket if the sender is still sharing without restarting. Choose Sender restarted if sharing stopped and they started again. Matching saved data continues automatically."
-    else if(canReconnect)
-        "Choose Resume session to reconnect with the saved ticket if the sender never stopped sharing. Choose Sender restarted if they stopped and restarted (even with the same code). Matching saved data continues automatically."
-    else
-        "This receive stopped before it got a Sendme ticket. Enter the sender’s current EasySendMe code to get one."
-    val dialog=AlertDialog.Builder(this).setTitle("Resume ${saved.optString("mode")}")
+    val resumeMessage=when {
+        isBasic && canReconnect->
+            "Choose Continue if the sender is still sharing. Choose Sender restarted if they stopped and shared again. Saved progress continues automatically."
+        isBasic->
+            "Enter the sender’s current code to continue this download."
+        ticketMode->
+            "Choose Resume session to reconnect with the saved ticket if the sender is still sharing without restarting. Choose Sender restarted if sharing stopped and they started again. Matching saved data continues automatically."
+        canReconnect->
+            "Choose Resume session to reconnect with the saved ticket if the sender never stopped sharing. Choose Sender restarted if they stopped and restarted (even with the same code). Matching saved data continues automatically."
+        else->
+            "This receive stopped before it got a Sendme ticket. Enter the sender’s current EasySendMe code to get one."
+    }
+    val dialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Continue download" else "Resume ${saved.optString("mode")}")
         .setMessage(resumeMessage)
         .setPositiveButton(if(canReconnect)"Sender restarted" else "Enter code"){_,_->resume(true)}
         .setNegativeButton("Cancel",null)
-    if(canReconnect)dialog.setNeutralButton("Resume session"){_,_->resume(false)}
+    if(canReconnect)dialog.setNeutralButton(if(isBasic)"Continue" else "Resume session"){_,_->resume(false)}
     resumeDialog=dialog.create().also{it.setOnDismissListener{resumeDialog=null};it.show()}
 }
 
@@ -450,11 +458,12 @@ internal fun MainActivity.renderCrocReview(state:JSONObject){
         runCatching{CrocBatchReview.respond(this,transferId,token,apply)}
             .onFailure{alert(it.message ?: "Could not send the review decision")}
     }
+    val isBasic=AppSettings.isBasicProfile(this)
     crocReviewDialog?.dismiss()
     shownCrocReview=token
-    crocReviewDialog=AlertDialog.Builder(this).setTitle("Review updated Croc files").setMessage(message)
-        .setPositiveButton("Apply changes and resume"){_,_->answer(true)}
-        .setNegativeButton("Keep partial files"){_,_->answer(false)}
+    crocReviewDialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Review updated files" else "Review updated Croc files").setMessage(message)
+        .setPositiveButton(if(isBasic)"Update and continue" else "Apply changes and resume"){_,_->answer(true)}
+        .setNegativeButton(if(isBasic)"Keep current" else "Keep partial files"){_,_->answer(false)}
         .setOnCancelListener{answer(false)}
         .show()
 }

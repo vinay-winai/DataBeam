@@ -2096,41 +2096,55 @@ class MainActivity:ComponentActivity() {
         if(!ensureOnlineForTransfer(allowLanCroc))return
         require(c.has("id")){"No interrupted transfer"}
         require(c.optString("status") !in listOf("running","stopping")){"Transfer is still running"}
+        val isBasic=AppSettings.isBasicProfile(this)
         if(replace) {
             val ticketMode=c.optString("mode")=="Sendme"
             val (panel,entry)=buildQrInputPanel(true,{launchQrScanner(reconnectScanner)}){
-                hint=if(ticketMode)"Paste the sender’s new ticket" else "Sender’s current EasySendMe code"
+                hint=if(isBasic)"Enter the sender’s current code" else if(ticketMode)"Paste the sender’s new ticket" else "Sender’s current EasySendMe code"
                 if(draftText!=null)setText(draftText) else if(!ticketMode)setText(c.optString("code"))
             }
-            val guidance=if(!ticketMode && !EasyReceive.hasSavedTicket(c,NativeBridge::hash))
-                "Enter the code shown by the sender. Keep the sender sharing until the ticket is received."
-            else
-                "Ask the sender to share the exact same files again, then enter their ${if(ticketMode)"new ticket" else "current code (it can be unchanged)"}. Matching saved data continues automatically."
+            val guidance=when {
+                isBasic && !ticketMode && !EasyReceive.hasSavedTicket(c,NativeBridge::hash)->
+                    "Enter the code shown by the sender. Keep the sender sharing until the transfer starts."
+                isBasic->
+                    "Ask the sender to share the same files again, then enter their current code. Matching saved data continues automatically."
+                !ticketMode && !EasyReceive.hasSavedTicket(c,NativeBridge::hash)->
+                    "Enter the code shown by the sender. Keep the sender sharing until the ticket is received."
+                else->
+                    "Ask the sender to share the exact same files again, then enter their ${if(ticketMode)"new ticket" else "current code (it can be unchanged)"}. Matching saved data continues automatically."
+            }
             reconnectInput=entry;reconnectTicketMode=ticketMode
-            reconnectDialog=AlertDialog.Builder(this).setTitle(if(ticketMode)"New Sendme ticket" else "Current EasySendMe code").setMessage(guidance).setView(panel).setNegativeButton("Cancel",null).setPositiveButton("Receive"){_,_->
+            val dialogTitle=if(isBasic)"Current code" else if(ticketMode)"New Sendme ticket" else "Current EasySendMe code"
+            reconnectDialog=AlertDialog.Builder(this).setTitle(dialogTitle).setMessage(guidance).setView(panel).setNegativeButton("Cancel",null).setPositiveButton(if(isBasic)"Continue" else "Receive"){_,_->
                 if(!ensureOnlineForTransfer(allowLanCroc))return@setPositiveButton
                 if(entry.text.isNotBlank()) {
                     val next=entry.text.toString().trim()
                     if(ticketMode){
-                        if(NativeBridge.hash(next).isEmpty() || NativeBridge.hash(next)!=NativeBridge.hash(c.optString("ticket"))){alert("This ticket didn’t match the saved files. Ask the sender to share the original files again, then paste their new ticket.");return@setPositiveButton}
+                        if(NativeBridge.hash(next).isEmpty() || NativeBridge.hash(next)!=NativeBridge.hash(c.optString("ticket"))){
+                            alert(if(isBasic)"This code didn’t match the saved files. Ask the sender to share the same files again, then enter their new code." else "This ticket didn’t match the saved files. Ask the sender to share the original files again, then paste their new ticket.")
+                            return@setPositiveButton
+                        }
                         c.put("ticket",next)
                     }else {
                         val wireCode=QrSharing.newEasySendMeCode(next)
-                        if(QrSharing.easySendMeCode(wireCode)==null){alert("Enter the sender’s EasySendMe code.");return@setPositiveButton}
+                        if(QrSharing.easySendMeCode(wireCode)==null){
+                            alert(if(isBasic)"Enter a valid code." else "Enter the sender’s EasySendMe code.")
+                            return@setPositiveButton
+                        }
                         EasyReceive.requestLookup(c,wireCode)
                     }
                     if(selectedMode()==c.optString("mode"))code.setText(receivedCodeText(c))
-                    if(c.optString("mode") in listOf("Croc","EasySendMe"))c.put("confirmSas",!AppSettings.isBasicProfile(this) && verifySasReceiveChoice.isChecked)
+                    if(c.optString("mode") in listOf("Croc","EasySendMe"))c.put("confirmSas",!isBasic && verifySasReceiveChoice.isChecked)
                     start(c)
                 }
             }.create().also{dialog->dialog.setOnDismissListener{reconnectDialog=null;reconnectInput=null};dialog.show()}
         } else {
             if(c.optString("mode")=="EasySendMe" && !EasyReceive.reuseSavedTicket(c,NativeBridge::hash)){
-                alert("This receive has no saved Sendme ticket. Enter the sender’s current EasySendMe code.")
+                alert(if(isBasic)"This download needs the sender’s current code." else "This receive has no saved Sendme ticket. Enter the sender’s current EasySendMe code.")
                 return
             }
             if(c.optString("mode")=="Croc")c.put("resumingCroc",true)
-            if(c.optString("mode") in listOf("Croc","EasySendMe"))c.put("confirmSas",!AppSettings.isBasicProfile(this) && verifySasReceiveChoice.isChecked)
+            if(c.optString("mode") in listOf("Croc","EasySendMe"))c.put("confirmSas",!isBasic && verifySasReceiveChoice.isChecked)
             start(c)
         }
     }

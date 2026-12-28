@@ -928,6 +928,12 @@ impl DataBeamApp {
         let lower = raw.to_ascii_lowercase();
         if lower.contains("no space") || lower.contains("disk space") || lower.contains("storage") {
             "Not enough storage space on this device."
+        } else if lower.contains("requires a relay password") {
+            "This transfer uses a custom relay. Switch to Advanced in Settings to continue."
+        } else if lower.contains("different files") || (lower.contains("verification failed") && !lower.contains("encryption verification") && !lower.contains("relay password")) {
+            "Files didn't match. Ask the sender to start a new transfer."
+        } else if lower.contains("another receiver") {
+            "This code is already being used by another device. Ask for a new code."
         } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("offline") || lower.contains("no internet") || lower.contains("network is unreachable") {
             "No internet connection. Connect and try again."
         } else if lower.contains("wrong password") || lower.contains("not found") || lower.contains("expired") || lower.contains("invalid ticket") || lower.contains("bad code") || lower.contains("mismatch") || lower.contains("encryption verification") {
