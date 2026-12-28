@@ -2358,7 +2358,7 @@ class MainActivity:ComponentActivity() {
         bar.visibility=if(running || paused || stopping || s.optString("status")=="stopped")View.VISIBLE else View.GONE
         val locked=configurationLocked(s)
         lockConfiguration(locked,s)
-        pause.visibility=if(running || stopping)View.VISIBLE else View.GONE;pause.isEnabled=!stopping;pause.text=if(isBasic)"Cancel" else if(receiving)"Pause" else "Stop sharing"
+        pause.visibility=if(running || stopping)View.VISIBLE else View.GONE;pause.isEnabled=!stopping;pause.text=if(receiving)"Pause" else if(isBasic)"Cancel" else "Stop sharing"
         resumeButton.visibility=if(paused && receiving)View.VISIBLE else View.GONE
         resumeButton.text=if(isBasic)"Continue" else "Resume"
         resend.visibility=if(TransferLabels.canResend(s))View.VISIBLE else View.GONE
