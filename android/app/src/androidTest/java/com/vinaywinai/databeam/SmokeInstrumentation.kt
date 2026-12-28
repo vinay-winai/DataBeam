@@ -232,7 +232,7 @@ class SmokeInstrumentation:Instrumentation(){
         runOnMainSync {
             activity.renderMain()
             val detail=activity.mainField("detail") as android.widget.TextView
-            check(detail.text.contains("Elapsed")){"Elapsed time not displayed"}
+            if(AppSettings.isProProfile(c))check(detail.text.contains("Elapsed")){"Elapsed time not displayed"}
             check(!detail.text.contains("Share again")){"Completed card offered an expired payload"}
         }
      }

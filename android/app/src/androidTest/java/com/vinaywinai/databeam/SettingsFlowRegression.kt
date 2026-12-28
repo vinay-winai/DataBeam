@@ -53,6 +53,9 @@ object SettingsFlowRegression {
         try{
             check(!TransferService.isBusy())
             AppSettings.resetDefaults(c)
+            AppSettings.applySettingsProfile(c,SettingsProfile.PRO)
+            AppSettings.setEngineEnabled(c,"Croc",false)
+            AppSettings.setEngineEnabled(c,"Sendme",false)
             activity=r.launchMainActivity()
             r.waitForIdleSync()
             check(modeNames()==listOf("EasySendMe"))

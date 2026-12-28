@@ -16,6 +16,7 @@ import org.json.JSONObject
 object CrocSasE2eRegression {
     fun run(runner: Instrumentation, config: JSONObject) {
         val c = runner.targetContext
+        val settingsBackup = PrefsBackup(c.getSharedPreferences("settings", 0))
         var activity: MainActivity? = null
         var outcome = 1
         val out = Bundle()
@@ -29,6 +30,7 @@ object CrocSasE2eRegression {
         fun render() = activity.renderMain()
 
         try {
+            AppSettings.applySettingsProfile(c, SettingsProfile.PRO)
             val targetId = config.getString("id")
             if (config.has("setVerifyReceive")) {
                 AppSettings.setVerifySas(c, "receive", config.getBoolean("setVerifyReceive"))
@@ -216,6 +218,8 @@ object CrocSasE2eRegression {
                 (field("crocReviewDialog") as? AlertDialog)?.dismiss()
                 activity?.finish()
             }
+            settingsBackup.restore()
+            AppSettings.resetCacheForTests()
             runner.waitForIdleSync()
         }
         runner.finish(outcome, out)
