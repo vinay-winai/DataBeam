@@ -275,7 +275,8 @@ object TransferLabels {
             lower.contains("not enough") && lower.contains("space")->
                 "Not enough storage space on this device."
             lower.contains("requires a relay password")->
-                "This transfer uses a custom relay. Switch to Advanced in Settings to continue."
+                if(receiving)"This transfer uses a custom relay. Ask the sender to turn it off and send again, or switch to Advanced in Settings."
+                else "This send uses a custom relay. Switch to Advanced in Settings."
             lower.contains("different files") || (lower.contains("verification failed") && !lower.contains("encryption verification") && !lower.contains("relay password"))->
                 "Files didn't match. Ask the sender to start a new transfer."
             lower.contains("another receiver")->

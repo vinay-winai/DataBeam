@@ -2137,7 +2137,7 @@ class MainActivity:ComponentActivity() {
                     if(c.optString("mode") in listOf("Croc","EasySendMe"))c.put("confirmSas",!isBasic && verifySasReceiveChoice.isChecked)
                     start(c)
                 }
-            }.create().also{dialog->dialog.setOnDismissListener{reconnectDialog=null;reconnectInput=null};dialog.show()}
+            }.create().also{dialog->dialog.setCanceledOnTouchOutside(false);dialog.setOnDismissListener{reconnectDialog=null;reconnectInput=null};dialog.show()}
         } else {
             if(c.optString("mode")=="EasySendMe" && !EasyReceive.reuseSavedTicket(c,NativeBridge::hash)){
                 alert(if(isBasic)"This download needs the sender’s current code." else "This receive has no saved Sendme ticket. Enter the sender’s current EasySendMe code.")

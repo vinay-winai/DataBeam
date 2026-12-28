@@ -837,7 +837,19 @@ class TransferService : Service() {
                             }
                             if(state.optString("action")=="send"){
                                 state.put("text","").put("uris",JSONArray());state.remove("paths")
-                            } else state.optJSONObject("published")?.let{published->state.put("payloadNames",JSONArray(published.keys().asSequence().toList()))}
+                            } else {
+                                val unwrappedNames = when {
+                                    state.optBoolean("nativeMoved") -> state.optJSONObject("nativeMoveTargets")
+                                    state.optBoolean("crocMoved") -> state.optJSONObject("crocMoveTargets")
+                                    else -> null
+                                }?.let { targets ->
+                                    targets.keys().asSequence().mapNotNull { key ->
+                                        targets.optString(key).takeIf(String::isNotBlank)
+                                    }.toList().takeIf { it.isNotEmpty() }
+                                }
+                                val displayNames = unwrappedNames ?: state.optJSONObject("published")?.keys()?.asSequence()?.toList()
+                                displayNames?.let { state.put("payloadNames", JSONArray(it)) }
+                            }
                         }
                         timing.pause(SystemClock.elapsedRealtime());timing.save(state)
                     }

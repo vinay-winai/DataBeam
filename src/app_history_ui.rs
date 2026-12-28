@@ -129,7 +129,7 @@ impl DataBeamApp {
                                 );
                             }
                             if !entry.complete && !entry.error.is_empty() {
-                                let err_text = if is_basic { Self::basic_error_text(&entry.error) } else { entry.error.as_str() };
+                                let err_text = if is_basic { Self::basic_error_text(&entry.error, true) } else { entry.error.as_str() };
                                 ui.label(RichText::new(err_text).color(p.text_muted));
                             }
                             ui.add_space(4.0);
@@ -205,7 +205,7 @@ impl DataBeamApp {
                                 if is_basic { None } else { entry.route },
                             );
                             if !entry.complete && !entry.error.is_empty() {
-                                let err_text = if is_basic { Self::basic_error_text(&entry.error) } else { entry.error.as_str() };
+                                let err_text = if is_basic { Self::basic_error_text(&entry.error, false) } else { entry.error.as_str() };
                                 ui.label(RichText::new(err_text).color(p.text_muted));
                             }
                             ui.add_space(4.0);

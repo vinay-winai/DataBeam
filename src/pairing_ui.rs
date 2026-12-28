@@ -1334,7 +1334,7 @@ impl DataBeamApp {
                         .show(ui, |ui| {
                             ui.set_min_width(full_w - 22.0);
                             let relay_msg = if self.is_basic_mode() {
-                                "The sender is using a custom relay. Switch to Advanced in Settings to accept this transfer."
+                                "The sender is using a custom relay. Ask them to turn it off and send again, or switch to Advanced in Settings."
                             } else {
                                 "Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
                             };

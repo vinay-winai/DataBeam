@@ -135,8 +135,12 @@ class BasicProfileTest {
             TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "timed out waiting")),
         )
         assertEquals(
-            "This transfer uses a custom relay. Switch to Advanced in Settings to continue.",
+            "This transfer uses a custom relay. Ask the sender to turn it off and send again, or switch to Advanced in Settings.",
             TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "Custom relay x:9009 requires a relay password.")),
+        )
+        assertEquals(
+            "This send uses a custom relay. Switch to Advanced in Settings.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "send").put("message", "Custom relay x:9009 requires a relay password.")),
         )
         assertEquals(
             "Files didn't match. Ask the sender to start a new transfer.",

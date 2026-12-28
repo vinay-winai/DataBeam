@@ -5372,7 +5372,7 @@ fn basic_error_texts_map_cleanly_without_engine_jargon() {
     let banned = ["croc", "sendme", "easysendme", "derp", "doh", "iroh", "tailcat", "-esm", "2fa", "sas", "pake", "ticket", "broadcast"];
     let cases = [
         ("Not enough disk space", "Not enough storage space on this device."),
-        ("Custom relay requires a relay password", "This transfer uses a custom relay. Switch to Advanced in Settings to continue."),
+        ("Custom relay requires a relay password", "This transfer uses a custom relay. Ask the sender to turn it off and send again, or switch to Advanced in Settings."),
         ("Sender offered different files", "Files didn't match. Ask the sender to start a new transfer."),
         ("File verification failed", "Files didn't match. Ask the sender to start a new transfer."),
         ("Room already claimed by another receiver", "This code is already being used by another device. Ask for a new code."),
@@ -5383,13 +5383,17 @@ fn basic_error_texts_map_cleanly_without_engine_jargon() {
         ("mystery failure", "Something went wrong. Please try again."),
     ];
     for (raw, expected) in cases {
-        let mapped = DataBeamApp::basic_error_text(raw);
+        let mapped = DataBeamApp::basic_error_text(raw, true);
         assert_eq!(mapped, expected);
         let lower = mapped.to_ascii_lowercase();
         for term in banned {
             assert!(!lower.contains(term), "Basic error leaked '{term}': {mapped}");
         }
     }
+    assert_eq!(
+        DataBeamApp::basic_error_text("Custom relay requires a relay password", false),
+        "This send uses a custom relay. Switch to Advanced in Settings."
+    );
     // Verify the normalized mismatch text produced by fail_transfer -> explain_croc_failure.
     let _env = TestSettingsEnv::new();
     let mut app = DataBeamApp::default();
@@ -5397,7 +5401,7 @@ fn basic_error_texts_map_cleanly_without_engine_jargon() {
     app.fail_transfer("wrong password".to_string());
     if let TransferState::Failed(stored) = &app.transfer_state {
         assert_eq!(
-            DataBeamApp::basic_error_text(stored),
+            DataBeamApp::basic_error_text(stored, true),
             "Code not found or expired. Check it and try again."
         );
     } else {
@@ -5731,7 +5735,7 @@ fn basic_mode_reopened_send_history_and_backup_failover_e2e() {
         app.view = AppView::History;
         egui::CentralPanel::default().show(c, |ui| app.show_history_page(ui));
     });
-    assert!(basic_send_hist.contains("custom relay. Switch to Advanced"), "{basic_send_hist}");
+    assert!(basic_send_hist.contains("This send uses a custom relay. Switch to Advanced in Settings."), "{basic_send_hist}");
     assert!(!basic_send_hist.to_ascii_lowercase().contains("easysendme"));
 
     app.apply_ui_mode(UiMode::Advanced);

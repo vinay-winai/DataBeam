@@ -400,6 +400,7 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
                 start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",!isBasic && sasCheckbox.isChecked))
             }.onFailure{alert(it.message ?: "Could not resume")}
         }.create().also{dialog->
+            dialog.setCanceledOnTouchOutside(false)
             dialog.setOnDismissListener{if(crocHistoryDialog===dialog){crocHistoryDialog=null;crocHistoryId=null;crocHistoryInput=null}}
             dialog.show()
         }

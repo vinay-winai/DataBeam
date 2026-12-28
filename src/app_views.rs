@@ -2410,7 +2410,7 @@ impl DataBeamApp {
                     ui.horizontal_wrapped(|ui| {
                         let (xr, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
                         paint_icon(ui.painter(), xr, UiIcon::Close, p.error_text);
-                        let shown_error = if is_basic { Self::basic_error_text(e) } else { e.as_str() };
+                        let shown_error = if is_basic { Self::basic_error_text(e, !self.active_transfer_is_send()) } else { e.as_str() };
                         ui.label(RichText::new(shown_error).color(p.error_text).size(12.0));
                         // NOTE: failure-path elapsed is shown here for consistency;
                         // the original request was the Elapsed label in the

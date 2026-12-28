@@ -295,6 +295,7 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
                 .setPositiveButton("Confirm pairing") { _, _ -> NativeBridge.pairingRespondConfirm(sid, true) }
                 .setNegativeButton("Decline") { _, _ -> NativeBridge.pairingRespondConfirm(sid, false) }
                 .show()
+                .also { it.setCanceledOnTouchOutside(false) }
         }
         "pairing_join_confirm_code" -> {
             val peerName = ev.optString("peer_name", "DataBeam device")
@@ -307,6 +308,7 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
                 .setCancelable(false)
                 .setNegativeButton("Cancel") { _, _ -> NativeBridge.pairingCancel() }
                 .show()
+                .also { it.setCanceledOnTouchOutside(false) }
         }
         "pairing_completed" -> {
             val peer = ev.optJSONObject("peer") ?: return
@@ -438,6 +440,7 @@ internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean): Bo
 private fun MainActivity.showPairedSheet(
     title: String,
     cancelable: Boolean = true,
+    canceledOnTouchOutside: Boolean = cancelable,
     onCancel: (() -> Unit)? = null,
     build: (LinearLayout, Dialog) -> Unit,
 ): Dialog {
@@ -487,7 +490,7 @@ private fun MainActivity.showPairedSheet(
     }
     dialog.setContentView(sheet)
     dialog.setCancelable(cancelable)
-    dialog.setCanceledOnTouchOutside(cancelable)
+    dialog.setCanceledOnTouchOutside(canceledOnTouchOutside)
     if (onCancel != null) dialog.setOnCancelListener { onCancel() }
     dialog.window?.apply {
         setBackgroundDrawableResource(android.R.color.transparent)
@@ -552,7 +555,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         if (customRelayWarn) {
             body.addView(TextView(this).apply {
                 text = if (isBasic) {
-                    "The sender is using a custom relay. Switch to Advanced in Settings to accept this transfer."
+                    "The sender is using a custom relay. Ask them to turn it off and send again, or switch to Advanced in Settings."
                 } else {
                     "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings → Relays before accepting."
                 }
@@ -948,7 +951,7 @@ internal fun MainActivity.openPairHostDialog() {
     pairingState.hostQrPollRunnable = null
     pairingState.hostDialog?.dismiss()
     var qrViewRef: ImageView? = null
-    val dialog = showPairedSheet("Pair new device", onCancel = { NativeBridge.pairingCancel() }) { sheet, d ->
+    val dialog = showPairedSheet("Pair new device", canceledOnTouchOutside = false, onCancel = { NativeBridge.pairingCancel() }) { sheet, d ->
         val statusView = TextView(this).apply {
             text = "Preparing one-time pairing QR…"
             textSize = 13.5f
@@ -1092,6 +1095,7 @@ internal fun MainActivity.openPairJoinDialog(prefill: String? = null) {
         .setPositiveButton("Connect") { _, _ -> startPairingJoin(input.text.toString().trim()) }
         .setNegativeButton("Cancel", null)
         .show()
+        .also { it.setCanceledOnTouchOutside(false) }
 }
 
 internal fun MainActivity.startPairingJoin(raw: String) {

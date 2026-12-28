@@ -924,12 +924,16 @@ impl DataBeamApp {
         }
     }
 
-    pub(crate) fn basic_error_text(raw: &str) -> &'static str {
+    pub(crate) fn basic_error_text(raw: &str, receiving: bool) -> &'static str {
         let lower = raw.to_ascii_lowercase();
         if lower.contains("no space") || lower.contains("disk space") || lower.contains("storage") {
             "Not enough storage space on this device."
         } else if lower.contains("requires a relay password") {
-            "This transfer uses a custom relay. Switch to Advanced in Settings to continue."
+            if receiving {
+                "This transfer uses a custom relay. Ask the sender to turn it off and send again, or switch to Advanced in Settings."
+            } else {
+                "This send uses a custom relay. Switch to Advanced in Settings."
+            }
         } else if lower.contains("different files") || (lower.contains("verification failed") && !lower.contains("encryption verification") && !lower.contains("relay password")) {
             "Files didn't match. Ask the sender to start a new transfer."
         } else if lower.contains("another receiver") {

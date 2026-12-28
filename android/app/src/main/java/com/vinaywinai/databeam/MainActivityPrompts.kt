@@ -329,7 +329,7 @@ internal fun MainActivity.showResume(){
             }
             .setNegativeButton("Cancel",null)
             .setNeutralButton(if(isBasic)"Continue" else "Resume session"){_,_->resume(false)}
-        resumeDialog=dialog.create().also{it.setOnDismissListener{resumeDialog=null};it.show()}
+        resumeDialog=dialog.create().also{it.setCanceledOnTouchOutside(false);it.setOnDismissListener{resumeDialog=null};it.show()}
         return
     }
     val ticketMode=saved.optString("mode")=="Sendme"
@@ -351,7 +351,7 @@ internal fun MainActivity.showResume(){
         .setPositiveButton(if(canReconnect)"Sender restarted" else "Enter code"){_,_->resume(true)}
         .setNegativeButton("Cancel",null)
     if(canReconnect)dialog.setNeutralButton(if(isBasic)"Continue" else "Resume session"){_,_->resume(false)}
-    resumeDialog=dialog.create().also{it.setOnDismissListener{resumeDialog=null};it.show()}
+    resumeDialog=dialog.create().also{it.setCanceledOnTouchOutside(false);it.setOnDismissListener{resumeDialog=null};it.show()}
 }
 
 internal fun MainActivity.sendCrocSasDecision(decision:String){
@@ -465,7 +465,7 @@ internal fun MainActivity.renderCrocReview(state:JSONObject){
         .setPositiveButton(if(isBasic)"Update and continue" else "Apply changes and resume"){_,_->answer(true)}
         .setNegativeButton(if(isBasic)"Keep current" else "Keep partial files"){_,_->answer(false)}
         .setOnCancelListener{answer(false)}
-        .show()
+        .create().also{it.setCanceledOnTouchOutside(false);it.show()}
 }
 
 internal fun MainActivity.renderSlowRelayPrompt(state:JSONObject){
