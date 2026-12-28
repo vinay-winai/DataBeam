@@ -114,16 +114,6 @@ class SmokeInstrumentation:Instrumentation(){
    while(System.currentTimeMillis()<end){
     Thread.sleep(300)
     val s=TransferService.state(c)
-    if(runBasic){
-     checkBasicText("live-title",TransferLabels.basicTitle(s))
-     checkBasicText("live-message",TransferLabels.basicMessage(s))
-     check(!s.optBoolean("confirmSas")){"Basic transfer must not enable SAS"}
-     if(config.optString("action")=="send" && config.optString("mode")=="Croc"){
-      check(s.optString("crocRoutePreference").let{it.isEmpty() || it==CrocRoutePreference.PREFER_RELAY_KEEP_LAN.name}){
-       "Basic Croc route preference expected PREFER_RELAY_KEEP_LAN, got ${s.optString("crocRoutePreference")}"
-      }
-     }
-    }
     if(config.optBoolean("streamState")){
      val json=s.toString()
      if(json!=lastStreamedState){
@@ -135,6 +125,16 @@ class SmokeInstrumentation:Instrumentation(){
         activeId=s.getString("id")
     }
     if(s.optString("id")!=activeId)continue
+    if(runBasic){
+     checkBasicText("live-title",TransferLabels.basicTitle(s))
+     checkBasicText("live-message",TransferLabels.basicMessage(s))
+     check(!s.optBoolean("confirmSas")){"Basic transfer must not enable SAS"}
+     if(config.optString("action")=="send" && config.optString("mode")=="Croc"){
+      check(s.optString("crocRoutePreference").let{it.isEmpty() || it==CrocRoutePreference.PREFER_RELAY_KEEP_LAN.name}){
+       "Basic Croc route preference expected PREFER_RELAY_KEEP_LAN, got ${s.optString("crocRoutePreference")}"
+      }
+     }
+    }
     if(s.has("crocSasPrompt") && config.optString("sasDecision").isNotEmpty()){
         val prompt=s.getJSONObject("crocSasPrompt")
         val promptKey=prompt.optString("session")+":"+prompt.optString("w0")+":"+prompt.optString("w1")

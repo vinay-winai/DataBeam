@@ -31,7 +31,7 @@ object BasicModeRegression {
         val c = runner.targetContext
         val settingsPrefs = c.getSharedPreferences("settings", 0)
         val transferPrefs = c.getSharedPreferences("transfer", 0)
-        val pairingPrefs = c.getSharedPreferences("pairing", 0)
+        val pairingPrefs = c.getSharedPreferences("databeam_pairing", 0)
         val savedSettings = PrefsBackup(settingsPrefs)
         val savedTransfer = transferPrefs.getString("state", null)
         val savedPairing = PrefsBackup(pairingPrefs)
@@ -114,7 +114,7 @@ object BasicModeRegression {
             error("Missing dialog button '$label' (seen=$seen)")
         }
 
-        if (TransferService.state(c).optString("status") in listOf("running", "stopping")) {
+        if (TransferService.isBusy() || TransferService.state(c).optString("status") in listOf("running", "stopping")) {
             result.putString("error", "A user transfer is active")
             runner.finish(1, result)
             return
@@ -423,6 +423,8 @@ object BasicModeRegression {
             }
             clickDialogButton("Cancel")
 
+            var savedSnapshot: JSONObject? = null
+            var savedLastSnapshotMs = 0L
             main {
                 // Active offer peer picker empty-device sheet in Basic.
                 busyFlag.set(true)
@@ -431,11 +433,21 @@ object BasicModeRegression {
                     .put("status", "running")
                 TransferService.saveState(c, offerState, sync = true)
                 pairingPrefs.edit().clear().commit()
+                val ps = (activity as MainActivity).pairingState
+                savedSnapshot = ps.snapshot
+                savedLastSnapshotMs = ps.lastSnapshotMs
+                ps.snapshot = JSONObject()
+                ps.lastSnapshotMs = android.os.SystemClock.elapsedRealtime() + 60_000L
                 (activity as MainActivity).openActiveOfferPeerPicker()
             }
             val peerTexts = try {
                 waitWindowText("No saved or nearby devices found yet.")
             } finally {
+                main {
+                    val ps = (activity as MainActivity).pairingState
+                    savedSnapshot?.let { ps.snapshot = it }
+                    ps.lastSnapshotMs = savedLastSnapshotMs
+                }
                 busyFlag.set(false)
             }
             assertNoJargon("Peer picker", peerTexts)
