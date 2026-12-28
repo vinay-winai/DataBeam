@@ -378,7 +378,9 @@ impl DataBeamApp {
             completed_at: None,
             elapsed_ms: None,
             route: None,
-            sas_resume_token: (self.selected_tool == SelectedTool::Croc && !self.croc_browser_send)
+            sas_resume_token: (!self.is_basic_mode()
+                && self.selected_tool == SelectedTool::Croc
+                && !self.croc_browser_send)
                 .then(|| self.active_send_sas_resume_token.clone())
                 .flatten(),
             error: String::new(),
@@ -470,7 +472,9 @@ impl DataBeamApp {
             custom_code,
             browser: self.selected_tool == SelectedTool::Croc && self.croc_browser_send,
             broadcast: self.selected_tool == SelectedTool::Sendme && !self.effective_send_one_shot(),
-            sas_resume_token: (self.selected_tool == SelectedTool::Croc && !self.croc_browser_send)
+            sas_resume_token: (!self.is_basic_mode()
+                && self.selected_tool == SelectedTool::Croc
+                && !self.croc_browser_send)
                 .then(|| self.active_send_sas_resume_token.clone())
                 .flatten(),
         };
@@ -485,7 +489,7 @@ impl DataBeamApp {
 
     pub(crate) fn set_send_sas_resume_token(&mut self, token: Option<&str>) {
         let clean = token.and_then(backend::normalize_sas_resume_token);
-        if clean.is_some() && !self.croc_verify_sas_send {
+        if clean.is_some() && (self.is_basic_mode() || !self.croc_verify_sas_send) {
             return;
         }
         self.active_send_sas_resume_token = clean.clone();
@@ -559,22 +563,33 @@ impl DataBeamApp {
         self.croc_text_mode = draft.text.is_some();
         self.croc_text_value = draft.text.unwrap_or_default();
         self.croc_browser_send = draft.browser;
+        let is_basic = self.is_basic_mode();
         if draft.tool == SelectedTool::Croc {
-            self.croc_use_custom_code = !draft.browser && draft.custom_code.is_some();
-            if !draft.browser {
-                self.croc_custom_code = draft.custom_code.clone().unwrap_or_default();
-            }
-            if self.is_basic_mode() {
+            if is_basic {
                 self.basic_custom_code_expanded = !draft.browser && draft.custom_code.is_some();
+                if let Some(code) = draft.custom_code.clone() {
+                    if !draft.browser {
+                        self.croc_custom_code = code;
+                    }
+                }
+            } else {
+                self.croc_use_custom_code = !draft.browser && draft.custom_code.is_some();
+                if !draft.browser {
+                    self.croc_custom_code = draft.custom_code.clone().unwrap_or_default();
+                }
             }
         } else if draft.tool == SelectedTool::EazySendme {
-            self.eazysendme_random_code = draft.custom_code.is_none();
-            self.eazysendme_custom_code = draft.custom_code.clone().unwrap_or_default();
-            if self.is_basic_mode() {
+            if is_basic {
                 self.basic_custom_code_expanded = draft.custom_code.is_some();
+                if let Some(code) = draft.custom_code.clone() {
+                    self.eazysendme_custom_code = code;
+                }
+            } else {
+                self.eazysendme_random_code = draft.custom_code.is_none();
+                self.eazysendme_custom_code = draft.custom_code.clone().unwrap_or_default();
             }
         } else {
-            if self.is_basic_mode() {
+            if is_basic {
                 self.basic_broadcast_mode = draft.broadcast;
             } else {
                 self.sendme_one_shot = !draft.broadcast;
@@ -583,7 +598,8 @@ impl DataBeamApp {
         for path in available {
             self.add_path(path);
         }
-        self.active_send_sas_resume_token = if draft.tool == SelectedTool::Croc
+        self.active_send_sas_resume_token = if !is_basic
+            && draft.tool == SelectedTool::Croc
             && !draft.browser
             && missing.is_empty()
             && self.croc_verify_sas_send
@@ -593,6 +609,11 @@ impl DataBeamApp {
             None
         };
         self.reopened_send = None;
+        self.basic_restored_tool = if is_basic && !missing.is_empty() {
+            Some(draft.tool)
+        } else {
+            None
+        };
         if !missing.is_empty() {
             self.show_toast(format!("{} original item(s) unavailable. Add them again before sending.", missing.len()), WARNING);
         }
@@ -802,26 +823,43 @@ impl DataBeamApp {
             }
             self.cancel_custom_croc_relay_verification();
             self.sync_custom_croc_relay_cache();
-            if self.transfer_state != TransferState::Running
-                && !(self.selected_tool == SelectedTool::Croc && (self.croc_text_mode || self.croc_browser_send))
-            {
-                self.selected_tool = SelectedTool::EazySendme;
+            if self.transfer_state != TransferState::Running {
+                self.croc_browser_send = false;
+                if !(self.selected_tool == SelectedTool::Croc && self.croc_text_mode) {
+                    self.selected_tool = SelectedTool::EazySendme;
+                }
             }
         }
         self.mark_settings_dirty();
     }
 
     pub(crate) fn is_sendme_relay_down_error(raw: &str) -> bool {
+        if Self::is_relay_dns_failure_line(raw) {
+            return true;
+        }
         let lower = raw.to_ascii_lowercase();
-        lower.contains("relay")
+        let relay_failure = lower.contains("iroh relay")
+            || lower.contains("relay server")
+            || lower.contains("relay connection")
+            || lower.contains("relay unavailable")
+            || lower.contains("relay error")
+            || lower.contains("could not connect to relay")
+            || lower.contains("failed to connect to relay")
+            || lower.contains("no relay")
+            || (lower.contains("relay")
+                && (lower.contains("timed out")
+                    || lower.contains("timeout")
+                    || lower.contains("unreachable")
+                    || lower.contains("refused")
+                    || lower.contains("failed")));
+        relay_failure
             || lower.contains("derp")
-            || lower.contains("iroh")
-            || lower.contains("timed out")
-            || lower.contains("timeout")
-            || lower.contains("dns")
-            || lower.contains("lookup")
-            || lower.contains("unreachable")
+            || lower.contains("no route to host")
+            || lower.contains("network is down")
+            || lower.contains("network is unreachable")
             || lower.contains("connection refused")
+            || lower.contains("failed to establish")
+            || lower.contains("could not connect to the other device")
     }
 
     pub(crate) fn update_slow_relay_advisor(&mut self, now: Instant) {
@@ -860,6 +898,18 @@ impl DataBeamApp {
     }
 
     pub(crate) fn switch_basic_send_to_croc_backup(&mut self, toast: &str) {
+        if self.basic_broadcast_mode
+            || self.send_items.is_empty()
+            || !self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
+        {
+            return;
+        }
+        if let Some(abandoned) = self.active_send_entry.take() {
+            if let Some(dir) = Self::send_history_path() {
+                let _ = croc_history::discard_send(&dir, &abandoned.id);
+                self.invalidate_history_cache();
+            }
+        }
         let keep_items = std::mem::take(&mut self.send_items);
         self.reset_transfer();
         self.switch_tool(SelectedTool::Croc);
@@ -868,9 +918,9 @@ impl DataBeamApp {
         self.croc_browser_send = false;
         self.basic_custom_code_expanded = false;
         self.basic_broadcast_mode = false;
-        self.show_toast(toast.to_string(), WARNING);
-        if !self.send_items.is_empty() {
-            self.start_send(false);
+        self.start_send(false);
+        if self.transfer_state == TransferState::Running {
+            self.show_toast(toast.to_string(), WARNING);
         }
     }
 
@@ -928,7 +978,12 @@ impl DataBeamApp {
             return;
         };
         self.sync_custom_croc_relay_cache();
-        let legacy_compat_relay = self.custom_croc_relay().unwrap_or_default();
+        let legacy_compat_relay = self
+            .croc_active_relay_id
+            .as_deref()
+            .and_then(|id| self.croc_saved_relays.iter().find(|r| r.id == id))
+            .map(|r| r.endpoint.clone())
+            .unwrap_or_default();
         let settings = UserSettings {
             ui_mode: self.ui_mode,
             onboarding_done: self.onboarding_done,
@@ -1849,6 +1904,7 @@ impl DataBeamApp {
         self.slow_relay_since = None;
         self.slow_relay_croc_hint = false;
         self.active_send_one_shot = None;
+        self.basic_restored_tool = None;
         self.transfer_rx = None;
         self.transfer_handle = None;
         self.transfer_start_time = None;
@@ -1924,19 +1980,28 @@ impl DataBeamApp {
     }
 
     pub(crate) fn clear_completed_inputs_for(&mut self, is_send: bool) {
+        let is_basic = self.is_basic_mode();
         let should_persist = if is_send {
             self.send_items.clear();
             self.croc_text_value.clear();
-            let had_custom_code =
-                !self.croc_custom_code.is_empty() || !self.eazysendme_custom_code.is_empty();
-            let had_verify_sas = std::mem::take(&mut self.croc_verify_sas_send);
-            self.croc_custom_code.clear();
-            self.eazysendme_custom_code.clear();
             self.clear_send_sas_resume_token();
-            had_custom_code || had_verify_sas
+            if is_basic {
+                false
+            } else {
+                let had_custom_code =
+                    !self.croc_custom_code.is_empty() || !self.eazysendme_custom_code.is_empty();
+                let had_verify_sas = std::mem::take(&mut self.croc_verify_sas_send);
+                self.croc_custom_code.clear();
+                self.eazysendme_custom_code.clear();
+                had_custom_code || had_verify_sas
+            }
         } else {
             self.receive_code.clear();
-            std::mem::take(&mut self.croc_verify_sas_receive)
+            if is_basic {
+                false
+            } else {
+                std::mem::take(&mut self.croc_verify_sas_receive)
+            }
         };
         if should_persist {
             self.mark_settings_dirty();
@@ -1955,8 +2020,9 @@ impl DataBeamApp {
             self.reset_transfer();
         }
         self.send_items.clear();
+        self.basic_restored_tool = None;
         self.clear_send_sas_resume_token();
-        if std::mem::take(&mut self.croc_verify_sas_send) {
+        if !self.is_basic_mode() && std::mem::take(&mut self.croc_verify_sas_send) {
             self.mark_settings_dirty();
         }
     }

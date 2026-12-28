@@ -478,6 +478,13 @@ private fun MainActivity.showPairedSheet(
     }
     build(content, dialog)
     sheet.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    sheet.setOnApplyWindowInsetsListener { v, insets ->
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
+            v.setPadding(dp(20) + bars.left, dp(10), dp(20) + bars.right, dp(20) + bars.bottom)
+        }
+        insets
+    }
     dialog.setContentView(sheet)
     dialog.setCancelable(cancelable)
     dialog.setCanceledOnTouchOutside(cancelable)
@@ -544,7 +551,11 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn || localWifi != null) 10 else 16) })
         if (customRelayWarn) {
             body.addView(TextView(this).apply {
-                text = "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
+                text = if (isBasic) {
+                    "The sender is using a custom relay. Switch to Advanced in Settings to accept this transfer."
+                } else {
+                    "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings → Relays before accepting."
+                }
                 textSize = 12.5f
                 setTextColor(ThemeTokens.warningText)
                 setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -642,18 +653,20 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 }
             }
         }
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         body.addView(actions, LinearLayout.LayoutParams(-1, -2))
-        button(actions, "Decline") {
+        actionButton(actions, "Decline", MainActivity.ButtonTone.GHOST, MainActivity.ButtonSize.STANDARD) {
             LocalWifiHandoff.leaveHotspot()
             pairingState.incomingQueue.removeAll { it === ev }
             d.dismiss()
         }.apply {
-            applyTone(MainActivity.ButtonTone.GHOST)
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
         }
         acceptBtnRef = if (needsHotspotJoin) {
-            actionButton(actions, if (isBasic) "Use regular internet" else "Accept without hotspot", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD) {
+            actionButton(actions, if (isBasic) "Use regular internet" else "Accept without hotspot", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, singleLine = false) {
                 if (acceptIncomingOffer(ev, auto = false)) {
                     accepted = true
                     recordAcceptedOffer(ev)
@@ -661,10 +674,10 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                     d.dismiss()
                 }
             }.apply {
-                (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1.3f)
             }
         } else {
-            button(actions, "Accept", emphasized = true) {
+            actionButton(actions, "Accept", MainActivity.ButtonTone.PRIMARY, MainActivity.ButtonSize.STANDARD) {
                 if (acceptIncomingOffer(ev, auto = false)) {
                     accepted = true
                     recordAcceptedOffer(ev)
@@ -672,7 +685,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                     d.dismiss()
                 }
             }.apply {
-                (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             }
         }
     }
@@ -1162,7 +1175,7 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         ) {
             showDiscoveryModePicker { showSettings("pairing") }
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) }
         }
         if (isEveryone) {
             label(container, everyoneOnLanWarningText(), size = 12f)
@@ -1171,6 +1184,8 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         container.addView(Switch(this).apply {
             text = "Allow remote discovery (rotating daily keys, max 10 active slots)"
             isChecked = cfg.wanEnabled
+            minHeight = dp(48)
+            switchPadding = dp(12)
             setTextColor(ink)
             setPadding(0, dp(10), 0, dp(4))
             setOnCheckedChangeListener { _, checked ->
@@ -1185,11 +1200,11 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             size = 12f,
         ).setTextColor(ThemeTokens.textMuted)
     }
-    actionButton(container, if (isBasic) "Add a device (show QR)" else "Pair new device (show QR)", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_qr) { openPairHostDialog() }.apply {
-        layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(6) }
+    actionButton(container, if (isBasic) "Add a device (show QR)" else "Pair new device (show QR)", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_qr, singleLine = false) { openPairHostDialog() }.apply {
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }
     }
-    actionButton(container, if (isBasic) "Scan QR or enter code" else "Scan QR or paste pairing code", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_scan) { openPairJoinDialog() }.apply {
-        layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4); bottomMargin = dp(6) }
+    actionButton(container, if (isBasic) "Scan QR or enter code" else "Scan QR or paste pairing code", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_scan, singleLine = false) { openPairJoinDialog() }.apply {
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(6) }
     }
     if (cfg.peers.length() == 0) {
         label(container, if (isBasic) "No devices added yet." else "No paired devices yet.", size = 13f).setTextColor(ThemeTokens.textMuted)

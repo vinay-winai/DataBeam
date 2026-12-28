@@ -41,14 +41,20 @@ impl DataBeamApp {
                             if pad > 0.0 {
                                 ui.add_space(pad);
                             }
+                            let stroke_w = if emphasized { 1.5_f32 } else { 1.0_f32 };
                             let stroke = if emphasized {
-                                egui::Stroke::new(1.5_f32, EAZYSENDME_COLOR)
+                                egui::Stroke::new(stroke_w, EAZYSENDME_COLOR)
                             } else {
-                                egui::Stroke::new(1.0_f32, p.border_subtle)
+                                egui::Stroke::new(stroke_w, p.border_subtle)
                             };
-                            let inner_w = (card_w - 36.0).max(180.0);
-                            let resp = egui::Frame::NONE
-                                .fill(p.bg_card)
+                            let inner_w = (card_w - 36.0 - stroke_w * 2.0).max(160.0);
+                            let card_id = ui.id().with(("onboarding_card", title));
+                            let hovered = ui.ctx().input(|i| i.pointer.hover_pos())
+                                .zip(ui.ctx().memory(|m| m.area_rect(card_id)))
+                                .is_some_and(|(pos, r)| r.contains(pos));
+                            let fill = if hovered { p.bg_card_hover } else { p.bg_card };
+                            let inner_resp = egui::Frame::NONE
+                                .fill(fill)
                                 .stroke(stroke)
                                 .corner_radius(CARD_ROUNDING)
                                 .inner_margin(egui::Margin::symmetric(18, 16))
@@ -58,7 +64,7 @@ impl DataBeamApp {
                                         egui::Layout::top_down(egui::Align::Min),
                                         |ui| {
                                             ui.set_width(inner_w);
-                                            ui.horizontal(|ui| {
+                                            horizontal_center_row(ui, 24.0, |ui| {
                                                 ui.label(RichText::new(title).size(18.0).strong().color(p.text_primary));
                                                 if let Some(badge_text) = badge {
                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -76,9 +82,9 @@ impl DataBeamApp {
                                             ui.add(egui::Label::new(RichText::new(body).size(12.5).color(p.text_secondary)).wrap());
                                         },
                                     );
-                                })
-                                .response
-                                .interact(egui::Sense::click())
+                                });
+                            let resp = ui
+                                .interact(inner_resp.response.rect, card_id, egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if resp.clicked() {
                                 picked = Some(mode);
@@ -281,7 +287,7 @@ impl DataBeamApp {
                     } else {
                         let tools_width = status_badge_width(ui, engine_name)
                             + ui.spacing().item_spacing.x
-                            + 26.0;
+                            + 28.0;
                         if ui.available_size_before_wrap().x >= tools_width {
                             self.show_header_tools(ui, engine_name, engine_color);
                             tools_on_second_row = false;
@@ -442,11 +448,14 @@ impl DataBeamApp {
         };
         let mut open = true;
         let mut decision = None;
+        let modal_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
         egui::Window::new("Verify 2FA code words")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(modal_w)
+            .max_width(modal_w)
             .show(ctx, |ui| {
                 let p = Palette::for_ui(ui);
                 ui.label("Compare these two words with the other person over a trusted call or in person:");
@@ -514,11 +523,14 @@ impl DataBeamApp {
         };
         let mut open = true;
         let mut action = None;
+        let partial_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 430.0);
         egui::Window::new("Continue previous transfer?")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(430.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(partial_w)
+            .max_width(partial_w)
             .show(ctx, |ui| {
                 ui.label(RichText::new(&prompt.summary).strong());
                 ui.add_space(4.0);
@@ -620,21 +632,24 @@ impl DataBeamApp {
         });
 
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        horizontal_center_row(ui, 22.0, |ui| {
             let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
             paint_icon(ui.painter(), ic_r, UiIcon::Layers, p.text_secondary);
-            let heading = ui.label(RichText::new("Engine").size(14.0).color(p.text_primary).strong());
-            let height = heading.rect.height();
-            let button = egui::Button::new(RichText::new("i").size(12.0).strong())
-                .small()
-                .frame(false)
-                .min_size(Vec2::splat(height));
-            let info = ui.add(button).on_hover_text("About transfer engines");
+            ui.label(RichText::new("Engine").size(14.0).color(p.text_primary).strong());
+            let (info_rect, info) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::click());
+            let info = info.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("About transfer engines");
             if info.clicked() {
                 self.engine_info_open = !self.engine_info_open;
             }
             let stroke = ui.style().interact(&info).fg_stroke;
-            ui.painter().circle_stroke(info.rect.center(), (height - stroke.width) * 0.5, stroke);
+            ui.painter().circle_stroke(info_rect.center(), (info_rect.height() - stroke.width) * 0.5, stroke);
+            ui.painter().text(
+                info_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "i",
+                egui::FontId::proportional(12.0),
+                stroke.color,
+            );
         });
         ui.add_space(4.0);
 
@@ -1135,6 +1150,15 @@ impl DataBeamApp {
         section_header_icon(ui, UiIcon::Send, "Send");
         let is_basic = self.is_basic_mode();
         if is_basic {
+            if self.transfer_state == TransferState::Idle
+                && !self.croc_text_mode
+                && !self.croc_browser_send
+                && !self.basic_broadcast_mode
+                && self.basic_restored_tool != Some(self.selected_tool)
+                && self.selected_tool != SelectedTool::EazySendme
+            {
+                self.selected_tool = SelectedTool::EazySendme;
+            }
             let send_locked = self.transfer_state == TransferState::Running;
             if self.transfer_state == TransferState::Idle {
                 ui.add_space(4.0);
@@ -1142,18 +1166,22 @@ impl DataBeamApp {
                     ui.horizontal(|ui| {
                         let is_text = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
                         let is_group = self.selected_tool == SelectedTool::Sendme && self.basic_broadcast_mode;
-                        let files_color = if !is_text && !is_group { EAZYSENDME_COLOR } else { p.bg_button_muted };
+                        let files_color = if !is_text && !is_group && !self.croc_browser_send { EAZYSENDME_COLOR } else { p.bg_button_muted };
                         let text_color = if is_text { EAZYSENDME_COLOR } else { p.bg_button_muted };
-                        if accent_button_sized(ui, "Files", files_color, Vec2::new(82.0, 28.0)).clicked() && (is_text || is_group) {
+                        if accent_button_sized(ui, "Files", files_color, Vec2::new(82.0, 28.0)).clicked()
+                            && (is_text || is_group || self.croc_browser_send)
+                        {
                             self.croc_text_mode = false;
+                            self.croc_browser_send = false;
                             self.basic_broadcast_mode = false;
-                            if !self.croc_browser_send {
-                                self.selected_tool = SelectedTool::EazySendme;
-                            }
+                            self.basic_restored_tool = None;
+                            self.selected_tool = SelectedTool::EazySendme;
                         }
                         if accent_button_sized(ui, "Text", text_color, Vec2::new(82.0, 28.0)).clicked() && !is_text {
                             self.send_items.clear();
                             self.basic_broadcast_mode = false;
+                            self.croc_browser_send = false;
+                            self.basic_restored_tool = None;
                             self.croc_text_mode = true;
                             self.selected_tool = SelectedTool::Croc;
                         }
@@ -1368,40 +1396,12 @@ impl DataBeamApp {
                 });
                 ui.add_space(4.0);
             }
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Items")
-                        .color(p.text_primary)
-                        .strong()
-                        .size(13.0),
-                );
-                if !self.send_items.is_empty() {
-                    let n = self.send_items.len();
-                    let total = self.total_size();
-                    let total_text = if self.total_size_complete() {
-                        format_file_size(total)
-                    } else if total > 0 {
-                        format!("{} (estimating…)", format_file_size(total))
-                    } else {
-                        "estimating…".to_string()
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "{} item{} — {}",
-                            n,
-                            if n == 1 { "" } else { "s" },
-                            total_text
-                        ))
-                        .color(p.text_muted)
-                        .size(11.0),
-                    );
-                }
+            horizontal_center_row(ui, 24.0, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let accent = self.engine_color();
+                    let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
                     let picker_ready =
                         !self.picker_in_flight && self.animation_time >= self.picker_block_until;
                     let mut picker_used_this_frame = false;
-                    // Add buttons specific to folders/files
                     if !send_locked
                         && !croc_text_mode
                         && picker_ready
@@ -1421,23 +1421,50 @@ impl DataBeamApp {
                     {
                         self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
                     }
-                    match self.send_items.is_empty() {
-                        true => {} // No clear button if empty
-                        false => {
-                            if !send_locked
-                                && accent_button_sized(
-                                    ui,
-                                    "Clear All",
-                                    p.bg_clear_btn,
-                                    Vec2::new(70.0, 22.0),
-                                )
-                                .clicked()
-                            {
-                                self.clear_all_send_payload();
-                            }
-                            ui.add_space(8.0);
-                        }
+                    if !self.send_items.is_empty()
+                        && !send_locked
+                        && accent_button_sized(
+                            ui,
+                            "Clear All",
+                            p.bg_clear_btn,
+                            Vec2::new(70.0, 22.0),
+                        )
+                        .clicked()
+                    {
+                        self.clear_all_send_payload();
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Items")
+                                .color(p.text_primary)
+                                .strong()
+                                .size(13.0),
+                        );
+                        if !self.send_items.is_empty() {
+                            let n = self.send_items.len();
+                            let total = self.total_size();
+                            let total_text = if self.total_size_complete() {
+                                format_file_size(total)
+                            } else if total > 0 {
+                                format!("{} (estimating…)", format_file_size(total))
+                            } else {
+                                "estimating…".to_string()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} item{} — {}",
+                                        n,
+                                        if n == 1 { "" } else { "s" },
+                                        total_text
+                                    ))
+                                    .color(p.text_muted)
+                                    .size(11.0),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
                 });
             });
 
@@ -1462,46 +1489,47 @@ impl DataBeamApp {
                     .max_height(150.0)
                     .show(ui, |ui| {
                         for (i, item) in self.send_items.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                let icon = if item.is_dir { UiIcon::Folder } else { UiIcon::File };
-                                let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-                                paint_icon(ui.painter(), ir, icon, p.text_secondary);
-                                let name = item
-                                    .path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| item.path.to_string_lossy().to_string());
-                                let display_name = truncate_middle(&name, 52);
-                                ui.label(
-                                    RichText::new(display_name).color(p.text_primary).size(13.0),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if !send_locked
-                                            && accent_icon_button(
-                                                ui,
-                                                UiIcon::Close,
-                                                p.bg_clear_btn,
-                                                Vec2::new(22.0, 20.0),
-                                                "Remove item",
+                            horizontal_center_row(ui, 24.0, |ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !send_locked
+                                        && accent_icon_button(
+                                            ui,
+                                            UiIcon::Close,
+                                            p.bg_clear_btn,
+                                            Vec2::new(24.0, 22.0),
+                                            "Remove item",
+                                        )
+                                        .clicked()
+                                    {
+                                        to_remove.push(i);
+                                    }
+                                    let size_label = if let Some(size) = item.size {
+                                        format_file_size(size)
+                                    } else if item.is_dir {
+                                        "…".to_string()
+                                    } else {
+                                        "0 B".to_string()
+                                    };
+                                    ui.label(
+                                        RichText::new(size_label).color(p.text_muted).size(11.0),
+                                    );
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        let icon = if item.is_dir { UiIcon::Folder } else { UiIcon::File };
+                                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                                        paint_icon(ui.painter(), ir, icon, p.text_secondary);
+                                        let name = item
+                                            .path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| item.path.to_string_lossy().to_string());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(name).color(p.text_primary).size(13.0),
                                             )
-                                            .clicked()
-                                        {
-                                            to_remove.push(i);
-                                        }
-                                        let size_label = if let Some(size) = item.size {
-                                            format_file_size(size)
-                                        } else if item.is_dir {
-                                            "…".to_string()
-                                        } else {
-                                            "0 B".to_string()
-                                        };
-                                        ui.label(
-                                            RichText::new(size_label).color(p.text_muted).size(11.0),
+                                            .truncate(),
                                         );
-                                    },
-                                );
+                                    });
+                                });
                             });
                         }
                     });
@@ -1881,13 +1909,7 @@ impl DataBeamApp {
         // ── Output dir ──
         if !is_basic {
         card_frame(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Save to")
-                        .color(p.text_primary)
-                        .strong()
-                        .size(13.0),
-                );
+            horizontal_center_row(ui, 24.0, |ui| {
                 let draft = self.native_receive_draft.as_ref().filter(|entry| match self.selected_tool {
                     SelectedTool::Sendme => entry.ticket.as_deref() == Some(self.receive_code.trim()),
                     SelectedTool::EazySendme => entry.code.as_deref() == Some(self.easy_receive_code()),
@@ -1900,12 +1922,6 @@ impl DataBeamApp {
                 let dir_text = folder.as_ref()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_else(|| "Current directory".into());
-                ui.label(
-                    RichText::new(truncate_middle(&dir_text, 46))
-                        .color(p.text_muted)
-                        .size(11.0),
-                );
-
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(dir) = folder.or_else(|| self.effective_receive_folder()) {
                         if accent_icon_button(ui, UiIcon::External, self.engine_color(), Vec2::new(26.0, 22.0), "Open folder")
@@ -1917,7 +1933,7 @@ impl DataBeamApp {
                     let receive_running = self.transfer_state == TransferState::Running;
                     if ui
                         .add_enabled_ui(!receive_running, |ui| {
-                            accent_icon_button(ui, UiIcon::Folder, self.engine_color(), Vec2::new(32.0, 22.0), "Choose folder")
+                            accent_icon_button(ui, UiIcon::Folder, self.engine_color(), Vec2::new(26.0, 22.0), "Choose folder")
                         })
                         .inner
                         .clicked()
@@ -1931,7 +1947,7 @@ impl DataBeamApp {
                                     ui,
                                     UiIcon::Close,
                                     p.bg_clear_btn,
-                                    Vec2::new(24.0, 22.0),
+                                    Vec2::new(26.0, 22.0),
                                     "Clear folder",
                                 )
                             })
@@ -1942,6 +1958,22 @@ impl DataBeamApp {
                         self.receive_output_dir = None;
                         self.mark_settings_dirty();
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Save to")
+                                .color(p.text_primary)
+                                .strong()
+                                .size(13.0),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(dir_text)
+                                    .color(p.text_muted)
+                                    .size(11.0),
+                            )
+                            .truncate(),
+                        );
+                    });
                 });
             });
         });
@@ -2017,7 +2049,8 @@ impl DataBeamApp {
                 self.show_transfer_status(ui);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if accent_button_sized(ui, "New", self.engine_color(), Vec2::new(86.0, 32.0))
+                    let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
+                    if accent_button_sized(ui, "New", accent, Vec2::new(86.0, 32.0))
                         .clicked()
                     {
                         self.reset_transfer();
@@ -2025,8 +2058,14 @@ impl DataBeamApp {
                     }
                     if self.selected_tool != SelectedTool::Croc {
                         let fresh_ticket = matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_));
-                        let (label, width) = if fresh_ticket { ("Get fresh ticket", 130.0) } else { ("Retry", 92.0) };
-                        if accent_button_sized(ui, label, self.engine_color(), Vec2::new(width, 32.0)).clicked() {
+                        let (label, width) = if is_basic {
+                            ("Try again", 96.0)
+                        } else if fresh_ticket {
+                            ("Get fresh ticket", 130.0)
+                        } else {
+                            ("Retry", 92.0)
+                        };
+                        if accent_button_sized(ui, label, accent, Vec2::new(width, 32.0)).clicked() {
                             self.retry_receive(false);
                         }
                     }
@@ -2060,35 +2099,47 @@ impl DataBeamApp {
                     {
                         done = ((effective_progress as f64) * total as f64) as u64;
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        if !is_basic {
+                    if is_basic {
+                        let status_text = match self.transfer_phase {
+                            _ if self.ticket_verification_deadline.is_some() => "Connecting…",
+                            TransferPhase::Preparing | TransferPhase::EazySharingTicket => "Preparing…",
+                            TransferPhase::WaitingForReceiver | TransferPhase::EazyWaitingForPeer => {
+                                if sendme_serve_mode { "Waiting for others to join…" } else { "Waiting for the other device…" }
+                            }
+                            TransferPhase::Transferring => {
+                                if self.view == AppView::Receive {
+                                    if effective_progress >= 0.999 { "Saving…" } else { "Receiving…" }
+                                } else if sendme_serve_mode {
+                                    "Sharing with multiple people…"
+                                } else {
+                                    "Sending…"
+                                }
+                            }
+                        };
+                        horizontal_center_row(ui, 26.0, |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if accent_button_sized(ui, "Cancel", p.bg_button_muted, Vec2::new(72.0, 24.0)).clicked() {
+                                    self.cancel_transfer();
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(status_text).color(accent).strong().size(13.0)).truncate());
+                                    if let Some(start) = self.transfer_start_time {
+                                        let e = self.animation_time - start;
+                                        ui.label(RichText::new(format_mm_ss(e)).color(p.text_muted).size(11.0));
+                                    }
+                                });
+                            });
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
                             let phase = (self.animation_time * 3.0) as usize % 4;
                             ui.label(
                                 RichText::new(["◐", "◓", "◑", "◒"][phase])
                                     .color(accent)
                                     .monospace(),
                             );
-                        }
 
-                        let status_text = if is_basic {
-                            match self.transfer_phase {
-                                _ if self.ticket_verification_deadline.is_some() => "Connecting...",
-                                TransferPhase::Preparing | TransferPhase::EazySharingTicket => "Preparing...",
-                                TransferPhase::WaitingForReceiver | TransferPhase::EazyWaitingForPeer => {
-                                    if sendme_serve_mode { "Waiting for others to join..." } else { "Waiting for the other device..." }
-                                }
-                                TransferPhase::Transferring => {
-                                    if self.view == AppView::Receive {
-                                        if effective_progress >= 0.999 { "Saving..." } else { "Receiving..." }
-                                    } else if sendme_serve_mode {
-                                        "Sharing with multiple people..."
-                                    } else {
-                                        "Sending..."
-                                    }
-                                }
-                            }
-                        } else {
-                            match self.transfer_phase {
+                            let status_text = match self.transfer_phase {
                                 _ if self.ticket_verification_deadline.is_some() => "Checking if ticket is valid…",
                                 TransferPhase::Preparing => if self.croc_status_detail.is_empty() { "Preparing…" } else { self.croc_status_detail },
                                 TransferPhase::WaitingForReceiver => {
@@ -2115,19 +2166,17 @@ impl DataBeamApp {
                                 }
                                 TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
                                 TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
-                            }
-                        };
-                        ui.label(RichText::new(status_text).color(accent).strong().size(13.0));
+                            };
+                            ui.label(RichText::new(status_text).color(accent).strong().size(13.0));
 
-                        if let Some(start) = self.transfer_start_time {
-                            let e = self.animation_time - start;
-                            ui.label(
-                                RichText::new(format_mm_ss(e))
-                                    .color(p.text_muted)
-                                    .size(11.0),
-                            );
-                        }
-                        if !is_basic {
+                            if let Some(start) = self.transfer_start_time {
+                                let e = self.animation_time - start;
+                                ui.label(
+                                    RichText::new(format_mm_ss(e))
+                                        .color(p.text_muted)
+                                        .size(11.0),
+                                );
+                            }
                             Self::render_transfer_route_labels(
                                 ui,
                                 p,
@@ -2139,15 +2188,8 @@ impl DataBeamApp {
                             if let Some(peer_badge) = self.peer_vpn_status_badge() {
                                 status_badge(ui, &peer_badge, WARNING);
                             }
-                        }
-                        if is_basic {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if accent_button_sized(ui, "Cancel", p.bg_button_muted, Vec2::new(72.0, 24.0)).clicked() {
-                                    self.cancel_transfer();
-                                }
-                            });
-                        }
-                    });
+                        });
+                    }
                     if !is_basic && matches!(
                         self.transfer_phase,
                         TransferPhase::Preparing | TransferPhase::WaitingForReceiver
@@ -2200,12 +2242,22 @@ impl DataBeamApp {
                             | TransferPhase::EazySharingTicket
                             | TransferPhase::EazyWaitingForPeer
                             | TransferPhase::WaitingForReceiver => {
-                                let label = match self.transfer_phase {
-                                    TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
-                                    TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
-                                    TransferPhase::WaitingForReceiver => "Waiting for receiver…",
-                                    _ if !self.croc_status_detail.is_empty() => self.croc_status_detail,
-                                    _ => "Preparing…",
+                                let label = if is_basic {
+                                    match self.transfer_phase {
+                                        TransferPhase::Preparing | TransferPhase::EazySharingTicket => "Preparing…",
+                                        TransferPhase::WaitingForReceiver | TransferPhase::EazyWaitingForPeer => {
+                                            if sendme_serve_mode { "Waiting for others to join…" } else { "Waiting for the other device…" }
+                                        }
+                                        _ => "Preparing…",
+                                    }
+                                } else {
+                                    match self.transfer_phase {
+                                        TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
+                                        TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
+                                        TransferPhase::WaitingForReceiver => "Waiting for receiver…",
+                                        _ if !self.croc_status_detail.is_empty() => self.croc_status_detail,
+                                        _ => "Preparing…",
+                                    }
                                 };
                                 ui.label(RichText::new(label).size(10.0).color(p.text_secondary));
                                 if total > 0 {
@@ -2339,16 +2391,18 @@ impl DataBeamApp {
                                 .monospace(),
                             );
                         }
-                        Self::render_transfer_route_labels(
-                            ui,
-                            p,
-                            self.sendme_route,
-                            self.selected_tool,
-                            self.croc_route,
-                            true,
-                        );
-                        if let Some(peer_badge) = self.peer_vpn_status_badge() {
-                            status_badge(ui, &peer_badge, WARNING);
+                        if !is_basic {
+                            Self::render_transfer_route_labels(
+                                ui,
+                                p,
+                                self.sendme_route,
+                                self.selected_tool,
+                                self.croc_route,
+                                true,
+                            );
+                            if let Some(peer_badge) = self.peer_vpn_status_badge() {
+                                status_badge(ui, &peer_badge, WARNING);
+                            }
                         }
                     });
                 }
@@ -2379,6 +2433,7 @@ impl DataBeamApp {
 
             if is_basic && self.slow_relay_croc_hint
                 && self.transfer_state == TransferState::Running
+                && !self.basic_broadcast_mode
                 && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
             {
                 ui.add_space(6.0);
@@ -2392,6 +2447,7 @@ impl DataBeamApp {
                 }
             } else if is_basic && self.sendme_suggest_croc
                 && self.view == AppView::Send
+                && !self.basic_broadcast_mode
                 && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
             {
                 ui.add_space(6.0);
@@ -2454,7 +2510,7 @@ impl DataBeamApp {
                         display_label,
                         display_value,
                         color,
-                        self.selected_tool == SelectedTool::EazySendme && self.view == AppView::Send,
+                        !is_basic && self.selected_tool == SelectedTool::EazySendme && self.view == AppView::Send,
                         !browser_send,
                     ) {
                         self.show_toast("Code copied".to_string(), SUCCESS);
@@ -2514,7 +2570,7 @@ impl DataBeamApp {
         };
         if let Some((target, toast)) = fallback {
             if is_basic && wants_croc && self.view == AppView::Send {
-                self.switch_basic_send_to_croc_backup("New code ready - share it with the other device.");
+                self.switch_basic_send_to_croc_backup("Trying backup route…");
             } else {
                 let keep_items = if self.view == AppView::Send
                     && !(self.selected_tool == SelectedTool::Croc && self.croc_text_mode)

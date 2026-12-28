@@ -642,6 +642,7 @@ struct DataBeamApp {
     onboarding_done: bool,
     basic_custom_code_expanded: bool,
     basic_broadcast_mode: bool,
+    basic_restored_tool: Option<SelectedTool>,
     active_send_one_shot: Option<bool>,
     slow_relay_since: Option<Instant>,
     slow_relay_croc_hint: bool,
@@ -1228,6 +1229,7 @@ impl Default for DataBeamApp {
             onboarding_done: true,
             basic_custom_code_expanded: false,
             basic_broadcast_mode: false,
+            basic_restored_tool: None,
             active_send_one_shot: None,
             slow_relay_since: None,
             slow_relay_croc_hint: false,
@@ -1634,7 +1636,7 @@ impl DataBeamApp {
         egui::TopBottomPanel::bottom("app_update_footer")
             .frame(egui::Frame::NONE.fill(p.bg_panel).inner_margin(egui::Margin::symmetric(12, 5)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                horizontal_center_row(ui, 27.0, |ui| {
                     ui.label(RichText::new(format!("v{APP_VERSION}")).size(11.0).color(p.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let transfer_active = self.transfer_state == TransferState::Running
@@ -1646,14 +1648,11 @@ impl DataBeamApp {
                             else { "Update" };
                         let tooltip = if transfer_active { "Finish or stop the transfer before updating DataBeam." }
                             else { self.app_updater.status.as_deref().unwrap_or("Check for DataBeam updates") };
-                        let update_button = ui.add_enabled(
+                        let update_tone = if available { SemanticTone::Warning } else { SemanticTone::Secondary };
+                        let update_button = ui.add_enabled_ui(
                             !transfer_active && !self.app_updater.busy() && !self.app_updater.installing,
-                            egui::Button::new(RichText::new(label).size(12.0).color(if available {
-                                p.notification_orange
-                            } else {
-                                p.text_secondary
-                            })),
-                        );
+                            |ui| tone_button(ui, label, None, update_tone, ButtonSize::Small),
+                        ).inner;
                         if update_button
                             .on_hover_text(tooltip).clicked() {
                             self.updater_manual_click = true;
@@ -1687,7 +1686,7 @@ impl DataBeamApp {
                 )
                 .show(ctx, |ui| {
                     let accent = self.engine_color();
-                    ui.horizontal(|ui| {
+                    horizontal_center_row(ui, 24.0, |ui| {
                         let phase = (self.animation_time * 3.0) as usize % 4;
                         ui.label(
                             RichText::new(["◐", "◓", "◑", "◒"][phase])
@@ -1766,7 +1765,12 @@ impl DataBeamApp {
         }
 
         // ── Central Panel ───────────────────────────────────
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(4.0);
                 match self.view {

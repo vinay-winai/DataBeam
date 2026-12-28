@@ -387,7 +387,8 @@ impl DataBeamApp {
                         }
                         Err(err) => {
                             if still_valid {
-                                self.show_toast(format!("{err} You can still tap Accept without hotspot."), WARNING);
+                                let fallback_btn = if self.is_basic_mode() { "Use regular internet" } else { "Accept without hotspot" };
+                                self.show_toast(format!("{err} You can still tap {fallback_btn}."), WARNING);
                             }
                         }
                     }
@@ -395,7 +396,8 @@ impl DataBeamApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pairing.local_wifi_rx = None;
                     self.pairing.local_wifi_connecting = false;
-                    self.show_toast("Direct Wi-Fi connection helper stopped unexpectedly. You can still tap Accept without hotspot.".into(), WARNING);
+                    let fallback_btn = if self.is_basic_mode() { "Use regular internet" } else { "Accept without hotspot" };
+                    self.show_toast(format!("Direct Wi-Fi connection helper stopped unexpectedly. You can still tap {fallback_btn}."), WARNING);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(200));
@@ -788,7 +790,7 @@ impl DataBeamApp {
         let p = Palette::for_ui(ui);
         let prev_mode = self.pairing.store.discovery_mode;
         let is_everyone = prev_mode == DiscoveryMode::EveryoneOnLan;
-        ui.horizontal(|ui| {
+        widgets::horizontal_center_row(ui, 30.0, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
             let icon = if is_everyone { widgets::UiIcon::Radar } else { widgets::UiIcon::Devices };
@@ -821,7 +823,7 @@ impl DataBeamApp {
             }
             let mut changed = false;
             if !is_basic {
-                ui.horizontal(|ui| {
+                widgets::horizontal_center_row(ui, 24.0, |ui| {
                     ui.label("Device name");
                     let resp = ui.add(egui::TextEdit::singleline(&mut self.pairing.store.device_name).desired_width(200.0).hint_text("My PC"));
                     if resp.lost_focus() {
@@ -899,9 +901,9 @@ impl DataBeamApp {
                     };
                     let dot = if on_lan { p.success_text } else if on_wan_slot { SENDME_COLOR } else { p.text_muted };
                     ui.group(|ui| {
-                        ui.horizontal(|ui| {
+                        widgets::horizontal_center_row(ui, 27.0, |ui| {
                             paint_status_dot(ui, dot);
-                            ui.strong(display_name);
+                            ui.add(egui::Label::new(RichText::new(&display_name).strong()).truncate());
                             if !is_basic {
                                 let tc = p.tone(badge_tone);
                                 egui::Frame::NONE
@@ -920,7 +922,7 @@ impl DataBeamApp {
                             });
                         });
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        widgets::horizontal_center_row(ui, 27.0, |ui| {
                             let is_auto = peer.policy == PeerPolicy::AutoAccept;
                             if widgets::toggle_switch(ui, is_auto, if is_basic { "Always accept" } else { "Auto-accept" })
                                 .on_hover_text(if is_auto { "On: accepts incoming files automatically" } else { "Off: asks before receiving files" })
@@ -951,7 +953,7 @@ impl DataBeamApp {
                     self.persist_pairing_store();
                     if let Some(mgr) = self.pairing.manager.clone() { mgr.revoke_peer(&id); }
                     self.refresh_pairing_snapshot();
-                    self.show_toast("Device unpaired and key revoked.".into(), WARNING);
+                    self.show_toast(if is_basic { "Device removed.".into() } else { "Device unpaired and key revoked.".into() }, WARNING);
                 } else if peer_changed {
                     self.persist_pairing_store();
                     self.sync_pairing_manager();
@@ -1170,10 +1172,13 @@ impl DataBeamApp {
             return;
         }
         let (mut open, mut confirm, mut cancel) = (true, false, false);
+        let max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
         egui::Window::new("Reset all pairings?")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .default_width(max_w)
+            .max_width(max_w)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label("This deletes every paired device secret immediately and closes all pairing listeners.");
@@ -1292,9 +1297,11 @@ impl DataBeamApp {
                                 ui.label(RichText::new("From").size(12.0).color(p.text_muted));
                                 ui.label(RichText::new(&prompt.peer_name).size(12.5).strong().color(p.text_primary));
                                 ui.end_row();
-                                ui.label(RichText::new("Engine").size(12.0).color(p.text_muted));
-                                ui.label(RichText::new(prompt.engine.label()).size(12.5).color(p.text_secondary));
-                                ui.end_row();
+                                if !self.is_basic_mode() {
+                                    ui.label(RichText::new("Engine").size(12.0).color(p.text_muted));
+                                    ui.label(RichText::new(prompt.engine.label()).size(12.5).color(p.text_secondary));
+                                    ui.end_row();
+                                }
                                 ui.label(RichText::new("Payload").size(12.0).color(p.text_muted));
                                 ui.label(RichText::new(&prompt.summary).size(12.5).color(p.text_secondary));
                                 ui.end_row();
@@ -1326,8 +1333,13 @@ impl DataBeamApp {
                         .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_min_width(full_w - 22.0);
+                            let relay_msg = if self.is_basic_mode() {
+                                "The sender is using a custom relay. Switch to Advanced in Settings to accept this transfer."
+                            } else {
+                                "Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
+                            };
                             ui.label(
-                                RichText::new("Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting.")
+                                RichText::new(relay_msg)
                                     .size(11.0)
                                     .color(p.warning_text),
                             );

@@ -10,11 +10,13 @@ object GuideBadgeRegression {
     fun run(runner:Instrumentation){
         val c=runner.targetContext;var activity:Activity?=null;var monitor:Instrumentation.ActivityMonitor?=null
         val prefs=c.getSharedPreferences("troubleshoot-news",0);var snapshot:PrefsBackup?=null
+        val settingsBackup=PrefsBackup(c.getSharedPreferences("settings",0))
         var code=1;val result=Bundle()
         var guard:java.util.concurrent.atomic.AtomicBoolean?=null
         var held=false
         try {
             check(!TransferService.isBusy())
+            AppSettings.applySettingsProfile(c,SettingsProfile.PRO)
             activity=runner.launchMainActivity()
             runner.waitForIdleSync()
             Thread.sleep(1000) // Allow the Activity resume and splash exit to finish.
@@ -133,6 +135,8 @@ object GuideBadgeRegression {
         finally {
             monitor?.let{runner.removeMonitor(it)}
             snapshot?.restore()
+            settingsBackup.restore()
+            AppSettings.resetCacheForTests()
             if(held)guard?.set(false)
             runner.runOnMainSync{activity?.finish()}
         }

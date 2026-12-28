@@ -170,21 +170,8 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 }
             }
             if(!active){
-                val actionsRow=LinearLayout(this@refreshHistoryPanel).apply{
-                    orientation=LinearLayout.HORIZONTAL
-                    gravity=Gravity.CENTER_VERTICAL
-                    setPadding(0,dp(8),0,0)
-                }
-                fun itemButton(label:String,tone:MainActivity.ButtonTone=MainActivity.ButtonTone.SECONDARY,action:()->Unit)=Button(this@refreshHistoryPanel).apply{
-                    val st=ThemeTokens.tone(tone)
-                    stateListAnimator=null;elevation=0f;translationZ=0f
-                    text=label;isAllCaps=false;textSize=12.5f;setTextColor(st.ink);isEnabled=!busy
-                    background=rippleRounded(st.fill,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=st.stroke);setPadding(dp(12),0,dp(12),0)
-                    minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0
-                    actionsRow.addView(this,LinearLayout.LayoutParams(-2,dp(34)).apply{marginEnd=dp(8)})
-                    setSafeClick(action=action)
-                }
-                if((isText && complete) || isSendText)itemButton("Copy",MainActivity.ButtonTone.SUCCESS){
+                val actionsRow=wrappingActionRow(this,topMarginDp=6)
+                if((isText && complete) || isSendText)actionButton(actionsRow,"Copy",MainActivity.ButtonTone.SUCCESS,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_copy){
                     val id=entry.optString("id")
                     val fallbackText=entry.optString("text").takeIf(String::isNotEmpty)
                     val clipLabel=if(isSendText)"Sent text" else "Received text"
@@ -193,18 +180,17 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                         if(text!=null)copyTextToClipboard(clipLabel,text)
                         else alert("Saved text is no longer available")
                     }
-                }
-                if(!isBasic && canUnwrap)itemButton("Unwrap",MainActivity.ButtonTone.SECONDARY){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}
+                }.apply{isEnabled=!busy}
+                if(!isBasic && canUnwrap)actionButton(actionsRow,"Unwrap",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.SMALL){unwrapHistoryEntry(entry){refreshHistoryPanel(true)}}.apply{isEnabled=!busy}
                 if(historyDirection=="send"){
-                    itemButton(if(isBasic)"Remove" else "Clear",MainActivity.ButtonTone.DESTRUCTIVE){confirmRemoveSendHistory(entry){refreshHistoryPanel(true)}}
+                    actionButton(actionsRow,if(isBasic)"Remove" else "Clear",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_trash){confirmRemoveSendHistory(entry){refreshHistoryPanel(true)}}.apply{isEnabled=!busy}
                 }else{
-                    itemButton(if(isBasic)"Remove" else "Clear",MainActivity.ButtonTone.DESTRUCTIVE){confirmRemoveCrocHistory(entry,complete){refreshHistoryPanel(true)}}
+                    actionButton(actionsRow,if(isBasic)"Remove" else "Clear",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_trash){confirmRemoveCrocHistory(entry,complete){refreshHistoryPanel(true)}}.apply{isEnabled=!busy}
                 }
-                actionsRow.addView(View(this@refreshHistoryPanel),LinearLayout.LayoutParams(0,0,1f))
-                actionsRow.addView(TextView(this@refreshHistoryPanel).apply{
+                addView(TextView(this@refreshHistoryPanel).apply{
                     text="Tap for more";textSize=12f;setTextColor(ThemeTokens.textMuted)
+                    setPadding(0,dp(4),0,0)
                 })
-                addView(actionsRow)
             }else{
                 addView(TextView(this@refreshHistoryPanel).apply{
                     text="Tap for more";textSize=12f;setTextColor(ThemeTokens.textMuted)

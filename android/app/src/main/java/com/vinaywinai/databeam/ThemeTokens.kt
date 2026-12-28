@@ -119,6 +119,15 @@ internal object ThemeTokens {
 
     val isDark: Boolean get() = active.dark
 
+    /** High-contrast foreground variant of an engine/brand accent for text and thin icons. */
+    fun accentText(accent: Int): Int = when {
+        !isDark && accent == crocAccent -> rgb(26, 128, 12)
+        !isDark && accent == sendmeAccent -> rgb(8, 92, 168)
+        !isDark && accent == brandAccent -> rgb(184, 48, 22)
+        isDark && accent == brandAccent -> rgb(245, 118, 86)
+        else -> accent
+    }
+
     // Core surfaces
     val bgWindow: Int get() = active.bgWindow
     val bgPanel: Int get() = active.bgPanel

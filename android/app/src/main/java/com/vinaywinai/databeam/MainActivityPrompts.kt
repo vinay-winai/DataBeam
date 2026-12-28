@@ -90,7 +90,7 @@ internal fun MainActivity.showQuickActions(){
     heading.addView(TextView(this).apply{
         text="Quick actions";textSize=19f;setTextColor(ThemeTokens.textPrimary)
         setTypeface(typeface,android.graphics.Typeface.BOLD)
-    },LinearLayout.LayoutParams(0,dp(48),1f))
+    },LinearLayout.LayoutParams(0,-2,1f))
     iconActionButton(heading,R.drawable.ic_close,getString(R.string.close_quick_actions),MainActivity.ButtonTone.GHOST,sizeDp=36){dialog.dismiss()}
 
     fun sectionLabel(title:String)=TextView(this).apply{
@@ -194,7 +194,15 @@ internal fun MainActivity.showQuickActions(){
         })
     }
 
-    dialog.setContentView(ScrollView(this).apply{isFillViewport=true;addView(panel)})
+    val sheetScroll=ScrollView(this).apply{isFillViewport=true;addView(panel)}
+    sheetScroll.setOnApplyWindowInsetsListener{v,insets->
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            val bars=insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
+            panel.setPadding(dp(18),dp(18)+bars.top,dp(18)+bars.right,dp(18)+bars.bottom)
+        }
+        insets
+    }
+    dialog.setContentView(sheetScroll)
     dialog.setCanceledOnTouchOutside(true)
     dialog.setOnDismissListener{quickPanel=null}
     quickPanel=dialog
@@ -219,7 +227,7 @@ internal fun MainActivity.quickAction(action:Int){
     quickCrocRelayKeepLan=action==5
     val targetTab=when(action){
         1->{if(selectedMode()!="Croc" || sendKind!="text" || browserSend)clearSendSasToken();selectMode("Croc");sendKind="text";browserSend=false;"send"}
-        2->{selectMode("Sendme");sendKind="files";browserSend=false;broadcastChoice.isChecked=true;"send"}
+        2->{selectMode("Sendme");sendKind="files";browserSend=false;setBroadcastCheckedQuietly(true);"send"}
         3->{if(selectedMode()!="Croc" || sendKind!="files" || !browserSend)clearSendSasToken();selectMode("Croc");sendKind="files";browserSend=true;"send"}
         4->{selectMode("EasySendMe");sendKind="files";browserSend=false;"send"}
         5->{if(selectedMode()!="Croc" || sendKind!="files" || browserSend)clearSendSasToken();selectMode("Croc");sendKind="files";browserSend=false;"send"}

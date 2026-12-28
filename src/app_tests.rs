@@ -5529,3 +5529,61 @@ fn basic_mode_ui_renders_clean_copy_without_engine_jargon() {
     });
     assert!(settings.contains("App mode") && settings.contains("Save folder") && settings.contains("Help & About"));
 }
+
+#[test]
+fn basic_mode_preserves_sas_custom_codes_and_guards_backup_and_relay_errors() {
+    use crate::{SendDraft, Tool, ToolStatus, UiMode};
+    let _env = TestSettingsEnv::new();
+
+    // Relay error classifier avoids local-path false positives and catches DNS failures.
+    assert!(!DataBeamApp::is_sendme_relay_down_error(r"C:\Users\me\relay\report.pdf: access denied"));
+    assert!(DataBeamApp::is_sendme_relay_down_error("dial tcp: lookup example.com: no such host"));
+    assert!(DataBeamApp::is_sendme_relay_down_error("timed out waiting for iroh relay"));
+
+    let mut app = DataBeamApp::default();
+    app.tool_statuses = vec![ToolStatus {
+        tool: Tool::Croc,
+        available: true,
+        path: Some("croc".to_string()),
+        version: Some("11.7.5".to_string()),
+    }];
+    app.croc_verify_sas_send = true;
+    app.croc_verify_sas_receive = true;
+    app.croc_custom_code = "my-croc-code".to_string();
+    app.eazysendme_custom_code = "my-esm-code".to_string();
+    app.eazysendme_random_code = false;
+    app.apply_ui_mode(UiMode::Basic);
+
+    // Completing transfers or clearing files in Basic never wipes Advanced 2FA or custom codes.
+    app.clear_completed_inputs_for(true);
+    app.clear_completed_inputs_for(false);
+    app.clear_all_send_payload();
+    assert!(app.croc_verify_sas_send);
+    assert!(app.croc_verify_sas_receive);
+    assert_eq!(app.croc_custom_code, "my-croc-code");
+    assert_eq!(app.eazysendme_custom_code, "my-esm-code");
+
+    // Restoring a random-code EasySendMe draft in Basic does not flip Advanced random-code pref.
+    let tmp = std::env::temp_dir().join(format!("databeam-basic-draft-{}.txt", std::process::id()));
+    std::fs::write(&tmp, b"hi").unwrap();
+    let draft = SendDraft {
+        tool: SelectedTool::EazySendme,
+        paths: vec![tmp.clone()],
+        text: None,
+        custom_code: None,
+        browser: false,
+        broadcast: false,
+        sas_resume_token: None,
+    };
+    let _ = app.restore_send_draft(draft);
+    let _ = std::fs::remove_file(&tmp);
+    assert!(!app.eazysendme_random_code);
+    assert_eq!(app.eazysendme_custom_code, "my-esm-code");
+
+    // Basic backup switch never silently downgrades group-share sends.
+    app.basic_broadcast_mode = true;
+    app.selected_tool = SelectedTool::Sendme;
+    app.switch_basic_send_to_croc_backup("Trying backup route…");
+    assert_eq!(app.selected_tool, SelectedTool::Sendme);
+    assert!(app.basic_broadcast_mode);
+}

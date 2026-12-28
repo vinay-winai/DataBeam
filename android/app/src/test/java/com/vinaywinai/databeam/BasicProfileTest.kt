@@ -66,7 +66,9 @@ class BasicProfileTest {
         assertFalse(AppSettings.broadcast(ctx))
         assertTrue(AppSettings.unwrapPayload(ctx))
         assertEquals(7, AppSettings.cleanupDays(ctx))
+        assertEquals(30, AppSettings.rawCleanupDays(ctx))
         assertTrue(AppSettings.historyCapEnabled(ctx))
+        assertFalse(AppSettings.rawHistoryCapEnabled(ctx))
         assertEquals(ConnectionDelayMode.AUTO, AppSettings.connectionDelayMode(ctx))
         assertEquals(listOf(saved.id), AppSettings.savedCustomRelays(ctx).map { it.id })
         assertTrue(AppSettings.verifySas(ctx, "send"))
@@ -133,8 +135,31 @@ class BasicProfileTest {
             TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "timed out waiting")),
         )
         assertEquals(
+            "This transfer uses a custom relay. Switch to Advanced in Settings to continue.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "Custom relay x:9009 requires a relay password.")),
+        )
+        assertEquals(
+            "Files didn't match. Ask the sender to start a new transfer.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "sender offered different files")),
+        )
+        assertEquals(
+            "This code is already being used by another device. Ask for a new code.",
+            TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "another receiver connected")),
+        )
+        assertEquals(
             "Something went wrong. Please try again.",
             TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "mystery error")),
         )
+    }
+
+    @Test fun legacyRelayWithoutSettingsProfileDefaultsToAdvanced() {
+        val ctx = env.newContext(reuseSingleDir = true)
+        val raw = JSONObject().put("relay", "10.0.0.9:9009").toString()
+        val encrypted = SecureStorage.encryptString(ctx, "databeam:settings:v1", raw, markMigrated = true)
+        ctx.getSharedPreferences("settings", 0).edit().putString("__enc_settings_v1", encrypted).commit()
+        AppSettings.resetCacheForTests()
+        assertTrue(AppSettings.isProProfile(ctx))
+        assertEquals("10.0.0.9:9009", AppSettings.relay(ctx))
+        assertTrue(AppSettings.hasChosenProfile(ctx))
     }
 }

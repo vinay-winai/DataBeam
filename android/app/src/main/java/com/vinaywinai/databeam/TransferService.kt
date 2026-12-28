@@ -519,6 +519,7 @@ class TransferService : Service() {
                 EasyReceive.takeRequestedCode(state) else null
             reviewCrocChanges=state.optBoolean("reviewCrocChanges")
             resumingCroc=state.optBoolean("resumingCroc")
+            val preserveRandomCode=state.optBoolean("randomCode")
             retainedCrocResumeTimedOut=false
             partialDecision=null
             partialLatch=null
@@ -526,6 +527,7 @@ class TransferService : Service() {
             sasLatch=null
             cancelledPartialPrompt=false
             TRANSIENT_START_KEYS.forEach(state::remove)
+            if(preserveRandomCode)state.put("randomCode",true)
             timing=TransferTiming(state.optJSONObject("timing")).apply{resume(SystemClock.elapsedRealtime());save(state)}
             if(!state.has("saveFolder"))state.put("saveFolder",AppSettings.folder(this)).put("saveFolderLabel",AppSettings.folderLabel(this))
             if(state.optString("mode")=="Croc" && state.optString("action")=="receive" && !state.has("unwrapCroc")){
@@ -817,7 +819,9 @@ class TransferService : Service() {
                         if(terminal=="complete"){
                             timing.finishPayload(SystemClock.elapsedRealtime())
                             state.remove("crocSasResumeToken")
-                            AppSettings.setVerifySas(this@TransferService,state.optString("action"),false)
+                            if(!AppSettings.isBasicProfile(this@TransferService)){
+                                AppSettings.setVerifySas(this@TransferService,state.optString("action"),false)
+                            }
                             if(state.optString("action")=="send"){
                                 state.put("text","").put("uris",JSONArray());state.remove("paths")
                             } else state.optJSONObject("published")?.let{published->state.put("payloadNames",JSONArray(published.keys().asSequence().toList()))}
@@ -1130,7 +1134,8 @@ class TransferService : Service() {
             synchronized(this){timeoutReason(c.optString("mode"),state.optString("phase"),state.optString("message"),false,initialRelayHint,isEasyCrocLookup)}
         }
         val oldCode=if(isBrowserCrocSend && allowRecovery) "" else c.optString("code")
-        if(action=="send" && oldCode.isEmpty()){
+        val keepRandom=c.optBoolean("randomCode")
+        if(action=="send" && (oldCode.isEmpty() || keepRandom)){
             c.put("randomCode",true)
             synchronized(this){state.put("randomCode",true)}
         }
@@ -1927,14 +1932,22 @@ class TransferService : Service() {
         val stop=PendingIntent.getService(this,1,Intent(this,TransferService::class.java).setAction("stop"),PendingIntent.FLAG_IMMUTABLE)
         val snapshot=synchronized(this){JSONObject(state.toString())}
         val m=ProgressEvents.metrics(snapshot)
-        val phase=TransferLabels.title(snapshot)
-        val summary=if(message.isNotEmpty())TransferLabels.message(snapshot).ifEmpty{phase} else listOf(phase,
+        val isBasicNotif=AppSettings.isBasicProfile(this)
+        val phase=if(isBasicNotif)TransferLabels.basicTitle(snapshot) else TransferLabels.title(snapshot)
+        val summary=if(message.isNotEmpty()){
+            (if(isBasicNotif)TransferLabels.basicMessage(snapshot) else TransferLabels.message(snapshot)).ifEmpty{phase}
+        } else listOf(phase,
             if(m.total>0)"${m.percentText} · ${ProgressEvents.size(m.done)} / ${ProgressEvents.size(m.total)}" else if(snapshot.has("percent"))m.percentText else "",
             if(snapshot.optInt("filesTotal")>0)"${snapshot.optInt("filesDone")} / ${snapshot.optInt("filesTotal")} files" else "",
             if(m.speed>0 && snapshot.optString("status")=="running")"${ProgressEvents.size(m.speed.toLong())}/s"+(ProgressEvents.eta(m.done,m.total,m.speed)?.let{" · $it left"} ?: "") else "").filter{it.isNotEmpty()}.joinToString(" · ")
         val content=listOf(summary,TransferTiming.elapsedText(snapshot),TransferTiming.averageText(snapshot)).filter{it.isNotEmpty()}.joinToString(" · ")
+        val subText=if(isBasicNotif){
+            if(snapshot.optString("action")=="receive")"Receiving" else "Sending"
+        }else{
+            "${snapshot.optString("mode")} · ${if(snapshot.optString("action")=="receive")"Receive" else "Send"}"
+        }
         return Notification.Builder(this,CHANNEL).setSmallIcon(com.vinaywinai.databeam.R.drawable.ic_databeam).setContentTitle("DataBeam")
-            .setSubText("${snapshot.optString("mode")} · ${if(snapshot.optString("action")=="receive")"Receive" else "Send"}")
+            .setSubText(subText)
             .setContentText(content).setStyle(Notification.BigTextStyle().bigText(content))
             .setProgress(1000,m.permille,m.total==0L && !snapshot.has("percent") && snapshot.optInt("filesTotal")==0)
             .setOnlyAlertOnce(true).setContentIntent(open).setOngoing(true).addAction(Notification.Action.Builder(null,"Stop",stop).build()).build()

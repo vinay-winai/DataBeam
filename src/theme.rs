@@ -125,7 +125,7 @@ impl Palette {
         bg_card: Color32::from_rgb(18, 18, 18),
         bg_card_hover: Color32::from_rgb(28, 28, 28),
         bg_input: Color32::from_rgb(14, 14, 14),
-        bg_button_muted: Color32::from_rgb(190, 190, 190),
+        bg_button_muted: Color32::from_rgb(48, 48, 48),
         bg_clear_btn: Color32::from_rgb(180, 115, 115),
         // Linear-premultiplied alpha equivalents so egui renders translucent fills without additive washout.
         progress_track: Color32::from_rgba_premultiplied(105, 105, 105, 36),
@@ -360,6 +360,7 @@ pub fn build_style_for(p: Palette) -> Style {
     if dark {
         visuals.widgets.active.bg_fill = ACCENT_BLUE;
         visuals.widgets.active.weak_bg_fill = ACCENT_BLUE;
+        // egui derives strong_text_color() from widgets.active.fg_stroke.
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     } else {
         // egui derives strong_text_color() from widgets.active.fg_stroke.

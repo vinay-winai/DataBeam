@@ -720,7 +720,7 @@ jobs:
           fi
           missing_assets=()
           for asset in "${expected_assets[@]}"; do
-            if [ ! -s "dist/${asset}" ]; then
+            if [ ! -f "dist/${asset}" ] || [ ! -s "dist/${asset}" ]; then
               missing_assets+=("${asset}")
             fi
           done

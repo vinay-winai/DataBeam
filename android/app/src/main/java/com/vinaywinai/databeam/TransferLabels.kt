@@ -274,6 +274,12 @@ object TransferLabels {
         return when {
             lower.contains("not enough") && lower.contains("space")->
                 "Not enough storage space on this device."
+            lower.contains("requires a relay password")->
+                "This transfer uses a custom relay. Switch to Advanced in Settings to continue."
+            lower.contains("different files") || lower.contains("verification failed")->
+                "Files didn't match. Ask the sender to start a new transfer."
+            lower.contains("another receiver")->
+                "This code is already being used by another device. Ask for a new code."
             lower.contains("dns") || lower.contains("lookup ") || lower.contains("offline") ||
                 lower.contains("unreachable") || lower.contains("no route")->
                 "No internet connection. Connect and try again."

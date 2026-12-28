@@ -1084,6 +1084,23 @@ pub fn toggle_button_sized(
     ).inner
 }
 
+pub fn horizontal_center_row<R>(
+    ui: &mut egui::Ui,
+    row_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let width = ui.available_width().max(1.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, row_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(row_height);
+            add_contents(ui)
+        },
+    )
+    .inner
+}
+
 pub fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     let p = Palette::for_ui(ui);
     egui::Frame::NONE
@@ -1098,6 +1115,7 @@ pub fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         })
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             add_contents(ui);
         });
 }
@@ -1419,7 +1437,7 @@ pub fn code_display_with_copy(
         ))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            horizontal_center_row(ui, 24.0, |ui| {
                 ui.label(RichText::new(label).size(11.0).color(Color32::BLACK));
                 if show_copy {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

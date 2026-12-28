@@ -15,7 +15,7 @@ impl DataBeamApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
         let is_basic = self.is_basic_mode();
-        ui.horizontal(|ui| {
+        horizontal_center_row(ui, 27.0, |ui| {
             section_header_icon(ui, UiIcon::Settings, "Settings");
             if !is_basic {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -33,15 +33,19 @@ impl DataBeamApp {
         });
         ui.add_space(6.0);
         card_frame(ui, |ui| {
-                ui.horizontal(|ui| {
+                horizontal_center_row(ui, 28.0, |ui| {
                     ui.label(RichText::new("App mode").strong().color(p.text_primary));
                     ui.add_space(8.0);
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
                         let basic_active = is_basic;
-                        if ui.selectable_label(basic_active, "Basic").clicked() && !basic_active {
+                        if toggle_button_sized(ui, "Basic", basic_active, ACCENT_BLUE, Vec2::new(72.0, 26.0))
+                            .clicked() && !basic_active
+                        {
                             self.apply_ui_mode(UiMode::Basic);
                         }
-                        if ui.selectable_label(!basic_active, "Advanced").clicked() && basic_active {
+                        if toggle_button_sized(ui, "Advanced", !basic_active, ACCENT_BLUE, Vec2::new(88.0, 26.0))
+                            .clicked() && basic_active
+                        {
                             self.apply_ui_mode(UiMode::Advanced);
                         }
                     });
@@ -76,13 +80,19 @@ impl DataBeamApp {
                             .unwrap_or_else(|| "Downloads".to_string());
                         ui.label(RichText::new(truncate_middle(&dir_text, 48)).size(11.5).color(p.text_secondary));
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if let Some(dir) = folder {
                                 if tone_button(ui, "Open", Some(UiIcon::Folder), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                                     let _ = open::that(&dir);
                                 }
                             }
-                            if ui.add_enabled(self.transfer_state != TransferState::Running, egui::Button::new("Change")).clicked() {
+                            if ui
+                                .add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                                    tone_button(ui, "Change", None, SemanticTone::Secondary, ButtonSize::Small)
+                                })
+                                .inner
+                                .clicked()
+                            {
                                 self.launch_picker(ctx, PickerRequest::ReceiveFolder);
                             }
                         });
@@ -107,15 +117,35 @@ impl DataBeamApp {
                             let transfer_active = self.transfer_state == TransferState::Running
                                 || self.eazy_next_retry_time.is_some()
                                 || self.croc_update_phase != CrocUpdatePhase::Idle;
-                            let update_label = if self.app_updater.installing { "Updating..." }
-                                else if self.app_updater.busy() { "Checking..." }
+                            let update_label = if self.app_updater.installing { "Updating…" }
+                                else if self.app_updater.busy() { "Checking…" }
                                 else if self.app_updater.available.is_some() { "Update available" }
                                 else { "Check for updates" };
-                            if ui.add_enabled(!transfer_active && !self.app_updater.busy() && !self.app_updater.installing, egui::Button::new(update_label)).clicked() {
+                            let update_tone = if self.app_updater.available.is_some() {
+                                SemanticTone::Warning
+                            } else {
+                                SemanticTone::Secondary
+                            };
+                            if ui
+                                .add_enabled_ui(!transfer_active && !self.app_updater.busy() && !self.app_updater.installing, |ui| {
+                                    tone_button(ui, update_label, None, update_tone, ButtonSize::Small)
+                                })
+                                .inner
+                                .clicked()
+                            {
                                 self.updater_manual_click = true;
                                 self.app_updater.install(ctx);
                             }
                         });
+                        if let Some(status) = &self.app_updater.status {
+                            ui.add_space(4.0);
+                            let color = if self.app_updater.available.is_some() {
+                                p.notification_orange
+                            } else {
+                                p.text_muted
+                            };
+                            ui.label(RichText::new(status).size(11.0).color(color));
+                        }
                     });
                     return;
                 }
@@ -130,7 +160,7 @@ impl DataBeamApp {
                             self.mark_settings_dirty();
                         }
                         let previous = self.transfer_cleanup_days;
-                        ui.horizontal_wrapped(|ui| {
+                        horizontal_center_row(ui, 30.0, |ui| {
                             ui.label("Auto-clear transfer history and partials");
                             egui::ComboBox::from_id_salt("transfer_cleanup_age")
                                 .selected_text(match self.transfer_cleanup_days {
@@ -274,7 +304,7 @@ impl DataBeamApp {
                         } else {
                             p.text_muted
                         };
-                        ui.horizontal_wrapped(|ui| {
+                        horizontal_center_row(ui, 27.0, |ui| {
                             if ui.radio(is_selected, &relay.endpoint).clicked() {
                                 self.select_saved_custom_croc_relay(Some(relay.id.clone()));
                             }
@@ -313,11 +343,13 @@ impl DataBeamApp {
                         });
                         if let Some(health) = self.croc_custom_relay_health.get(&relay.id) {
                             let (status_text, status_color) = match health {
-                                Ok(true) => ("  Reachable".to_string(), p.success_text),
-                                Ok(false) => ("  Unreachable".to_string(), p.warning_text),
-                                Err(err) => (format!("  {err}"), p.warning_text),
+                                Ok(true) => ("Reachable".to_string(), p.success_text),
+                                Ok(false) => ("Unreachable".to_string(), p.warning_text),
+                                Err(err) => (err.clone(), p.warning_text),
                             };
-                            ui.label(RichText::new(status_text).size(11.0).color(status_color));
+                            ui.indent(("relay_health", &relay.id), |ui| {
+                                ui.label(RichText::new(status_text).size(11.0).color(status_color));
+                            });
                         }
                     }
                     if !self.croc_relay_editor_open {
@@ -334,26 +366,28 @@ impl DataBeamApp {
                             };
                             ui.label(RichText::new(title).strong().size(11.5));
                             let relay_fields_enabled = self.croc_relay_verify_job.is_none();
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().interact_size.y = 27.0;
                                 ui.label("Relay address");
                                 ui.add_enabled(
                                     relay_fields_enabled,
                                     egui::TextEdit::singleline(&mut self.croc_relay_draft_endpoint)
                                         .hint_text("host:port")
-                                        .desired_width(210.0),
+                                        .desired_width(190.0),
                                 );
                                 if link_button(ui, "How to use", SemanticTone::Info).clicked() {
                                     self.croc_relay_help_open = !self.croc_relay_help_open;
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().interact_size.y = 27.0;
                                 ui.label("Relay password");
                                 ui.add_enabled(
                                     relay_fields_enabled,
                                     egui::TextEdit::singleline(&mut self.croc_relay_draft_password)
                                         .password(!self.croc_relay_draft_show_password)
                                         .hint_text("Required for private relays")
-                                        .desired_width(175.0),
+                                        .desired_width(165.0),
                                 );
                                 let toggle_label = if self.croc_relay_draft_show_password {
                                     "Hide"
@@ -404,7 +438,10 @@ impl DataBeamApp {
                     if self.croc_relay_help_open {
                         egui::Window::new("Custom relay address")
                             .open(&mut self.croc_relay_help_open)
+                            .collapsible(false)
                             .resizable(false)
+                            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                            .max_width((ui.ctx().screen_rect().width() - 32.0).clamp(260.0, 420.0))
                             .show(ui.ctx(), |ui| {
                                 ui.label("Enter the relay as host:port. The port is required; IPv6 addresses must be in brackets. Private/LAN addresses are allowed — no https://, paths, or spaces.");
                                 ui.add_space(4.0);
@@ -559,10 +596,13 @@ impl DataBeamApp {
         let mut resume_code = None;
         let mut enter_ticket = false;
         
+        let max_modal_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 460.0);
         egui::Window::new("Incomplete Downloads Detected")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .default_width(max_modal_w)
+            .max_width(max_modal_w)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label("DataBeam found incomplete temporary Sendme/EasySendMe downloads.");
@@ -672,17 +712,29 @@ impl DataBeamApp {
         let browser_send = self.selected_tool == SelectedTool::Croc
             && self.croc_browser_send
             && self.active_transfer_is_send();
-        let (title, share_label) = match self.selected_tool {
-            SelectedTool::Croc if browser_send => ("Croc QR", "Scan in a browser or copy link"),
-            SelectedTool::Croc => ("Croc QR", "Scan or copy this code"),
-            SelectedTool::Sendme => ("Sendme QR", "Scan or copy this ticket"),
-            SelectedTool::EazySendme => ("EasySendMe QR", "Scan or copy this code"),
+        let is_basic = self.is_basic_mode();
+        let (title, share_label) = if is_basic {
+            if browser_send {
+                ("Share QR", "Scan in a browser or copy link")
+            } else {
+                ("Share QR", "Scan or copy this code")
+            }
+        } else {
+            match self.selected_tool {
+                SelectedTool::Croc if browser_send => ("Croc QR", "Scan in a browser or copy link"),
+                SelectedTool::Croc => ("Croc QR", "Scan or copy this code"),
+                SelectedTool::Sendme => ("Sendme QR", "Scan or copy this ticket"),
+                SelectedTool::EazySendme => ("EasySendMe QR", "Scan or copy this code"),
+            }
         };
+        let max_qr_w = (ctx.screen_rect().width() - 32.0).max(240.0);
         egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .min_width((qr_side + 16.0).min((ctx.screen_rect().width() - 32.0).max(240.0)))
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width((qr_side + 16.0).min(max_qr_w))
+            .max_width(max_qr_w)
             .show(ctx, |ui| {
                 let Some(code) = code_opt.as_ref() else {
                     ui.label("Waiting for code...");
@@ -732,6 +784,7 @@ impl DataBeamApp {
             .open(open)
             .collapsible(false)
             .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .default_size(Vec2::new(720.0_f32.min(screen.x), 520.0_f32.min(screen.y)))
             .min_size(Vec2::new(300.0_f32.min(screen.x), 200.0_f32.min(screen.y)))
             .max_size(screen)

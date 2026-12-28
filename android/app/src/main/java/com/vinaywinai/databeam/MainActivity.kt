@@ -251,7 +251,7 @@ class MainActivity:ComponentActivity() {
     private val restartedNames=mutableMapOf<Uri,String>()
     private val handler=Handler(Looper.getMainLooper())
     internal var previous=""
-    private val ticker=object:Runnable {override fun run(){try{render();runCatching{pollPairing()}}finally{handler.postDelayed(this,500)}}}
+    private val ticker=object:Runnable {override fun run(){try{render();if(AppSettings.hasChosenProfile(this@MainActivity) && notificationsAllowed())runCatching{pollPairing()}}finally{handler.postDelayed(this,500)}}}
     // Debounced send-code persistence (A12): typing used to encrypt+write the
     // whole settings store per keystroke on the main thread.
     private var sendCodeDirty=false
@@ -342,6 +342,12 @@ class MainActivity:ComponentActivity() {
     internal lateinit var verifySasReceiveChoice:CheckBox
     private var updatingVerifySasUi=false
     private var updatingSendCodeUi=false
+    private var updatingBroadcastUi=false
+    private var lastBasicPanelsKey=""
+    internal fun setBroadcastCheckedQuietly(checked:Boolean){
+        updatingBroadcastUi=true
+        try { broadcastChoice.isChecked=checked } finally { updatingBroadcastUi=false }
+    }
     private var activeSendSasToken=""
     private var capturedSendSasSession=""
     private var autoCrocFallbackSession=""
@@ -599,6 +605,9 @@ class MainActivity:ComponentActivity() {
     internal fun infoButton(parent:LinearLayout,description:String,sizeDp:Int,bgShade:Int,onClick:()->Unit)=ImageButton(this).apply{
         setImageResource(R.drawable.ic_info)
         imageTintList=tintOf(ink)
+        scaleType=ImageView.ScaleType.CENTER_INSIDE
+        val pad=dp(((sizeDp-20)/2).coerceAtLeast(8))
+        setPadding(pad,pad,pad,pad)
         background=rippleRounded(ThemeTokens.bgCard,radiusDp=12,strokeColor=ThemeTokens.borderSubtle)
         contentDescription=description
         parent.addView(this,LinearLayout.LayoutParams(dp(sizeDp),dp(sizeDp)))
@@ -790,20 +799,26 @@ class MainActivity:ComponentActivity() {
         screenLayout=layout
         scroll.addView(layout);screen.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         notificationGate=LinearLayout(this).apply{
-            orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setBackgroundColor(ThemeTokens.bgWindow)
-            setPadding(dp(24),dp(32),dp(24),dp(32));visibility=View.GONE
-            addView(ImageView(this@MainActivity).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(64),dp(64)).apply{bottomMargin=dp(16)})
-            addView(TextView(this@MainActivity).apply{text="Allow notifications to continue";textSize=22f;setTextColor(ink);gravity=Gravity.CENTER;setPadding(0,0,0,dp(10))})
-            notificationGateMessage=TextView(this@MainActivity).apply{
-                text="DataBeam needs notifications enabled to keep transfers running reliably and show progress. Enable notifications to use this app."
-                textSize=14f;setTextColor(ThemeTokens.textSecondary);gravity=Gravity.CENTER;setPadding(0,0,0,dp(22))
-                addView(this)
+            orientation=LinearLayout.VERTICAL;setBackgroundColor(ThemeTokens.bgWindow);visibility=View.GONE
+            val gateScroll=ScrollView(this@MainActivity).apply{isFillViewport=true}
+            val gateBody=LinearLayout(this@MainActivity).apply{
+                orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER
+                setPadding(dp(24),dp(32),dp(24),dp(32))
+                addView(ImageView(this@MainActivity).apply{setImageResource(R.drawable.databeam_logo);contentDescription="DataBeam logo"},LinearLayout.LayoutParams(dp(64),dp(64)).apply{bottomMargin=dp(16)})
+                addView(TextView(this@MainActivity).apply{text="Allow notifications to continue";textSize=23f;setTypeface(typeface,android.graphics.Typeface.BOLD);setTextColor(ink);gravity=Gravity.CENTER;setPadding(0,0,0,dp(10))})
+                notificationGateMessage=TextView(this@MainActivity).apply{
+                    text="DataBeam needs notifications enabled to keep transfers running reliably and show progress. Enable notifications to use this app."
+                    textSize=14f;setTextColor(ThemeTokens.textSecondary);gravity=Gravity.CENTER;setPadding(0,0,0,dp(22))
+                    addView(this)
+                }
+                addView(Button(this@MainActivity).apply{
+                    stateListAnimator=null;elevation=0f;translationZ=0f
+                    text="Allow notifications";isAllCaps=false;textSize=15f;setTextColor(contrastInk(brandAccent));background=rippleRounded(brandAccent)
+                    setOnClickListener{requestNotificationsAccess()}
+                },LinearLayout.LayoutParams(-1,dp(48)))
             }
-            addView(Button(this@MainActivity).apply{
-                stateListAnimator=null;elevation=0f;translationZ=0f
-                text="Allow notifications";isAllCaps=false;textSize=15f;setTextColor(contrastInk(brandAccent));background=rippleRounded(brandAccent)
-                setOnClickListener{requestNotificationsAccess()}
-            },LinearLayout.LayoutParams(-1,dp(48)))
+            gateScroll.addView(gateBody,FrameLayout.LayoutParams(-1,-2))
+            addView(gateScroll,LinearLayout.LayoutParams(-1,-1))
         }
         screen.addView(notificationGate,LinearLayout.LayoutParams(-1,0,1f))
         onboardingGate=buildOnboardingGate()
@@ -839,11 +854,13 @@ class MainActivity:ComponentActivity() {
             text="";isAllCaps=false;includeFontPadding=false;gravity=Gravity.CENTER
             minWidth=0;minimumWidth=0;minHeight=0;minimumHeight=0;setPadding(0,0,0,0)
             stateListAnimator=null;elevation=0f;translationZ=0f
-            val arrow=getDrawable(R.drawable.ic_back)?.mutate()?.apply{setTint(ThemeTokens.brandAccent)}
+            val arrow=getDrawable(R.drawable.ic_back)?.mutate()?.apply{setTint(ThemeTokens.accentText(brandAccent))}
             background=android.graphics.drawable.LayerDrawable(listOfNotNull(
                 rippleRounded(ThemeTokens.bgCard,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=ThemeTokens.borderSubtle),
                 arrow,
-            ).toTypedArray())
+            ).toTypedArray()).apply{
+                if(numberOfLayers>1)setLayerInset(1,dp(10),dp(10),dp(10),dp(10))
+            }
             contentDescription="Return from quick action";visibility=View.GONE
             setSafeClick("Cannot change the active transfer"){returnFromQuickAction()}
             header.addView(this,LinearLayout.LayoutParams(dp(44),dp(44)).apply{marginEnd=dp(6)})
@@ -855,12 +872,15 @@ class MainActivity:ComponentActivity() {
             elevation=dp(6).toFloat()
             val tabShape=android.graphics.drawable.GradientDrawable().apply{
                 setColor(ThemeTokens.quickHandleFill)
+                setStroke(dp(1),ThemeTokens.borderSubtle)
                 val r=dp(12).toFloat()
                 cornerRadii=floatArrayOf(r,r,0f,0f,0f,0f,r,r)
             }
+            val rippleColor=if(ThemeTokens.isDark)Color.argb(46,255,255,255) else Color.argb(36,0,0,0)
             val pill=FrameLayout(this@MainActivity).apply{
+                isDuplicateParentStateEnabled=true
                 background=android.graphics.drawable.RippleDrawable(
-                    android.content.res.ColorStateList.valueOf(Color.argb(46,255,255,255)),
+                    android.content.res.ColorStateList.valueOf(rippleColor),
                     tabShape,
                     android.graphics.drawable.GradientDrawable().apply{
                         setColor(Color.WHITE)
@@ -878,7 +898,7 @@ class MainActivity:ComponentActivity() {
             pill.addView(quickEdgeBar,FrameLayout.LayoutParams(dp(4),dp(40),Gravity.CENTER))
             addView(pill,FrameLayout.LayoutParams(dp(18),dp(76),Gravity.END or Gravity.CENTER_VERTICAL))
             setSafeClick{showQuickActions()}
-            root.addView(this,FrameLayout.LayoutParams(dp(48),dp(96),Gravity.END or Gravity.CENTER_VERTICAL))
+            root.addView(this,FrameLayout.LayoutParams(dp(32),dp(96),Gravity.END or Gravity.CENTER_VERTICAL))
             if (Build.VERSION.SDK_INT >= 29) {
                 addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                     v.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, v.width, v.height))
@@ -977,11 +997,12 @@ class MainActivity:ComponentActivity() {
         }.apply{
             textSize=12f
             visibility=View.GONE
-            layoutParams=LinearLayout.LayoutParams(-2,dp(34)).apply{bottomMargin=dp(8)}
+            minHeight=dp(44)
+            layoutParams=LinearLayout.LayoutParams(-2,-2).apply{bottomMargin=dp(8)}
         }
         fileSelectionPanel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;sendPanel.addView(this)}
         selection=label(fileSelectionPanel,"No files selected")
-        clearFiles=actionButton(fileSelectionPanel,"Clear all",ButtonTone.DESTRUCTIVE,ButtonSize.LINK,iconRes=R.drawable.ic_trash){sources.clear();restartedNames.clear();clearShareAlternate();clearSendSasToken();if(!TransferService.isBusy())setVerifySasChecked(true,false);refreshSelection()}.apply{
+        clearFiles=actionButton(fileSelectionPanel,"Clear all",ButtonTone.DESTRUCTIVE,ButtonSize.LINK,iconRes=R.drawable.ic_trash){sources.clear();restartedNames.clear();clearShareAlternate();clearSendSasToken();if(!TransferService.isBusy() && !AppSettings.isBasicProfile(this))setVerifySasChecked(true,false);refreshSelection()}.apply{
             (layoutParams as LinearLayout.LayoutParams).apply{gravity=Gravity.END;bottomMargin=dp(2)}
         }
         selectionList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;fileSelectionPanel.addView(this)}
@@ -1098,7 +1119,7 @@ class MainActivity:ComponentActivity() {
             text="Broadcast · keep sharing for multiple receivers";setTextColor(ink)
             buttonTintList=tintOf()
             isChecked=savedInstanceState?.getBoolean("broadcast") ?: if(current.optString("mode")=="Sendme" && current.optString("action")=="send" && current.optString("status") in listOf("running","stopping"))current.optBoolean("broadcast") else AppSettings.broadcast(this@MainActivity)
-            setOnCheckedChangeListener{_,checked->if(!configurationLocked() && !AppSettings.isBasicProfile(this@MainActivity))AppSettings.setBroadcast(this@MainActivity,checked)}
+            setOnCheckedChangeListener{_,checked->if(!updatingBroadcastUi && !configurationLocked() && !AppSettings.isBasicProfile(this@MainActivity))AppSettings.setBroadcast(this@MainActivity,checked)}
             sendPanel.addView(this)
         }
         verifySasSendChoice=sasCheckBox(sendPanel,isSend=true)
@@ -1249,6 +1270,16 @@ class MainActivity:ComponentActivity() {
                 when(page){
                     "history"->openTransferHistory(if(tab=="send")"send" else "receive")
                     "settings"->showSettings()
+                    "send"->{
+                        if(AppSettings.isBasicProfile(this) && !TransferService.isBusy() &&
+                            !configurationLocked() && quickActionReturn==null &&
+                            !browserSend && sendKind=="files"
+                        ){
+                            setBroadcastCheckedQuietly(false)
+                            selectMode(AppSettings.defaultEngine(this))
+                        }
+                        selectTab(page)
+                    }
                     else->selectTab(page)
                 }
             }.apply{
@@ -1325,8 +1356,8 @@ class MainActivity:ComponentActivity() {
     private fun receiveCodeValidationError():String? {
         val raw=code.text.toString().trim()
         if(AppSettings.isBasicProfile(this)){
-            if(raw.isEmpty() || QrSharing.looksLikeLink(raw) || NativeBridge.hash(raw).isNotEmpty())return null
-            val looksValid=QrSharing.easySendMeCode(raw)!=null || raw.codePointCount(0,raw.length)>=7
+            if(raw.isEmpty() || QrSharing.looksLikeLink(raw) || (raw.startsWith("blob") && NativeBridge.hash(raw).isNotEmpty()))return null
+            val looksValid=QrSharing.easySendMeCode(raw)!=null || (!raw.endsWith("-esm",ignoreCase=true) && raw.codePointCount(0,raw.length)>=7)
             return if(looksValid)null else "Enter a valid code."
         }
         val selected=selectedMode()
@@ -1679,9 +1710,10 @@ class MainActivity:ComponentActivity() {
         if(accent==color)return
         accent=color
         val tint=tintOf(color)
+        val textAccent=ThemeTokens.accentText(color)
         primary.background=rippleRounded(color,radiusDp=ThemeTokens.BUTTON_RADIUS_DP+2);primary.setTextColor(contrastInk(color))
-        listOf(browserGuidance,saveLocation,settingsFolder).forEach{it?.setTextColor(color)}
-        browserGuidance.setLinkTextColor(color)
+        listOf(browserGuidance,saveLocation,settingsFolder).forEach{it?.setTextColor(textAccent)}
+        browserGuidance.setLinkTextColor(textAccent)
         broadcastChoice.buttonTintList=tint
         verifySasSendChoice.buttonTintList=tint
         verifySasReceiveChoice.buttonTintList=tint
@@ -1742,11 +1774,15 @@ class MainActivity:ComponentActivity() {
             codeMode=selected;setSendCodeQuietly(AppSettings.code(this,selected))
         }
         navigationTabs["transfer"]?.visibility=if(isBasic)View.GONE else View.VISIBLE
+        val navTextAccent=ThemeTokens.accentText(accent)
         for((page,button) in navigationTabs){
             val selectedPage=tab==page
-            button.isSelected=selectedPage
-            button.background=rippleRounded(if(selectedPage)ThemeTokens.bgWindow else Color.TRANSPARENT,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=if(selectedPage)ThemeTokens.borderSubtle else null)
-            val tabColor=if(selectedPage)accent else ThemeTokens.textSecondary
+            if(button.isSelected!=selectedPage || button.tag!=navTextAccent){
+                button.isSelected=selectedPage
+                button.tag=navTextAccent
+                button.background=rippleRounded(if(selectedPage)ThemeTokens.bgWindow else Color.TRANSPARENT,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=if(selectedPage)ThemeTokens.borderSubtle else null)
+            }
+            val tabColor=if(selectedPage)navTextAccent else ThemeTokens.textSecondary
             button.setTextColor(tabColor)
             button.compoundDrawables[1]?.setTint(tabColor)
         }
@@ -1889,7 +1925,7 @@ class MainActivity:ComponentActivity() {
             .also{cachedBrowserUrlKey=key;cachedBrowserUrl=it}
     }
     override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("basicCustomCodeExpanded",basicCustomCodeExpanded);out.putString("inlineTransferDismissedSession",inlineTransferDismissedSession);pendingBasicCrocSwitch?.let{out.putString("pendingBasicCrocSwitch",it.toString())};out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimeKeys",ArrayList(shareAttachmentMimes.keys));out.putStringArrayList("shareAttachmentMimeValues",ArrayList(shareAttachmentMimes.values.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("scannedPakeCode",scannedPakeCode);out.putString("scannedPakeMode",scannedPakeMode);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
-    internal fun launch(action:String,overrideCode:String?=null,persistCode:Boolean=true) {
+    internal fun launch(action:String,overrideCode:String?=null,persistCode:Boolean=true,preserveRandom:Boolean=false) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
         if(action=="receive")normalizeInput()
@@ -1898,14 +1934,15 @@ class MainActivity:ComponentActivity() {
         if(!allowOfflineHotspot && !ensureOnlineForMode(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,AppSettings.relay(this)))return
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
         var entered=""
+        val isBasic=AppSettings.isBasicProfile(this)
         if(action=="receive") {
             if(Build.VERSION.SDK_INT<=28 && AppSettings.folder(this).isEmpty() && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)!=android.content.pm.PackageManager.PERMISSION_GRANTED){legacyStoragePermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);return}
             entered=code.text.toString().trim()
             if(selectedMode()=="EasySendMe"){
                 entered=QrSharing.newEasySendMeCode(entered)
-                require(QrSharing.easySendMeCode(entered)!=null){"Enter the sender’s EasySendMe code."}
+                require(QrSharing.easySendMeCode(entered)!=null){if(isBasic)"Enter a valid code." else "Enter the sender’s EasySendMe code."}
             } else if(selectedMode()=="Croc") {
-                require(entered.codePointCount(0,entered.length)>=7){"Croc code must be at least 7 characters."}
+                require(entered.codePointCount(0,entered.length)>=7){if(isBasic)"Enter a valid code." else "Croc code must be at least 7 characters."}
             }
             if(state.optString("action")=="receive" && state.optString("mode")==selectedMode() && state.optString("status") in listOf("paused","interrupted")) {
                 val old=if(selectedMode()=="Sendme")state.optString("ticket") else state.optString("code")
@@ -1927,7 +1964,6 @@ class MainActivity:ComponentActivity() {
             }
         }
         val sendingText=action=="send" && selectedMode()=="Croc" && sendKind=="text"
-        val isBasic=AppSettings.isBasicProfile(this)
         val rawOutgoing=when{
             selectedMode()=="Croc" && browserSend -> ""
             action=="send" && overrideCode!=null -> overrideCode.trim()
@@ -1977,6 +2013,7 @@ class MainActivity:ComponentActivity() {
         }
         if(action=="receive") require(code.text.isNotBlank()){"Enter a code or ticket"}
         if(action=="receive")c.remove("payloadNames")
+        if(action=="send" && preserveRandom) c.put("randomCode",true)
         if(action=="send" && !sendingText)c.put("sourceNames",c.getJSONArray("payloadNames"))
         if(action=="send")c.put("skipDuplicateFiles",AppSettings.skipDuplicateFiles(this))
         if(action=="send") require(if(sendingText)message.text.isNotBlank() else sources.isNotEmpty()){if(sendingText)"Enter text to send" else "Select files or a folder"}
@@ -2003,7 +2040,13 @@ class MainActivity:ComponentActivity() {
     }.getOrDefault(false)
 
     internal fun restoreSendPayload(saved:JSONObject=TransferService.state(this),allowCompleted:Boolean=false){
-        if(!ensureOnlineForMode(saved.optString("mode"),saved.optBoolean("browserSend"),saved.optString("relay").ifBlank{AppSettings.relay(this)}))return
+        val isBasic=AppSettings.isBasicProfile(this)
+        if(isBasic && saved.optString("relay").isNotEmpty()){
+            alert("This send used a custom relay. Switch to Advanced in Settings to resend it.")
+            return
+        }
+        val effectiveRelay=if(isBasic)"" else saved.optString("relay").ifBlank{AppSettings.relay(this)}
+        if(!ensureOnlineForMode(saved.optString("mode"),saved.optBoolean("browserSend"),effectiveRelay))return
         require(!configurationLocked()){"Stop the active transfer first"}
         if(allowCompleted)require(saved.optString("action")=="send" && TransferLabels.hasSendPayload(saved)){"There is no send payload to restore."}
         else require(TransferLabels.canResend(saved)){"There is no interrupted send to restore."}
@@ -2027,19 +2070,20 @@ class MainActivity:ComponentActivity() {
         sendKind=if(text.isNotEmpty())"text" else "files"
         sources.clear();sources.addAll(available);restartedNames.clear()
         message.setText(text)
-        broadcastChoice.isChecked=selected=="Sendme" && saved.optBoolean("broadcast")
+        setBroadcastCheckedQuietly(selected=="Sendme" && saved.optBoolean("broadcast"))
         if(unavailable.isNotEmpty())inlineTransferDismissedSession=TransferService.state(this).optString("id")
         selectTab("send")
         val restoredCode=saved.optString("code")
         val restoredIsRandom=saved.optBoolean("randomCode")
         if(!restoredIsRandom || restoredCode.isEmpty())setSendCodeQuietly(restoredCode)
         refreshSelection()
-        activeSendSasToken=if(saved.optString("status")!="complete" && selected=="Croc" && !browserSend && unavailable.isEmpty() && verifySasSendChoice.isChecked) saved.optString("crocSasResumeToken") else ""
+        activeSendSasToken=if(!isBasic && saved.optString("status")!="complete" && selected=="Croc" && !browserSend && unavailable.isEmpty() && verifySasSendChoice.isChecked) saved.optString("crocSasResumeToken") else ""
         if(unavailable.isEmpty()){
             launch(
                 "send",
                 overrideCode=restoredCode.takeIf{it.isNotEmpty() && selected in listOf("Croc","EasySendMe") && !browserSend},
                 persistCode=!restoredIsRandom,
+                preserveRandom=restoredIsRandom,
             )
         } else {
             screenScroll.post{screenScroll.smoothScrollTo(0,0)}
@@ -2137,6 +2181,8 @@ class MainActivity:ComponentActivity() {
         launchBasicCrocFallback(saved)
     }
     private fun launchBasicCrocFallback(saved:JSONObject):Boolean{
+        if(!AppSettings.hasChosenProfile(this) || !notificationsAllowed())return false
+        if(!ensureOnlineForMode("Croc",false,""))return false
         val previousSources=saved.optJSONArray("uris") ?: JSONArray()
         val available=mutableListOf<Uri>()
         val unavailable=mutableListOf<String>()
@@ -2167,11 +2213,16 @@ class MainActivity:ComponentActivity() {
             .put("broadcast",false)
             .put("confirmSas",false)
             .put("skipDuplicateFiles",AppSettings.skipDuplicateFiles(this))
-        browserSend=false
-        selectMode("Croc")
-        showTopToast("New code ready — share it with the other device.",3_500L)
-        start(next)
-        return true
+        return runCatching{
+            browserSend=false
+            selectMode("Croc")
+            start(next)
+            showTopToast("Trying backup route…",3_500L)
+            true
+        }.getOrElse{err->
+            showTopToast(err.message ?: "Could not start backup route.",3_500L)
+            false
+        }
     }
     internal fun render() {
         val s=TransferService.state(this);renderCrocSasPrompt(s);renderCrocReview(s);renderCrocPartialPrompt(s);renderSlowRelayPrompt(s)
@@ -2194,8 +2245,9 @@ class MainActivity:ComponentActivity() {
         val isBusy=TransferService.isBusy()
         val isBasic=AppSettings.isBasicProfile(this)
         val pendingSwitch=pendingBasicCrocSwitch
-        val canRunPendingSwitch=pendingSwitch!=null && !isBusy && s.optString("status") !in listOf("running","stopping")
-        val canAutoCrocFallback=isBasic && s.optString("status")=="interrupted" && s.optBoolean("suggestCroc") &&
+        val canRunPendingSwitch=pendingSwitch!=null && !isBusy && s.optString("status") !in listOf("running","stopping","complete")
+        val canAutoCrocFallback=isBasic && AppSettings.hasChosenProfile(this) && notificationsAllowed() && tab=="send" &&
+            s.optString("status")=="interrupted" && s.optBoolean("suggestCroc") &&
             s.optString("action")=="send" && s.optString("mode")=="EasySendMe" &&
             s.optString("code").isEmpty() && !s.optBoolean("peerJoined") &&
             !isBusy && s.optString("id")!=inlineTransferDismissedSession &&
@@ -2224,10 +2276,10 @@ class MainActivity:ComponentActivity() {
             if(!receiving){
                 sources.clear();restartedNames.clear();message.setText("")
                 clearSendSasToken()
-                setVerifySasChecked(true,false)
+                if(!isBasic)setVerifySasChecked(true,false)
                 refreshSelection()
             } else {
-                setVerifySasChecked(false,false)
+                if(!isBasic)setVerifySasChecked(false,false)
                 code.setText("")
             }
             updatePanels()
@@ -2296,6 +2348,7 @@ class MainActivity:ComponentActivity() {
         resend.visibility=if(TransferLabels.canResend(s))View.VISIBLE else View.GONE
         resend.text=if(isBasic)"Send again" else "Resend"
         endPaused.visibility=if(paused && s.optBoolean("connectionRetained"))View.VISIBLE else View.GONE
+        endPaused.text=if(isBasic)"Stop" else "End transfer"
         newTransfer.visibility=if(!running && !stopping && !s.optBoolean("connectionRetained"))View.VISIBLE else View.GONE
         newTransfer.text=if(isBasic)"Done" else "Clear transfer card"
         clearTransferNote.visibility=if(isBasic)View.GONE else newTransfer.visibility
@@ -2346,7 +2399,13 @@ class MainActivity:ComponentActivity() {
         } else if(receiving)detectedTextTicket else {lastScannedReceivedText="";""}
         receiveTextTicket.visibility=if(detectedTextTicket.isNotEmpty() && !running && !stopping)View.VISIBLE else View.GONE
         receiveTextTicket.text=if(isBasic)"Receive" else "Receive with Sendme"
-        if(isBasic)updatePanels()
+        if(isBasic){
+            val panelsKey="$tab|${s.optString("id")}|${s.optString("status")}|${isInlineTransferVisible()}"
+            if(panelsKey!=lastBasicPanelsKey){
+                lastBasicPanelsKey=panelsKey
+                updatePanels()
+            }
+        }
     }
 
     private fun showTransferPage(){

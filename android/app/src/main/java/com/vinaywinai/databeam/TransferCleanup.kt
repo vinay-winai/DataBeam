@@ -187,7 +187,7 @@ object TransferCleanup {
         val id=state.optString("id");if(!validId.matches(id))return null
         val value=JSONObject().put("id",id).put("status",status).put("updatedAt",nowMs)
         if(status=="complete")value.put("completedAt",state.optLong("completedAt",nowMs))
-        for(key in listOf("action","mode","code","receiveCode","ticket","ticketCode","paths","uris","sourceNames","text","isText","textPreview","textBytes","textTruncated","browserSend","broadcast","output","cacheBase","saveFolder","saveFolderLabel","relay","route","published","publishedDirectories","workingCleaned","referencedSources","done","total","message","payloadNames","timing","crocWrapper","crocReadyToSave","crocDirect","crocStaged","crocPending","crocMoveTargets","crocMoved","unwrapCroc","crocUnwrapPending","nativeWrapper","nativePublishedWrapper","nativeReadyToSave","nativeMoved","nativeMoveTargets","unwrapSendme","crocSasResumeToken"))if(state.has(key))value.put(key,state.get(key))
+        for(key in listOf("action","mode","code","randomCode","receiveCode","ticket","ticketCode","paths","uris","sourceNames","text","isText","textPreview","textBytes","textTruncated","browserSend","broadcast","output","cacheBase","saveFolder","saveFolderLabel","relay","route","published","publishedDirectories","workingCleaned","referencedSources","done","total","message","payloadNames","timing","crocWrapper","crocReadyToSave","crocDirect","crocStaged","crocPending","crocMoveTargets","crocMoved","unwrapCroc","crocUnwrapPending","nativeWrapper","nativePublishedWrapper","nativeReadyToSave","nativeMoved","nativeMoveTargets","unwrapSendme","crocSasResumeToken"))if(state.has(key))value.put(key,state.get(key))
         val isReceiveText=value.optString("action")=="receive" && value.optBoolean("isText")
         if(isReceiveText){
             // Received text bodies live in encrypted <id>.text sidecars, never in JSON indexes or recordCache.
@@ -244,7 +244,7 @@ object TransferCleanup {
         val jsonText=value.toString()
         val file=File(catalog(c),"$id.json")
         if(writeEncryptedRecordAtomic(c,file,id,jsonText,expectedSequence)==null)return false
-        if(allowCap && status !in listOf("running","stopping") && AppSettings.historyCapEnabled(c) && (catalog(c).list{_,name->name.endsWith(".json")}?.size ?: 0)>HISTORY_CAP_PER_DIRECTION){
+        if(allowCap && status !in listOf("running","stopping") && !AppSettings.settingsLoadBlocked(c) && AppSettings.rawHistoryCapEnabled(c) && (catalog(c).list{_,name->name.endsWith(".json")}?.size ?: 0)>HISTORY_CAP_PER_DIRECTION){
             capHistory(c)
         }
         return true
@@ -312,7 +312,7 @@ object TransferCleanup {
     }
 
     fun capHistory(c:Context,limit:Int=HISTORY_CAP_PER_DIRECTION):Long {
-        if(!AppSettings.historyCapEnabled(c) || !lock.tryLock())return 0L
+        if(AppSettings.settingsLoadBlocked(c) || !AppSettings.rawHistoryCapEnabled(c) || !lock.tryLock())return 0L
         try {
             val loaded=readRecordsWithUnreadable(c)
             val saved=loaded.first
@@ -329,8 +329,9 @@ object TransferCleanup {
     }
 
     fun clearAgedTransfers(c:Context):Long {
+        if(AppSettings.settingsLoadBlocked(c))return 0L
         var reclaimed=0L
-        val days=AppSettings.cleanupDays(c)
+        val days=AppSettings.rawCleanupDays(c)
         if(days!=0 && !TransferService.isBusy() && lock.tryLock()){
             try {
                 if(!TransferService.isBusy()){

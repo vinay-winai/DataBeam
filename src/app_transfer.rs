@@ -23,6 +23,9 @@ impl DataBeamApp {
         self.transfer_handle = None;
         self.eazysendme_croc_handle = None;
         self.eazysendme_croc_rx = None;
+        self.active_send_one_shot = None;
+        self.slow_relay_since = None;
+        self.slow_relay_croc_hint = false;
         self.eazy_retry_count = 0;
         self.eazy_next_retry_time = None;
         self.transfer_end_time = Some(self.animation_time);
@@ -2170,6 +2173,7 @@ impl DataBeamApp {
                                     if self.is_basic_mode()
                                         && self.active_transfer_is_send()
                                         && self.selected_tool == SelectedTool::EazySendme
+                                        && !self.basic_broadcast_mode
                                         && self.transfer_code.is_none()
                                         && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
                                     {
@@ -2218,6 +2222,7 @@ impl DataBeamApp {
                                 } else if self.is_basic_mode()
                                     && self.active_transfer_is_send()
                                     && matches!(self.selected_tool, SelectedTool::EazySendme | SelectedTool::Sendme)
+                                    && !self.basic_broadcast_mode
                                     && Self::is_sendme_relay_down_error(&e)
                                     && self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available)
                                 {
@@ -2337,8 +2342,13 @@ impl DataBeamApp {
                             }
                             TransferMsg::Code(code) => {
                                 // This is the short code we want to show!
+                                let is_custom_esm = if self.is_basic_mode() {
+                                    self.eazysendme_active_custom_code.is_some()
+                                } else {
+                                    !self.eazysendme_random_code
+                                };
                                 if self.selected_tool == SelectedTool::EazySendme
-                                    && !self.eazysendme_random_code
+                                    && is_custom_esm
                                     && Self::record_recent_custom_code(
                                         &mut self.eazysendme_recent_codes,
                                         &code,
@@ -2841,7 +2851,15 @@ impl DataBeamApp {
         self.refresh_vpn_status();
         let is_basic = self.is_basic_mode();
         let trimmed_receive = self.receive_code.trim();
+        if is_basic && trimmed_receive.is_empty() {
+            self.show_toast("Enter a code.".to_owned(), WARNING);
+            return;
+        }
         let easy_code = easy_sendme_code(trimmed_receive).map(str::to_owned);
+        if is_basic && easy_code.is_none() && has_easy_sendme_wire_suffix(trimmed_receive) {
+            self.show_toast("Enter a valid code.".to_owned(), WARNING);
+            return;
+        }
         let effective_tool = if easy_code.is_some() {
             SelectedTool::EazySendme
         } else if is_basic && !trimmed_receive.is_empty() {

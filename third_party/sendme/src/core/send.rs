@@ -120,9 +120,11 @@ fn emit_event_with_payload<T: Serialize>(app_handle: &AppHandle, event_name: &st
 /// Packets the receiver may receive before sending an immediate ACK. QUIC's
 /// default is 1 (every second packet); without UDP segmentation offload
 /// (macOS, iOS) each ACK costs a syscall on both ends.
-const ACK_ELICITING_THRESHOLD: u32 = 9;
+/// Keep this well below Cubic's 10-packet initial window so small flights and
+/// loss-reduced cwnds do not stall on the 25 ms max ACK delay timer.
+const ACK_ELICITING_THRESHOLD: u32 = 3;
 
-/// Asks receivers to acknowledge every tenth packet. Peers without the QUIC
+/// Asks receivers to acknowledge every fourth packet. Peers without the QUIC
 /// ACK frequency extension ignore this request.
 fn share_transport_config() -> QuicTransportConfig {
     let mut ack_frequency = AckFrequencyConfig::default();

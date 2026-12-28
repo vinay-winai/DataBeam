@@ -356,8 +356,14 @@ impl DataBeamApp {
                 if let Some(review) = has_review.then(|| croc_history::pending_review(&directory, &entry_id)).flatten() {
                     let mut open = true;
                     let mut answer = None;
-                    egui::Window::new("Review updated Croc files").open(&mut open)
-                        .collapsible(false).default_width(420.0).show(ctx, |ui| {
+                    let review_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
+                    let review_title = if self.is_basic_mode() { "Review updated files" } else { "Review updated Croc files" };
+                    egui::Window::new(review_title).open(&mut open)
+                        .collapsible(false)
+                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                        .default_width(review_w)
+                        .max_width(review_w)
+                        .show(ctx, |ui| {
                             ui.label("Matching files keep their progress. Removed files are discarded from this unfinished receive.");
                             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                                 for (label, files) in [
@@ -399,20 +405,34 @@ impl DataBeamApp {
                     }
                 }
             };
-            egui::Window::new("Resume Croc receive").collapsible(false).resizable(false).show(ctx, |ui| {
+            let resume_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
+            let is_basic = self.is_basic_mode();
+            let resume_title = if is_basic { "Resume download" } else { "Resume Croc receive" };
+            egui::Window::new(resume_title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(resume_w)
+                .max_width(resume_w)
+                .show(ctx, |ui| {
                 if !entry.ready_to_save {
                     ui.label(if can_change { "Enter the sender’s current code. You’ll review any changes to the file list." }
                         else { "Ask the sender to share the same files using the original code." });
                     ui.add_enabled(can_change, egui::TextEdit::singleline(&mut self.history_code));
                     if !entry.ready_to_save && has_easy_sendme_wire_suffix(&self.history_code) {
                         let p = Palette::for_ui(ui);
+                        let msg = if is_basic {
+                            "This download needs the sender's regular backup code. Ask them to resend using Try backup route."
+                        } else {
+                            "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe."
+                        };
                         ui.label(
-                            RichText::new("That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe.")
+                            RichText::new(msg)
                                 .color(p.warning_text)
                                 .size(11.0),
                         );
                     }
-                    if !self.is_basic_mode() && !entry.ready_to_save {
+                    if !is_basic && !entry.ready_to_save {
                         ui.add_space(4.0);
                         self.render_sas_verify_checkbox(ui, false, !busy);
                     }
@@ -444,17 +464,19 @@ impl DataBeamApp {
                         let parsed = parse_croc_receive_input(&self.history_code);
                         let code = parsed.code;
                         if !entry.ready_to_save && has_easy_sendme_wire_suffix(&code) {
-                            self.show_toast(
-                                "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe.".to_string(),
-                                WARNING,
-                            );
+                            let msg = if is_basic {
+                                "This download needs the sender's backup code. Ask them to resend using Try backup route."
+                            } else {
+                                "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe."
+                            };
+                            self.show_toast(msg.to_string(), WARNING);
                             return;
                         }
                         let (binary, resume_relay, resume_relay_password) = if entry.ready_to_save {
                             (String::new(), None, None)
                         } else {
                             let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
-                                self.show_toast("Croc not found".to_string(), ERROR);
+                                self.show_toast(if is_basic { "Backup transfer component is unavailable." } else { "Croc not found" }.to_string(), ERROR);
                                 return;
                             };
                             let (resume_relay, resume_relay_password) =
@@ -680,7 +702,14 @@ impl DataBeamApp {
         busy: bool,
     ) -> Option<bool> {
         let mut choice = None;
-        egui::Window::new(title).collapsible(false).resizable(false).show(ctx, |ui| {
+        let max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(max_w)
+            .max_width(max_w)
+            .show(ctx, |ui| {
             ui.label(prompt);
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {

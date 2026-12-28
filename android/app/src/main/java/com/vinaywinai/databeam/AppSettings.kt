@@ -171,6 +171,7 @@ object AppSettings {
             }
         }
     }
+    fun settingsLoadBlocked(c:Context):Boolean = readStoreState(c).second
     private fun effectiveProfile(store:JSONObject):SettingsProfile {
         if(store.has("settingsProfile")) return SettingsProfile.fromStored(optStringOrNull(store,"settingsProfile"))
         val hasLegacyRelay=optString(store,"relay","").isNotBlank() || optString(store,"activeCustomCrocRelayId","").isNotBlank()
@@ -181,10 +182,12 @@ object AppSettings {
     fun isBasicProfile(c:Context)=!isProProfile(c)
     /** True on upgraded installs (any saved preference exists) or once chosen on first run. */
     fun hasChosenProfile(c:Context):Boolean {
-        val store=readStore(c)
+        val (store,blocked)=readStoreState(c)
+        if(blocked) return true
         return optBoolean(store,"profileChosen",false) || store.length()>0
     }
     @Synchronized fun applySettingsProfile(c:Context,profile:SettingsProfile) {
+        check(!settingsLoadBlocked(c)){"Saved settings could not be read. Existing settings were preserved."}
         updateStore(c,sync=true,"Could not save settings profile"){settings->
             settings.put("profileChosen",true)
             settings.put("settingsProfile",profile.name)
@@ -490,12 +493,16 @@ object AppSettings {
     fun unwrapCroc(c:Context)=unwrapPayload(c)
     fun unwrapSendme(c:Context)=unwrapPayload(c)
     fun setSkipDuplicateFiles(c:Context,value:Boolean){updateStore(c,sync=false){it.put("skipDuplicateFiles",value)}}
+    fun rawCleanupDays(c:Context):Int =
+        optInt(readStore(c),"transferCleanupDays",7).takeIf{it==7 || it==30} ?: 0
     fun cleanupDays(c:Context):Int {
         val store=readStore(c)
         return if(isBasicProfile(store))7
         else optInt(store,"transferCleanupDays",7).takeIf{it==7 || it==30} ?: 0
     }
     fun setCleanupDays(c:Context,days:Int){updateStore(c,sync=false){it.put("transferCleanupDays",days)}}
+    fun rawHistoryCapEnabled(c:Context):Boolean =
+        optBoolean(readStore(c),"transferHistoryCap",true)
     fun historyCapEnabled(c:Context):Boolean {
         val store=readStore(c)
         return if(isBasicProfile(store))true else optBoolean(store,"transferHistoryCap",true)

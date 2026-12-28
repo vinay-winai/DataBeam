@@ -153,14 +153,14 @@ pub fn store_options(dir: &Path) -> FsStoreOptions {
 }
 
 /// Configure an ephemeral send store to reference every non-empty file in place
-/// and commit import metadata on the time limit alone.
+/// and batch import metadata up to 10,000 ops per commit (or 500 ms timer).
 ///
 /// Empty files remain inlined (`0 <= 0`), Android `descriptor-sources` already
 /// stays `External`, and `EntityManager` recycles idle file handles.
 pub fn send_store_options(opts: FsStoreOptions) -> FsStoreOptions {
     let mut opts = opts;
     opts.inline.max_data_inlined = 0;
-    opts.batch.max_write_batch = usize::MAX;
+    opts.batch.max_write_batch = 10_000;
     opts
 }
 
@@ -474,6 +474,6 @@ mod shared_runtime_tests {
         assert_eq!(send.inline.max_data_inlined, 0);
         assert!(send.is_inlined_data(0));
         assert!(!send.is_inlined_data(1));
-        assert_eq!(send.batch.max_write_batch, usize::MAX);
+        assert_eq!(send.batch.max_write_batch, 10_000);
     }
 }

@@ -55,7 +55,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         text="App mode";textSize=15f;setTextColor(ink)
         setTypeface(typeface,android.graphics.Typeface.BOLD)
     },LinearLayout.LayoutParams(0,-2,1f))
-    settingsProfileInfo=infoButton(profileHeader,"About app mode",44,38){
+    settingsProfileInfo=infoButton(profileHeader,"About app mode",48,38){
         AlertDialog.Builder(this@showSettings).setTitle("App mode")
             .setMessage("Basic keeps only everyday controls and handles everything else automatically. Advanced shows all engines, routing options, custom relays, 2FA code words, and diagnostics. Switching back to Basic keeps your saved custom relays.")
             .setPositiveButton("Close",null).show()
@@ -65,20 +65,24 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         setPadding(0,dp(6),0,dp(2))
         profileCard.addView(this)
     }
+    val modeTextAccent=ThemeTokens.accentText(accent)
     val casualLabel=TextView(this).apply{
-        text="Basic";textSize=15f;setTextColor(if(!isPro)accent else ThemeTokens.textMuted)
+        text="Basic";textSize=15f;setTextColor(if(!isPro)modeTextAccent else ThemeTokens.textMuted)
+        minHeight=dp(48);gravity=Gravity.CENTER_VERTICAL
         setPadding(0,dp(6),dp(12),dp(6))
         profileRow.addView(this)
     }
     var updatingProfile=false
     val profileSwitch=Switch(this).apply{
         isChecked=isPro
+        minHeight=dp(48)
         contentDescription="App mode"
         profileRow.addView(this)
     }
     settingsProfileSwitch=profileSwitch
     val proLabel=TextView(this).apply{
-        text="Advanced";textSize=15f;setTextColor(if(isPro)accent else ThemeTokens.textMuted)
+        text="Advanced";textSize=15f;setTextColor(if(isPro)modeTextAccent else ThemeTokens.textMuted)
+        minHeight=dp(48);gravity=Gravity.CENTER_VERTICAL
         setPadding(dp(12),dp(6),0,dp(6))
         profileRow.addView(this)
     }
@@ -90,7 +94,8 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before changing app mode"}
                 resettingDefaults=true
                 AppSettings.applySettingsProfile(this@showSettings,if(pro)SettingsProfile.PRO else SettingsProfile.CASUAL)
-                broadcastChoice.isChecked=AppSettings.broadcast(this@showSettings)
+                quickActionReturn=null
+                setBroadcastCheckedQuietly(AppSettings.broadcast(this@showSettings))
                 refreshEngines(selectedMode())
                 updateSaveLocation()
                 updateBackgroundStatus()
@@ -167,7 +172,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             }
             .setNegativeButton("Cancel",null)
             .show()
-    }.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(4)}}
+    }.apply{layoutParams=LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)}}
 
     val pairing=section("pairing",if(isBasic)"My devices" else "Paired devices")
     renderPairingSettingsSection(pairing)
@@ -175,7 +180,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     val storage=section("storage",if(isBasic)"Save folder" else "Files and storage")
     if(!isBasic)label(storage,"Download folder",topPad=8)
     val locationRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;storage.addView(this)}
-    settingsFolder=TextView(this).apply{text=AppSettings.folderLabel(this@showSettings);setTextColor(accent);setPadding(0,dp(10),dp(8),dp(8));locationRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))}
+    settingsFolder=TextView(this).apply{text=AppSettings.folderLabel(this@showSettings);setTextColor(ThemeTokens.accentText(accent));setPadding(0,dp(8),dp(8),dp(8));locationRow.addView(this,LinearLayout.LayoutParams(0,-2,1f))}
     actionButton(locationRow,"Open",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_folder){openDownloadFolder(AppSettings.folder(this@showSettings))}.apply{
         contentDescription="Open download folder"
         (layoutParams as LinearLayout.LayoutParams).marginEnd=0
@@ -188,13 +193,13 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     updateSaveLocation()
     if(isBasic){
         val helpAbout=section("help","Help & About")
-        actionButton(helpAbout,"How to use DataBeam",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){
+        actionButton(helpAbout,"How to use DataBeam",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_globe,singleLine=false){
             openExternalUrl(MainActivity.HOW_TO_USE_URL,"Could not open how-to guide")
-        }.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(4)}}
+        }.apply{layoutParams=LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)}}
         AppUpdateChecker.availableUpdate(this,installedVersionName())?.let{update->
-            actionButton(helpAbout,"Update available · v${update.version}",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_receive){
+            actionButton(helpAbout,"Update available · v${update.version}",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_receive,singleLine=false){
                 showUpdateDialog(update)
-            }.apply{layoutParams=LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(6)}}
+            }.apply{layoutParams=LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)}}
         }
         actionButton(helpAbout,"Privacy policy",MainActivity.ButtonTone.LINK,MainActivity.ButtonSize.LINK){
             openExternalUrl(MainActivity.PRIVACY_POLICY_URL,"Could not open privacy policy")

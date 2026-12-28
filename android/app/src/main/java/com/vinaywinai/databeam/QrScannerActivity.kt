@@ -205,7 +205,7 @@ class QrScannerActivity:ComponentActivity() {
             scaleType=PreviewView.ScaleType.FIT_CENTER
         }
         root.addView(preview,FrameLayout.LayoutParams(-1,-1))
-        val header=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;setPadding(dp(12),dp(8),dp(12),dp(8));setBackgroundColor(0xB3000000.toInt())}
+        val header=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(8));setBackgroundColor(0xB3000000.toInt())}
         val back=Button(this).apply{text="Back";isAllCaps=false;header.addView(this);setOnClickListener{finish()}}
         header.addView(TextView(this).apply{text="Scan sharing QR";setTextColor(Color.WHITE);textSize=18f;gravity=Gravity.CENTER},LinearLayout.LayoutParams(0,-1,1f))
         header.addView(Space(this),LinearLayout.LayoutParams(dp(64),-1))
