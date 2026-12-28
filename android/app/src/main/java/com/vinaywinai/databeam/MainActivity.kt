@@ -2439,8 +2439,9 @@ class MainActivity:ComponentActivity() {
                 if(!isBasic)setVerifySasChecked(true,false)
                 refreshSelection()
             } else {
-                pairingState.clearActivePairedOffer()
-                pairingState.discardPendingReplacement()
+                val completedId=s.optString("id")
+                if(pairingState.activePairedOffer?.sessionId==completedId)pairingState.clearActivePairedOffer()
+                if(pairingState.pendingReplacementPrevSessionId==completedId)pairingState.discardPendingReplacement()
                 if(!isBasic)setVerifySasChecked(false,false)
                 code.setText("")
             }

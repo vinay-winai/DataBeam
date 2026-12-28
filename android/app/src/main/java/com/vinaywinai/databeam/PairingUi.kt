@@ -516,7 +516,13 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
             val cur = TransferService.state(this)
             val curMetrics = ProgressEvents.metrics(cur)
+            val curId = cur.optString("id")
+            val foreignPendingStart = pendingStartId.isNotEmpty() && pendingStartId != curId
             val pending = pairingState.pendingReplacementOffer
+            val replacingPending = !foreignPendingStart &&
+                pending != null &&
+                pending.optBoolean("paired") &&
+                ev.optPresentString("replaces_offer_id") == pending.optString("offer_id")
             val effectiveActive = if (pending != null && pending.optBoolean("paired")) {
                 ActivePairedOffer(
                     offerId = pending.optString("offer_id"),
@@ -530,11 +536,16 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             } else {
                 pairingState.activePairedOffer
             }
+            val effectiveStatus = when {
+                foreignPendingStart -> "complete"
+                replacingPending && cur.optString("status") == "stopping" -> "paused"
+                else -> cur.optString("status")
+            }
             val replaceAction = evaluateOfferReplacement(
                 active = effectiveActive,
                 incoming = ev,
-                transferStatus = cur.optString("status"),
-                transferSessionId = cur.optString("id"),
+                transferStatus = effectiveStatus,
+                transferSessionId = curId,
                 doneBytes = if (curMetrics.preparing) 0L else curMetrics.done,
                 totalBytes = if (curMetrics.preparing) 0L else curMetrics.total,
                 needsHotspotJoin = needsHotspotJoin,
@@ -556,10 +567,12 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
                         resolveDeferredAutoAccept(pairingState.pendingReplacementOffer, false)
                     }
                     pairingState.pendingReplacementOffer = ev
-                    pairingState.pendingReplacementPrevSessionId = cur.optString("id")
+                    pairingState.pendingReplacementPrevSessionId = curId
                     pairingState.pendingReplacementAtMs = nowMs
                     pairingState.pendingReplacementSameEngine = sameEngine
-                    startService(Intent(this, TransferService::class.java).setAction(if (usePause) "pause" else "stop"))
+                    if (!replacingPending) {
+                        startService(Intent(this, TransferService::class.java).setAction(if (usePause) "pause" else "stop"))
+                    }
                     showTopToast(msg, 3_200L)
                     return
                 }
