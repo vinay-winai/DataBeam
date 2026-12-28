@@ -15,6 +15,7 @@ object EasyResumeRegression {
         val c=r.targetContext;val id=UUID.fromString(args.getString("run")).toString()
         val marker=File(c.filesDir,"easy-resume-$id.json");val ready=File(c.filesDir,"easy-ready-$id.json")
         val prefs=c.getSharedPreferences("transfer",0);val original=prefs.getString("state",null)
+        val settingsBackup=PrefsBackup(c.getSharedPreferences("settings",0))
         var activity:MainActivity?=null;var session="";var exit=1;val out=Bundle();var last=JSONObject()
         val sessions=mutableListOf<String>()
         val oneShot=args.getString("one_shot")=="true"
@@ -73,6 +74,7 @@ object EasyResumeRegression {
         }
         try{
             check(!TransferService.isBusy())
+            AppSettings.applySettingsProfile(c,SettingsProfile.PRO)
             AppSettings.setEngineEnabled(c,"Sendme",true);AppSettings.setEngineEnabled(c,"Croc",true)
             if(nativeMode=="EasySendMe"){
                 AppSettings.setEngineEnabled(c,"EasySendMe",true)
@@ -141,6 +143,8 @@ object EasyResumeRegression {
             }
             main{activity?.finish()};r.waitForIdleSync()
             restoreTransferState(c,original)
+            settingsBackup.restore()
+            AppSettings.resetCacheForTests()
         }
         r.finish(exit,out)
     }

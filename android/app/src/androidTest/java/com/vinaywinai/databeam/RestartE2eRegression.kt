@@ -19,6 +19,7 @@ object RestartE2eRegression {
     fun run(runner:Instrumentation,args:JSONObject){
         val c=runner.targetContext
         val id=args.getString("run");UUID.fromString(id)
+        AppSettings.applySettingsProfile(c,SettingsProfile.PRO)
         val directory=File(c.filesDir,"restart-e2e/$id").apply{mkdirs()}
         val recordFile=File(directory,"record.json")
         var record=if(recordFile.exists())JSONObject(recordFile.readText()) else JSONObject()

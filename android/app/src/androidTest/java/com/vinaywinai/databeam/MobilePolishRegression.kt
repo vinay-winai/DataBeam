@@ -15,6 +15,7 @@ import java.util.UUID
 object MobilePolishRegression {
     fun run(r:Instrumentation,args:Bundle){
         val c=r.targetContext;val prefs=c.getSharedPreferences("transfer",0);val original=prefs.getString("state",null)
+        val settingsBackup=PrefsBackup(c.getSharedPreferences("settings",0))
         val id=UUID.fromString(args.getString("run")).toString()
         val marker=File(c.filesDir,"polish-$id.json")
         var activity:MainActivity?=null;var session="";var result=1;val out=Bundle()
@@ -25,6 +26,7 @@ object MobilePolishRegression {
         fun find(root:View,text:String)=root.findButton(text)
         try{
             check(!TransferService.isBusy()){"A user transfer is active"}
+            AppSettings.applySettingsProfile(c,SettingsProfile.PRO)
             if(args.getString("relay")!=null)AppSettings.setRelay(c,args.getString("relay")!!)
             activity=r.launchMainActivity()
             r.waitForIdleSync()
@@ -204,6 +206,8 @@ object MobilePolishRegression {
             main{activity?.finish()};r.waitForIdleSync()
             published.forEach{c.contentResolver.delete(android.net.Uri.parse(it),null,null)}
             restoreTransferState(c,original)
+            settingsBackup.restore()
+            AppSettings.resetCacheForTests()
             if(session.isNotEmpty())c.cleanupTestSessions(listOf(session))
         }
         r.finish(result,out)
