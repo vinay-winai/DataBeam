@@ -45,7 +45,11 @@ object BasicModeRegression {
         fun main(block: () -> Unit) = runner.runOnMain(block)
         fun field(name: String) = activity.mainField(name)
         fun find(view: View, test: (View) -> Boolean) = view.findView(test)
-        fun screenshot(name: String) = runner.saveScreenshot(c.cacheDir, name)
+        fun screenshot(name: String) {
+            runner.waitForIdleSync()
+            Thread.sleep(300)
+            runner.saveScreenshot(c.cacheDir, name)
+        }
 
         fun collectVisibleText(root: View, out: MutableList<String>) {
             if (root.visibility != View.VISIBLE) return
@@ -466,7 +470,114 @@ object BasicModeRegression {
                 val started = method.invoke(activity, missing) as Boolean
                 check(!started) { "launchBasicCrocFallback should refuse missing source URIs" }
                 check(!TransferService.isBusy()) { "Fallback refusal must not start TransferService" }
+            }
 
+            // Guardrail 0: Basic transfer action buttons sit outside the status card.
+            main {
+                val doneSendId = UUID.randomUUID().toString()
+                sessions.add(doneSendId)
+                navigationButton(activity, "send").performClick()
+                val doneSend = JSONObject().put("id", doneSendId)
+                    .put("action", "send").put("mode", "EasySendMe").put("status", "complete")
+                    .put("payloadNames", JSONArray().put("photo.jpg"))
+                TransferService.saveState(c, doneSend, sync = true)
+                activity.renderMain()
+                val outside = field("basicTransferActions") as LinearLayout
+                val card = field("transferCard") as LinearLayout
+                val newBtn = field("newTransfer") as Button
+                val openBtn = field("openReceived") as Button
+                check(outside.visibility == View.VISIBLE && newBtn.parent === outside && newBtn.parent !== card) {
+                    "Basic New transfer button must sit outside transferCard"
+                }
+                check(newBtn.text.toString() == "New transfer" && newBtn.visibility == View.VISIBLE) {
+                    "Expected Basic 'New transfer' button, got '${newBtn.text}' vis=${newBtn.visibility}"
+                }
+                check(openBtn.visibility == View.GONE && (field("clearTransferNote") as View).visibility == View.GONE) {
+                    "Completed send should show only New transfer without note"
+                }
+            }
+            screenshot("basic-complete-send.png")
+            main {
+                val doneRecvId = UUID.randomUUID().toString()
+                sessions.add(doneRecvId)
+                navigationButton(activity, "receive").performClick()
+                val doneRecv = JSONObject().put("id", doneRecvId)
+                    .put("action", "receive").put("mode", "EasySendMe").put("status", "complete")
+                    .put("payloadNames", JSONArray().put("report.pdf"))
+                    .put("published", JSONObject().put("report.pdf", "content://media/external/downloads/1"))
+                TransferService.saveState(c, doneRecv, sync = true)
+                activity.renderMain()
+                val outside = field("basicTransferActions") as LinearLayout
+                val openBtn = field("openReceived") as Button
+                val newBtn = field("newTransfer") as Button
+                check(openBtn.parent === outside && openBtn.visibility == View.VISIBLE && openBtn.text.toString() == "Open") {
+                    "Completed receive Open button must sit outside transferCard"
+                }
+                check(newBtn.parent === outside && newBtn.visibility == View.VISIBLE && newBtn.text.toString() == "New transfer") {
+                    "Completed receive New transfer button must sit outside transferCard"
+                }
+            }
+            screenshot("basic-complete-receive.png")
+            main {
+                val pausedId = UUID.randomUUID().toString()
+                sessions.add(pausedId)
+                val pausedRecv = JSONObject().put("id", pausedId)
+                    .put("action", "receive").put("mode", "EasySendMe").put("status", "paused")
+                    .put("payloadNames", JSONArray().put("video.mp4"))
+                    .put("done", 5_242_880L).put("total", 20_971_520L)
+                TransferService.saveState(c, pausedRecv, sync = true)
+                activity.renderMain()
+                val outside = field("basicTransferActions") as LinearLayout
+                val resumeBtn = field("resumeButton") as Button
+                val newBtn = field("newTransfer") as Button
+                check(resumeBtn.parent === outside && resumeBtn.visibility == View.VISIBLE && resumeBtn.text.toString() == "Continue") {
+                    "Paused receive Continue button must sit outside transferCard"
+                }
+                check(newBtn.parent === outside && newBtn.visibility == View.VISIBLE && newBtn.text.toString() == "New transfer") {
+                    "Paused receive New transfer button must sit outside transferCard"
+                }
+            }
+            screenshot("basic-paused-receive.png")
+            busyFlag.set(true)
+            try {
+                main {
+                    val activeSendId = UUID.randomUUID().toString()
+                    sessions.add(activeSendId)
+                    navigationButton(activity, "send").performClick()
+                    val activeSend = JSONObject().put("id", activeSendId)
+                        .put("action", "send").put("mode", "EasySendMe").put("status", "running")
+                        .put("phase", "Waiting for receiver").put("code", "blue-river-oak-esm")
+                        .put("payloadNames", JSONArray().put("photo.jpg"))
+                    TransferService.saveState(c, activeSend, sync = true)
+                    activity.renderMain()
+                    val outside = field("basicTransferActions") as LinearLayout
+                    val pauseBtn = field("pause") as Button
+                    check(pauseBtn.parent === outside && pauseBtn.visibility == View.VISIBLE && pauseBtn.text.toString() == "Cancel") {
+                        "Active Basic send Cancel button must sit outside transferCard"
+                    }
+                }
+                screenshot("basic-active-send.png")
+                main {
+                    val activeRecvId = UUID.randomUUID().toString()
+                    sessions.add(activeRecvId)
+                    navigationButton(activity, "receive").performClick()
+                    val activeRecv = JSONObject().put("id", activeRecvId)
+                        .put("action", "receive").put("mode", "EasySendMe").put("status", "running")
+                        .put("phase", "Transferring").put("payloadNames", JSONArray().put("video.mp4"))
+                        .put("done", 10_485_760L).put("total", 20_971_520L).put("speed", 2_097_152.0)
+                    TransferService.saveState(c, activeRecv, sync = true)
+                    activity.renderMain()
+                    val outside = field("basicTransferActions") as LinearLayout
+                    val pauseBtn = field("pause") as Button
+                    check(pauseBtn.parent === outside && pauseBtn.visibility == View.VISIBLE && pauseBtn.text.toString() == "Pause") {
+                        "Active Basic receive Pause button must sit outside transferCard"
+                    }
+                }
+                screenshot("basic-active-receive.png")
+            } finally {
+                busyFlag.set(false)
+            }
+            main {
                 // Guardrail 1: broadcast send never silently fails over or exposes Try faster route.
                 navigationButton(activity, "send").performClick()
                 val broadcastSlow = JSONObject().put("id", UUID.randomUUID().toString())

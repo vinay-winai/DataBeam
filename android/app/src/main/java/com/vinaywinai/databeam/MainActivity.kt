@@ -322,6 +322,10 @@ class MainActivity:ComponentActivity() {
     private lateinit var bar:ProgressBar
     internal lateinit var detail:TextView
     private lateinit var transferPanel:LinearLayout
+    private lateinit var transferCard:LinearLayout
+    private lateinit var basicTransferActions:LinearLayout
+    private var transferActionsExternal:Boolean?=null
+    private var newTransferToneKey=""
     internal lateinit var route:TextView
     private lateinit var peerVpnBadge:TextView
     private lateinit var transferDirection:TextView
@@ -1161,7 +1165,11 @@ class MainActivity:ComponentActivity() {
         pairingSendPairButton=actionButton(pairHeader,"Pair",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_qr){openPairHostDialog()}
         pairingSendList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;pairingSendBar.addView(this)}
         transferEmpty=label(layout,"No active or recent transfer").apply{setTextColor(ThemeTokens.textSecondary);visibility=View.GONE}
-        val transfer=card(layout);transferPanel=transfer;transfer.visibility=View.GONE
+        transferPanel=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL;visibility=View.GONE
+            layout.addView(this,LinearLayout.LayoutParams(-1,-2))
+        }
+        val transfer=card(transferPanel);transferCard=transfer
         transferDirection=label(transfer,"",12f).apply{setTextColor(ThemeTokens.textSecondary)}
         status=label(transfer,"",20f).apply{setTextIsSelectable(true)}
         route=label(transfer,"",12f).apply{setTextColor(accent)}
@@ -1184,6 +1192,10 @@ class MainActivity:ComponentActivity() {
         endPaused=actionButton(transfer,"End transfer",ButtonTone.DESTRUCTIVE,ButtonSize.STANDARD,iconRes=R.drawable.ic_stop){pendingCrocRestartId="";pendingBasicCrocSwitch=null;startService(Intent(this,TransferService::class.java).setAction("stop"))}
         newTransfer=actionButton(transfer,"Clear transfer card",ButtonTone.LINK,ButtonSize.LINK){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};pendingCrocRestartId="";pendingBasicCrocSwitch=null;inlineTransferDismissedSession="";TransferService.clearState(this,sync=false);previous="";renderedSession="";code.setText("");render()}
         clearTransferNote=label(transfer,"Clears this card. Saved files and history remain.",12f).apply{setTextColor(ThemeTokens.textMuted)}
+        basicTransferActions=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL;visibility=View.GONE
+            transferPanel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(4)})
+        }
         sendmeFallback=actionButton(transfer,"Use Sendme instead",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_globe){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and tap Share files.")}
         crocFallback=actionButton(transfer,"Use Croc instead",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_send){selectMode("Croc");code.setText("");alert("Croc selected. Ask the sender for a Croc code and enter it to receive.")}
         slowRelayCard=LinearLayout(this).apply{
@@ -1678,6 +1690,66 @@ class MainActivity:ComponentActivity() {
         "EasySendMe"->Color.rgb(214,66,36)
         else->brandAccent
     }
+    private fun styleTransferActionButton(
+        btn: Button,
+        tone: ButtonTone,
+        iconRes: Int?,
+        external: Boolean,
+        accentColor: Int = transferAccent,
+    ) {
+        val heightDp = if (external) 48 else if (tone == ButtonTone.LINK) 36 else 40
+        val radiusDp = if (external) ThemeTokens.BUTTON_RADIUS_DP + 2 else if (tone == ButtonTone.LINK) 0 else ThemeTokens.BUTTON_RADIUS_DP
+        val textSp = if (external) 15f else if (tone == ButtonTone.LINK) 13f else 14f
+        val padXDp = if (external) 20 else if (tone == ButtonTone.LINK) 4 else 14
+        btn.textSize = textSp
+        btn.minHeight = dp(ThemeTokens.MIN_TOUCH_TARGET_DP)
+        btn.minimumHeight = dp(ThemeTokens.MIN_TOUCH_TARGET_DP)
+        val insetY = dp(((ThemeTokens.MIN_TOUCH_TARGET_DP - heightDp).coerceAtLeast(0)) / 2)
+        val effectiveIcon = if (external) null else iconRes
+        btn.applyTone(tone, accentColor = accentColor, radiusDp = radiusDp, iconRes = effectiveIcon, iconSizeDp = if (tone == ButtonTone.LINK) 15 else 18)
+        if (tone == ButtonTone.LINK) {
+            btn.background = rippleRounded(Color.TRANSPARENT, radiusDp = 8, strokeColor = null)
+        }
+        if (insetY > 0 && btn.background != null) {
+            btn.background = android.graphics.drawable.InsetDrawable(btn.background, 0, insetY, 0, insetY)
+        }
+        btn.setPadding(dp(padXDp), insetY, dp(padXDp), insetY)
+        btn.layoutParams = if (external) {
+            LinearLayout.LayoutParams(-1, dp(heightDp)).apply { topMargin = dp(8) }
+        } else {
+            LinearLayout.LayoutParams(-2, dp(maxOf(heightDp, ThemeTokens.MIN_TOUCH_TARGET_DP))).apply { topMargin = dp(4) }
+        }
+    }
+    private fun layoutTransferActions(external: Boolean) {
+        if (transferActionsExternal == external) return
+        transferActionsExternal = external
+        val buttons = if (external) {
+            listOf(openReceived, resumeButton, resend, pause, endPaused, newTransfer)
+        } else {
+            listOf(pause, resumeButton, resend, openReceived, endPaused, newTransfer)
+        }
+        buttons.forEach { (it.parent as? ViewGroup)?.removeView(it) }
+        if (external) {
+            buttons.forEach { basicTransferActions.addView(it) }
+            basicTransferActions.visibility = View.VISIBLE
+            styleTransferActionButton(pause, ButtonTone.WARNING, R.drawable.ic_stop, true)
+            styleTransferActionButton(resumeButton, ButtonTone.PRIMARY, R.drawable.ic_receive, true)
+            styleTransferActionButton(resend, ButtonTone.PRIMARY, R.drawable.ic_send, true)
+            styleTransferActionButton(openReceived, ButtonTone.SUCCESS, R.drawable.ic_folder, true)
+            styleTransferActionButton(endPaused, ButtonTone.DESTRUCTIVE, R.drawable.ic_stop, true)
+        } else {
+            basicTransferActions.visibility = View.GONE
+            val insertAt = transferCard.indexOfChild(clearTransferNote).coerceAtLeast(0)
+            buttons.forEachIndexed { idx, btn -> transferCard.addView(btn, insertAt + idx) }
+            styleTransferActionButton(pause, ButtonTone.WARNING, R.drawable.ic_stop, false)
+            styleTransferActionButton(resumeButton, ButtonTone.PRIMARY, R.drawable.ic_receive, false)
+            styleTransferActionButton(resend, ButtonTone.PRIMARY, R.drawable.ic_send, false)
+            styleTransferActionButton(openReceived, ButtonTone.SUCCESS, R.drawable.ic_folder, false)
+            styleTransferActionButton(endPaused, ButtonTone.DESTRUCTIVE, R.drawable.ic_stop, false)
+            styleTransferActionButton(newTransfer, ButtonTone.LINK, null, false)
+        }
+        newTransferToneKey = ""
+    }
     private fun updateTransferAccent(mode:String){
         val color=engineAccent(mode)
         if(transferAccent==color)return
@@ -1687,23 +1759,17 @@ class MainActivity:ComponentActivity() {
         val tint=tintOf(color)
         bar.progressTintList=tint
         bar.indeterminateTintList=tint
+        val external = transferActionsExternal == true
+        styleTransferActionButton(resumeButton, ButtonTone.PRIMARY, R.drawable.ic_receive, external, accentColor = color)
+        styleTransferActionButton(resend, ButtonTone.PRIMARY, R.drawable.ic_send, external, accentColor = color)
         val insetY = dp(((ThemeTokens.MIN_TOUCH_TARGET_DP - 40).coerceAtLeast(0)) / 2)
-        listOf(
-            resumeButton to R.drawable.ic_receive,
-            resend to R.drawable.ic_send,
-            receiveTextTicket to R.drawable.ic_receive,
-        ).forEach { (btn, iconRes) ->
-            btn.applyTone(ButtonTone.PRIMARY, accentColor = color, iconRes = iconRes, iconSizeDp = 18)
-            if (insetY > 0 && btn.background != null) {
-                btn.background = android.graphics.drawable.InsetDrawable(btn.background, 0, insetY, 0, insetY)
-            }
-            btn.setPadding(dp(14), insetY, dp(14), insetY)
+        receiveTextTicket.applyTone(ButtonTone.PRIMARY, accentColor = color, iconRes = R.drawable.ic_receive, iconSizeDp = 18)
+        if (insetY > 0 && receiveTextTicket.background != null) {
+            receiveTextTicket.background = android.graphics.drawable.InsetDrawable(receiveTextTicket.background, 0, insetY, 0, insetY)
         }
-        openReceived.applyTone(ButtonTone.SUCCESS, iconRes = R.drawable.ic_folder, iconSizeDp = 18)
-        if (insetY > 0 && openReceived.background != null) {
-            openReceived.background = android.graphics.drawable.InsetDrawable(openReceived.background, 0, insetY, 0, insetY)
-        }
-        openReceived.setPadding(dp(14), insetY, dp(14), insetY)
+        receiveTextTicket.setPadding(dp(14), insetY, dp(14), insetY)
+        styleTransferActionButton(openReceived, ButtonTone.SUCCESS, R.drawable.ic_folder, external, accentColor = color)
+        newTransferToneKey = ""
     }
     private fun updateAccent(mode:String){
         val color=engineAccent(mode)
@@ -2358,6 +2424,7 @@ class MainActivity:ComponentActivity() {
         bar.visibility=if(running || paused || stopping || s.optString("status")=="stopped")View.VISIBLE else View.GONE
         val locked=configurationLocked(s)
         lockConfiguration(locked,s)
+        layoutTransferActions(isBasic)
         pause.visibility=if(running || stopping)View.VISIBLE else View.GONE;pause.isEnabled=!stopping;pause.text=if(receiving)"Pause" else if(isBasic)"Cancel" else "Stop sharing"
         resumeButton.visibility=if(paused && receiving)View.VISIBLE else View.GONE
         resumeButton.text=if(isBasic)"Continue" else "Resume"
@@ -2366,7 +2433,7 @@ class MainActivity:ComponentActivity() {
         endPaused.visibility=if(paused && s.optBoolean("connectionRetained"))View.VISIBLE else View.GONE
         endPaused.text=if(isBasic)"Stop" else "End transfer"
         newTransfer.visibility=if(!running && !stopping && !s.optBoolean("connectionRetained"))View.VISIBLE else View.GONE
-        newTransfer.text=if(isBasic)"Done" else "Clear transfer card"
+        newTransfer.text=if(isBasic)"New transfer" else "Clear transfer card"
         clearTransferNote.visibility=if(isBasic)View.GONE else newTransfer.visibility
         clearTransferNote.text="Clears this card. Saved files and history remain."
         val browserSendActive=running && !receiving && s.optString("mode")=="Croc" && s.optBoolean("browserSend")
@@ -2406,6 +2473,14 @@ class MainActivity:ComponentActivity() {
         val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();qrDialog=null;lastReplacement=replacement}
         openReceived.visibility=if(receiving && s.optString("status")=="complete" && ((s.optJSONObject("published")?.length() ?: 0)>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0))View.VISIBLE else View.GONE
         openReceived.text=if(isBasic)"Open" else "Open folder"
+        if(isBasic){
+            val newPrimary=openReceived.visibility!=View.VISIBLE && resumeButton.visibility!=View.VISIBLE && resend.visibility!=View.VISIBLE && endPaused.visibility!=View.VISIBLE
+            val toneKey="$newPrimary|$transferAccent"
+            if(toneKey!=newTransferToneKey){
+                newTransferToneKey=toneKey
+                styleTransferActionButton(newTransfer,if(newPrimary)ButtonTone.PRIMARY else ButtonTone.SECONDARY,null,true)
+            }
+        }
         setTextIfChanged(receivedText,if(receiving)s.optString("text") else "");receivedText.visibility=if(receivedText.text.isEmpty())View.GONE else View.VISIBLE;receivedTextTitle.visibility=receivedText.visibility
         copyReceivedText.visibility=receivedText.visibility
         val receivedTextValue=s.optString("text")
