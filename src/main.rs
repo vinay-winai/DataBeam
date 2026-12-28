@@ -493,6 +493,7 @@ enum PendingAfterAgedCleanup {
         peer_vpn_override: bool,
         receive_code: String,
         selected_tool: SelectedTool,
+        accepted_paired_offer: Option<Box<crate::pairing_ui::ActivePairedOffer>>,
     },
     ResumeCrocHistory(Box<PendingCrocResume>),
 }

@@ -11,6 +11,8 @@ impl DataBeamApp {
         self.sas_reject_deadline = None;
         self.history_review_entry = None;
         self.eazysendme_retry_confirm_sas = false;
+        self.pairing.active_paired_offer = None;
+        self.pairing.pending_active_paired_offer = None;
         self.respond_croc_sas_prompt(false);
         self.respond_croc_partial_prompt(backend::CrocPartialDecision::Cancel);
         if let Some(handle) = &self.transfer_handle {
@@ -425,8 +427,10 @@ impl DataBeamApp {
         if let Some(handle) = &self.transfer_handle {
             handle.request_cancel();
         }
+        self.pairing.promote_paired_offers_for_replacement();
         self.reset_transfer();
         self.start_send_inner(is_auto, !is_auto);
+        self.pairing.preserving_paired_replacements = false;
     }
 
     pub(crate) fn retry_receive(&mut self, is_auto: bool) {
@@ -443,7 +447,22 @@ impl DataBeamApp {
                 Some(hash.clone()),
             _ => None,
         };
+        let current_code = self.receive_code.trim();
+        let prev_offer = self.pairing.active_paired_offer.clone().filter(|offer| {
+            offer.secret_value == current_code
+                && crate::pairing_ui::engine_to_selected_tool(offer.engine) == effective_tool
+        });
+        self.pairing.pending_active_paired_offer = prev_offer.clone();
         self.start_receive_inner(is_auto, expected_hash, !is_auto, false);
+        if self.transfer_state == TransferState::Running {
+            self.pairing.pending_active_paired_offer = None;
+            if let Some(mut offer) = prev_offer {
+                offer.secret_value = self.receive_code.trim().to_owned();
+                self.pairing.active_paired_offer = Some(offer);
+            }
+        } else if !self.has_deferred_receive() {
+            self.pairing.pending_active_paired_offer = None;
+        }
     }
 
     pub(crate) fn require_fresh_easy_ticket(&mut self, expected_hash: String, message: &str) {
@@ -2875,6 +2894,7 @@ impl DataBeamApp {
         if !self.check_not_updating_and_online(online_verified, allow_lan_croc, effective_tool, is_auto) {
             return;
         }
+        let accepted_paired_offer = self.pairing.pending_active_paired_offer.take().map(Box::new);
         if self.defer_for_aged_cleanup(PendingAfterAgedCleanup::StartReceive {
             is_auto,
             expected_hash: expected_hash.clone(),
@@ -2882,9 +2902,11 @@ impl DataBeamApp {
             peer_vpn_override,
             receive_code: self.receive_code.clone(),
             selected_tool: self.selected_tool,
+            accepted_paired_offer: accepted_paired_offer.clone(),
         }) {
             return;
         }
+        self.pairing.pending_active_paired_offer = accepted_paired_offer.map(|b| *b);
         if effective_tool != self.selected_tool {
             let supplied = std::mem::take(&mut self.receive_code);
             self.switch_tool(effective_tool);

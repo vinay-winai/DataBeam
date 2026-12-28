@@ -5,6 +5,7 @@ import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -29,16 +30,111 @@ import org.json.JSONObject
 import java.util.UUID
 
 private const val PENDING_TARGET_TTL_MS = 30_000L
+private const val PENDING_REPLACEMENT_TTL_MS = 60_000L
+private const val MAX_SENT_PAIRED_OFFERS = 4
 private const val INCOMING_OFFER_TTL_MS = 180_000L
 private const val ACCEPTED_OFFER_DEDUP_TTL_MS = 180_000L
 private const val MAX_ACCEPTED_OFFER_KEYS = 32
+
+internal data class SentPairedOffer(
+    val offerId: String,
+    val peerId: String,
+    val peerName: String,
+    val sessionId: String,
+    val secretValue: String = "",
+)
+
+internal data class PendingReplacementOffer(
+    val prevOfferId: String,
+    val peerId: String,
+    val peerName: String,
+    val createdAtMs: Long,
+)
+
+internal data class ActivePairedOffer(
+    val offerId: String,
+    val peerId: String,
+    val engine: String,
+    val contentHash: String?,
+    val summary: String,
+    val totalBytes: Long,
+    val sessionId: String,
+)
+
+internal enum class OfferReplaceAction {
+    NOT_REPLACEMENT,
+    AUTO_REPLACE_STOP,
+    AUTO_REPLACE_PAUSE,
+    PROMPT_ONLY,
+}
+
+internal fun JSONObject.optPresentString(key: String): String? =
+    if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() && it != "null" }
+
+internal fun evaluateOfferReplacement(
+    active: ActivePairedOffer?,
+    incoming: JSONObject,
+    transferStatus: String,
+    transferSessionId: String,
+    doneBytes: Long,
+    totalBytes: Long,
+    needsHotspotJoin: Boolean,
+): OfferReplaceAction {
+    val replaces = incoming.optPresentString("replaces_offer_id")
+        ?: return OfferReplaceAction.NOT_REPLACEMENT
+    if (!incoming.optBoolean("paired")) return OfferReplaceAction.PROMPT_ONLY
+    val peerId = incoming.optString("peer_id").takeIf { it.isNotBlank() && it != "null" }
+        ?: return OfferReplaceAction.PROMPT_ONLY
+    if (active == null || active.peerId != peerId || active.offerId != replaces) {
+        return OfferReplaceAction.PROMPT_ONLY
+    }
+    if (transferSessionId.isEmpty() || transferSessionId != active.sessionId) {
+        return OfferReplaceAction.PROMPT_ONLY
+    }
+    if (transferStatus !in listOf("running", "paused", "interrupted")) {
+        return OfferReplaceAction.PROMPT_ONLY
+    }
+    val engine = incoming.optString("engine")
+    if (engine == "croc" && incoming.optBoolean("uses_custom_relay")) {
+        return OfferReplaceAction.PROMPT_ONLY
+    }
+    if (needsHotspotJoin) return OfferReplaceAction.PROMPT_ONLY
+    val incomingHash = incoming.optString("content_hash").trim().lowercase().takeIf { it.length == 64 }
+    val activeHash = active.contentHash?.trim()?.lowercase()?.takeIf { it.length == 64 }
+    val sameEngine = engine == active.engine
+    if (activeHash != null && incomingHash != null) {
+        return if (activeHash == incomingHash) {
+            if (sameEngine) OfferReplaceAction.AUTO_REPLACE_PAUSE else OfferReplaceAction.AUTO_REPLACE_STOP
+        } else {
+            OfferReplaceAction.PROMPT_ONLY
+        }
+    }
+    val incomingBytes = incoming.optLong("total_bytes")
+    if (active.totalBytes > 0L && incomingBytes > 0L && active.totalBytes != incomingBytes) {
+        return OfferReplaceAction.PROMPT_ONLY
+    }
+    val incomingSummary = incoming.optString("summary")
+    if (active.summary.isNotEmpty() && incomingSummary.isNotEmpty() && active.summary != incomingSummary) {
+        return OfferReplaceAction.PROMPT_ONLY
+    }
+    val effectiveTotal = if (totalBytes > 0L) totalBytes else active.totalBytes
+    if (effectiveTotal > 0L && doneBytes.toDouble() / effectiveTotal.toDouble() >= SlowRelayAdvisor.MAX_PROGRESS_RATIO) {
+        return OfferReplaceAction.PROMPT_ONLY
+    }
+    return if (sameEngine) OfferReplaceAction.AUTO_REPLACE_PAUSE else OfferReplaceAction.AUTO_REPLACE_STOP
+}
 
 internal fun incomingOfferDedupKey(ev: JSONObject): String {
     val peer = ev.optString("peer_id").takeIf { it.isNotBlank() && it != "null" }
         ?: "unpaired:${ev.optString("peer_name")}"
     val contentHash = ev.optString("content_hash").takeIf { it.isNotBlank() && it != "null" }
     val payload = if (contentHash != null) "h:$contentHash" else "s:${ev.optLong("total_bytes")}|${ev.optString("summary")}"
-    return "$peer|${ev.optString("engine")}|${ev.optString("secret_value")}|$payload"
+    val replaces = ev.optPresentString("replaces_offer_id")
+    return if (ev.optBoolean("_isReplacementPrompt") || replaces != null) {
+        "$peer|${ev.optString("engine")}|${ev.optString("secret_value")}|$payload|r:${ev.optString("offer_id")}"
+    } else {
+        "$peer|${ev.optString("engine")}|${ev.optString("secret_value")}|$payload"
+    }
 }
 
 internal class PairingSessionState {
@@ -71,6 +167,13 @@ internal class PairingSessionState {
     var pendingTargetAtMs = 0L
     var pendingTargetPrevSessionId = ""
     var dispatchedOfferForValue = ""
+    val lastPairedOffers = LinkedHashMap<String, SentPairedOffer>()
+    val pendingReplacementTargets = mutableListOf<PendingReplacementOffer>()
+    var activePairedOffer: ActivePairedOffer? = null
+    var pendingReplacementOffer: JSONObject? = null
+    var pendingReplacementPrevSessionId = ""
+    var pendingReplacementAtMs = 0L
+    var pendingReplacementSameEngine = false
 
     fun clearPendingTarget() {
         pendingTargetKind = ""
@@ -78,6 +181,33 @@ internal class PairingSessionState {
         pendingTargetName = ""
         pendingTargetAtMs = 0L
         pendingTargetPrevSessionId = ""
+    }
+
+    fun clearSentPairedOffers() {
+        lastPairedOffers.clear()
+        pendingReplacementTargets.clear()
+    }
+
+    fun clearPendingReplacement() {
+        pendingReplacementOffer = null
+        pendingReplacementPrevSessionId = ""
+        pendingReplacementAtMs = 0L
+        pendingReplacementSameEngine = false
+    }
+
+    fun clearActivePairedOffer() {
+        activePairedOffer = null
+    }
+
+    fun recordSentPairedOffer(offer: SentPairedOffer) {
+        lastPairedOffers.remove(offer.peerId)
+        lastPairedOffers[offer.peerId] = offer
+        while (lastPairedOffers.size > MAX_SENT_PAIRED_OFFERS) {
+            val first = lastPairedOffers.entries.iterator()
+            if (!first.hasNext()) break
+            first.next()
+            first.remove()
+        }
     }
 }
 
@@ -191,6 +321,8 @@ internal fun MainActivity.pollPairing() {
         refreshPairingSettingsPeerStatuses()
     }
     maybeDispatchPendingPairingOffer()
+    maybeDispatchPendingReplacementOffers()
+    drainPendingReplacementOffer()
     renderNextIncomingOfferIfIdle()
 }
 
@@ -321,6 +453,7 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
                 return
             }
             syncPairingConfig(forceRediscover = true)
+            performHaptic(confirm = true)
             showTopToast("Paired with ${peer.optString("name")}", 3_500L)
             if (tab == "settings") showSettings("pairing")
         }
@@ -334,6 +467,14 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             pairingState.incomingQueue.removeAll { it.optString("peer_id") == pid }
             val prefix = "$pid|"
             pairingState.acceptedOfferKeys.keys.removeAll { it.startsWith(prefix) }
+            pairingState.lastPairedOffers.remove(pid)
+            pairingState.pendingReplacementTargets.removeAll { it.peerId == pid }
+            if (pairingState.activePairedOffer?.peerId == pid) {
+                pairingState.clearActivePairedOffer()
+            }
+            if (pairingState.pendingReplacementOffer?.optString("peer_id") == pid) {
+                pairingState.discardPendingReplacement()
+            }
             if (pairingState.displayedIncomingOffer?.optString("peer_id") == pid) {
                 pairingState.incomingDialog?.dismiss()
                 pairingState.incomingDialog = null
@@ -371,6 +512,77 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
         }
         "incoming_offer" -> {
             val nowMs = SystemClock.elapsedRealtime()
+            val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
+            val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
+            val cur = TransferService.state(this)
+            val curMetrics = ProgressEvents.metrics(cur)
+            val pending = pairingState.pendingReplacementOffer
+            val effectiveActive = if (pending != null && pending.optBoolean("paired")) {
+                ActivePairedOffer(
+                    offerId = pending.optString("offer_id"),
+                    peerId = pending.optString("peer_id"),
+                    engine = pending.optString("engine"),
+                    contentHash = pending.optString("content_hash").takeIf { it.length == 64 },
+                    summary = pending.optString("summary"),
+                    totalBytes = pending.optLong("total_bytes"),
+                    sessionId = pairingState.pendingReplacementPrevSessionId,
+                )
+            } else {
+                pairingState.activePairedOffer
+            }
+            val replaceAction = evaluateOfferReplacement(
+                active = effectiveActive,
+                incoming = ev,
+                transferStatus = cur.optString("status"),
+                transferSessionId = cur.optString("id"),
+                doneBytes = if (curMetrics.preparing) 0L else curMetrics.done,
+                totalBytes = if (curMetrics.preparing) 0L else curMetrics.total,
+                needsHotspotJoin = needsHotspotJoin,
+            )
+            if (replaceAction == OfferReplaceAction.AUTO_REPLACE_PAUSE || replaceAction == OfferReplaceAction.AUTO_REPLACE_STOP) {
+                val sameEngine = replaceAction == OfferReplaceAction.AUTO_REPLACE_PAUSE
+                val usePause = sameEngine && ev.optString("engine") != "croc" && !cur.optBoolean("connectionRetained")
+                val oldOfferId = ev.optPresentString("replaces_offer_id").orEmpty()
+                val msg = if (sameEngine) "Sender restarted. Continuing…" else "Sender switched to a faster route. Restarting…"
+                if (!ev.has("_receivedAtMs")) ev.put("_receivedAtMs", nowMs)
+                pairingState.incomingQueue.removeAll { it.optString("offer_id") == oldOfferId }
+                if (pairingState.displayedIncomingOffer?.optString("offer_id") == oldOfferId) {
+                    pairingState.incomingDialog?.dismiss()
+                }
+                resumeDialog?.dismiss()
+                reconnectDialog?.dismiss()
+                if (TransferService.isBusy() || configurationLocked(cur) || cur.optBoolean("connectionRetained")) {
+                    if (pairingState.pendingReplacementOffer?.optString("offer_id") != ev.optString("offer_id")) {
+                        resolveDeferredAutoAccept(pairingState.pendingReplacementOffer, false)
+                    }
+                    pairingState.pendingReplacementOffer = ev
+                    pairingState.pendingReplacementPrevSessionId = cur.optString("id")
+                    pairingState.pendingReplacementAtMs = nowMs
+                    pairingState.pendingReplacementSameEngine = sameEngine
+                    startService(Intent(this, TransferService::class.java).setAction(if (usePause) "pause" else "stop"))
+                    showTopToast(msg, 3_200L)
+                    return
+                }
+                val started = acceptIncomingOffer(ev, auto = true, replacing = true, toastOverride = msg)
+                if (ev.optBoolean("auto_accept")) {
+                    runCatching { NativeBridge.pairingResolveAutoAccept(ev.optString("offer_id"), started) }
+                }
+                if (started) {
+                    pairingState.discardPendingReplacement()
+                    recordAcceptedOffer(ev, nowMs)
+                } else {
+                    ev.put("_isReplacementPrompt", true)
+                    if (pairingState.incomingQueue.size < 8 && pairingState.incomingQueue.none { it.optString("offer_id") == ev.optString("offer_id") }) {
+                        pairingState.incomingQueue.addLast(ev)
+                    }
+                    renderNextIncomingOfferIfIdle()
+                }
+                return
+            }
+            val isReplacementPrompt = replaceAction == OfferReplaceAction.PROMPT_ONLY && ev.optPresentString("replaces_offer_id") != null
+            if (isReplacementPrompt) {
+                ev.put("_isReplacementPrompt", true)
+            }
             val duplicate = isDuplicateOrRecentlyAcceptedOffer(ev, nowMs)
             if (duplicate) {
                 if (ev.optBoolean("auto_accept")) {
@@ -381,10 +593,8 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             val paired = ev.optBoolean("paired")
             val autoAccept = ev.optBoolean("auto_accept")
             val customRelay = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
-            val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
-            val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
             val totalBytes = ev.optLong("total_bytes")
-            val canAuto = paired && autoAccept && !customRelay && !needsHotspotJoin && !TransferService.isBusy() &&
+            val canAuto = !isReplacementPrompt && paired && autoAccept && !customRelay && !needsHotspotJoin && !TransferService.isBusy() &&
                 !configurationLocked() && hasEnoughFreeSpace(totalBytes)
             val didAuto = canAuto && acceptIncomingOffer(ev, auto = true)
             if (autoAccept) {
@@ -416,25 +626,239 @@ private fun engineLabel(wire: String): String = when (wire) {
     else -> "EasySendMe"
 }
 
-internal fun MainActivity.acceptIncomingOffer(ev: JSONObject, auto: Boolean): Boolean {
+internal fun MainActivity.acceptIncomingOffer(
+    ev: JSONObject,
+    auto: Boolean,
+    replacing: Boolean = false,
+    toastOverride: String? = null,
+): Boolean {
     if (configurationLocked()) {
         showTopToast("Finish or pause the active transfer first.", 3_500L)
         return false
     }
     val engine = ev.optString("engine")
     val secret = ev.optString("secret_value")
+    val bypassEasyCache = replacing || ev.optBoolean("_isReplacementPrompt") || ev.optPresentString("replaces_offer_id") != null
     scannedPeerVpnCode = if (engine == "croc" && ev.optBoolean("peer_vpn")) secret else ""
     scannedPakeCode = ""
     scannedPakeMode = ""
     selectMode(engineLabel(engine))
     selectTab("receive")
     code.setText(secret)
-    val ok = runCatching { launch("receive") }.onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
+    val ok = runCatching { launch("receive", keepPairedReplacements = replacing, bypassEasyCache = bypassEasyCache) }
+        .onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
     val started = ok && configurationLocked()
-    if (started && auto) {
-        showTopToast("Auto-accepted ${ev.optString("summary")} from ${ev.optString("peer_name")}", 3_500L)
+    if (started && ev.optBoolean("paired")) {
+        val peerId = ev.optString("peer_id")
+        val offerId = ev.optString("offer_id")
+        val sessionId = pendingStartId.ifEmpty { TransferService.state(this).optString("id") }
+        if (peerId.isNotBlank() && peerId != "null" && offerId.isNotBlank() && sessionId.isNotBlank()) {
+            pairingState.activePairedOffer = ActivePairedOffer(
+                offerId = offerId,
+                peerId = peerId,
+                engine = engine,
+                contentHash = ev.optString("content_hash").takeIf { it.length == 64 },
+                summary = ev.optString("summary"),
+                totalBytes = ev.optLong("total_bytes"),
+                sessionId = sessionId,
+            )
+        }
+    }
+    if (started) {
+        if (toastOverride != null) showTopToast(toastOverride, 3_200L)
+        else if (auto) showTopToast("Auto-accepted ${ev.optString("summary")} from ${ev.optString("peer_name")}", 3_500L)
     }
     return started
+}
+
+internal fun MainActivity.promotePairedOffersForReplacement(expectedSessionId: String): Pair<List<SentPairedOffer>, List<PendingReplacementOffer>> {
+    val prevSent = pairingState.lastPairedOffers.values.toList()
+    val prevPending = pairingState.pendingReplacementTargets.toList()
+    if (expectedSessionId.isBlank()) return prevSent to prevPending
+    val nowMs = SystemClock.elapsedRealtime()
+    val matching = pairingState.lastPairedOffers.values.filter { it.sessionId == expectedSessionId }
+    pairingState.pendingReplacementTargets.removeAll { nowMs - it.createdAtMs > PENDING_REPLACEMENT_TTL_MS }
+    if (matching.isNotEmpty()) {
+        val matchedPeers = matching.mapTo(mutableSetOf()) { it.peerId }
+        pairingState.pendingReplacementTargets.removeAll { it.peerId in matchedPeers }
+        pairingState.lastPairedOffers.clear()
+        matching.forEach { sent ->
+            pairingState.pendingReplacementTargets.add(
+                PendingReplacementOffer(sent.offerId, sent.peerId, sent.peerName, nowMs),
+            )
+        }
+    }
+    return prevSent to prevPending
+}
+
+internal fun MainActivity.restorePairedReplacementBackup(backup: Pair<List<SentPairedOffer>, List<PendingReplacementOffer>>) {
+    pairingState.lastPairedOffers.clear()
+    backup.first.forEach { pairingState.recordSentPairedOffer(it) }
+    pairingState.pendingReplacementTargets.clear()
+    pairingState.pendingReplacementTargets.addAll(backup.second)
+}
+
+internal fun PairingSessionState.saveReplacementState(out: android.os.Bundle) {
+    pendingReplacementOffer?.let { out.putString("pendingReplacementOffer", it.toString()) }
+    out.putString("pendingReplacementPrevSessionId", pendingReplacementPrevSessionId)
+    out.putLong("pendingReplacementAtMs", pendingReplacementAtMs)
+    out.putBoolean("pendingReplacementSameEngine", pendingReplacementSameEngine)
+    if (lastPairedOffers.isNotEmpty()) {
+        val arr = JSONArray()
+        lastPairedOffers.values.forEach {
+            arr.put(JSONObject().put("offerId", it.offerId).put("peerId", it.peerId).put("peerName", it.peerName).put("sessionId", it.sessionId).put("secretValue", it.secretValue))
+        }
+        out.putString("lastPairedOffers", arr.toString())
+    }
+    if (pendingReplacementTargets.isNotEmpty()) {
+        val arr = JSONArray()
+        pendingReplacementTargets.forEach {
+            arr.put(JSONObject().put("prevOfferId", it.prevOfferId).put("peerId", it.peerId).put("peerName", it.peerName).put("createdAtMs", it.createdAtMs))
+        }
+        out.putString("pendingReplacementTargets", arr.toString())
+    }
+    activePairedOffer?.let {
+        out.putString(
+            "activePairedOffer",
+            JSONObject()
+                .put("offerId", it.offerId)
+                .put("peerId", it.peerId)
+                .put("engine", it.engine)
+                .put("summary", it.summary)
+                .put("totalBytes", it.totalBytes)
+                .put("sessionId", it.sessionId)
+                .apply { if (it.contentHash != null) put("contentHash", it.contentHash) }
+                .toString(),
+        )
+    }
+}
+
+internal fun PairingSessionState.restoreReplacementState(saved: android.os.Bundle?) {
+    if (saved == null) return
+    pendingReplacementOffer = saved.getString("pendingReplacementOffer")?.let { runCatching { JSONObject(it) }.getOrNull() }
+    pendingReplacementPrevSessionId = saved.getString("pendingReplacementPrevSessionId").orEmpty()
+    pendingReplacementAtMs = saved.getLong("pendingReplacementAtMs", 0L)
+    pendingReplacementSameEngine = saved.getBoolean("pendingReplacementSameEngine", false)
+    lastPairedOffers.clear()
+    saved.getString("lastPairedOffers")?.let { raw ->
+        runCatching { JSONArray(raw) }.getOrNull()?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                recordSentPairedOffer(
+                    SentPairedOffer(o.optString("offerId"), o.optString("peerId"), o.optString("peerName"), o.optString("sessionId"), o.optString("secretValue")),
+                )
+            }
+        }
+    }
+    pendingReplacementTargets.clear()
+    saved.getString("pendingReplacementTargets")?.let { raw ->
+        runCatching { JSONArray(raw) }.getOrNull()?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                pendingReplacementTargets.add(
+                    PendingReplacementOffer(o.optString("prevOfferId"), o.optString("peerId"), o.optString("peerName"), o.optLong("createdAtMs")),
+                )
+            }
+        }
+    }
+    activePairedOffer = saved.getString("activePairedOffer")?.let { raw ->
+        runCatching { JSONObject(raw) }.getOrNull()?.let { o ->
+            ActivePairedOffer(
+                offerId = o.optString("offerId"),
+                peerId = o.optString("peerId"),
+                engine = o.optString("engine"),
+                contentHash = o.optString("contentHash").takeIf { it.length == 64 },
+                summary = o.optString("summary"),
+                totalBytes = o.optLong("totalBytes"),
+                sessionId = o.optString("sessionId"),
+            )
+        }
+    }
+}
+
+internal fun MainActivity.maybeDispatchPendingReplacementOffers() {
+    if (pairingState.pendingReplacementTargets.isEmpty()) return
+    val nowMs = SystemClock.elapsedRealtime()
+    pairingState.pendingReplacementTargets.removeAll { nowMs - it.createdAtMs > PENDING_REPLACEMENT_TTL_MS }
+    if (pairingState.pendingReplacementTargets.isEmpty()) return
+    val saved = TransferService.state(this)
+    if (saved.optString("action") != "send" || saved.optString("status") != "running") return
+    val baseDraft = currentOfferDraft(saved) ?: return
+    if (baseDraft.optString("engine") == "croc" && baseDraft.optBoolean("uses_custom_relay")) {
+        pairingState.pendingReplacementTargets.clear()
+        return
+    }
+    val targets = pairingState.pendingReplacementTargets.toList()
+    pairingState.pendingReplacementTargets.clear()
+    val sessionId = saved.optString("id")
+    for (target in targets) {
+        val nextDraft = JSONObject(baseDraft.toString())
+            .put("offer_id", UUID.randomUUID().toString().replace("-", ""))
+            .put("replaces_offer_id", target.prevOfferId)
+        val sent = dispatchPairingOffer("paired", target.peerId, target.peerName, nextDraft, sessionId = sessionId, quietOnError = true)
+        if (!sent) {
+            pairingState.pendingReplacementTargets.add(target)
+        }
+    }
+}
+
+private fun resolveDeferredAutoAccept(ev: JSONObject?, accepted: Boolean) {
+    if (ev != null && ev.optBoolean("auto_accept")) {
+        val id = ev.optString("offer_id")
+        if (id.isNotBlank()) {
+            runCatching { NativeBridge.pairingResolveAutoAccept(id, accepted) }
+        }
+    }
+}
+
+internal fun PairingSessionState.discardPendingReplacement() {
+    resolveDeferredAutoAccept(pendingReplacementOffer, false)
+    clearPendingReplacement()
+}
+
+internal fun MainActivity.drainPendingReplacementOffer() {
+    val ev = pairingState.pendingReplacementOffer ?: return
+    val nowMs = SystemClock.elapsedRealtime()
+    val receivedAt = ev.optLong("_receivedAtMs").takeIf { it > 0L } ?: pairingState.pendingReplacementAtMs
+    if (nowMs - receivedAt > INCOMING_OFFER_TTL_MS) {
+        pairingState.discardPendingReplacement()
+        return
+    }
+    val cur = TransferService.state(this)
+    if (TransferService.isBusy() || configurationLocked(cur) || cur.optBoolean("connectionRetained")) return
+    val prevId = pairingState.pendingReplacementPrevSessionId
+    val sameSession = prevId.isEmpty() || cur.optString("id") == prevId
+    val notComplete = cur.optString("status") != "complete"
+    val sameEngine = pairingState.pendingReplacementSameEngine
+    pairingState.clearPendingReplacement()
+    if (!sameSession || !notComplete) {
+        resolveDeferredAutoAccept(ev, false)
+        return
+    }
+    val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
+    val needsHotspot = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
+    val customRelay = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
+    if (needsHotspot || customRelay) {
+        resolveDeferredAutoAccept(ev, false)
+        ev.put("_receivedAtMs", receivedAt).put("_isReplacementPrompt", true)
+        if (pairingState.incomingQueue.size < 8 && pairingState.incomingQueue.none { it.optString("offer_id") == ev.optString("offer_id") }) {
+            pairingState.incomingQueue.addLast(ev)
+        }
+        renderNextIncomingOfferIfIdle()
+        return
+    }
+    val msg = if (sameEngine) "Sender restarted. Continuing…" else "Sender switched to a faster route. Restarting…"
+    val started = acceptIncomingOffer(ev, auto = true, replacing = true, toastOverride = msg)
+    resolveDeferredAutoAccept(ev, started)
+    if (started) {
+        recordAcceptedOffer(ev, nowMs)
+    } else {
+        ev.put("_receivedAtMs", receivedAt).put("_isReplacementPrompt", true)
+        if (pairingState.incomingQueue.size < 8 && pairingState.incomingQueue.none { it.optString("offer_id") == ev.optString("offer_id") }) {
+            pairingState.incomingQueue.addLast(ev)
+        }
+        renderNextIncomingOfferIfIdle()
+    }
 }
 
 private fun MainActivity.showPairedSheet(
@@ -529,7 +953,10 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         val isBasic = AppSettings.isBasicProfile(this)
     val badge = if (paired) "Paired" else "Unpaired LAN"
     pairingState.displayedIncomingOffer = ev
-    val title = if (isBasic) {
+    val isReplacement = ev.optBoolean("_isReplacementPrompt")
+    val title = if (isReplacement) {
+        if (isBasic) "Updated files" else "Updated transfer offer"
+    } else if (isBasic) {
         if (paired) "Incoming files" else "Incoming files (nearby)"
     } else if (paired) "Incoming transfer" else "Incoming LAN transfer (unpaired)"
     var accepted = false
@@ -770,16 +1197,40 @@ private fun MainActivity.maybeDispatchPendingPairingOffer() {
     val (kind, id, name) = Triple(pairingState.pendingTargetKind, pairingState.pendingTargetId, pairingState.pendingTargetName)
     pairingState.dispatchedOfferForValue = secret
     pairingState.clearPendingTarget()
-    dispatchPairingOffer(kind, id, name, draft)
+    dispatchPairingOffer(kind, id, name, draft, sessionId = saved.optString("id"))
 }
 
-private fun MainActivity.dispatchPairingOffer(kind: String, id: String, name: String, draft: JSONObject) {
+private fun MainActivity.dispatchPairingOffer(
+    kind: String,
+    id: String,
+    name: String,
+    draft: JSONObject,
+    sessionId: String = "",
+    quietOnError: Boolean = false,
+): Boolean {
+    val sid = sessionId.ifBlank { TransferService.state(this).optString("id") }
+    val secret = draft.optString("secret_value")
+    if (kind == "paired" && draft.optPresentString("replaces_offer_id") == null) {
+        val existing = pairingState.lastPairedOffers[id]
+        if (existing != null && existing.sessionId == sid && existing.secretValue == secret && existing.offerId.isNotBlank()) {
+            draft.put("offer_id", existing.offerId)
+        }
+    }
     val (res, err) = nativeError({ NativeBridge.pairingSendOffer(kind, id, draft.toString()) }, "Could not send offer to $name.")
     if (res == null || err != null) {
-        showTopToast(err ?: "Could not send offer to $name.", 3_500L)
-        return
+        if (!quietOnError) {
+            showTopToast(err ?: "Could not send offer to $name.", 3_500L)
+        }
+        return false
+    }
+    if (kind == "paired") {
+        val offerId = draft.optString("offer_id")
+        if (offerId.isNotBlank() && sid.isNotBlank()) {
+            pairingState.recordSentPairedOffer(SentPairedOffer(offerId, id, name, sid, secret))
+        }
     }
     showTopToast("Sending offer to $name…", 2_200L)
+    return true
 }
 
 private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<Triple<String, String, String>> {
@@ -1389,11 +1840,12 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             for ((kind, id, label) in items) {
                 button(targetsBox, label) {
                     d.dismiss()
-                    val activeDraft = currentOfferDraft(TransferService.state(this)) ?: run {
+                    val activeState = TransferService.state(this)
+                    val activeDraft = currentOfferDraft(activeState) ?: run {
                         showTopToast(if (isBasic) "Start sharing first so your code is ready." else "Start sharing first so the code or ticket is ready.", 2_400L)
                         return@button
                     }
-                    dispatchPairingOffer(kind, id, label, activeDraft)
+                    dispatchPairingOffer(kind, id, label, activeDraft, sessionId = activeState.optString("id"))
                 }
             }
         }

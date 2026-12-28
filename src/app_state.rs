@@ -914,6 +914,7 @@ impl DataBeamApp {
                 self.invalidate_history_cache();
             }
         }
+        self.pairing.promote_paired_offers_for_replacement();
         let keep_items = std::mem::take(&mut self.send_items);
         self.reset_transfer();
         self.switch_tool(SelectedTool::Croc);
@@ -923,6 +924,7 @@ impl DataBeamApp {
         self.basic_custom_code_expanded = false;
         self.basic_broadcast_mode = false;
         self.start_send(false);
+        self.pairing.preserving_paired_replacements = false;
         if self.transfer_state == TransferState::Running {
             self.show_toast(toast.to_string(), WARNING);
         }
@@ -1389,12 +1391,30 @@ impl DataBeamApp {
                 peer_vpn_override,
                 receive_code,
                 selected_tool,
+                accepted_paired_offer,
             } => {
                 if self.transfer_state != TransferState::Running
                     && self.receive_code == receive_code
                     && self.selected_tool == selected_tool
                 {
+                    self.pairing.pending_active_paired_offer = accepted_paired_offer.map(|b| *b);
                     self.start_receive_inner(is_auto, expected_hash, online_verified, peer_vpn_override);
+                    if self.transfer_state == TransferState::Running {
+                        if let Some(mut offer) = self.pairing.pending_active_paired_offer.take() {
+                            offer.secret_value = self.receive_code.trim().to_owned();
+                            self.pairing.active_paired_offer = Some(offer);
+                        }
+                    } else if self.pending_after_aged_cleanup.is_none() {
+                        let current_code = self.receive_code.clone();
+                        self.pairing.accepted_offer_keys.retain(|(_, secret, _)| {
+                            secret != &receive_code && secret != &current_code
+                        });
+                        self.pairing.pending_active_paired_offer = None;
+                    }
+                } else if !(self.transfer_state == TransferState::Running && self.receive_code == receive_code) {
+                    self.pairing
+                        .accepted_offer_keys
+                        .retain(|(_, secret, _)| secret != &receive_code);
                 }
             }
             PendingAfterAgedCleanup::ResumeCrocHistory(req) => {
@@ -1915,6 +1935,13 @@ impl DataBeamApp {
         self.croc_relay_notice = None;
         self.croc_suggest_sendme = false;
         self.sendme_suggest_croc = false;
+        if !self.pairing.preserving_paired_replacements {
+            self.pairing.clear_sent_paired_offers();
+        }
+        if !self.pairing.replacing_incoming_offer {
+            self.pairing.active_paired_offer = None;
+        }
+        self.pairing.replacing_incoming_offer = false;
         self.slow_relay_since = None;
         self.slow_relay_croc_hint = false;
         self.basic_slow_route_confirm = false;

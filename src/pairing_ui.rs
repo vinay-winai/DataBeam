@@ -26,10 +26,108 @@ const PAIRED_DEVICES_FILE: &str = "paired-devices.json";
 const PAIRED_DEVICES_AAD: &[u8] = b"databeam:paired-devices:v1";
 const INCOMING_OFFER_TTL: Duration = Duration::from_secs(180);
 const ACCEPTED_OFFER_DEDUP_TTL: Duration = Duration::from_secs(180);
+const PENDING_REPLACEMENT_TTL: Duration = Duration::from_secs(60);
+const MAX_SENT_PAIRED_OFFERS: usize = 4;
 const MAX_ACCEPTED_OFFER_KEYS: usize = 32;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SentPairedOffer {
+    pub(crate) offer_id: String,
+    pub(crate) peer_id: String,
+    pub(crate) peer_name: String,
+    pub(crate) secret_value: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingReplacementOffer {
+    pub(crate) prev_offer_id: String,
+    pub(crate) peer_id: String,
+    pub(crate) peer_name: String,
+    pub(crate) created_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActivePairedOffer {
+    pub(crate) offer_id: String,
+    pub(crate) peer_id: String,
+    pub(crate) engine: OfferEngine,
+    pub(crate) secret_value: String,
+    pub(crate) content_hash: Option<String>,
+    pub(crate) summary: String,
+    pub(crate) total_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfferReplaceAction {
+    NotReplacement,
+    AutoReplace { same_engine: bool },
+    PromptOnly,
+}
+
+pub(crate) fn evaluate_offer_replacement(
+    active: Option<&ActivePairedOffer>,
+    incoming: &IncomingOfferPrompt,
+    transfer_running: bool,
+    done_bytes: u64,
+    total_bytes: u64,
+    needs_hotspot_join: bool,
+    local_wifi_connecting: bool,
+) -> OfferReplaceAction {
+    let Some(replaces) = incoming.replaces_offer_id.as_deref().filter(|s| !s.is_empty()) else {
+        return OfferReplaceAction::NotReplacement;
+    };
+    if !incoming.paired {
+        return OfferReplaceAction::PromptOnly;
+    }
+    let Some(peer_id) = incoming.peer_id.as_deref().filter(|s| !s.is_empty()) else {
+        return OfferReplaceAction::PromptOnly;
+    };
+    let Some(active) = active else {
+        return OfferReplaceAction::PromptOnly;
+    };
+    if active.peer_id != peer_id || active.offer_id != replaces {
+        return OfferReplaceAction::PromptOnly;
+    }
+    if !transfer_running {
+        return OfferReplaceAction::PromptOnly;
+    }
+    if incoming.engine == OfferEngine::Croc && incoming.uses_custom_relay {
+        return OfferReplaceAction::PromptOnly;
+    }
+    if needs_hotspot_join || local_wifi_connecting {
+        return OfferReplaceAction::PromptOnly;
+    }
+    let same_engine = incoming.engine == active.engine;
+    let norm_hash = |opt: &Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64)
+    };
+    if let (Some(a), Some(b)) = (norm_hash(&active.content_hash), norm_hash(&incoming.content_hash)) {
+        return if a == b {
+            OfferReplaceAction::AutoReplace { same_engine }
+        } else {
+            OfferReplaceAction::PromptOnly
+        };
+    }
+    if active.total_bytes > 0 && incoming.total_bytes > 0 && active.total_bytes != incoming.total_bytes {
+        return OfferReplaceAction::PromptOnly;
+    }
+    if !active.summary.is_empty() && !incoming.summary.is_empty() && active.summary != incoming.summary {
+        return OfferReplaceAction::PromptOnly;
+    }
+    let effective_total = if total_bytes > 0 { total_bytes } else { active.total_bytes };
+    if effective_total > 0 && (done_bytes as f64) / (effective_total as f64) >= 0.5 {
+        return OfferReplaceAction::PromptOnly;
+    }
+    OfferReplaceAction::AutoReplace { same_engine }
+}
 
 #[derive(Clone)]
 pub(crate) struct IncomingOfferPrompt {
+    pub(crate) offer_id: String,
+    pub(crate) replaces_offer_id: Option<String>,
+    pub(crate) is_replacement_prompt: bool,
     pub(crate) peer_id: Option<String>,
     pub(crate) peer_name: String,
     pub(crate) paired: bool,
@@ -44,6 +142,13 @@ pub(crate) struct IncomingOfferPrompt {
     pub(crate) received_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfferAcceptOutcome {
+    Started,
+    Deferred,
+    Rejected,
+}
+
 impl IncomingOfferPrompt {
     fn dedup_key(&self) -> String {
         let peer = self
@@ -56,7 +161,11 @@ impl IncomingOfferPrompt {
             Some(h) => format!("h:{h}"),
             None => format!("s:{}|{}", self.total_bytes, self.summary),
         };
-        format!("{peer}|{:?}|{}|{payload}", self.engine, self.secret_value)
+        if self.is_replacement_prompt || self.replaces_offer_id.is_some() {
+            format!("{peer}|{:?}|{}|{payload}|r:{}", self.engine, self.secret_value, self.offer_id)
+        } else {
+            format!("{peer}|{:?}|{}|{payload}", self.engine, self.secret_value)
+        }
     }
 }
 
@@ -88,6 +197,12 @@ pub(crate) struct PairingUiState {
     pub(crate) accepted_offer_keys: VecDeque<(String, String, Instant)>,
     pub(crate) pending_offer_target: Option<PendingOfferTarget>,
     pub(crate) dispatched_offer_for_code: Option<String>,
+    pub(crate) last_paired_offers: Vec<SentPairedOffer>,
+    pub(crate) pending_replacement_targets: Vec<PendingReplacementOffer>,
+    pub(crate) active_paired_offer: Option<ActivePairedOffer>,
+    pub(crate) pending_active_paired_offer: Option<ActivePairedOffer>,
+    pub(crate) preserving_paired_replacements: bool,
+    pub(crate) replacing_incoming_offer: bool,
     pub(crate) status_note: Option<String>,
     pub(crate) active_local_wifi: Option<crate::local_wifi::LocalWifiSession>,
     pub(crate) local_wifi_connecting: bool,
@@ -96,6 +211,38 @@ pub(crate) struct PairingUiState {
 }
 
 impl PairingUiState {
+    pub(crate) fn clear_sent_paired_offers(&mut self) {
+        self.last_paired_offers.clear();
+        self.pending_replacement_targets.clear();
+    }
+
+    pub(crate) fn record_sent_paired_offer(&mut self, offer: SentPairedOffer) {
+        self.last_paired_offers.retain(|o| o.peer_id != offer.peer_id);
+        self.last_paired_offers.push(offer);
+        while self.last_paired_offers.len() > MAX_SENT_PAIRED_OFFERS {
+            self.last_paired_offers.remove(0);
+        }
+    }
+
+    pub(crate) fn promote_paired_offers_for_replacement(&mut self) {
+        let now = Instant::now();
+        self.pending_replacement_targets
+            .retain(|o| now.saturating_duration_since(o.created_at) <= PENDING_REPLACEMENT_TTL);
+        if !self.last_paired_offers.is_empty() {
+            let prev = std::mem::take(&mut self.last_paired_offers);
+            self.pending_replacement_targets = prev
+                .into_iter()
+                .map(|o| PendingReplacementOffer {
+                    prev_offer_id: o.offer_id,
+                    peer_id: o.peer_id,
+                    peer_name: o.peer_name,
+                    created_at: now,
+                })
+                .collect();
+        }
+        self.preserving_paired_replacements = true;
+    }
+
     pub(crate) fn has_pending_prompt(&self) -> bool {
         !self.incoming_queue.is_empty()
             || matches!(self.modal, Some(PairingModalState::HostConfirm { .. }))
@@ -191,7 +338,7 @@ fn active_offer_engine(tool: SelectedTool) -> OfferEngine {
     }
 }
 
-fn engine_to_selected_tool(engine: OfferEngine) -> SelectedTool {
+pub(crate) fn engine_to_selected_tool(engine: OfferEngine) -> SelectedTool {
     match engine {
         OfferEngine::Croc => SelectedTool::Croc,
         OfferEngine::Sendme => SelectedTool::Sendme,
@@ -367,7 +514,7 @@ impl DataBeamApp {
                             .any(|p| p.dedup_key() == item.dedup_key());
                     match res {
                         Ok(session) => {
-                            if !still_valid || self.transfer_state == TransferState::Running {
+                            if !still_valid || self.transfer_state == TransferState::Running || self.has_deferred_receive() {
                                 std::thread::spawn(move || {
                                     crate::local_wifi::restore_previous(&session);
                                 });
@@ -376,8 +523,8 @@ impl DataBeamApp {
                                 }
                             } else {
                                 self.pairing.active_local_wifi = Some(session);
-                                self.accept_incoming_offer(item.clone(), false);
-                                if self.transfer_state == TransferState::Running {
+                                let outcome = self.accept_incoming_offer(item.clone(), false, false, None);
+                                if outcome != OfferAcceptOutcome::Rejected {
                                     self.record_accepted_offer(&item);
                                     self.pairing.incoming_queue.retain(|p| p.dedup_key() != item.dedup_key());
                                 } else {
@@ -404,8 +551,15 @@ impl DataBeamApp {
                 }
             }
         }
-        if !matches!(self.transfer_state, TransferState::Running) && self.pairing.active_local_wifi.is_some() {
+        if !matches!(self.transfer_state, TransferState::Running)
+            && !self.has_deferred_receive()
+            && self.pairing.active_local_wifi.is_some()
+        {
             self.pairing.restore_local_wifi();
+        }
+        if self.transfer_state == TransferState::Completed {
+            self.pairing.clear_sent_paired_offers();
+            self.pairing.active_paired_offer = None;
         }
         if matches!(self.transfer_state, TransferState::Failed(_)) {
             let failed_code = self.receive_code.clone();
@@ -430,6 +584,7 @@ impl DataBeamApp {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         self.maybe_dispatch_pending_pairing_offer();
+        self.maybe_dispatch_pending_replacement_offers();
     }
 
     fn prune_accepted_offer_keys(&mut self) {
@@ -502,6 +657,11 @@ impl DataBeamApp {
                 self.pairing.incoming_queue.retain(|p| p.peer_id.as_deref() != Some(peer_id.as_str()));
                 let prefix = format!("{peer_id}|");
                 self.pairing.accepted_offer_keys.retain(|(k, _, _)| !k.starts_with(&prefix));
+                self.pairing.last_paired_offers.retain(|o| o.peer_id != peer_id);
+                self.pairing.pending_replacement_targets.retain(|o| o.peer_id != peer_id);
+                if self.pairing.active_paired_offer.as_ref().is_some_and(|a| a.peer_id == peer_id) {
+                    self.pairing.active_paired_offer = None;
+                }
                 self.refresh_pairing_snapshot();
             }
             PairingEvent::WanPeerPromoted { peer_id, last_wan_used_secs } => {
@@ -550,14 +710,69 @@ impl DataBeamApp {
             PairingEvent::Error { message } => self.pairing.status_note = Some(message),
             PairingEvent::IncomingOffer {
                 offer_id, peer_id, peer_name, paired, auto_accept, engine, secret_value,
-                summary, total_bytes, content_hash, peer_vpn, uses_custom_relay, local_wifi, ..
+                summary, total_bytes, content_hash, replaces_offer_id, peer_vpn, uses_custom_relay, local_wifi, ..
             } => {
-                let prompt = IncomingOfferPrompt {
+                let mut prompt = IncomingOfferPrompt {
+                    offer_id: offer_id.clone(),
+                    replaces_offer_id,
+                    is_replacement_prompt: false,
                     peer_id, peer_name, paired, engine, secret_value, summary,
                     total_bytes, content_hash, peer_vpn, uses_custom_relay,
                     local_wifi,
                     received_at: Instant::now(),
                 };
+                let needs_hotspot_join = prompt.local_wifi.as_ref().is_some_and(|w| {
+                    self.pairing
+                        .active_local_wifi
+                        .as_ref()
+                        .is_none_or(|s| s.hotspot_ssid != w.ssid || s.host_ip != w.host_ip)
+                });
+                let replace_transfer_active = !self.active_transfer_is_send()
+                    && match &self.transfer_state {
+                        TransferState::Running => true,
+                        TransferState::Failed(msg) => msg != "Transfer cancelled",
+                        _ => false,
+                    };
+                let replace_action = evaluate_offer_replacement(
+                    self.pairing.active_paired_offer.as_ref(),
+                    &prompt,
+                    replace_transfer_active,
+                    self.transfer_done_bytes.unwrap_or(0),
+                    self.transfer_total_bytes.unwrap_or(0),
+                    needs_hotspot_join,
+                    self.pairing.local_wifi_connecting,
+                );
+                if let OfferReplaceAction::AutoReplace { same_engine } = replace_action {
+                    if let Some(old_id) = prompt.replaces_offer_id.as_deref() {
+                        self.pairing.incoming_queue.retain(|p| p.offer_id != old_id);
+                    }
+                    let msg = if same_engine {
+                        "Sender restarted. Continuing..."
+                    } else {
+                        "Sender switched to a faster route. Restarting..."
+                    };
+                    let outcome = self.accept_incoming_offer(prompt.clone(), true, true, Some(msg));
+                    let accepted = outcome != OfferAcceptOutcome::Rejected;
+                    if auto_accept {
+                        if let Some(mgr) = &self.pairing.manager {
+                            mgr.resolve_auto_accept(&offer_id, accepted);
+                        }
+                    }
+                    if accepted {
+                        self.record_accepted_offer(&prompt);
+                    } else {
+                        prompt.is_replacement_prompt = true;
+                        if self.pairing.incoming_queue.len() < 8
+                            && !self.pairing.incoming_queue.iter().any(|p| p.offer_id == prompt.offer_id)
+                        {
+                            self.pairing.incoming_queue.push_back(prompt);
+                        }
+                    }
+                    return;
+                }
+                if replace_action == OfferReplaceAction::PromptOnly && prompt.replaces_offer_id.is_some() {
+                    prompt.is_replacement_prompt = true;
+                }
                 if self.is_duplicate_or_recently_accepted_offer(&prompt) {
                     if auto_accept {
                         if let Some(mgr) = &self.pairing.manager {
@@ -566,24 +781,19 @@ impl DataBeamApp {
                     }
                     return;
                 }
-                let needs_hotspot_join = prompt.local_wifi.as_ref().is_some_and(|w| {
-                    self.pairing
-                        .active_local_wifi
-                        .as_ref()
-                        .is_none_or(|s| s.hotspot_ssid != w.ssid || s.host_ip != w.host_ip)
-                });
-                let can_auto = auto_accept
+                let can_auto = !prompt.is_replacement_prompt
+                    && auto_accept
                     && paired
                     && !needs_hotspot_join
                     && !self.pairing.local_wifi_connecting
                     && self.transfer_state != TransferState::Running
+                    && !self.has_deferred_receive()
                     && !(engine == OfferEngine::Croc && uses_custom_relay);
                 let mut did_auto = false;
                 if can_auto {
                     let dest = self.effective_native_receive_folder().unwrap_or_else(|| PathBuf::from("."));
                     if free_space_ok_for_receive(&dest, total_bytes) {
-                        self.accept_incoming_offer(prompt.clone(), true);
-                        did_auto = self.transfer_state == TransferState::Running;
+                        did_auto = self.accept_incoming_offer(prompt.clone(), true, false, None) != OfferAcceptOutcome::Rejected;
                     } else {
                         self.show_toast("Auto-accept skipped: insufficient free disk space.".into(), WARNING);
                     }
@@ -663,35 +873,166 @@ impl DataBeamApp {
         self.dispatch_offer_to_target(target, draft);
     }
 
-    fn dispatch_offer_to_target(&mut self, target: PendingOfferTarget, draft: OfferDraft) {
+    fn maybe_dispatch_pending_replacement_offers(&mut self) {
+        if self.pairing.pending_replacement_targets.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.pairing
+            .pending_replacement_targets
+            .retain(|o| now.saturating_duration_since(o.created_at) <= PENDING_REPLACEMENT_TTL);
+        if self.pairing.pending_replacement_targets.is_empty() {
+            return;
+        }
+        if self.transfer_state != TransferState::Running || !self.active_transfer_is_send() {
+            return;
+        }
+        let Some(base_draft) = self.current_offer_draft() else { return; };
+        if base_draft.engine == OfferEngine::Croc && base_draft.uses_custom_relay {
+            self.pairing.pending_replacement_targets.clear();
+            return;
+        }
+        let targets = std::mem::take(&mut self.pairing.pending_replacement_targets);
+        for target in targets {
+            let mut draft = base_draft.clone();
+            draft.offer_id = generate_random_id_hex();
+            draft.replaces_offer_id = Some(target.prev_offer_id);
+            self.dispatch_offer_to_target(
+                PendingOfferTarget::PairedPeer {
+                    peer_id: target.peer_id,
+                    name: target.peer_name,
+                },
+                draft,
+            );
+        }
+    }
+
+    fn dispatch_offer_to_target(&mut self, target: PendingOfferTarget, mut draft: OfferDraft) {
         let Some(mgr) = self.pairing.manager.clone() else {
             self.show_toast("Paired devices service is not running.".into(), WARNING);
             return;
+        };
+        if let PendingOfferTarget::PairedPeer { peer_id, .. } = &target {
+            if draft.replaces_offer_id.is_none() {
+                if let Some(prev) = self
+                    .pairing
+                    .last_paired_offers
+                    .iter()
+                    .find(|o| o.peer_id == *peer_id && o.secret_value == draft.secret_value)
+                {
+                    draft.offer_id = prev.offer_id.clone();
+                }
+            }
+        }
+        let offer_id = draft.offer_id.clone();
+        let secret_value = draft.secret_value.clone();
+        let paired_target = match &target {
+            PendingOfferTarget::PairedPeer { peer_id, name } => Some((peer_id.clone(), name.clone())),
+            PendingOfferTarget::UnpairedLan { .. } => None,
         };
         let (res, name) = match target {
             PendingOfferTarget::PairedPeer { peer_id, name } => (mgr.send_offer_to_peer(peer_id, draft), name),
             PendingOfferTarget::UnpairedLan { lan_key, name } => (mgr.send_offer_to_lan_peer(lan_key, draft), name),
         };
         match res {
-            Ok(_) => self.show_toast(format!("Sending offer to {name}..."), WARNING),
+            Ok(_) => {
+                if let Some((peer_id, peer_name)) = paired_target {
+                    self.pairing.record_sent_paired_offer(SentPairedOffer {
+                        offer_id,
+                        peer_id,
+                        peer_name,
+                        secret_value,
+                    });
+                }
+                self.show_toast(format!("Sending offer to {name}..."), WARNING);
+            }
             Err(err) => self.show_toast(err, WARNING),
         }
     }
 
-    fn accept_incoming_offer(&mut self, prompt: IncomingOfferPrompt, auto: bool) {
-        if self.transfer_state == TransferState::Running {
+    pub(crate) fn has_deferred_receive(&self) -> bool {
+        matches!(
+            self.pending_after_aged_cleanup,
+            Some(
+                PendingAfterAgedCleanup::StartReceive { .. }
+                    | PendingAfterAgedCleanup::StartEasySendMe { .. }
+                    | PendingAfterAgedCleanup::ResumeCrocHistory(_)
+            )
+        )
+    }
+
+    fn accept_incoming_offer(
+        &mut self,
+        prompt: IncomingOfferPrompt,
+        auto: bool,
+        replacing: bool,
+        toast_override: Option<&str>,
+    ) -> OfferAcceptOutcome {
+        if !replacing && (self.transfer_state == TransferState::Running || self.has_deferred_receive()) {
             self.show_toast("Finish or stop the active transfer first.".into(), WARNING);
-            return;
+            return OfferAcceptOutcome::Rejected;
         }
-        self.switch_tool(engine_to_selected_tool(prompt.engine));
+        let target_tool = engine_to_selected_tool(prompt.engine);
+        let is_replacement = replacing || prompt.replaces_offer_id.is_some();
+        if replacing {
+            let allow_lan_croc = self.allows_offline_lan_croc(target_tool, false)
+                || self.pairing.active_local_wifi.is_some();
+            let needs_croc = matches!(prompt.engine, OfferEngine::Croc | OfferEngine::EasySendMe);
+            if !self.check_not_updating_and_online(false, allow_lan_croc, target_tool, true)
+                || !self.ensure_croc_not_updating(needs_croc, true)
+            {
+                return OfferAcceptOutcome::Rejected;
+            }
+        }
+        if is_replacement && prompt.engine == OfferEngine::EasySendMe {
+            let easy_key = new_easy_sendme_code(prompt.secret_value.trim());
+            if self.eazysendme_code_ticket_map.remove(&easy_key).is_some() {
+                self.mark_settings_dirty();
+            }
+        }
+        let tracked = if prompt.paired {
+            prompt
+                .peer_id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .map(|peer_id| ActivePairedOffer {
+                    offer_id: prompt.offer_id.clone(),
+                    peer_id,
+                    engine: prompt.engine,
+                    secret_value: prompt.secret_value.trim().to_owned(),
+                    content_hash: prompt.content_hash.clone(),
+                    summary: prompt.summary.clone(),
+                    total_bytes: prompt.total_bytes,
+                })
+        } else {
+            None
+        };
+        self.pairing.replacing_incoming_offer = replacing;
+        self.switch_tool(target_tool);
         self.reset_transfer();
         self.view = AppView::Receive;
         self.receive_code = prompt.secret_value;
         self.peer_vpn_detected = prompt.peer_vpn;
-        if auto {
-            self.show_toast(format!("Auto-accepted {} from {}", prompt.summary, prompt.peer_name), SUCCESS);
-        }
+        self.pairing.pending_active_paired_offer = tracked.clone();
         self.start_receive_inner(false, None, false, prompt.peer_vpn);
+        if self.transfer_state == TransferState::Running {
+            self.pairing.pending_active_paired_offer = None;
+            if let Some(mut offer) = tracked {
+                offer.secret_value = self.receive_code.trim().to_owned();
+                self.pairing.active_paired_offer = Some(offer);
+            }
+            if let Some(msg) = toast_override {
+                self.show_toast(msg.to_string(), SUCCESS);
+            } else if auto {
+                self.show_toast(format!("Auto-accepted {} from {}", prompt.summary, prompt.peer_name), SUCCESS);
+            }
+            OfferAcceptOutcome::Started
+        } else if self.has_deferred_receive() {
+            OfferAcceptOutcome::Deferred
+        } else {
+            self.pairing.pending_active_paired_offer = None;
+            OfferAcceptOutcome::Rejected
+        }
     }
 
     pub(crate) fn start_host_modal(&mut self, ctx: &egui::Context) {
@@ -1204,7 +1545,13 @@ impl DataBeamApp {
         let Some(prompt) = self.pairing.incoming_queue.front() else { return; };
         let p = Palette::for_ctx(ctx);
         let (mut accept, mut decline, mut join_wifi) = (false, false, false);
-        let title = if prompt.paired { "Incoming transfer" } else { "Incoming LAN transfer" };
+        let title = if prompt.is_replacement_prompt {
+            if self.is_basic_mode() { "Updated files" } else { "Updated transfer offer" }
+        } else if prompt.paired {
+            "Incoming transfer"
+        } else {
+            "Incoming LAN transfer"
+        };
         let wifi_opt = prompt.local_wifi.clone();
         let needs_hotspot_join = wifi_opt.as_ref().is_some_and(|w| {
             self.pairing
@@ -1375,7 +1722,7 @@ impl DataBeamApp {
                     }
                 }
                 ui.add_space(14.0);
-                let busy = self.transfer_state == TransferState::Running || connecting_wifi;
+                let busy = self.transfer_state == TransferState::Running || self.has_deferred_receive() || connecting_wifi;
                 if needs_hotspot_join {
                     let is_basic = self.is_basic_mode();
                     let lbl = if connecting_wifi { "Connecting..." } else if is_basic { "Use fast direct Wi-Fi" } else { "Join direct Wi-Fi" };
@@ -1426,7 +1773,7 @@ impl DataBeamApp {
                         }
                     });
                 }
-                if self.transfer_state == TransferState::Running {
+                if self.transfer_state == TransferState::Running || self.has_deferred_receive() {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Finish or stop the active transfer before accepting.")
@@ -1453,8 +1800,7 @@ impl DataBeamApp {
         } else if accept {
             if let Some(item) = self.pairing.incoming_queue.pop_front() {
                 self.pairing.cancel_pending_local_wifi();
-                self.accept_incoming_offer(item.clone(), false);
-                if self.transfer_state == TransferState::Running {
+                if self.accept_incoming_offer(item.clone(), false, false, None) != OfferAcceptOutcome::Rejected {
                     self.record_accepted_offer(&item);
                 }
             }
@@ -1505,5 +1851,111 @@ mod tests {
         assert_eq!(loaded.peers.len(), 1);
         assert_eq!(*loaded.peers[0].pair_psk, [0x42u8; 32]);
         assert!(loaded.peers[0].pinned);
+    }
+
+    #[test]
+    fn offer_replacement_enforces_paired_hash_metadata_and_half_progress_guards() {
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        let active = ActivePairedOffer {
+            offer_id: "offer-a".into(),
+            peer_id: "peer-1".into(),
+            engine: OfferEngine::EasySendMe,
+            secret_value: "code-a-esm".into(),
+            content_hash: Some(hash_a.clone()),
+            summary: "clip.mp4".into(),
+            total_bytes: 1000,
+        };
+        let make_incoming = |replaces: Option<&str>, paired: bool, peer: &str, engine: OfferEngine, hash: Option<String>, summary: &str, bytes: u64, custom_relay: bool| IncomingOfferPrompt {
+            offer_id: "offer-b".into(),
+            replaces_offer_id: replaces.map(ToOwned::to_owned),
+            is_replacement_prompt: false,
+            peer_id: Some(peer.into()),
+            peer_name: "Phone".into(),
+            paired,
+            engine,
+            secret_value: "new-code-1234-esm".into(),
+            summary: summary.into(),
+            total_bytes: bytes,
+            content_hash: hash,
+            peer_vpn: false,
+            uses_custom_relay: custom_relay,
+            local_wifi: None,
+            received_at: Instant::now(),
+        };
+
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(None, true, "peer-1", OfferEngine::EasySendMe, Some(hash_a.clone()), "clip.mp4", 1000, false), true, 100, 1000, false, false),
+            OfferReplaceAction::NotReplacement
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), false, "peer-1", OfferEngine::EasySendMe, Some(hash_a.clone()), "clip.mp4", 1000, false), true, 100, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-2", OfferEngine::EasySendMe, Some(hash_a.clone()), "clip.mp4", 1000, false), true, 100, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("stale"), true, "peer-1", OfferEngine::EasySendMe, Some(hash_a.clone()), "clip.mp4", 1000, false), true, 100, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::EasySendMe, Some(hash_a.clone()), "clip.mp4", 1000, false), false, 100, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::EasySendMe, Some(hash_b), "clip.mp4", 1000, false), true, 100, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::Croc, None, "clip.mp4", 1000, true), true, 100, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::EasySendMe, Some(hash_a.clone()), "clip.mp4", 1000, false), true, 100, 1000, true, false),
+            OfferReplaceAction::PromptOnly
+        );
+        // Exact hash match allows same-engine auto-replace even at 75%.
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::EasySendMe, Some(hash_a), "clip.mp4", 1000, false), true, 750, 1000, false, false),
+            OfferReplaceAction::AutoReplace { same_engine: true }
+        );
+        // Route switch without hash allowed below 50% when summary and size match, denied >= 50% or mismatched.
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::Croc, None, "clip.mp4", 1000, false), true, 200, 1000, false, false),
+            OfferReplaceAction::AutoReplace { same_engine: false }
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::Croc, None, "clip.mp4", 1000, false), true, 500, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::Croc, None, "other.mp4", 1000, false), true, 200, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+        assert_eq!(
+            evaluate_offer_replacement(Some(&active), &make_incoming(Some("offer-a"), true, "peer-1", OfferEngine::Croc, None, "clip.mp4", 2000, false), true, 200, 1000, false, false),
+            OfferReplaceAction::PromptOnly
+        );
+
+        let mut ui_state = PairingUiState::default();
+        for i in 0..6 {
+            ui_state.record_sent_paired_offer(SentPairedOffer {
+                offer_id: format!("o{i}"),
+                peer_id: format!("p{i}"),
+                peer_name: format!("P{i}"),
+                secret_value: format!("code-{i}"),
+            });
+        }
+        assert_eq!(ui_state.last_paired_offers.len(), MAX_SENT_PAIRED_OFFERS);
+        assert_eq!(ui_state.last_paired_offers[0].peer_id, "p2");
+        ui_state.promote_paired_offers_for_replacement();
+        assert!(ui_state.last_paired_offers.is_empty());
+        assert_eq!(ui_state.pending_replacement_targets.len(), MAX_SENT_PAIRED_OFFERS);
+        assert!(ui_state.preserving_paired_replacements);
+        // Second promotion with no new sent offers retains existing unexpired targets.
+        ui_state.promote_paired_offers_for_replacement();
+        assert_eq!(ui_state.pending_replacement_targets.len(), MAX_SENT_PAIRED_OFFERS);
     }
 }
