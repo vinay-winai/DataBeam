@@ -2262,8 +2262,9 @@ class MainActivity:ComponentActivity() {
         val canRunPendingSwitch=pendingSwitch!=null && !isBusy && s.optString("status") !in listOf("running","stopping","complete")
         val canAutoCrocFallback=isBasic && AppSettings.hasChosenProfile(this) && notificationsAllowed() && tab=="send" &&
             s.optString("status")=="interrupted" && s.optBoolean("suggestCroc") &&
-            s.optString("action")=="send" && s.optString("mode")=="EasySendMe" &&
-            s.optString("code").isEmpty() && !s.optBoolean("peerJoined") &&
+            s.optString("action")=="send" && s.optString("mode") in listOf("EasySendMe","Sendme") &&
+            !s.optBoolean("broadcast") && !s.optBoolean("ticketAdvertised") &&
+            s.optString("ticket").isEmpty() && !s.optBoolean("peerJoined") &&
             !isBusy && s.optString("id")!=inlineTransferDismissedSession &&
             autoCrocFallbackSession!=s.optString("id")
         val value=s.toString()

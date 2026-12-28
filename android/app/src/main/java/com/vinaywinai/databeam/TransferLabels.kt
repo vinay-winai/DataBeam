@@ -303,4 +303,41 @@ object TransferLabels {
             else->if(receiving)"Something went wrong. Please try again." else "Something went wrong. Tap Send again to retry."
         }
     }
+
+    /** True when a Sendme/EasySendMe failure indicates unreachable or down public relays. */
+    fun isSendmeRelayDownError(raw:String):Boolean {
+        val lower=raw.lowercase()
+        val dnsFailure=lower.contains("no such host") ||
+            lower.contains("could not resolve") ||
+            lower.contains("cannot resolve") ||
+            lower.contains("temporary failure in name resolution") ||
+            lower.contains("server misbehaving") ||
+            lower.contains("dns error") ||
+            lower.contains("dns lookup failed") ||
+            (lower.contains("lookup") && (lower.contains("getcroc") || lower.contains("i/o timeout")))
+        if(dnsFailure)return true
+        val relayFailure=lower.contains("iroh relay") ||
+            lower.contains("relay server") ||
+            lower.contains("relay connection") ||
+            lower.contains("relay unavailable") ||
+            lower.contains("relay error") ||
+            lower.contains("could not connect to relay") ||
+            lower.contains("failed to connect to relay") ||
+            lower.contains("no relay") ||
+            (lower.contains("relay") && (
+                lower.contains("timed out") ||
+                    lower.contains("timeout") ||
+                    lower.contains("unreachable") ||
+                    lower.contains("refused") ||
+                    lower.contains("failed")
+            ))
+        return relayFailure ||
+            lower.contains("derp") ||
+            lower.contains("no route to host") ||
+            lower.contains("network is down") ||
+            lower.contains("network is unreachable") ||
+            lower.contains("connection refused") ||
+            lower.contains("failed to establish") ||
+            lower.contains("could not connect to the other device")
+    }
 }

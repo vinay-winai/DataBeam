@@ -37,7 +37,7 @@ object BasicModeRegression {
         val savedPairing = PrefsBackup(pairingPrefs)
         val created = mutableListOf<Uri>()
         val sessions = mutableListOf<String>()
-        val nonce = UUID.randomUUID().toString().take(8)
+        val nonce = UUID.randomUUID().toString().replace("-", "").replace('f', 'x').take(8)
         var activity: MainActivity? = null
         var code = 0
         val result = Bundle()
@@ -114,10 +114,12 @@ object BasicModeRegression {
             error("Missing dialog button '$label' (seen=$seen)")
         }
 
+        if (TransferService.state(c).optString("status") in listOf("running", "stopping")) {
+            result.putString("error", "A user transfer is active")
+            runner.finish(1, result)
+            return
+        }
         try {
-            check(TransferService.state(c).optString("status") !in listOf("running", "stopping")) {
-                "A user transfer is active"
-            }
             // 1. Fresh install onboarding chooser -> choose Basic.
             settingsPrefs.edit().clear().commit()
             TransferService.clearState(c, sync = true)
@@ -452,7 +454,81 @@ object BasicModeRegression {
                 val started = method.invoke(activity, missing) as Boolean
                 check(!started) { "launchBasicCrocFallback should refuse missing source URIs" }
                 check(!TransferService.isBusy()) { "Fallback refusal must not start TransferService" }
+
+                // Guardrail 1: broadcast send never silently fails over to Croc.
+                navigationButton(activity, "send").performClick()
+                val broadcastFail = JSONObject().put("id", UUID.randomUUID().toString())
+                    .put("action", "send").put("mode", "Sendme").put("broadcast", true)
+                    .put("status", "interrupted").put("suggestCroc", true)
+                    .put("uris", JSONArray().put(fixtureUri.toString()))
+                    .put("sourceNames", JSONArray().put("basic-src-$nonce.txt"))
+                TransferService.saveState(c, broadcastFail, sync = true)
+                activity.renderMain()
+                check((field("pendingStartId") as String).isEmpty()) {
+                    "Broadcast send must not enqueue TransferService start"
+                }
             }
+            runner.waitForIdleSync()
+            check(!TransferService.isBusy()) { "Broadcast send must not silently fail over to Croc" }
+
+            main {
+                // Guardrail 2: advertised EasySendMe send never silently fails over to Croc.
+                val advertisedFail = JSONObject().put("id", UUID.randomUUID().toString())
+                    .put("action", "send").put("mode", "EasySendMe").put("ticketAdvertised", true)
+                    .put("code", "1234-custom-esm").put("status", "interrupted").put("suggestCroc", true)
+                    .put("uris", JSONArray().put(fixtureUri.toString()))
+                    .put("sourceNames", JSONArray().put("basic-src-$nonce.txt"))
+                TransferService.saveState(c, advertisedFail, sync = true)
+                activity.renderMain()
+                check((field("pendingStartId") as String).isEmpty()) {
+                    "Advertised EasySendMe send must not enqueue TransferService start"
+                }
+            }
+            runner.waitForIdleSync()
+            check(!TransferService.isBusy()) { "Advertised EasySendMe send must not silently fail over to Croc" }
+
+            var expectedFallbackSession = ""
+            main {
+                // Real Basic failover: EasySendMe send (even with a custom code) before ticketAdvertised
+                // automatically switches to Croc and starts TransferService with Basic defaults.
+                val autoFailId = UUID.randomUUID().toString()
+                sessions.add(autoFailId)
+                val autoFail = JSONObject().put("id", autoFailId)
+                    .put("action", "send").put("mode", "EasySendMe").put("ticketAdvertised", false)
+                    .put("code", "1234-custom-esm").put("status", "interrupted").put("suggestCroc", true)
+                    .put("uris", JSONArray().put(fixtureUri.toString()))
+                    .put("sourceNames", JSONArray().put("basic-src-$nonce.txt"))
+                TransferService.saveState(c, autoFail, sync = true)
+                activity.renderMain()
+                expectedFallbackSession = field("pendingStartId") as String
+                check(expectedFallbackSession.isNotEmpty() && expectedFallbackSession != autoFailId) {
+                    "Expected a new fallback Croc session start, got '$expectedFallbackSession'"
+                }
+                check((activity as MainActivity).selectedMode() == "Croc") {
+                    "Basic EasySendMe relay-down should automatically switch to Croc"
+                }
+            }
+            val startedDeadline = System.currentTimeMillis() + 8_000L
+            var switchedState = TransferService.state(c)
+            while (System.currentTimeMillis() < startedDeadline && switchedState.optString("id") != expectedFallbackSession) {
+                Thread.sleep(100)
+                switchedState = TransferService.state(c)
+            }
+            check(switchedState.optString("id") == expectedFallbackSession && switchedState.optString("mode") == "Croc" && switchedState.optString("action") == "send") {
+                "Auto-failover did not start expected Croc session $expectedFallbackSession: $switchedState"
+            }
+            check(!switchedState.optString("code").endsWith("-esm")) {
+                "Auto-failover Croc send must not inherit EasySendMe -esm code: ${switchedState.optString("code")}"
+            }
+            check(switchedState.optString("crocRoutePreference") == CrocRoutePreference.PREFER_RELAY_KEEP_LAN.name) {
+                "Auto-failover Croc send must keep PREFER_RELAY_KEEP_LAN: $switchedState"
+            }
+            check(!switchedState.optBoolean("confirmSas")) {
+                "Auto-failover Croc send must keep SAS off in Basic"
+            }
+            assertNoJargon("Auto-failover live card", listOf(TransferLabels.basicTitle(switchedState), TransferLabels.basicMessage(switchedState)))
+            sessions.add(expectedFallbackSession)
+            stopTransferIfBusy(c)
 
             result.putString("status", "PASS_BASIC_MODE_REGRESSION")
         } catch (e: Throwable) {

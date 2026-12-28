@@ -28,7 +28,7 @@ class TransferService : Service() {
         private val TRANSIENT_START_KEYS=listOf(
             "reviewCrocChanges","resumingCroc","crocReview","crocPartialPrompt","crocSasPrompt",
             "route","senderRoutes","timingConcurrent","firstPayloadDone",
-            "phase","relayNotice","suggestSendme","suggestCroc","slowRelayCrocHint","troubleshooting","codeRevision","randomCode",
+            "phase","relayNotice","suggestSendme","suggestCroc","slowRelayCrocHint","troubleshooting","codeRevision","randomCode","ticketAdvertised",
             "cacheInfo","awaitingCacheChoice","cachedReceiveBytes","crocExit",
         )
         private fun isDirectCrocEligible(c:JSONObject,output:File)=
@@ -627,6 +627,7 @@ class TransferService : Service() {
                             while(!advertised && native.isAlive && !stopping.get() && !sentSuccessfully.get()) {
                                 val ticket=synchronized(this){state.optString("ticket")}
                                 if(ticket.isNotEmpty()) {
+                                    synchronized(this){state.put("ticketAdvertised",true)};persist()
                                     croc(config,"send",ticket);advertised=true
                                     val stillWaiting=synchronized(this){markWaitingForReceiverLocked()}
                                     if(!sentSuccessfully.get() && stillWaiting)update("running","Waiting for receiver")
@@ -768,6 +769,18 @@ class TransferService : Service() {
                     }
                     val (curMode,curTicket,curRelay)=synchronized(this){
                         Triple(state.optString("mode"),state.optString("ticket"),state.optString("relay"))
+                    }
+                    val (curBroadcast,curTicketAdvertised)=synchronized(this){
+                        state.optBoolean("broadcast") to state.optBoolean("ticketAdvertised")
+                    }
+                    if(curAction=="send" &&
+                        !curBroadcast &&
+                        !curTicketAdvertised &&
+                        curTicket.isEmpty() &&
+                        curMode in listOf("EasySendMe","Sendme") &&
+                        TransferLabels.isSendmeRelayDownError(terminalMessage)
+                    ) {
+                        synchronized(this){state.put("suggestCroc",true)}
                     }
                     if(curAction=="receive" &&
                         curRelay.isEmpty() &&

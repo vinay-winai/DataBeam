@@ -5761,6 +5761,73 @@ fn basic_mode_reopened_send_history_and_backup_failover_e2e() {
 }
 
 #[test]
+fn basic_mode_poll_transfer_sendme_relay_down_triggers_croc_backup() {
+    use crate::{CrocRoutePreference, SendItem, Tool, ToolStatus, UiMode};
+    let _env = TestSettingsEnv::new();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), b"relay-down-payload").unwrap();
+
+    let make_app = || {
+        let mut app = DataBeamApp::default();
+        app.tool_statuses = vec![ToolStatus {
+            tool: Tool::Croc,
+            available: true,
+            path: Some("croc".to_string()),
+            version: Some("11.7.5".to_string()),
+        }];
+        app.croc_route_preference = CrocRoutePreference::AlwaysRelay;
+        app.croc_verify_sas_send = true;
+        app.apply_ui_mode(UiMode::Basic);
+        app.view = AppView::Send;
+        app.selected_tool = SelectedTool::EazySendme;
+        app.send_items = vec![SendItem {
+            path: tmp.path().to_path_buf(),
+            size: Some(18),
+            is_dir: false,
+        }];
+        app.transfer_state = TransferState::Running;
+        app
+    };
+
+    // Guardrail 1: once transfer_code is already advertised, never silently swap engines.
+    let mut app_adv = make_app();
+    app_adv.transfer_code = Some("1234-already-shared-esm".to_string());
+    let (tx, rx) = mpsc::channel();
+    app_adv.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Error("No Sendme public relay connection established within 20 seconds".into())).unwrap();
+    drop(tx);
+    app_adv.poll_transfer();
+    assert_eq!(app_adv.selected_tool, SelectedTool::EazySendme);
+    assert!(app_adv.sendme_suggest_croc);
+
+    // Guardrail 2: broadcast/group-share never silently downgrades to Croc.
+    let mut app_bcast = make_app();
+    app_bcast.basic_broadcast_mode = true;
+    app_bcast.selected_tool = SelectedTool::Sendme;
+    let (tx, rx) = mpsc::channel();
+    app_bcast.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Error("No Sendme public relay connection established within 20 seconds".into())).unwrap();
+    drop(tx);
+    app_bcast.poll_transfer();
+    assert_eq!(app_bcast.selected_tool, SelectedTool::Sendme);
+
+    // Positive path: unadvertised Basic EasySendMe send hitting relay outage switches to Croc.
+    let mut app = make_app();
+    let (tx, rx) = mpsc::channel();
+    app.transfer_rx = Some(rx);
+    tx.send(TransferMsg::Error("No Sendme public relay connection established within 20 seconds".into())).unwrap();
+    drop(tx);
+    app.poll_transfer();
+    assert_eq!(app.selected_tool, SelectedTool::Croc);
+    assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::PreferRelayKeepLan);
+    assert!(!app.croc_browser_send && !app.basic_broadcast_mode);
+    app.cancel_transfer();
+    app.apply_ui_mode(UiMode::Advanced);
+    assert_eq!(app.croc_route_preference, CrocRoutePreference::AlwaysRelay);
+    assert!(app.croc_verify_sas_send);
+}
+
+#[test]
 #[ignore = "requires DATABEAM_CROC_TEST_BINARY and spawns a local Croc relay"]
 fn basic_mode_live_transfer_e2e() {
     use crate::{

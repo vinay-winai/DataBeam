@@ -160,6 +160,16 @@ class BasicProfileTest {
         )
     }
 
+    @Test fun isSendmeRelayDownErrorMatchesOutagesAndIgnoresLocalErrors() {
+        assertTrue(TransferLabels.isSendmeRelayDownError("No Sendme public relay connection established within 20 seconds"))
+        assertTrue(TransferLabels.isSendmeRelayDownError("DERP relay lookup failed"))
+        assertTrue(TransferLabels.isSendmeRelayDownError("timed out waiting for iroh relay"))
+        assertTrue(TransferLabels.isSendmeRelayDownError("dial tcp: lookup example.com: no such host"))
+        assertFalse(TransferLabels.isSendmeRelayDownError("wrong password"))
+        assertFalse(TransferLabels.isSendmeRelayDownError("Transfer cancelled"))
+        assertFalse(TransferLabels.isSendmeRelayDownError("C:\\Users\\me\\relay\\report.pdf: access denied"))
+    }
+
     @Test fun legacyRelayWithoutSettingsProfileDefaultsToAdvanced() {
         val ctx = env.newContext(reuseSingleDir = true)
         val raw = JSONObject().put("relay", "10.0.0.9:9009").toString()
