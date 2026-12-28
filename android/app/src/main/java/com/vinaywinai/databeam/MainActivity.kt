@@ -2181,6 +2181,7 @@ class MainActivity:ComponentActivity() {
     }
     internal fun triggerBasicCrocSwitch(s:JSONObject){
         val saved=JSONObject(s.toString())
+        if(s.optBoolean("broadcast"))return
         if(s.optString("action")!="send"){
             showTopToast("Ask the sender to tap Try faster route and share the new code.",3_500L)
             return
@@ -2382,8 +2383,8 @@ class MainActivity:ComponentActivity() {
         relayNotice.text=if(isBasic)"" else s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(!isBasic && s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
         crocFallback.visibility=if(!isBasic && s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
-        val showBasicSlow=isBasic && running && s.optBoolean("slowRelayCrocHint")
-        val showBasicBackup=isBasic && !running && !receiving && s.optBoolean("suggestCroc") && s.optString("code").isNotEmpty()
+        val showBasicSlow=isBasic && running && !s.optBoolean("broadcast") && s.optBoolean("slowRelayCrocHint")
+        val showBasicBackup=isBasic && !running && !receiving && !s.optBoolean("broadcast") && s.optBoolean("suggestCroc") && s.optString("code").isNotEmpty()
         if(::slowRelayCard.isInitialized){
             val showCard=showBasicSlow || showBasicBackup
             slowRelayCard.visibility=if(showCard)View.VISIBLE else View.GONE

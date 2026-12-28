@@ -455,8 +455,25 @@ object BasicModeRegression {
                 check(!started) { "launchBasicCrocFallback should refuse missing source URIs" }
                 check(!TransferService.isBusy()) { "Fallback refusal must not start TransferService" }
 
-                // Guardrail 1: broadcast send never silently fails over to Croc.
+                // Guardrail 1: broadcast send never silently fails over or exposes Try faster route.
                 navigationButton(activity, "send").performClick()
+                val broadcastSlow = JSONObject().put("id", UUID.randomUUID().toString())
+                    .put("action", "send").put("mode", "Sendme").put("broadcast", true)
+                    .put("status", "running").put("slowRelayCrocHint", true)
+                TransferService.saveState(c, broadcastSlow, sync = true)
+                busyFlag.set(true)
+                try {
+                    activity.renderMain()
+                    check((field("slowRelayCard") as View).visibility == View.GONE) {
+                        "Broadcast send must hide Try faster route card"
+                    }
+                    (activity as MainActivity).triggerBasicCrocSwitch(broadcastSlow)
+                    check(field("pendingBasicCrocSwitch") == null) {
+                        "Broadcast send must refuse triggerBasicCrocSwitch"
+                    }
+                } finally {
+                    busyFlag.set(false)
+                }
                 val broadcastFail = JSONObject().put("id", UUID.randomUUID().toString())
                     .put("action", "send").put("mode", "Sendme").put("broadcast", true)
                     .put("status", "interrupted").put("suggestCroc", true)
