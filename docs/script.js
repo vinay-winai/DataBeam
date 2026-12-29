@@ -246,8 +246,8 @@ function updateDownloadLinks() {
 function highlightTargetCard(hash) {
     if (typeof document.querySelectorAll !== "function") return;
     if (!hash || !hash.startsWith("#download-")) return;
-    const card = document.querySelector(hash);
-    if (!card) return;
+    const card = document.getElementById(hash.slice(1));
+    if (!card || !card.classList?.contains("download-card")) return;
     document.querySelectorAll(".download-card.is-highlighted").forEach(el => {
         el.classList.remove("is-highlighted");
     });
