@@ -2511,18 +2511,25 @@ impl DataBeamApp {
         }
 
         if !dropped.is_empty() {
-            dropped.sort();
-            dropped.dedup();
-            if self.view != AppView::Send {
-                self.view = AppView::Send;
-            }
-            self.add_paths(dropped);
-            let count = self.send_items.len();
-            self.show_toast(
-                format!("{} item{} ready", count, if count == 1 { "" } else { "s" }),
-                SUCCESS,
-            );
+            self.accept_send_paths(dropped);
         }
+    }
+
+    pub(crate) fn accept_send_paths(&mut self, mut paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        paths.sort();
+        paths.dedup();
+        if self.view != AppView::Send {
+            self.view = AppView::Send;
+        }
+        self.add_paths(paths);
+        let count = self.send_items.len();
+        self.show_toast(
+            format!("{} item{} ready", count, if count == 1 { "" } else { "s" }),
+            SUCCESS,
+        );
     }
 
     pub(crate) fn show_toast(&mut self, msg: String, color: Color32) {

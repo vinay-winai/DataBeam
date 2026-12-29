@@ -5,7 +5,7 @@ mod croc_relays;
 mod secure_storage;
 mod blob_cleanup;
 mod app_update;
-#[cfg(all(windows, feature = "release-single-instance"))]
+#[cfg(windows)]
 mod activation;
 #[cfg(all(target_os = "linux", feature = "release-single-instance"))]
 #[path = "linux_activation.rs"]
@@ -725,6 +725,8 @@ struct DataBeamApp {
     tray_action_rx: Option<mpsc::Receiver<tray::TrayRawEvent>>,
     #[cfg(all(any(windows, target_os = "linux"), feature = "release-single-instance"))]
     activation_listener: Option<activation::Listener>,
+    #[cfg(target_os = "windows")]
+    startup_send_paths: Vec<PathBuf>,
     /// Win32 HWND captured at startup, independent of the tray toggle, so a
     /// later toggle-time init still restores via direct Win32 wake.
     startup_hwnd: Option<isize>,
@@ -1282,6 +1284,8 @@ impl Default for DataBeamApp {
             tray_action_rx: None,
             #[cfg(all(any(windows, target_os = "linux"), feature = "release-single-instance"))]
             activation_listener: None,
+            #[cfg(target_os = "windows")]
+            startup_send_paths: Vec::new(),
             startup_hwnd: None,
             last_good_inner: [WINDOW_DEFAULT_W, WINDOW_DEFAULT_H],
             launch_size_fixed: false,
@@ -1403,6 +1407,8 @@ impl DataBeamApp {
         self.poll_tray_startup(ctx);
         #[cfg(all(any(windows, target_os = "linux"), feature = "release-single-instance"))]
         self.poll_activation(ctx);
+        #[cfg(target_os = "windows")]
+        self.poll_shell_send_paths(ctx);
         // Handlers wake the native window; apply each queued action here.
         let tray_actions = match self.tray_action_rx.as_ref() {
             Some(rx) => tray::drain_actions_global(rx),
@@ -1801,11 +1807,19 @@ impl DataBeamApp {
     feature = "release-single-instance",
     any(target_os = "windows", target_os = "linux")
 ))]
-fn enforce_single_instance_release() -> Option<single_instance::SingleInstance> {
+fn enforce_single_instance_release(
+    #[cfg(target_os = "windows")] cli_send_paths: &[PathBuf],
+) -> Option<single_instance::SingleInstance> {
     let instance_name = "com.vinaywinai.databeam.release";
     match single_instance::SingleInstance::new(instance_name) {
         Ok(instance) => {
             if !instance.is_single() {
+                #[cfg(target_os = "windows")]
+                if !cli_send_paths.is_empty() {
+                    if let Err(err) = activation::enqueue_send_paths(cli_send_paths) {
+                        eprintln!("Failed to queue --send paths: {err}");
+                    }
+                }
                 activation::notify_existing();
                 eprintln!("DataBeam is already running; exiting duplicate release instance.");
                 std::process::exit(0);
@@ -1821,11 +1835,16 @@ fn enforce_single_instance_release() -> Option<single_instance::SingleInstance> 
 
 fn main() -> eframe::Result {
     if app_update::run_helper_if_requested() { return Ok(()); }
+    #[cfg(target_os = "windows")]
+    let cli_send_paths = activation::parse_send_args(std::env::args_os().skip(1));
     #[cfg(all(
         feature = "release-single-instance",
         any(target_os = "windows", target_os = "linux")
     ))]
-    let _single_instance_guard = enforce_single_instance_release();
+    let _single_instance_guard = enforce_single_instance_release(
+        #[cfg(target_os = "windows")]
+        &cli_send_paths,
+    );
 
         let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1843,7 +1862,14 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "DataBeam",
         options,
-        Box::new(|cc| Ok(Box::new(DataBeamApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = DataBeamApp::new(cc);
+            #[cfg(target_os = "windows")]
+            {
+                app.startup_send_paths = cli_send_paths;
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 

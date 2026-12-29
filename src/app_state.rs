@@ -2215,6 +2215,27 @@ impl DataBeamApp {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn poll_shell_send_paths(&mut self, ctx: &egui::Context) {
+        let mut paths = std::mem::take(&mut self.startup_send_paths);
+        paths.extend(activation::drain_send_paths());
+        if paths.is_empty() {
+            return;
+        }
+        self.show_main_window(ctx);
+        if self.transfer_state == TransferState::Running {
+            self.show_toast(
+                "Finish or stop the active transfer before adding new files.".to_string(),
+                WARNING,
+            );
+            return;
+        }
+        if self.selected_tool == SelectedTool::Croc && self.croc_text_mode {
+            self.croc_text_mode = false;
+        }
+        self.accept_send_paths(paths);
+    }
+
     /// Hide Linux/X11 windows completely. Windows retains an iconic window
     /// with taskbar suppression; macOS keeps its existing minimize behavior.
     pub(crate) fn hide_to_tray(&mut self, ctx: &egui::Context) {

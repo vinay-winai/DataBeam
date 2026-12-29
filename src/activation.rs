@@ -1,9 +1,14 @@
 //! Restore the existing Windows release instance when its EXE is launched again.
+use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "release-single-instance"))]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
 };
+#[cfg(any(test, feature = "release-single-instance"))]
 use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(any(test, feature = "release-single-instance"))]
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
     System::Threading::{
@@ -15,16 +20,22 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(feature = "release-single-instance")]
 const NAME: &str = "Local\\com.vinaywinai.databeam.release.activate";
 
+#[cfg(any(test, feature = "release-single-instance"))]
 fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(any(test, feature = "release-single-instance"))]
 struct Event(HANDLE);
 // Kernel event handles can be waited on and signalled across threads.
+#[cfg(any(test, feature = "release-single-instance"))]
 unsafe impl Send for Event {}
+#[cfg(any(test, feature = "release-single-instance"))]
 unsafe impl Sync for Event {}
+#[cfg(any(test, feature = "release-single-instance"))]
 impl Drop for Event {
     fn drop(&mut self) {
         unsafe {
@@ -33,6 +44,7 @@ impl Drop for Event {
     }
 }
 
+#[cfg(any(test, feature = "release-single-instance"))]
 unsafe extern "system" fn grant_foreground(window: HWND, key: isize) -> i32 {
     if unsafe { !GetPropW(window, key as *const u16).is_null() } {
         let mut pid = 0;
@@ -45,6 +57,7 @@ unsafe extern "system" fn grant_foreground(window: HWND, key: isize) -> i32 {
     1
 }
 
+#[cfg(any(test, feature = "release-single-instance"))]
 fn notify_named(name: &str) -> bool {
     let name = wide(name);
     for _ in 0..10 {
@@ -63,10 +76,128 @@ fn notify_named(name: &str) -> bool {
     false
 }
 
+#[cfg(feature = "release-single-instance")]
 pub fn notify_existing() -> bool {
     notify_named(NAME)
 }
 
+const MAX_SEND_QUEUE_FILES: usize = 500;
+const MAX_SEND_PATH_BYTES: usize = 4096;
+
+/// Extracts existing file/folder paths passed via `--send <path>` (used by the
+/// Windows Explorer "Send with DataBeam" context menu).
+pub fn parse_send_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut iter = args.into_iter();
+    let mut out = Vec::new();
+    while let Some(arg) = iter.next() {
+        if arg == "--send" {
+            let Some(raw) = iter.next() else { break };
+            if let Some(path) = validate_send_path(&raw.to_string_lossy()) {
+                out.push(path);
+                if out.len() >= MAX_SEND_QUEUE_FILES {
+                    break;
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn validate_send_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SEND_PATH_BYTES || trimmed.contains('\0') {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    path.exists().then_some(path)
+}
+
+pub fn pending_send_queue_dir() -> Option<PathBuf> {
+    if let Some(settings_file) = std::env::var_os("DATABEAM_SETTINGS_FILE") {
+        let path = PathBuf::from(settings_file);
+        return path.parent().map(|dir| dir.join("pending-send-queue"));
+    }
+    dirs::data_local_dir().map(|dir| dir.join("DataBeam").join("pending-send-queue"))
+}
+
+#[cfg(feature = "release-single-instance")]
+pub fn enqueue_send_paths(paths: &[PathBuf]) -> std::io::Result<()> {
+    let Some(dir) = pending_send_queue_dir() else {
+        return Ok(());
+    };
+    enqueue_send_paths_in(&dir, paths)
+}
+
+fn enqueue_send_paths_in(dir: &Path, paths: &[PathBuf]) -> std::io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for (idx, path) in paths.iter().take(MAX_SEND_QUEUE_FILES).enumerate() {
+        let Some(text) = path.to_str() else { continue };
+        if text.is_empty() || text.len() > MAX_SEND_PATH_BYTES || text.contains('\0') {
+            continue;
+        }
+        let stem = format!("{pid}-{nanos}-{idx}");
+        let tmp = dir.join(format!("{stem}.tmp"));
+        let final_path = dir.join(format!("{stem}.path"));
+        if let Err(err) = std::fs::write(&tmp, text.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, &final_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub fn drain_send_paths() -> Vec<PathBuf> {
+    let Some(dir) = pending_send_queue_dir() else {
+        return Vec::new();
+    };
+    drain_send_paths_in(&dir)
+}
+
+fn drain_send_paths_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten().take(MAX_SEND_QUEUE_FILES) {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("path") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_SEND_PATH_BYTES as u64 {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        if let Some(raw) = content {
+            if let Some(valid) = validate_send_path(&raw) {
+                out.push(valid);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(any(test, feature = "release-single-instance"))]
 pub struct Listener {
     event: Arc<Event>,
     stop: Arc<AtomicBool>,
@@ -76,7 +207,9 @@ pub struct Listener {
     name: Vec<u16>,
 }
 
+#[cfg(any(test, feature = "release-single-instance"))]
 impl Listener {
+    #[cfg(feature = "release-single-instance")]
     pub fn start(ctx: eframe::egui::Context, hwnd: Option<isize>) -> std::io::Result<Self> {
         Self::start_named(ctx, hwnd, NAME)
     }
@@ -129,11 +262,13 @@ impl Listener {
         })
     }
 
+    #[cfg(any(test, feature = "release-single-instance"))]
     pub fn take_request(&self) -> bool {
         self.requests.try_iter().count() > 0
     }
 }
 
+#[cfg(any(test, feature = "release-single-instance"))]
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -185,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "release-single-instance")]
     fn activation_restores_tray_state_without_resetting_a_transfer() {
         let _guard = crate::tray::TRAY_TEST_LOCK
             .lock()
@@ -205,5 +341,37 @@ mod tests {
         assert!(!app.window_in_tray);
         assert_eq!(app.transfer_state, crate::TransferState::Running);
         assert_eq!(app.transfer_progress, 0.5);
+    }
+
+    #[test]
+    fn parse_and_queue_shell_send_paths_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("alpha.txt");
+        let f2 = dir.path().join("beta.txt");
+        let missing = dir.path().join("missing.txt");
+        std::fs::write(&f1, b"a").unwrap();
+        std::fs::write(&f2, b"b").unwrap();
+
+        let args = vec![
+            std::ffi::OsString::from("--unrelated"),
+            std::ffi::OsString::from("--send"),
+            f1.clone().into_os_string(),
+            std::ffi::OsString::from("--send"),
+            missing.into_os_string(),
+            std::ffi::OsString::from("--send"),
+            f2.clone().into_os_string(),
+            std::ffi::OsString::from("--send"),
+            f1.clone().into_os_string(),
+        ];
+        let parsed = parse_send_args(args);
+        assert_eq!(parsed, vec![f1.clone(), f2.clone()]);
+
+        let queue = dir.path().join("queue");
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("partial.tmp"), f1.to_string_lossy().as_bytes()).unwrap();
+        enqueue_send_paths_in(&queue, &parsed).unwrap();
+        let drained = drain_send_paths_in(&queue);
+        assert_eq!(drained, vec![f1, f2]);
+        assert!(drain_send_paths_in(&queue).is_empty());
     }
 }

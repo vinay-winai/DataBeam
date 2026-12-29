@@ -103,11 +103,31 @@ jobs:
         # Release builds fail if the patched payload has not been prepared.
         run: cargo build --locked --release --features release-single-instance
 
-      - name: Package Windows x64 executable
+      - name: Package Windows x64 executable and installer
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/release/databeam.exe" "dist/databeam_windows-x64.exe"
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            foreach ($candidate in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $candidate) { $iscc = $candidate; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+          $appVersion = "${{ env.RELEASE_TAG }}".TrimStart('v')
+          if (-not $appVersion) { throw "RELEASE_TAG is empty." }
+          & $iscc "/DMyAppVersion=$appVersion" "packaging\windows\databeam.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -677,6 +697,7 @@ jobs:
           if [ "${EVENT_NAME}" = "push" ] || [ "${RELEASE_TARGET}" = "all" ]; then
             expected_assets=(
               databeam_windows-x64.exe
+              DataBeam_windows-x64-setup.exe
               databeam_macos-aarch64.dmg
               databeam_macos-universal.dmg
               DataBeam-x86_64.AppImage
@@ -691,7 +712,7 @@ jobs:
                 expected_assets=(databeam_macos-aarch64.dmg databeam_macos-universal.dmg)
                 ;;
               windows-x64)
-                expected_assets=(databeam_windows-x64.exe)
+                expected_assets=(databeam_windows-x64.exe DataBeam_windows-x64-setup.exe)
                 ;;
               linux-x64)
                 expected_assets=(DataBeam-x86_64.AppImage DataBeam-x86_64.AppImage.zsync)
