@@ -4,155 +4,181 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>DataBeam | Fast File Transfer Without the Terminal</title>
-    <meta name="description" content="DataBeam is a native desktop and Android app for Croc, Sendme, and EasySendMe. Fast, resumable file and text transfer without the terminal.">
+    <meta name="description" content="DataBeam is a native desktop and Android app combining Croc and Iroh Sendme. Durable, resumable file and text transfer across changing networks without the terminal.">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
     <link rel="icon" type="image/x-icon" href="favicon.ico">
 </head>
 <body>
-    <div class="background-effects">
+    <div class="background-effects" aria-hidden="true">
         <div class="glow glow-1"></div>
         <div class="glow glow-2"></div>
         <div class="glow glow-3"></div>
     </div>
 
-    <div class="container">
-        <header class="header">
-            <div class="logo">
-                <svg width="32" height="32" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <!-- Black background -->
-                    <circle cx="50" cy="50" r="48" fill="#000000" />
-                    <!-- Orange circle border -->
-                    <circle cx="50" cy="50" r="42" stroke="#ff4500" stroke-width="6" fill="none" />
-                    <!-- Orange Arrow -->
-                    <path d="M35 65 L65 35 M65 35 L48 35 M65 35 L65 52" stroke="#ff4500" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-                <span>DataBeam</span>
-            </div>
-            <nav class="nav">
-                <a href="#features">Features</a>
-                <a href="#comparison">Compare</a>
-                <a href="how-to-use.html">How to use</a>
-                <a href="privacy.html">Privacy</a>
-                <a href="https://github.com/vinay-winai/DataBeam" target="_blank">GitHub</a>
-            </nav>
-        </header>
+    <div class="site-header">
+        <div class="container">
+            <header class="header">
+                <a href="./" class="logo" aria-label="DataBeam home">
+                    <svg width="30" height="30" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                        <circle cx="50" cy="50" r="48" fill="#000000" />
+                        <circle cx="50" cy="50" r="42" stroke="#ff4500" stroke-width="6" fill="none" />
+                        <path d="M35 65 L65 35 M65 35 L48 35 M65 35 L65 52" stroke="#ff4500" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <span>DataBeam</span>
+                </a>
+                <nav class="nav" aria-label="Primary navigation">
+                    <a href="#downloads">Downloads</a>
+                    <a href="#features">Features</a>
+                    <a href="#comparison">Compare</a>
+                    <a href="how-to-use.html">How to use</a>
+                    <a href="privacy.html">Privacy</a>
+                    <a href="https://github.com/vinay-winai/DataBeam" target="_blank" rel="noopener noreferrer" class="nav-icon-link" aria-label="DataBeam on GitHub" title="GitHub">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.55 0-.27-.01-1.17-.02-2.13-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.69 1.25 3.35.96.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.98 10.98 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.76-.01 3.14 0 .3.21.66.8.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+                    </a>
+                </nav>
+            </header>
+        </div>
+    </div>
 
+    <div class="container">
         <div class="top-notice">
-            <div>Please join this group to participate in Play Store closed testing:</div>
-            <a href="https://groups.google.com/g/databeam-closed-test" target="_blank" rel="noopener noreferrer">https://groups.google.com/g/databeam-closed-test</a>
+            <span>Android Play Store closed testing is open.</span>
+            <a class="top-notice-cta" href="https://groups.google.com/g/databeam-closed-test" target="_blank" rel="noopener noreferrer">Join closed testing →</a>
         </div>
 
         <main class="hero">
             <div class="badge" id="version-badge">Loading version...</div>
-            <p class="hero-lead">The Best Data Transfer App.</p>
+            <p class="hero-lead">Native Desktop &amp; Android Transfer</p>
             <h1 class="hero-title">Fast File Transfer,<br><span class="gradient-text">Without the Terminal.</span></h1>
             <p class="hero-subtitle">
-                DataBeam combines the convenience of <strong>Croc</strong> with the speed and resilience of <strong>Sendme</strong> on desktop and Android. Send files and text between your devices, with resumable transfers and QR sharing.
+                DataBeam combines the convenience of <strong>Croc</strong> with the speed and durability of <strong>Iroh Sendme</strong> on Windows, macOS, Linux, and Android — with resumable transfers across changing networks, paired devices, and direct Wi-Fi hotspot sharing.
             </p>
 
             <div class="download-section">
                 <p id="download-status" class="status-text">Fetching latest release...</p>
-                <a id="download-btn" href="https://github.com/vinay-winai/DataBeam/releases/latest" class="btn btn-primary">
+                <a id="download-btn" href="https://github.com/vinay-winai/DataBeam/releases/latest" class="btn-primary">
                     <span class="btn-text">Download DataBeam</span>
-                    <span class="btn-icon">↓</span>
+                    <span class="btn-icon" aria-hidden="true">↓</span>
                 </a>
-                <p id="secondary-download" class="status-text" style="display: none; margin-top: 8px; font-size: 0.85em; opacity: 0.8;"></p>
+                <p id="secondary-download" class="status-text secondary-status"></p>
 
-                
-                <div class="alt-downloads">
-                    <p>Also available for:</p>
-                    <div class="os-links" id="platform-downloads">
-                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/databeam_windows-x64.exe" id="link-windows">Windows</a> •
-                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/databeam_macos-universal.dmg" id="link-mac">macOS</a> •
-                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam-x86_64.AppImage" id="link-linux">Linux x64</a> •
-                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam-aarch64.AppImage" id="link-linux-arm64">Linux AArch64</a> •
-                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam_android-arm64.apk" id="link-android">Android APK</a>
+                <div class="alt-downloads" aria-label="Other platforms">
+                    <span class="alt-label">Other platforms</span>
+                    <div class="os-chips">
+                        <a href="#download-windows" class="os-chip" data-os-chip="windows" data-highlight-target="#download-windows">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 3.5 10.6 2.3v8.8H2V3.5Zm9.6-1.35L22 .7v10.4H11.6V2.15ZM2 12.1h8.6v8.9L2 19.8v-7.7Zm9.6 0H22v10.6l-10.4-1.45V12.1Z"/></svg>
+                            <span>Windows</span>
+                        </a>
+                        <a href="#download-mac" class="os-chip" data-os-chip="mac" data-highlight-target="#download-mac">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.37 12.7c-.02-2.16 1.77-3.2 1.85-3.25-1.01-1.47-2.58-1.67-3.14-1.7-1.34-.13-2.61.79-3.29.79-.68 0-1.73-.77-2.85-.75-1.46.02-2.82.85-3.57 2.16-1.52 2.64-.39 6.55 1.09 8.7.72 1.05 1.59 2.22 2.72 2.18 1.09-.04 1.5-.71 2.82-.71 1.32 0 1.69.71 2.84.69 1.18-.02 1.92-1.07 2.64-2.12.83-1.22 1.18-2.4 1.2-2.46-.03-.01-2.29-.88-2.31-3.53ZM14.2 6.32c.6-.73 1.01-1.74.9-2.75-.87.03-1.92.58-2.54 1.31-.56.65-1.05 1.68-.92 2.67.97.08 1.96-.49 2.56-1.23Z"/></svg>
+                            <span>macOS</span>
+                        </a>
+                        <a href="#download-linux" class="os-chip" data-os-chip="linux" data-highlight-target="#download-linux">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c-2.2 0-3.7 1.8-3.7 4.4 0 .9-.2 2-.8 3.2-.9 1.7-2.5 3.6-2.5 6 0 1.8.8 3.1 2 3.9-.3.4-.5.9-.5 1.4 0 .9.8 1.1 1.7 1.1h1.3c.7 0 1.2-.2 1.6-.6h1.8c.4.4.9.6 1.6.6h1.3c.9 0 1.7-.2 1.7-1.1 0-.5-.2-1-.5-1.4 1.2-.8 2-2.1 2-3.9 0-2.4-1.6-4.3-2.5-6-.6-1.2-.8-2.3-.8-3.2C15.7 3.8 14.2 2 12 2Zm-1.4 5a.8.8 0 1 1 0 1.6.8.8 0 0 1 0-1.6Zm2.8 0a.8.8 0 1 1 0 1.6.8.8 0 0 1 0-1.6ZM12 9.4c.9 0 1.7.4 1.7.9s-.8 1-1.7 1-1.7-.5-1.7-1 .8-.9 1.7-.9Zm0 3c2 0 3.5 1.9 3.5 4.2 0 1.5-.8 2.6-2 3.1H10.5c-1.2-.5-2-1.6-2-3.1 0-2.3 1.5-4.2 3.5-4.2Z"/></svg>
+                            <span>Linux</span>
+                        </a>
+                        <a href="#download-android" class="os-chip" data-os-chip="android" data-highlight-target="#download-android">
+                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.52 9.72 19.3 6.64a.5.5 0 0 0-.87-.5l-1.82 3.16a9.6 9.6 0 0 0-9.22 0L5.57 6.14a.5.5 0 1 0-.87.5l1.78 3.08A7.46 7.46 0 0 0 3 16h18a7.46 7.46 0 0 0-3.48-6.28ZM8.5 13.5a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm7 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2ZM4 17.5v3a1.5 1.5 0 0 0 3 0v-3H4Zm13 0v3a1.5 1.5 0 0 0 3 0v-3h-3Z"/></svg>
+                            <span>Android</span>
+                        </a>
                     </div>
+                    <a href="#downloads" class="all-downloads-link">View all builds &amp; checksums ↓</a>
                 </div>
             </div>
         </main>
 
+        <section class="preview-section" aria-label="App preview">
+            <div class="preview-stage">
+                <figure class="preview-frame">
+                    <img src="screenshots/preview/desktop-home.png" alt="DataBeam Desktop home screen showing Croc, Sendme, EasySendMe, Quick actions, and paired-device discovery" loading="lazy" width="618" height="848">
+                </figure>
+                <figure class="preview-frame preview-phone">
+                    <img src="screenshots/preview/mobile-send.jpg" alt="DataBeam Android send screen showing EasySendMe, custom code, 2FA toggle, and Send to device" loading="lazy" width="897" height="2000">
+                </figure>
+            </div>
+            <p class="preview-caption">Native Rust (<code>egui</code>) on Desktop and native Kotlin on Android — zero WebView or Electron overhead. <a href="https://github.com/vinay-winai/DataBeam#screenshot-gallery" target="_blank" rel="noopener noreferrer">Browse full screenshot gallery →</a></p>
+        </section>
+
         <section id="features" class="features">
-            <h2>Why DataBeam?</h2>
+            <div class="section-head">
+                <h2>Why DataBeam?</h2>
+                <p>Built for real-world networks, large batches, and everyday transfers without cloud lock-in.</p>
+            </div>
             <div class="feature-grid">
                 <div class="feature-card">
-                    <div class="feature-icon">👻</div>
-                    <h3>Free Forever</h3>
-                    <p>No signup, no cloud, and unlimited use. Transparent, direct, and completely free.</p>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                    </div>
+                    <h3>Free &amp; Private Forever</h3>
+                    <p>No signup, no developer servers, no analytics, and unlimited file sizes. Open source under AGPL-3.0.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">🚀</div>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+                    </div>
                     <h3>Native Performance</h3>
-                    <p>Native UI with no Tauri or WebView overhead — delivering lower avg CPU &amp; RAM, fewer disk writes, and minimal free space needed even with Croc &amp; full resumability.</p>
+                    <p>Rust Desktop and Kotlin Android UIs with no Tauri or WebView overhead — lower CPU, RAM, and disk writes.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">⚡</div>
-                    <h3>EasySendMe Mode</h3>
-                    <p>Combines Croc-style convenience with the modern improvements and raw speed of Sendme.</p>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>
+                    </div>
+                    <h3>Durable Resume</h3>
+                    <p>Pick up interrupted transfers after network drops, IP changes, restarts, or edited Croc batches with file-diff review.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">🛡️</div>
-                    <h3>Overwrite Protection</h3>
-                    <p>Automatic resolution of file conflicts using smart hash-matching. No manual renaming required.</p>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9"/><path d="M12 8v4l3 2"/><path d="m16 5 2 2 4-4"/></svg>
+                    </div>
+                    <h3>EasySendMe, Short Codes &amp; QR</h3>
+                    <p>Pairs Croc's 3-word or custom short codes and offline QR scanning with Iroh Sendme's direct P2P speed and roaming resilience.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">🔄</div>
-                    <h3>Auto-Retry System</h3>
-                    <p>On Desktop EasySendMe, connection failures automatically retry up to 3 times (immediate on sender; 30s–120s backoff on receiver).</p>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                    </div>
+                    <h3>Conflict-Safe Saves</h3>
+                    <p>Existing files are preserved automatically with safe renaming and hash checks — no accidental overwrites.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">📁</div>
-                    <h3>Multi-File Support</h3>
-                    <p>Easily select and transfer multiple files or entire folders at the same time.</p>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+                    </div>
+                    <h3>Paired Devices &amp; Hotspot</h3>
+                    <p>QR-pair once with rotating privacy keys (no global ID) and trigger temporary Android direct Wi-Fi hotspots for nearby transfers.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">💬</div>
-                    <h3>Send Text</h3>
-                    <p>Want to send a snippet across devices? Sending text is made possible via Croc.</p>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                    </div>
+                    <h3>Batches, Folders &amp; Text</h3>
+                    <p>Send multiple files, full folders, or UTF-8 text snippets at once, with duplicate-file skipping on send.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">📡</div>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></svg>
+                    </div>
                     <h3>Broadcast Mode</h3>
-                    <p>Acts like a lightweight file server. Multiple peers can download the same data simultaneously using your Sendme ticket.</p>
+                    <p>Keep sharing one Sendme ticket so multiple receivers can download the same files simultaneously.</p>
                 </div>
                 <div class="feature-card">
-                    <div class="feature-icon">🔑</div>
-                    <h3>Short Codes</h3>
-                    <p>Create completely custom transfer codes as short as 7 characters in Croc and EasySendMe modes.</p>
-                </div>
-                <div class="feature-card">
-                    <div class="feature-icon">📱</div>
-                    <h3>QR Code Handoff</h3>
-                    <p>Instantly generate QR codes for your transfer codes/tickets for frictionless mobile scanning.</p>
-                </div>
-                <div class="feature-card">
-                    <div class="feature-icon">✨</div>
-                    <h3>Native UI</h3>
-                    <p>A clean native workflow on Desktop and Android. No browser runtime needed.</p>
-                </div>
-                <div class="feature-card">
-                    <div class="feature-icon">🔗</div>
-                    <h3>Paired Devices &amp; Direct Wi-Fi</h3>
-                    <p>Pair once via QR with rotating privacy keys (no global ID), auto-accept trusted peers, or toggle a temporary Android direct Wi-Fi hotspot inside Send to device for proximate devices.</p>
-                </div>
-                <div class="feature-card">
-                    <div class="feature-icon">🎨</div>
+                    <div class="feature-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+                    </div>
                     <h3>4 Native Themes</h3>
-                    <p>Follow system, Light, Dark, or Original (black) across Desktop and Android, with vector icons, Quick Actions drawer, and sent/received Croc text history.</p>
-                </div>
-                <div class="feature-card">
-                    <div class="feature-icon">📜</div>
-                    <h3>Visible Logs</h3>
-                    <p>On Desktop, live transfer state and detailed logs are visible right inside the app (Android shows concise live status).</p>
+                    <p>Follow system, Light, Dark, or Original (black) across Desktop and Android, with vector icons and live logs.</p>
                 </div>
             </div>
         </section>
 
         <section id="comparison" class="comparison-section">
-            <h2>DataBeam vs DashBeam</h2>
+            <div class="section-head">
+                <h2>DataBeam vs DashBeam</h2>
+                <p>How DataBeam compares with DashBeam (AltSendme) across durability, privacy, and platform footprint.</p>
+            </div>
             <div class="table-container">
                 <table class="comparison-table">
                     <thead>
@@ -245,7 +271,7 @@
                         </tr>
                         <tr>
                             <td>Mobile app</td>
-                            <td><a class="comparison-download" href="https://github.com/vinay-winai/DataBeam/releases">Yes (Native Android)</a>; iOS: <a class="comparison-download" href="https://crocapp.dev/" target="_blank" rel="noopener noreferrer">https://crocapp.dev/</a></td>
+                            <td><a class="comparison-download" href="#download-android" data-highlight-target="#download-android">Yes (Native Android)</a>; iOS: <a class="comparison-download" href="https://crocapp.dev/" target="_blank" rel="noopener noreferrer">crocapp.dev</a></td>
                             <td>Yes (Android)</td>
                         </tr>
                         <tr>
@@ -278,12 +304,141 @@
             </div>
         </section>
 
-    <footer class="footer">
-        <p>&copy; GNU Affero General Public License v3.0 | DataBeam. Built around Croc and Sendme.</p>
-    </footer>
+        <section id="downloads" class="downloads-hub">
+            <div class="section-head">
+                <h2>All Downloads</h2>
+                <p>Pick your operating system and build type. Every release includes SHA-256 checksums on GitHub.</p>
+            </div>
+
+            <div class="downloads-grid">
+                <article id="download-windows" class="download-card">
+                    <div class="download-card-head">
+                        <div class="download-os-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24"><path d="M2 3.5 10.6 2.3v8.8H2V3.5Zm9.6-1.35L22 .7v10.4H11.6V2.15ZM2 12.1h8.6v8.9L2 19.8v-7.7Zm9.6 0H22v10.6l-10.4-1.45V12.1Z"/></svg>
+                        </div>
+                        <div>
+                            <h3>Windows</h3>
+                            <div class="download-card-meta">Windows 10 / 11 · Portable EXE</div>
+                        </div>
+                    </div>
+                    <div class="download-subtypes">
+                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/databeam_windows-x64.exe" id="link-windows" class="subtype-link">
+                            <span class="subtype-info">
+                                <span class="subtype-name">Windows x64 Portable</span>
+                                <span class="subtype-note">databeam_windows-x64.exe · Updates in place</span>
+                            </span>
+                            <span class="subtype-arrow" aria-hidden="true">↓</span>
+                        </a>
+                    </div>
+                </article>
+
+                <article id="download-mac" class="download-card">
+                    <div class="download-card-head">
+                        <div class="download-os-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24"><path d="M16.37 12.7c-.02-2.16 1.77-3.2 1.85-3.25-1.01-1.47-2.58-1.67-3.14-1.7-1.34-.13-2.61.79-3.29.79-.68 0-1.73-.77-2.85-.75-1.46.02-2.82.85-3.57 2.16-1.52 2.64-.39 6.55 1.09 8.7.72 1.05 1.59 2.22 2.72 2.18 1.09-.04 1.5-.71 2.82-.71 1.32 0 1.69.71 2.84.69 1.18-.02 1.92-1.07 2.64-2.12.83-1.22 1.18-2.4 1.2-2.46-.03-.01-2.29-.88-2.31-3.53ZM14.2 6.32c.6-.73 1.01-1.74.9-2.75-.87.03-1.92.58-2.54 1.31-.56.65-1.05 1.68-.92 2.67.97.08 1.96-.49 2.56-1.23Z"/></svg>
+                        </div>
+                        <div>
+                            <h3>macOS</h3>
+                            <div class="download-card-meta">Apple Silicon &amp; Intel · DMG</div>
+                        </div>
+                    </div>
+                    <div class="download-subtypes">
+                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/databeam_macos-aarch64.dmg" id="link-mac-arm64" class="subtype-link">
+                            <span class="subtype-info">
+                                <span class="subtype-name">Apple Silicon (M1–M4)</span>
+                                <span class="subtype-note">databeam_macos-aarch64.dmg · Smaller download</span>
+                            </span>
+                            <span class="subtype-arrow" aria-hidden="true">↓</span>
+                        </a>
+                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/databeam_macos-universal.dmg" id="link-mac" class="subtype-link">
+                            <span class="subtype-info">
+                                <span class="subtype-name">Universal (Intel &amp; Apple Silicon)</span>
+                                <span class="subtype-note">databeam_macos-universal.dmg</span>
+                            </span>
+                            <span class="subtype-arrow" aria-hidden="true">↓</span>
+                        </a>
+                    </div>
+                </article>
+
+                <article id="download-linux" class="download-card">
+                    <div class="download-card-head">
+                        <div class="download-os-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24"><path d="M12 2c-2.2 0-3.7 1.8-3.7 4.4 0 .9-.2 2-.8 3.2-.9 1.7-2.5 3.6-2.5 6 0 1.8.8 3.1 2 3.9-.3.4-.5.9-.5 1.4 0 .9.8 1.1 1.7 1.1h1.3c.7 0 1.2-.2 1.6-.6h1.8c.4.4.9.6 1.6.6h1.3c.9 0 1.7-.2 1.7-1.1 0-.5-.2-1-.5-1.4 1.2-.8 2-2.1 2-3.9 0-2.4-1.6-4.3-2.5-6-.6-1.2-.8-2.3-.8-3.2C15.7 3.8 14.2 2 12 2Zm-1.4 5a.8.8 0 1 1 0 1.6.8.8 0 0 1 0-1.6Zm2.8 0a.8.8 0 1 1 0 1.6.8.8 0 0 1 0-1.6ZM12 9.4c.9 0 1.7.4 1.7.9s-.8 1-1.7 1-1.7-.5-1.7-1 .8-.9 1.7-.9Zm0 3c2 0 3.5 1.9 3.5 4.2 0 1.5-.8 2.6-2 3.1H10.5c-1.2-.5-2-1.6-2-3.1 0-2.3 1.5-4.2 3.5-4.2Z"/></svg>
+                        </div>
+                        <div>
+                            <h3>Linux</h3>
+                            <div class="download-card-meta">AppImage only · Updates in place</div>
+                        </div>
+                    </div>
+                    <div class="download-subtypes">
+                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam-x86_64.AppImage" id="link-linux" class="subtype-link">
+                            <span class="subtype-info">
+                                <span class="subtype-name">x86_64 AppImage</span>
+                                <span class="subtype-note">DataBeam-x86_64.AppImage · Intel / AMD 64-bit</span>
+                            </span>
+                            <span class="subtype-arrow" aria-hidden="true">↓</span>
+                        </a>
+                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam-aarch64.AppImage" id="link-linux-arm64" class="subtype-link">
+                            <span class="subtype-info">
+                                <span class="subtype-name">ARM64 AppImage (AArch64)</span>
+                                <span class="subtype-note">DataBeam-aarch64.AppImage · ARM 64-bit</span>
+                            </span>
+                            <span class="subtype-arrow" aria-hidden="true">↓</span>
+                        </a>
+                    </div>
+                </article>
+
+                <article id="download-android" class="download-card">
+                    <div class="download-card-head">
+                        <div class="download-os-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24"><path d="M17.52 9.72 19.3 6.64a.5.5 0 0 0-.87-.5l-1.82 3.16a9.6 9.6 0 0 0-9.22 0L5.57 6.14a.5.5 0 1 0-.87.5l1.78 3.08A7.46 7.46 0 0 0 3 16h18a7.46 7.46 0 0 0-3.48-6.28ZM8.5 13.5a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm7 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2ZM4 17.5v3a1.5 1.5 0 0 0 3 0v-3H4Zm13 0v3a1.5 1.5 0 0 0 3 0v-3h-3Z"/></svg>
+                        </div>
+                        <div>
+                            <h3>Android</h3>
+                            <div class="download-card-meta">Android 8.0+ · ARM64</div>
+                        </div>
+                    </div>
+                    <div class="download-subtypes">
+                        <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/DataBeam_android-arm64.apk" id="link-android" class="subtype-link">
+                            <span class="subtype-info">
+                                <span class="subtype-name">Signed APK (ARM64)</span>
+                                <span class="subtype-note">DataBeam_android-arm64.apk · Direct install</span>
+                            </span>
+                            <span class="subtype-arrow" aria-hidden="true">↓</span>
+                        </a>
+                        <a href="https://groups.google.com/g/databeam-closed-test" target="_blank" rel="noopener noreferrer" class="subtype-link">
+                            <span class="subtype-info">
+                                <span class="subtype-name">Google Play Closed Testing</span>
+                                <span class="subtype-note">Join the Google Group to opt in</span>
+                            </span>
+                            <span class="subtype-arrow" aria-hidden="true">→</span>
+                        </a>
+                    </div>
+                </article>
+            </div>
+
+            <div class="downloads-meta-bar">
+                <span><strong>Looking for iOS?</strong> Not yet available — try <a href="https://crocapp.dev/" target="_blank" rel="noopener noreferrer">CrocApp</a> for Croc transfers on iPhone and iPad.</span>
+                <div class="meta-links">
+                    <a href="https://github.com/vinay-winai/DataBeam/releases/latest/download/SHA256SUMS.txt" id="link-checksums">SHA256SUMS.txt</a>
+                    <a href="https://github.com/vinay-winai/DataBeam/releases" id="link-all-releases">All GitHub Releases →</a>
+                </div>
+            </div>
+        </section>
+
+        <footer class="footer">
+            <div class="footer-links">
+                <a href="#downloads">Downloads</a>
+                <a href="how-to-use.html">How to use</a>
+                <a href="privacy.html">Privacy</a>
+                <a href="https://github.com/vinay-winai/DataBeam/blob/main/troubleshoot.md" target="_blank" rel="noopener noreferrer">Troubleshoot</a>
+                <a href="https://github.com/vinay-winai/DataBeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+            </div>
+            <p>&copy; GNU Affero General Public License v3.0 · DataBeam. Built around Croc and Sendme.</p>
+        </footer>
     </div>
-    
-<nav aria-label="Main site" style="padding:24px 16px;text-align:center"><a href="https://wisesloth.pages.dev/" style="color:inherit;text-decoration:underline;text-underline-offset:4px">← Back to home</a></nav>
+
+    <nav aria-label="Main site" class="footer-home"><a href="https://wisesloth.pages.dev/">← Back to home</a></nav>
     <script src="script.js"></script>
 </body>
 </html>

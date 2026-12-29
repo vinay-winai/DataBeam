@@ -106,25 +106,31 @@
         <div class="glow glow-2"></div>
     </div>
 
-    <div class="container">
-        <header class="header">
-            <div class="logo">
-                <a href="./" style="display:flex;align-items:center;gap:12px;color:inherit;text-decoration:none;">
-                    <svg width="32" height="32" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <div class="site-header">
+        <div class="container">
+            <header class="header">
+                <a href="./" class="logo" aria-label="DataBeam home">
+                    <svg width="30" height="30" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                         <circle cx="50" cy="50" r="48" fill="#000000" />
                         <circle cx="50" cy="50" r="42" stroke="#ff4500" stroke-width="6" fill="none" />
                         <path d="M35 65 L65 35 M65 35 L48 35 M65 35 L65 52" stroke="#ff4500" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
                     </svg>
                     <span>DataBeam</span>
                 </a>
-            </div>
-            <nav class="nav">
-                <a href="./">Home</a>
-                <a href="how-to-use.html">How to use</a>
-                <a href="privacy.html">Privacy</a>
-                <a href="https://github.com/vinay-winai/DataBeam" target="_blank">GitHub</a>
-            </nav>
-        </header>
+                <nav class="nav" aria-label="Primary navigation">
+                    <a href="./">Home</a>
+                    <a href="./#downloads">Downloads</a>
+                    <a href="how-to-use.html" aria-current="page">How to use</a>
+                    <a href="privacy.html">Privacy</a>
+                    <a href="https://github.com/vinay-winai/DataBeam" target="_blank" rel="noopener noreferrer" class="nav-icon-link" aria-label="DataBeam on GitHub" title="GitHub">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.55 0-.27-.01-1.17-.02-2.13-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.69 1.25 3.35.96.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.98 10.98 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.25 5.67.41.35.78 1.05.78 2.12 0 1.53-.01 2.76-.01 3.14 0 .3.21.66.8.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+                    </a>
+                </nav>
+            </header>
+        </div>
+    </div>
+
+    <div class="container">
 
         <main class="guide-wrap">
             <h1>How to Use DataBeam</h1>

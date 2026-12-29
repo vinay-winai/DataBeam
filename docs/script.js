@@ -10,6 +10,7 @@ const FALLBACK_LATEST_RELEASE = {
         { name: "databeam_macos-aarch64.dmg", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_macos-aarch64.dmg` },
         { name: "DataBeam-x86_64.AppImage", browser_download_url: `${LATEST_DOWNLOAD_BASE}/DataBeam-x86_64.AppImage` },
         { name: "DataBeam-aarch64.AppImage", browser_download_url: `${LATEST_DOWNLOAD_BASE}/DataBeam-aarch64.AppImage` },
+        { name: "SHA256SUMS.txt", browser_download_url: `${LATEST_DOWNLOAD_BASE}/SHA256SUMS.txt` },
     ],
 };
 
@@ -31,6 +32,14 @@ function androidApkUrl() {
         || `${LATEST_DOWNLOAD_BASE}/DataBeam_android-arm64.apk`;
 }
 
+function syncPlatformChips() {
+    if (typeof document.querySelectorAll !== "function") return;
+    const chips = document.querySelectorAll("[data-os-chip]");
+    chips.forEach(chip => {
+        chip.hidden = gUserOS !== "unknown" && chip.dataset.osChip === gUserOS;
+    });
+}
+
 function showAndroidDownload() {
     const button = document.getElementById("download-btn");
     button.href = androidApkUrl();
@@ -39,7 +48,11 @@ function showAndroidDownload() {
     const badge = document.getElementById("version-badge");
     if (badge) badge.textContent = gReleaseData?.tag_name || "Latest Release";
     const secondary = document.getElementById("secondary-download");
-    if (secondary) { secondary.style.display = "block"; secondary.textContent = "Native Android app. Download the APK to install."; }
+    if (secondary) {
+        secondary.style.display = "block";
+        secondary.textContent = "Native Android app. Download the APK to install.";
+    }
+    syncPlatformChips();
 }
 
 let gReleaseData = null;
@@ -53,7 +66,6 @@ async function fetchLatestRelease() {
         const data = await response.json();
         gReleaseData = data;
 
-        // Update version badge if exists
         const badge = document.getElementById("version-badge");
         if (badge && data.tag_name) {
             badge.textContent = `${data.tag_name} Now Available`;
@@ -105,13 +117,12 @@ function detectHintArch(cpu) {
 async function setupOSLinks() {
     gUserOS = detectOS();
     gUserArch = detectUserAgentArch(window.navigator.userAgent);
-    
-    // Set fallback GitHub page link if JS fails or API fails
+
     const mainBtn = document.getElementById("download-btn");
     mainBtn.href = "https://github.com/vinay-winai/DataBeam/releases/latest";
+    syncPlatformChips();
     if (gUserOS === "android") showAndroidDownload();
-    // Some browsers hide the CPU in the user agent. Use client hints when
-    // available; explicit architecture links remain available in all browsers.
+
     if (["linux", "android"].includes(gUserOS) && window.navigator.userAgentData?.getHighEntropyValues) {
         try {
             const cpu = await window.navigator.userAgentData.getHighEntropyValues(["architecture", "bitness"]);
@@ -122,6 +133,7 @@ async function setupOSLinks() {
 }
 
 function updateDownloadLinks() {
+    syncPlatformChips();
     document.getElementById("link-android").href = androidApkUrl();
     if (gUserOS === "android") showAndroidDownload();
     if (!gReleaseData || !Array.isArray(gReleaseData.assets)) return;
@@ -129,6 +141,7 @@ function updateDownloadLinks() {
     let windowsAsset = null;
     let macUnivAsset = null;
     let macAarchAsset = null;
+    let checksumsAsset = null;
     const linuxAssets = { x64: null, arm64: null };
 
     gReleaseData.assets.forEach(asset => {
@@ -136,7 +149,6 @@ function updateDownloadLinks() {
         const name = asset.name.toLowerCase();
         const safeUrl = safeGithubUrl(asset.browser_download_url);
         if (!safeUrl) return;
-        // Matching rules for DataBeam binaries
         if (name.endsWith(".exe")) {
             if (!windowsAsset || name === "databeam_windows-x64.exe") windowsAsset = safeUrl;
         } else if (name.includes("macos-universal")) {
@@ -145,6 +157,8 @@ function updateDownloadLinks() {
             if (!macAarchAsset || name === "databeam_macos-aarch64.dmg") macAarchAsset = safeUrl;
         } else if (name.includes("mac") || name.includes("darwin")) {
             if (!macUnivAsset) macUnivAsset = safeUrl;
+        } else if (name === "sha256sums.txt") {
+            checksumsAsset = safeUrl;
         } else {
             const arch = name.includes("aarch64") || name.includes("arm64")
                 ? "arm64"
@@ -161,13 +175,17 @@ function updateDownloadLinks() {
         }
     });
 
-    // If an asset wasn't found, fallback to the main release page
     const releaseUrl = safeGithubUrl(gReleaseData.html_url) || FALLBACK_LATEST_RELEASE.html_url;
 
     document.getElementById("link-windows").href = windowsAsset || releaseUrl;
     document.getElementById("link-mac").href = macUnivAsset || macAarchAsset || releaseUrl;
+    const macArmLink = document.getElementById("link-mac-arm64");
+    if (macArmLink) macArmLink.href = macAarchAsset || releaseUrl;
     document.getElementById("link-linux").href = linuxAssets.x64 || releaseUrl;
     document.getElementById("link-linux-arm64").href = linuxAssets.arm64 || releaseUrl;
+    const checksumLink = document.getElementById("link-checksums");
+    if (checksumLink) checksumLink.href = checksumsAsset || releaseUrl;
+
     if (gUserOS === "android") return;
     const linuxAppAsset = linuxAssets[gUserArch];
 
@@ -198,8 +216,6 @@ function updateDownloadLinks() {
             secStatus.textContent = "On Apple Silicon? ";
             const aarchLink = document.createElement("a");
             aarchLink.href = macAarchAsset;
-            aarchLink.style.color = "#ff8c00";
-            aarchLink.style.textDecoration = "underline";
             aarchLink.textContent = "Get aarch64 build for smaller app size";
             secStatus.appendChild(aarchLink);
         }
@@ -210,7 +226,7 @@ function updateDownloadLinks() {
             statusText.textContent = `${versionPrefix} (Linux ${archLabel})`;
             btnText.textContent = `Download Linux ${archLabel} AppImage`;
         } else if (!gUserArch) {
-            autoUrl = "#platform-downloads";
+            autoUrl = "#download-linux";
             statusText.textContent = "Choose your Linux architecture below.";
             btnText.textContent = "Choose Linux architecture";
         } else {
@@ -219,7 +235,7 @@ function updateDownloadLinks() {
             btnText.textContent = "View Linux downloads";
         }
     } else {
-        autoUrl = releaseUrl; // fallback
+        autoUrl = releaseUrl;
         statusText.textContent = `${versionPrefix} (Cross-Platform)`;
         btnText.textContent = "View Latest Release";
     }
@@ -227,8 +243,34 @@ function updateDownloadLinks() {
     mainBtn.href = autoUrl;
 }
 
-// Initialize
+function highlightTargetCard(hash) {
+    if (typeof document.querySelectorAll !== "function") return;
+    if (!hash || !hash.startsWith("#download-")) return;
+    const card = document.querySelector(hash);
+    if (!card) return;
+    document.querySelectorAll(".download-card.is-highlighted").forEach(el => {
+        el.classList.remove("is-highlighted");
+    });
+    // Restart animation cleanly if the same OS chip is clicked twice.
+    void card.offsetWidth;
+    card.classList.add("is-highlighted");
+}
+
+function bindDownloadCardHighlights() {
+    if (typeof document.querySelectorAll !== "function") return;
+    document.querySelectorAll("[data-highlight-target]").forEach(link => {
+        link.addEventListener("click", () => {
+            const target = link.getAttribute("data-highlight-target");
+            if (target) highlightTargetCard(target);
+        });
+    });
+    if (window.location?.hash) {
+        highlightTargetCard(window.location.hash);
+    }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+    bindDownloadCardHighlights();
     setupOSLinks();
     fetchLatestRelease();
 });
