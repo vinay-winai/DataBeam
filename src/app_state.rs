@@ -1092,6 +1092,9 @@ impl DataBeamApp {
     }
 
     pub(crate) fn engine_color(&self) -> Color32 {
+        if self.is_basic_mode() {
+            return EAZYSENDME_COLOR;
+        }
         match self.selected_tool {
             SelectedTool::Croc => CROC_COLOR,
             SelectedTool::Sendme => SENDME_COLOR,

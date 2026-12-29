@@ -1714,7 +1714,7 @@ class MainActivity:ComponentActivity() {
         })
         selectTab("receive");code.setText(parsed.value)
     }
-    private fun engineAccent(mode:String)=when(mode){
+    private fun engineAccent(mode:String)=if(AppSettings.isBasicProfile(this))brandAccent else when(mode){
         "Croc"->Color.rgb(87,214,36)
         "Sendme"->Color.rgb(11,131,230)
         "EasySendMe"->Color.rgb(214,66,36)

@@ -6214,4 +6214,18 @@ fn onboarding_esm_hint_and_basic_quick_actions_render() {
     for expected in ["Send to web browser", "Show pairing QR", "Enter pairing code", "Visible to nearby"] {
         assert!(popup_text.contains(expected), "missing {expected:?} in Basic Quick actions popup: {popup_text}");
     }
+
+    // Basic mode pins engine_color() to EAZYSENDME_COLOR regardless of underlying tool.
+    use crate::{CROC_COLOR, EAZYSENDME_COLOR, SENDME_COLOR};
+    for tool in [SelectedTool::Croc, SelectedTool::Sendme, SelectedTool::EazySendme] {
+        app.selected_tool = tool;
+        assert_eq!(app.engine_color(), EAZYSENDME_COLOR, "Basic leaked color for {tool:?}");
+    }
+    app.apply_ui_mode(UiMode::Advanced);
+    app.selected_tool = SelectedTool::Croc;
+    assert_eq!(app.engine_color(), CROC_COLOR);
+    app.selected_tool = SelectedTool::Sendme;
+    assert_eq!(app.engine_color(), SENDME_COLOR);
+    app.selected_tool = SelectedTool::EazySendme;
+    assert_eq!(app.engine_color(), EAZYSENDME_COLOR);
 }

@@ -1255,9 +1255,8 @@ impl DataBeamApp {
                     ui.horizontal(|ui| {
                         let is_text = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
                         let is_group = self.selected_tool == SelectedTool::Sendme && self.basic_broadcast_mode;
-                        let active_color = if self.croc_browser_send { CROC_COLOR } else { EAZYSENDME_COLOR };
-                        let files_color = if !is_text && (self.croc_browser_send || !is_group) { active_color } else { p.bg_button_muted };
-                        let text_color = if is_text { active_color } else { p.bg_button_muted };
+                        let files_color = if !is_text && (self.croc_browser_send || !is_group) { EAZYSENDME_COLOR } else { p.bg_button_muted };
+                        let text_color = if is_text { EAZYSENDME_COLOR } else { p.bg_button_muted };
                         if accent_button_sized(ui, "Files", files_color, Vec2::new(82.0, 28.0)).clicked()
                             && (is_text || is_group)
                         {
@@ -2135,10 +2134,14 @@ impl DataBeamApp {
 
         match &self.transfer_state {
             TransferState::Idle => {
-                let (color, label) = match self.selected_tool {
-                    SelectedTool::Croc => (CROC_COLOR, "Receive"),
-                    SelectedTool::Sendme => (SENDME_COLOR, "Receive"),
-                    SelectedTool::EazySendme => (EAZYSENDME_COLOR, "Receive"),
+                let (color, label) = if is_basic {
+                    (EAZYSENDME_COLOR, "Receive")
+                } else {
+                    match self.selected_tool {
+                        SelectedTool::Croc => (CROC_COLOR, "Receive"),
+                        SelectedTool::Sendme => (SENDME_COLOR, "Receive"),
+                        SelectedTool::EazySendme => (EAZYSENDME_COLOR, "Receive"),
+                    }
                 };
                 if accent_button(ui, label, color).clicked() {
                     self.start_receive(false);
