@@ -473,23 +473,31 @@ impl DataBeamApp {
                             self.show_toast(msg.to_string(), WARNING);
                             return;
                         }
-                        let (binary, resume_relay, resume_relay_password) = if entry.ready_to_save {
-                            (String::new(), None, None)
+                        let (binary, resume_relay, resume_relay_password, no_local) = if entry.ready_to_save {
+                            (String::new(), None, None, false)
                         } else {
                             let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
                                 self.show_toast(if is_basic { "Backup transfer component is unavailable." } else { "Croc not found" }.to_string(), ERROR);
                                 return;
                             };
-                            let (resume_relay, resume_relay_password) =
+                            let (resume_relay, resume_relay_password, no_local) =
                                 match self.active_custom_croc_relay_and_password() {
-                                    Ok(Some((ep, pass))) => (Some(ep), pass),
-                                    Ok(None) => (parsed.relay.clone(), None),
+                                    Ok(Some((ep, pass))) => (Some(ep), pass, false),
+                                    Ok(None) => {
+                                        let hotspot_relay = self
+                                            .pairing
+                                            .active_local_wifi
+                                            .as_ref()
+                                            .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
+                                        let is_hotspot = hotspot_relay.is_some();
+                                        (hotspot_relay.or_else(|| parsed.relay.clone()), None, is_hotspot)
+                                    }
                                     Err(error) => {
                                         self.show_toast(error, ERROR);
                                         return;
                                     }
                                 };
-                            (binary, resume_relay, resume_relay_password)
+                            (binary, resume_relay, resume_relay_password, no_local)
                         };
                         let entry_ready_to_save = entry.ready_to_save;
                         self.refresh_vpn_status();
@@ -511,6 +519,7 @@ impl DataBeamApp {
                             allow_peer_vpn_wait,
                             resume_relay,
                             resume_relay_password,
+                            no_local,
                             pake_mode: parsed.pake_mode.clone(),
                             alternate_relay_wait: alternate_wait,
                             wait_duration,
@@ -662,10 +671,11 @@ impl DataBeamApp {
                 allow_peer_vpn_wait: req.allow_peer_vpn_wait,
                 relay: req.resume_relay,
                 relay_password: req.resume_relay_password,
+                no_local: req.no_local,
                 pake_mode: req.pake_mode,
                 alternate_relay_wait: Some(req.alternate_relay_wait),
                 reconnect_timeout: Some(req.wait_duration),
-                network_watch: Some(self.croc_network_watch(true)),
+                network_watch: Some(self.croc_network_watch(!req.no_local)),
                 ..Default::default()
             },
         ) {

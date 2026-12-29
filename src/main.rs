@@ -476,6 +476,7 @@ struct PendingCrocResume {
     allow_peer_vpn_wait: bool,
     resume_relay: Option<String>,
     resume_relay_password: Option<String>,
+    no_local: bool,
     pake_mode: Option<String>,
     alternate_relay_wait: std::time::Duration,
     wait_duration: std::time::Duration,
