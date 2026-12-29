@@ -1255,21 +1255,22 @@ impl DataBeamApp {
                     ui.horizontal(|ui| {
                         let is_text = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
                         let is_group = self.selected_tool == SelectedTool::Sendme && self.basic_broadcast_mode;
-                        let files_color = if !is_text && !is_group && !self.croc_browser_send { EAZYSENDME_COLOR } else { p.bg_button_muted };
-                        let text_color = if is_text { EAZYSENDME_COLOR } else { p.bg_button_muted };
+                        let active_color = if self.croc_browser_send { CROC_COLOR } else { EAZYSENDME_COLOR };
+                        let files_color = if !is_text && (self.croc_browser_send || !is_group) { active_color } else { p.bg_button_muted };
+                        let text_color = if is_text { active_color } else { p.bg_button_muted };
                         if accent_button_sized(ui, "Files", files_color, Vec2::new(82.0, 28.0)).clicked()
-                            && (is_text || is_group || self.croc_browser_send)
+                            && (is_text || is_group)
                         {
                             self.croc_text_mode = false;
-                            self.croc_browser_send = false;
                             self.basic_broadcast_mode = false;
                             self.basic_restored_tool = None;
-                            self.selected_tool = SelectedTool::EazySendme;
+                            if !self.croc_browser_send {
+                                self.selected_tool = SelectedTool::EazySendme;
+                            }
                         }
                         if accent_button_sized(ui, "Text", text_color, Vec2::new(82.0, 28.0)).clicked() && !is_text {
                             self.send_items.clear();
                             self.basic_broadcast_mode = false;
-                            self.croc_browser_send = false;
                             self.basic_restored_tool = None;
                             self.croc_text_mode = true;
                             self.selected_tool = SelectedTool::Croc;
@@ -1294,7 +1295,20 @@ impl DataBeamApp {
         if self.selected_tool == SelectedTool::Croc && self.croc_browser_send {
             ui.add_space(6.0);
             card_frame(ui, |ui| {
-                ui.label(RichText::new("Share with a browser").strong().color(p.text_primary));
+                horizontal_center_row(ui, 24.0, |ui| {
+                    ui.label(RichText::new("Share with a browser").strong().color(p.text_primary));
+                    if is_basic && self.transfer_state == TransferState::Idle {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if tone_button(ui, "Back", None, SemanticTone::Ghost, ButtonSize::Small).clicked() {
+                                self.croc_browser_send = false;
+                                self.croc_text_mode = false;
+                                self.basic_broadcast_mode = false;
+                                self.basic_restored_tool = None;
+                                self.selected_tool = SelectedTool::EazySendme;
+                            }
+                        });
+                    }
+                });
                 ui.label(
                     RichText::new("Choose files or text below, start sending, then share the browser link or let the receiver scan the QR code.")
                         .size(12.0)
