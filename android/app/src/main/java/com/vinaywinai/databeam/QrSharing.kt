@@ -6,7 +6,7 @@ import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 
 object QrSharing {
-    data class Payload(val value:String,val sendme:Boolean,val crocLink:Boolean=false,val easySendMe:Boolean=false,val peerVpn:Boolean=false,val pakeMode:String="",val relay:String="")
+    data class Payload(val value:String,val sendme:Boolean,val crocLink:Boolean=false,val easySendMe:Boolean=false,val peerVpn:Boolean=false,val pakeMode:String="",val relay:String="",val browserLink:Boolean=false)
     fun easySendMeCode(text:String):String? {
         val value=text.trim()
         if(!value.endsWith("-esm",ignoreCase=true))return null
@@ -84,6 +84,38 @@ object QrSharing {
         return try { URLDecoder.decode(encoded,"UTF-8") } catch(_:IllegalArgumentException) { error(errorMessage) }
     }
 
+    private fun parseHttpHost(rawAuthority:String):String? {
+        if(rawAuthority.isEmpty() || rawAuthority.any{it=='@' || it=='\\' || it.isWhitespace()})return null
+        val host:String
+        val port:String?
+        if(rawAuthority.startsWith('[')){
+            val close=rawAuthority.indexOf(']')
+            if(close<0)return null
+            host=rawAuthority.substring(1,close)
+            val after=rawAuthority.substring(close+1)
+            port=when{
+                after.isEmpty()->null
+                after.startsWith(':')->after.substring(1)
+                else->return null
+            }
+        } else {
+            val colon=rawAuthority.indexOf(':')
+            if(colon>=0){
+                host=rawAuthority.substring(0,colon)
+                port=rawAuthority.substring(colon+1)
+            } else {
+                host=rawAuthority
+                port=null
+            }
+        }
+        if(port!=null){
+            if(port.isEmpty() || !port.all{it in '0'..'9'})return null
+            val portNum=port.toIntOrNull() ?: return null
+            if(portNum !in 1..65535)return null
+        }
+        return host.takeIf{it.isNotEmpty()}?.lowercase()
+    }
+
     fun matrix(value:String)=QRCodeWriter().encode(value,BarcodeFormat.QR_CODE,640,640,mapOf(EncodeHintType.CHARACTER_SET to "UTF-8"))
     fun parse(raw:String):Payload {
         val text=raw.trim()
@@ -105,18 +137,21 @@ object QrSharing {
             val slashIdx=authorityAndPath.indexOf('/')
             val rawAuthority=if(slashIdx>=0) authorityAndPath.substring(0,slashIdx) else authorityAndPath
             val rawPath=if(slashIdx>=0) authorityAndPath.substring(slashIdx+1) else ""
-            if((scheme=="https" || scheme=="http") && rawAuthority.substringBefore(':').lowercase()=="app.dashbeam.net") {
+            val httpHost=if(scheme=="https" || scheme=="http") parseHttpHost(rawAuthority) else null
+            if((scheme=="https" || scheme=="http") && httpHost=="app.dashbeam.net") {
                 require(rawPath in listOf("receive","receive/")){"This DashBeam link has no Sendme ticket"}
                 val ticket=queryParam(rawQuery,"ticket","Invalid Sendme ticket")
                     ?: error("This DashBeam link has no Sendme ticket")
                 require(isValidSendmeTicket(ticket)){"Invalid Sendme ticket"}
                 return Payload(ticket,sendme=true)
             }
+            var browserLink=false
             val value=when(scheme) {
                 "https","http" -> {
-                    val host=rawAuthority.substringBefore(':').lowercase()
+                    val host=httpHost.orEmpty()
                     val webCrocHost=host in listOf("getcroc.com","www.getcroc.com","crocapp.dev","www.crocapp.dev")
                     require(webCrocHost){"This QR contains an unsupported link. Scan a Croc code or Sendme ticket."}
+                    browserLink=host in listOf("getcroc.com","www.getcroc.com")
                     val validReceivePath=rawPath in listOf("","r","r/")
                     queryParam(rawQuery,"code")
                         ?: rawFrag?.takeIf{it.isNotEmpty() && validReceivePath}?.let{percentDecode(it)}
@@ -153,7 +188,7 @@ object QrSharing {
             } else ""
             val peerVpn=queryParam(rawQuery,"vpn")?.trim()?.lowercase() in listOf("1","true")
             require(value.isNotBlank() && value.length>=7 && !value.any{it=='\n' || it=='\r' || it=='\u0000'}){"Invalid Croc sharing code"}
-            return Payload(value,false,true,peerVpn=peerVpn,pakeMode=pakeMode,relay=relay)
+            return Payload(value,false,true,peerVpn=peerVpn,pakeMode=pakeMode,relay=relay,browserLink=browserLink)
         }
         require(!text.contains("://") && text.length>=7 && !text.any{it.isWhitespace() || it=='\u0000'}){"This QR is not a sharing code or Sendme ticket"}
         return Payload(text,text.startsWith("blob"))

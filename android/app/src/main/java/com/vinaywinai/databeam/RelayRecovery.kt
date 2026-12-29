@@ -323,9 +323,17 @@ object RelayRecovery {
     fun easySendMeSendCandidates(code: String): List<String> = currentPool.easySendMeSendCandidates(code)
     fun easySendMeReceiveCandidates(code: String): List<String> = currentPool.easySendMeReceiveCandidates(code)
 
-    internal fun isKnownPublicRelay(raw: String, pool: RelayPool = currentPool): Boolean {
+    internal fun isKnownPublicCrocRelay(raw: String, pool: RelayPool = currentPool): Boolean {
         val candidate = normalizeRelayForMatch(raw) ?: return false
-        return (pool.relays + pool.esmRelays + DEFAULT_RELAYS + listOf("croc.schollz.com:9009"))
+        return (pool.relays + DEFAULT_RELAYS + listOf("croc.schollz.com:9009"))
+            .mapNotNull(::normalizeRelayForMatch)
+            .any { it == candidate }
+    }
+
+    internal fun isKnownPublicRelay(raw: String, pool: RelayPool = currentPool): Boolean {
+        if (isKnownPublicCrocRelay(raw, pool)) return true
+        val candidate = normalizeRelayForMatch(raw) ?: return false
+        return pool.esmRelays
             .mapNotNull(::normalizeRelayForMatch)
             .any { it == candidate }
     }

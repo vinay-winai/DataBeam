@@ -1188,8 +1188,7 @@ class TransferService : Service() {
             val baseCandidates=if(isEasyMode) RelayRecovery.easySendMeReceiveCandidates(code) else RelayRecovery.receiveCandidates(code)
             val publicHint=if(!isEasyMode) {
                 c.optString("preferredPublicRelay").trim().takeIf { hint ->
-                    hint.isNotEmpty() && (RelayRecovery.relays.any { it.equals(hint,ignoreCase=true) } ||
-                        hint.equals("croc.schollz.com:9009",ignoreCase=true))
+                    hint.isNotEmpty() && RelayRecovery.isKnownPublicCrocRelay(hint)
                 }
             } else null
             if(publicHint!=null) {

@@ -1835,7 +1835,20 @@ impl DataBeamApp {
                 }
 
                 if self.selected_tool == SelectedTool::Croc {
-                    self.show_custom_relay_active_row(ui, 6.0, 4.0);
+                    if !is_basic
+                        && self.custom_croc_relay().is_some()
+                        && browser_public_relay_override(&self.receive_code).is_some()
+                    {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("This browser link uses public relays only. Your custom relay will be skipped for this transfer.")
+                                .size(11.5)
+                                .color(WARNING),
+                        );
+                        ui.add_space(4.0);
+                    } else {
+                        self.show_custom_relay_active_row(ui, 6.0, 4.0);
+                    }
                 }
                 ui.add_space(3.0);
                 if self.selected_tool == SelectedTool::EazySendme {

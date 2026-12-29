@@ -2890,7 +2890,14 @@ impl DataBeamApp {
         } else {
             self.selected_tool
         };
-        let allow_lan_croc = self.allows_offline_lan_croc(effective_tool, false) || self.pairing.active_local_wifi.is_some();
+        let browser_public_relay = (effective_tool == SelectedTool::Croc)
+            .then(|| browser_public_relay_override(&self.receive_code))
+            .flatten();
+        let allow_lan_croc = if browser_public_relay.is_some() {
+            self.pairing.active_local_wifi.is_some()
+        } else {
+            self.allows_offline_lan_croc(effective_tool, false) || self.pairing.active_local_wifi.is_some()
+        };
         if !self.check_not_updating_and_online(online_verified, allow_lan_croc, effective_tool, is_auto) {
             return;
         }
@@ -2959,7 +2966,7 @@ impl DataBeamApp {
                 self.show_toast(reason, WARNING);
                 return;
             }
-            if is_basic {
+            if is_basic || browser_public_relay.is_some() {
                 None
             } else {
                 match self.active_custom_croc_relay_and_password() {

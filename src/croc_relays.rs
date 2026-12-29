@@ -238,17 +238,37 @@ pub fn is_loopback_relay_endpoint(raw: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-pub fn is_known_public_relay_in_pool(raw: &str, pool: &CrocRelayPool) -> bool {
+pub fn is_known_public_croc_relay_in_pool(raw: &str, pool: &CrocRelayPool) -> bool {
     let Some(candidate) = normalize_relay_for_match(raw) else {
         return false;
     };
     pool.relays
         .iter()
-        .chain(pool.esm_relays.iter())
         .map(String::as_str)
         .chain(DEFAULT_CROC_PUBLIC_RELAYS.iter().copied())
-        .chain(DEFAULT_CROC_ESM_RELAYS.iter().copied())
         .chain(std::iter::once("croc.schollz.com:9009"))
+        .filter_map(normalize_relay_for_match)
+        .any(|known| known == candidate)
+}
+
+pub fn is_known_public_croc_relay(raw: &str) -> bool {
+    let pool = active_pool_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    is_known_public_croc_relay_in_pool(raw, &pool)
+}
+
+pub fn is_known_public_relay_in_pool(raw: &str, pool: &CrocRelayPool) -> bool {
+    if is_known_public_croc_relay_in_pool(raw, pool) {
+        return true;
+    }
+    let Some(candidate) = normalize_relay_for_match(raw) else {
+        return false;
+    };
+    pool.esm_relays
+        .iter()
+        .map(String::as_str)
+        .chain(DEFAULT_CROC_ESM_RELAYS.iter().copied())
         .filter_map(normalize_relay_for_match)
         .any(|known| known == candidate)
 }

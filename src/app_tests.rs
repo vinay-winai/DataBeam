@@ -4108,6 +4108,7 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
             relay: Some("3.getcroc.com:9009".into()),
             peer_vpn: true,
             pake_mode: Some("pq".into()),
+            browser_link: true,
         }
     );
     assert_eq!(
@@ -4126,6 +4127,7 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
             relay: None,
             peer_vpn: false,
             pake_mode: None,
+            browser_link: false,
         }
     );
     let blob = super::parse_croc_receive_input("blobafake1234");
@@ -4158,6 +4160,10 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
         Some("Croc transfer feature pake=weird is not yet supported.")
     );
     assert_eq!(
+        super::unsupported_croc_link_feature("https://example.com/?pake=weird"),
+        None
+    );
+    assert_eq!(
         super::parse_croc_receive_input("https://crocapp.dev/faq#privacy").code,
         "https://crocapp.dev/faq#privacy"
     );
@@ -4178,6 +4184,45 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
     assert_eq!(super::normalize_sendme_ticket(&format!("https://app.dashbeam.net/?ticket={dash_ticket}")), None);
     assert_eq!(super::normalize_sendme_ticket("https://app.dashbeam.net/receive?ticket=blobshort"), None);
     assert_eq!(super::normalize_sendme_ticket("https://app.dashbeam.net/receive?ticket=blobUPPERCASE0123456789"), None);
+    assert_eq!(
+        super::browser_public_relay_override("https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009").as_deref(),
+        Some("3.getcroc.com:9009")
+    );
+    assert_eq!(
+        super::browser_public_relay_override("https://www.getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009").as_deref(),
+        Some("3.getcroc.com:9009")
+    );
+    assert_eq!(
+        super::browser_public_relay_override("https://getcroc.com/?code=goodboy&relay=10.0.0.5%3A9109"),
+        None
+    );
+    assert_eq!(
+        super::browser_public_relay_override("https://getcroc.com/?code=goodboy&relay=144.225.80.238%3A9009"),
+        None
+    );
+    assert_eq!(
+        super::browser_public_relay_override("https://crocapp.dev/r/?code=goodboy&relay=3.getcroc.com%3A9009"),
+        None
+    );
+    assert_eq!(super::browser_public_relay_override("https://getcroc.com/?code=goodboy"), None);
+    assert_eq!(
+        super::browser_public_relay_override("https://getcroc.com:443/?code=goodboy&relay=3.getcroc.com%3A9009").as_deref(),
+        Some("3.getcroc.com:9009")
+    );
+    for spoof in [
+        "https://getcroc.com:x@evil.example/?code=goodboy&relay=3.getcroc.com%3A9009",
+        "https://getcroc.com@evil.example/?code=goodboy&relay=3.getcroc.com%3A9009",
+        "https://getcroc.com\\@evil.example/?code=goodboy&relay=3.getcroc.com%3A9009",
+        "https://getcroc.com:badport/?code=goodboy&relay=3.getcroc.com%3A9009",
+        "https://getcroc.com:99999/?code=goodboy&relay=3.getcroc.com%3A9009",
+    ] {
+        assert_eq!(super::browser_public_relay_override(spoof), None, "{spoof}");
+        assert!(!super::parse_croc_receive_input(spoof).browser_link, "{spoof}");
+    }
+    assert_eq!(
+        super::normalize_sendme_ticket(&format!("https://app.dashbeam.net:x@evil.example/receive?ticket={dash_ticket}")),
+        None
+    );
 
     // Pending peer-VPN hint (e.g. `?vpn=1` before state reaches Running) still initializes a 30s
     // engine budget in Auto mode, while SevenSec overrides it and stale Completed cards do not.
