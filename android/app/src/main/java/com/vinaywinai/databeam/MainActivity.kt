@@ -2616,9 +2616,10 @@ class MainActivity:ComponentActivity() {
         showedRetainedSelection=sources.isNotEmpty()
         transferDirection.visibility=if(isBasic)View.GONE else View.VISIBLE
         if(!isBasic)setTextIfChanged(transferDirection,"${s.optString("mode")} · ${if(receiving)"Receive on this device" else "Send from this device"}")
-        sendCode.isEnabled=!running && !stopping;clearSendCode.isEnabled=!running && !stopping;clearReceiveCode.isEnabled=!running && !stopping;sendCodeActions.isEnabled=!running && !stopping
-        if(::basicCustomCodeToggle.isInitialized)basicCustomCodeToggle.isEnabled=!running && !stopping
-        for(index in 0 until sendCodeActions.childCount)sendCodeActions.getChildAt(index).isEnabled=!running && !stopping
+        val canEditConfig=!panelConfigurationLocked(s)
+        sendCode.isEnabled=canEditConfig;clearSendCode.isEnabled=canEditConfig;clearReceiveCode.isEnabled=canEditConfig;sendCodeActions.isEnabled=canEditConfig
+        if(::basicCustomCodeToggle.isInitialized)basicCustomCodeToggle.isEnabled=canEditConfig
+        for(index in 0 until sendCodeActions.childCount)sendCodeActions.getChildAt(index).isEnabled=canEditConfig
         if(!isBasic)updateRecentVisibility()
         status.text=if(isBasic)TransferLabels.basicTitle(s) else TransferLabels.title(s)
         val connectionText=if(isBasic)null else TransferRoute.connectionSummary(s)

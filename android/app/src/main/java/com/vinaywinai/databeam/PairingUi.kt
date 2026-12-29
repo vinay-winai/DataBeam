@@ -499,7 +499,7 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             val isBasic = AppSettings.isBasicProfile(this)
             val msg = if (ev.optBoolean("ok")) {
                 if (isBasic) {
-                    "Sent to $label"
+                    "Transfer request sent to $label"
                 } else {
                     val via = if (ev.optBoolean("used_wan")) "Remote" else "LAN"
                     if (ev.optString("ack_status") == "auto_accepted") "Offer sent to $label ($via) · auto-accepted"
@@ -1271,7 +1271,7 @@ private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<T
             items.add(Triple("paired", pid, if (isBasic) name else "$name (LAN)"))
         } else {
             val name = lp.optString("display_name")
-            items.add(Triple("lan", lp.optString("key"), if (isBasic) name else "$name (Unpaired LAN)"))
+            items.add(Triple("lan", lp.optString("key"), if (isBasic) "$name (Not saved)" else "$name (Unpaired LAN)"))
         }
     }
     if (cfg.wanEnabled) {

@@ -1934,13 +1934,19 @@ impl DataBeamApp {
     }
 
     pub(crate) fn reset_transfer(&mut self) {
+        self.reset_transfer_inner(false);
+    }
+
+    pub(crate) fn reset_transfer_inner(&mut self, preserve_auto_retry: bool) {
         self.pending_after_aged_cleanup = None;
         self.respond_croc_sas_prompt(false);
         self.respond_croc_partial_prompt(backend::CrocPartialDecision::Cancel);
         self.eazysendme_confirm_sas = false;
-        self.eazy_retry_count = 0;
         self.eazy_next_retry_time = None;
-        self.eazysendme_retry_confirm_sas = false;
+        if !preserve_auto_retry {
+            self.eazy_retry_count = 0;
+            self.eazysendme_retry_confirm_sas = false;
+        }
         self.native_receive_entry = None;
         self.recorded_send_active = false;
         self.transfer_is_send = None;

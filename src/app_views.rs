@@ -2772,7 +2772,8 @@ impl DataBeamApp {
             None
         };
         if let Some((target, toast)) = fallback {
-            if is_basic && wants_croc && self.view == AppView::Send {
+            if is_basic && wants_croc && self.active_transfer_is_send() {
+                self.view = AppView::Send;
                 self.switch_basic_send_to_croc_backup("Trying backup route…");
             } else {
                 let keep_items = if self.view == AppView::Send

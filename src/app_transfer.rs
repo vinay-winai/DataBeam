@@ -428,7 +428,7 @@ impl DataBeamApp {
             handle.request_cancel();
         }
         self.pairing.promote_paired_offers_for_replacement();
-        self.reset_transfer();
+        self.reset_transfer_inner(is_auto);
         self.start_send_inner(is_auto, !is_auto);
         self.pairing.preserving_paired_replacements = false;
         if self.transfer_state != TransferState::Running {
@@ -2599,12 +2599,14 @@ impl DataBeamApp {
         let verify_sas = if is_auto {
             self.eazysendme_retry_confirm_sas
         } else {
-            self.eazysendme_retry_confirm_sas =
-                sas_setting && self.selected_tool == SelectedTool::EazySendme;
             sas_setting
         };
         let prev_auto_extended = is_auto && self.active_transfer_extended_timeout;
-        self.reset_transfer();
+        self.reset_transfer_inner(is_auto);
+        if !is_auto {
+            self.eazysendme_retry_confirm_sas =
+                sas_setting && self.selected_tool == SelectedTool::EazySendme;
+        }
         self.transfer_is_send = Some(is_send);
         self.active_transfer_extended_timeout = prev_auto_extended;
         if peer_vpn {
@@ -3278,9 +3280,7 @@ impl DataBeamApp {
             egui::Stroke::new(2.0_f32, p.drag_overlay_stroke),
             egui::StrokeKind::Inside,
         );
-        let is_croc_text = self.view == AppView::Send
-            && self.selected_tool == SelectedTool::Croc
-            && self.croc_text_mode;
+        let is_croc_text = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
         let text = if is_croc_text {
             "TEXT MODE SELECTED"
         } else {

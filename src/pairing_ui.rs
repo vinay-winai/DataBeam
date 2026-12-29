@@ -204,6 +204,7 @@ pub(crate) struct PairingUiState {
     pub(crate) preserving_paired_replacements: bool,
     pub(crate) replacing_incoming_offer: bool,
     pub(crate) status_note: Option<String>,
+    pub(crate) status_note_is_error: bool,
     pub(crate) active_local_wifi: Option<crate::local_wifi::LocalWifiSession>,
     pub(crate) local_wifi_connecting: bool,
     pub(crate) local_wifi_req_id: u64,
@@ -466,7 +467,10 @@ impl DataBeamApp {
                 self.pairing.manager = Some(mgr);
                 self.refresh_pairing_snapshot();
             }
-            Err(err) => self.pairing.status_note = Some(err),
+            Err(err) => {
+                self.pairing.status_note = Some(err);
+                self.pairing.status_note_is_error = true;
+            }
         }
     }
 
@@ -692,7 +696,7 @@ impl DataBeamApp {
             PairingEvent::OfferSendResult { target_label, ok, ack_status, used_wan, error, .. } => {
                 let (msg, color) = if ok {
                     if self.is_basic_mode() {
-                        (format!("Sent to {target_label}"), SUCCESS)
+                        (format!("Transfer request sent to {target_label}"), SUCCESS)
                     } else {
                         let path_tag = if used_wan { "Remote" } else { "LAN" };
                         let suffix = if ack_status == "auto_accepted" { " - auto-accepted" } else { "" };
@@ -702,6 +706,7 @@ impl DataBeamApp {
                     (error.unwrap_or_else(|| format!("Could not reach {target_label}")), WARNING)
                 };
                 self.pairing.status_note = Some(msg.clone());
+                self.pairing.status_note_is_error = !ok;
                 self.show_toast(msg, color);
             }
             PairingEvent::DiscoveryAutoReverted => {
@@ -716,7 +721,10 @@ impl DataBeamApp {
                 };
                 self.show_toast(msg.into(), WARNING);
             }
-            PairingEvent::Error { message } => self.pairing.status_note = Some(message),
+            PairingEvent::Error { message } => {
+                self.pairing.status_note = Some(message);
+                self.pairing.status_note_is_error = true;
+            }
             PairingEvent::IncomingOffer {
                 offer_id, peer_id, peer_name, paired, auto_accept, engine, secret_value,
                 summary, total_bytes, content_hash, replaces_offer_id, peer_vpn, uses_custom_relay, local_wifi, ..
@@ -1311,9 +1319,10 @@ impl DataBeamApp {
                     self.sync_pairing_manager();
                 }
             }
-            if !is_basic {
+            if !is_basic || self.pairing.status_note_is_error {
                 if let Some(note) = &self.pairing.status_note {
-                    ui.label(RichText::new(note).size(10.5).color(p.text_muted));
+                    let note_color = if self.pairing.status_note_is_error { p.warning_text } else { p.text_muted };
+                    ui.label(RichText::new(note).size(10.5).color(note_color));
                 }
             }
         });

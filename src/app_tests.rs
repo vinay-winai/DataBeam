@@ -6272,3 +6272,24 @@ fn first_frame_keeps_basic_mode_on_send_view() {
         assert_eq!(app.view, expected_view, "unexpected initial view for {mode:?}");
     }
 }
+
+#[test]
+fn auto_retry_preserves_retry_budget_and_sas_requirement() {
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::EazySendme;
+    let (_, initial_sas, _) = app.init_transfer_session(true, false, true, false);
+    assert!(initial_sas);
+    assert!(app.eazysendme_retry_confirm_sas);
+
+    app.eazy_retry_count = 2;
+    app.eazy_next_retry_time = Some(10.0);
+    let (_, auto_sas, _) = app.init_transfer_session(true, true, false, false);
+    assert!(auto_sas, "auto-retry must preserve SAS verification requirement");
+    assert!(app.eazysendme_retry_confirm_sas);
+    assert_eq!(app.eazy_retry_count, 2, "auto-retry must preserve retry count");
+    assert!(app.eazy_next_retry_time.is_none());
+
+    app.reset_transfer();
+    assert_eq!(app.eazy_retry_count, 0);
+    assert!(!app.eazysendme_retry_confirm_sas);
+}
