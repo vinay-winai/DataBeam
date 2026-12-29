@@ -356,8 +356,9 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
     require(!TransferService.isBusy() && !configurationLocked()){"Finish or end the active transfer first"}
     if(entry.optBoolean("crocReadyToSave")){start(JSONObject(entry.toString()).put("resumingCroc",true));return}
     val entryRelay=entry.optString("relay")
-    if(!ensureOnlineForMode("Croc",false,entryRelay))return
-    val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entryRelay)
+    val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entryRelay) ||
+        (LocalWifiHandoff.isJoined() && entryRelay.isEmpty())
+    if(!ensureOnlineForTransfer(allowLanCroc))return
     val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
     val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
     val (panel,input)=buildQrInputPanel(canChange,{launchQrScanner(crocHistoryScanner)}){

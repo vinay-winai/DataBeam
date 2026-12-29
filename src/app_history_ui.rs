@@ -452,7 +452,8 @@ impl DataBeamApp {
                     if ui.add_enabled(!busy && valid_code, egui::Button::new("Resume")).clicked() {
                         if !entry.ready_to_save
                             && !self.ensure_online_for_transfer(
-                                self.allows_offline_lan_croc(SelectedTool::Croc, false),
+                                self.allows_offline_lan_croc(SelectedTool::Croc, false)
+                                    || self.allows_offline_hotspot_croc(SelectedTool::Croc, false),
                             )
                         {
                             return;

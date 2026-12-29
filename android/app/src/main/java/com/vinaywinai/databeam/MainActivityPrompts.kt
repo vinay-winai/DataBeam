@@ -309,7 +309,10 @@ internal fun MainActivity.showResume(){
     val isBasic=AppSettings.isBasicProfile(this)
     val saved=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
     if(saved.optBoolean("nativeReadyToSave")){start(saved);return}
-    if(!ensureOnlineForMode(saved.optString("mode"),false,saved.optString("relay").ifBlank{AppSettings.relay(this)}))return
+    val savedRelay=saved.optString("relay").ifBlank{AppSettings.relay(this)}
+    val allowOfflineCroc=NetworkStatus.allowsOfflineLanCroc(saved.optString("mode"),false,savedRelay) ||
+        (saved.optString("mode")=="Croc" && LocalWifiHandoff.isJoined() && savedRelay.isEmpty())
+    if(!ensureOnlineForTransfer(allowOfflineCroc))return
     if(saved.optString("mode")=="Croc"){
         if(!saved.optBoolean("connectionRetained")){showCrocResume(saved);return}
         val dialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Continue download" else "Resume Croc")

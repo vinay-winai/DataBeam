@@ -2831,6 +2831,18 @@ impl DataBeamApp {
                 .is_some_and(|relay| is_private_or_local_host(&relay))
     }
 
+    pub(crate) fn allows_offline_hotspot_croc(
+        &self,
+        tool: SelectedTool,
+        browser_public_relay: bool,
+    ) -> bool {
+        tool == SelectedTool::Croc
+            && self.pairing.active_local_wifi.is_some()
+            && (self.is_basic_mode()
+                || browser_public_relay
+                || self.custom_croc_relay().is_none())
+    }
+
     pub(crate) fn ensure_online_for_transfer(&mut self, allow_lan_croc: bool) -> bool {
         if allow_lan_croc || (self.online_check)() {
             return true;

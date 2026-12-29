@@ -1014,7 +1014,7 @@ impl Drop for VpnMonitor {
 }
 
 const OFFLINE_TRANSFER_TOAST: &str =
-    "Device is offline. Currently DataBeam does not support offline transfer.";
+    "Device is offline. Use direct Wi-Fi hotspot or a local custom Croc relay, or connect to the internet.";
 
 /// Returns `true` when `endpoint` targets a loopback, private RFC1918/ULA, link-local, or `.local`
 /// relay host that can operate over LAN without internet connectivity.

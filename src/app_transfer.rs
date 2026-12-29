@@ -436,7 +436,12 @@ impl DataBeamApp {
     pub(crate) fn retry_receive(&mut self, is_auto: bool) {
         let easy_code = easy_sendme_code(&self.receive_code).is_some();
         let effective_tool = if easy_code { SelectedTool::EazySendme } else { self.selected_tool };
-        if !is_auto && !self.ensure_online_for_transfer(self.allows_offline_lan_croc(effective_tool, false)) {
+        let browser_public_relay = (effective_tool == SelectedTool::Croc)
+            && browser_public_relay_override(&self.receive_code).is_some();
+        let allow_offline = (!browser_public_relay
+            && self.allows_offline_lan_croc(effective_tool, false))
+            || self.allows_offline_hotspot_croc(effective_tool, browser_public_relay);
+        if !is_auto && !self.ensure_online_for_transfer(allow_offline) {
             return;
         }
         if let Some(handle) = &self.transfer_handle {
@@ -2894,9 +2899,10 @@ impl DataBeamApp {
             .then(|| browser_public_relay_override(&self.receive_code))
             .flatten();
         let allow_lan_croc = if browser_public_relay.is_some() {
-            self.pairing.active_local_wifi.is_some()
+            self.allows_offline_hotspot_croc(effective_tool, true)
         } else {
-            self.allows_offline_lan_croc(effective_tool, false) || self.pairing.active_local_wifi.is_some()
+            self.allows_offline_lan_croc(effective_tool, false)
+                || self.allows_offline_hotspot_croc(effective_tool, false)
         };
         if !self.check_not_updating_and_online(online_verified, allow_lan_croc, effective_tool, is_auto) {
             return;

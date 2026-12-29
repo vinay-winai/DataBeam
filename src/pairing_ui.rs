@@ -976,7 +976,7 @@ impl DataBeamApp {
         let is_replacement = replacing || prompt.replaces_offer_id.is_some();
         if replacing {
             let allow_lan_croc = self.allows_offline_lan_croc(target_tool, false)
-                || self.pairing.active_local_wifi.is_some();
+                || self.allows_offline_hotspot_croc(target_tool, false);
             let needs_croc = matches!(prompt.engine, OfferEngine::Croc | OfferEngine::EasySendMe);
             if !self.check_not_updating_and_online(false, allow_lan_croc, target_tool, true)
                 || !self.ensure_croc_not_updating(needs_croc, true)

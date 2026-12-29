@@ -2075,8 +2075,9 @@ class MainActivity:ComponentActivity() {
         if(action=="receive")normalizeInput()
         val effectiveMode=selectedMode()
         val browserPublicRelay=if(action=="receive" && effectiveMode=="Croc")activeBrowserPublicRelay() else null
-        val allowOfflineHotspot=action=="receive" && LocalWifiHandoff.isJoined()
-        if(!allowOfflineHotspot && !ensureOnlineForMode(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,if(browserPublicRelay!=null)"" else AppSettings.relay(this)))return
+        val customRelayForOffline=if(browserPublicRelay!=null)"" else AppSettings.relay(this)
+        val allowOfflineHotspot=action=="receive" && effectiveMode=="Croc" && LocalWifiHandoff.isJoined() && customRelayForOffline.isEmpty()
+        if(!allowOfflineHotspot && !ensureOnlineForMode(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,customRelayForOffline))return
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
         var entered=""
         val isBasic=AppSettings.isBasicProfile(this)
@@ -2275,7 +2276,9 @@ class MainActivity:ComponentActivity() {
     }
     internal fun resume(replace:Boolean,draftText:String?=null) {
         val c=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
-        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(c.optString("mode"),false,c.optString("relay").ifBlank{AppSettings.relay(this)})
+        val resumeRelay=c.optString("relay").ifBlank{AppSettings.relay(this)}
+        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(c.optString("mode"),false,resumeRelay) ||
+            (c.optString("mode")=="Croc" && LocalWifiHandoff.isJoined() && resumeRelay.isEmpty())
         if(!ensureOnlineForTransfer(allowLanCroc))return
         require(c.has("id")){"No interrupted transfer"}
         require(c.optString("status") !in listOf("running","stopping")){"Transfer is still running"}

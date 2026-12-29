@@ -3025,6 +3025,24 @@ fn offline_prechecks_block_online_actions_with_expected_messages() {
     assert!(!app.allows_offline_lan_croc(SelectedTool::Sendme, false));
     app.croc_custom_relay = "relay.example.com:9009".to_string();
     assert!(!app.allows_offline_lan_croc(SelectedTool::Croc, false));
+
+    // Joined direct Wi-Fi hotspot allows offline Croc receive only when no remote custom relay pin applies.
+    app.pairing.active_local_wifi = Some(crate::local_wifi::LocalWifiSession {
+        hotspot_ssid: "Direct-Test".to_string(),
+        profile_name: "Direct-Test".to_string(),
+        previous_ssid: None,
+        previous_connection_id: None,
+        added_preferred_network: false,
+        host_ip: "192.168.49.1".to_string(),
+    });
+    assert!(!app.allows_offline_hotspot_croc(SelectedTool::Croc, false));
+    assert!(app.allows_offline_hotspot_croc(SelectedTool::Croc, true));
+    assert!(!app.allows_offline_hotspot_croc(SelectedTool::Sendme, false));
+    app.croc_custom_relay.clear();
+    assert!(app.allows_offline_hotspot_croc(SelectedTool::Croc, false));
+    app.croc_custom_relay = "relay.example.com:9009".to_string();
+    app.ui_mode = super::UiMode::Basic;
+    assert!(app.allows_offline_hotspot_croc(SelectedTool::Croc, false));
 }
 
 #[test]
