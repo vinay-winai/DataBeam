@@ -6229,3 +6229,36 @@ fn onboarding_esm_hint_and_basic_quick_actions_render() {
     app.selected_tool = SelectedTool::EazySendme;
     assert_eq!(app.engine_color(), EAZYSENDME_COLOR);
 }
+
+#[test]
+fn first_frame_keeps_basic_mode_on_send_view() {
+    use crate::UiMode;
+    let _env = TestSettingsEnv::new();
+    for (mode, expected_view) in [
+        (UiMode::Basic, AppView::Send),
+        (UiMode::Advanced, AppView::Home),
+    ] {
+        let mut app = DataBeamApp::default();
+        app.ui_mode = mode;
+        app.onboarding_done = true;
+        app.reopened_send = None;
+        app.initialized_once = false;
+        app.launch_size_fixed = true;
+        app.croc_update_startup_check_done = true;
+        app.troubleshoot_monitor.defer_check_for_test();
+        app.app_updater.defer_check_for_test();
+        app.croc_relay_monitor.defer_check_for_test();
+        app.theme_watcher.defer_for_test();
+        app.tray_startup_pending = false;
+        app.vpn_check = || false;
+        app.vpn_monitor.record_status(false);
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+        let _ = ctx.run(input, |ui_ctx| {
+            app.run_frame(ui_ctx);
+        });
+        assert!(app.initialized_once);
+        assert_eq!(app.view, expected_view, "unexpected initial view for {mode:?}");
+    }
+}

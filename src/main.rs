@@ -1428,7 +1428,11 @@ impl DataBeamApp {
         }
         if !self.initialized_once {
             if self.reopened_send.is_none() {
-                self.view = AppView::Home;
+                self.view = if self.is_basic_mode() {
+                    AppView::Send
+                } else {
+                    AppView::Home
+                };
             }
             self.initialized_once = true;
 
