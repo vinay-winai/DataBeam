@@ -186,14 +186,18 @@ object TransferLabels {
         return "$reason $ticketGuidance"
     }
 
-    fun startRejectionReason(current:JSONObject,next:JSONObject,serviceBusy:Boolean):String? {
+    fun startRejectionReason(current:JSONObject,next:JSONObject,serviceBusy:Boolean,basic:Boolean=false):String? {
         val resumesRetained=current.optBoolean("connectionRetained") &&
             next.optString("mode")=="Croc" &&
             current.optString("id")==next.optString("id") &&
             current.optString("status")=="paused"
         if(resumesRetained)return null
         if(current.optBoolean("connectionRetained")) {
-            return "End the current paused Croc transfer first (tap End transfer on the Transfer tab) before starting a new transfer."
+            return if(basic) {
+                "End the current paused transfer first (tap Stop) before starting a new transfer."
+            } else {
+                "End the current paused Croc transfer first (tap End transfer on the Transfer tab) before starting a new transfer."
+            }
         }
         if(serviceBusy || current.optString("status") in listOf("running","stopping")) {
             return "Finish or stop the active transfer first."
@@ -233,7 +237,9 @@ object TransferLabels {
                 else->"Connecting…"
             }
             "paused"->"Transfer paused"
-            "interrupted"->if(receiving)"Transfer paused" else "Sharing stopped"
+            "interrupted"->if(receiving) {
+                if(isResumableBasicError(s))"Transfer paused" else "Couldn't finish"
+            } else "Sharing stopped"
             "stopping"->if(receiving)"Pausing…" else "Stopping…"
             "stopped"->"Sharing stopped"
             "complete"->if(receiving)"Received" else "Sent"
@@ -266,6 +272,23 @@ object TransferLabels {
             }
             else->""
         }
+    }
+
+    fun isResumableBasicError(s:JSONObject):Boolean {
+        val lower=s.optString("message").lowercase()
+        val nonResumable=(lower.contains("not enough") && lower.contains("space")) ||
+            lower.contains("requires a relay password") ||
+            lower.contains("different files") ||
+            (lower.contains("verification failed") && !lower.contains("encryption verification") && !lower.contains("relay password")) ||
+            lower.contains("another receiver") ||
+            lower.contains("wrong password") || lower.contains("incorrect password") ||
+            lower.contains("code mismatch") || lower.contains("encryption verification") ||
+            lower.contains("invalid ticket") || lower.contains("room not found") ||
+            lower.contains("not found") || lower.contains("expired") ||
+            lower.contains("did not supply") ||
+            lower.contains("dns") || lower.contains("lookup ") || lower.contains("offline") ||
+            lower.contains("unreachable") || lower.contains("no route")
+        return !nonResumable
     }
 
     fun basicErrorText(s:JSONObject):String {

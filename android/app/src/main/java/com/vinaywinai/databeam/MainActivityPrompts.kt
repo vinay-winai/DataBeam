@@ -236,16 +236,18 @@ internal fun MainActivity.quickAction(action:Int){
         8->{selectMode("Croc");"receive"}
         else->error("Unknown quick action")
     }
+    quickActionTargetTab=targetTab
     selectTab(targetTab)
 }
 internal fun MainActivity.returnFromQuickAction(){
     require(!configurationLocked()){"Finish or stop the active transfer first"}
     val saved=quickActionReturn ?: return
     quickActionReturn=null
+    quickActionTargetTab=""
     val targetMode=saved.optString("mode").takeIf{it in EngineOptions.all} ?: AppSettings.modes(this).first()
     sendKind=saved.optString("sendKind","files")
     browserSend=saved.optBoolean("browserSend")
-    broadcastChoice.isChecked=saved.optBoolean("broadcast")
+    setBroadcastCheckedQuietly(saved.optBoolean("broadcast"))
     quickCrocRelayKeepLan=saved.optBoolean("quickCrocRelayKeepLan")
     selectMode(targetMode)
     selectTab(saved.optString("tab",tab))

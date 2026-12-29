@@ -39,6 +39,8 @@ object NetworkStatus {
         isSlowPathRecentAt(lastSlowPathNs.get(), nowNs)
     const val OFFLINE_TRANSFER_MESSAGE =
         "Device is offline. Use direct Wi-Fi hotspot or a local custom Croc relay, or connect to the internet."
+    const val OFFLINE_TRANSFER_MESSAGE_BASIC =
+        "Device is offline. Use direct Wi-Fi hotspot or connect to the internet."
     const val OFFLINE_ACTION_MESSAGE =
         "Device is offline, please check your internet connection."
 

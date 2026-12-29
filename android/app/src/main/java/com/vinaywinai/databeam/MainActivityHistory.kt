@@ -350,7 +350,7 @@ internal fun MainActivity.confirmRemoveCrocHistory(entry:JSONObject,complete:Boo
         {TransferCleanup.discardReceive(this,entry.getString("id"))},{onChanged?.invoke();render()})
 }
 internal fun MainActivity.crocResumeCode(raw:String):String =
-    QrSharing.reconnectValue(raw,"Croc"){NativeBridge.hash(it).isNotEmpty()}
+    QrSharing.reconnectValueForProfile(raw,"Croc",basic=AppSettings.isBasicProfile(this)){NativeBridge.hash(it).isNotEmpty()}
 
 internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
     require(!TransferService.isBusy() && !configurationLocked()){"Finish or end the active transfer first"}

@@ -125,6 +125,7 @@ internal object ThemeTokens {
         !isDark && accent == sendmeAccent -> rgb(8, 92, 168)
         !isDark && accent == brandAccent -> rgb(184, 48, 22)
         isDark && accent == brandAccent -> rgb(245, 118, 86)
+        isDark && accent == sendmeAccent -> rgb(96, 178, 245)
         else -> accent
     }
 

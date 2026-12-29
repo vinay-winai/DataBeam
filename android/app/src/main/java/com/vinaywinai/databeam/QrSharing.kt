@@ -135,9 +135,9 @@ object QrSharing {
     }
 
     fun matrix(value:String)=QRCodeWriter().encode(value,BarcodeFormat.QR_CODE,640,640,mapOf(EncodeHintType.CHARACTER_SET to "UTF-8"))
-    fun parse(raw:String):Payload {
+    fun parse(raw:String,basic:Boolean=false):Payload {
         val text=raw.trim()
-        require(text.isNotEmpty() && text.length<=8192){"QR code is empty or too large"}
+        require(text.isNotEmpty() && text.length<=8192){if(basic)"Code is empty or too large" else "QR code is empty or too large"}
         easySendMeCode(text)?.let{return Payload(it,false,easySendMe=true)}
         sendmeCommandTicket(text)?.let{return Payload(it,sendme=true)}
         if(looksLikeLink(text)) {
@@ -145,7 +145,7 @@ object QrSharing {
             val schemeEnd=link.indexOf("://")
             val scheme=link.substring(0,schemeEnd).lowercase()
             val rest=link.substring(schemeEnd+3)
-            require(scheme in listOf("https","http","croc","crocapp")){"This QR contains an unsupported link. Scan a Croc code or Sendme ticket."}
+            require(scheme in listOf("https","http","croc","crocapp")){if(basic)"This link is not supported." else "This QR contains an unsupported link. Scan a Croc code or Sendme ticket."}
             val hashIdx=rest.indexOf('#')
             val beforeFrag=if(hashIdx>=0) rest.substring(0,hashIdx) else rest
             val rawFrag=if(hashIdx>=0) rest.substring(hashIdx+1) else null
@@ -157,10 +157,10 @@ object QrSharing {
             val rawPath=if(slashIdx>=0) authorityAndPath.substring(slashIdx+1) else ""
             val httpHost=if(scheme=="https" || scheme=="http") parseHttpHost(rawAuthority) else null
             if((scheme=="https" || scheme=="http") && httpHost=="app.dashbeam.net") {
-                require(rawPath in listOf("receive","receive/")){"This DashBeam link has no Sendme ticket"}
-                val ticket=queryParam(rawQuery,"ticket","Invalid Sendme ticket")
-                    ?: error("This DashBeam link has no Sendme ticket")
-                require(isValidSendmeTicket(ticket)){"Invalid Sendme ticket"}
+                require(rawPath in listOf("receive","receive/")){if(basic)"This link has no valid sharing code" else "This DashBeam link has no Sendme ticket"}
+                val ticket=queryParam(rawQuery,"ticket",if(basic)"Invalid sharing code" else "Invalid Sendme ticket")
+                    ?: error(if(basic)"This link has no valid sharing code" else "This DashBeam link has no Sendme ticket")
+                require(isValidSendmeTicket(ticket)){if(basic)"Invalid sharing code" else "Invalid Sendme ticket"}
                 return Payload(ticket,sendme=true)
             }
             var browserLink=false
@@ -168,12 +168,12 @@ object QrSharing {
                 "https","http" -> {
                     val host=httpHost.orEmpty()
                     val webCrocHost=host in listOf("getcroc.com","www.getcroc.com","crocapp.dev","www.crocapp.dev")
-                    require(webCrocHost){"This QR contains an unsupported link. Scan a Croc code or Sendme ticket."}
+                    require(webCrocHost){if(basic)"This link is not supported." else "This QR contains an unsupported link. Scan a Croc code or Sendme ticket."}
                     browserLink=host in listOf("getcroc.com","www.getcroc.com")
                     val validReceivePath=rawPath in listOf("","r","r/")
                     queryParam(rawQuery,"code")
                         ?: rawFrag?.takeIf{it.isNotEmpty() && validReceivePath}?.let{percentDecode(it)}
-                        ?: error("This Croc link has no sharing code")
+                        ?: error(if(basic)"This link has no sharing code" else "This Croc link has no sharing code")
                 }
                 "crocapp" -> {
                     val target=rawAuthority.lowercase()
@@ -181,7 +181,7 @@ object QrSharing {
                     queryParam(rawQuery,"code")
                         ?: rawFrag?.takeIf{it.isNotEmpty() && validHost && rawPath in listOf("","r","r/","receive","receive/")}?.let{percentDecode(it)}
                         ?: rawAuthority.takeIf{it.isNotEmpty() && !validHost && rawPath.isEmpty()}?.let{percentDecode(it)}
-                        ?: error("This Croc link has no sharing code")
+                        ?: error(if(basic)"This link has no sharing code" else "This Croc link has no sharing code")
                 }
                 else -> {
                     // Legacy croc://<code> (plus croc://receive?code=... / croc://#...).
@@ -189,12 +189,12 @@ object QrSharing {
                     queryParam(rawQuery,"code")
                         ?: rawFrag?.takeIf{it.isNotEmpty()}?.let{percentDecode(it)}
                         ?: rawAuthority.takeIf{it.isNotEmpty() && target!="receive" && rawPath.isEmpty()}?.let{percentDecode(it)}
-                        ?: error("This Croc link has no sharing code")
+                        ?: error(if(basic)"This link has no sharing code" else "This Croc link has no sharing code")
                 }
             }
             val pakeOption=queryParam(rawQuery,"pake")?.trim()?.lowercase()
             if(!pakeOption.isNullOrEmpty() && pakeOption !in listOf("auto","spake2","pq")) {
-                error("Croc transfer feature pake=$pakeOption is not yet supported.")
+                error(if(basic)"This link uses an unsupported feature." else "Croc transfer feature pake=$pakeOption is not yet supported.")
             }
             val pakeMode=if(pakeOption in listOf("spake2","pq")) pakeOption.orEmpty() else ""
             val relay=if(scheme in listOf("https","http")) {
@@ -205,31 +205,38 @@ object QrSharing {
                 }.getOrNull().orEmpty()
             } else ""
             val peerVpn=queryParam(rawQuery,"vpn")?.trim()?.lowercase() in listOf("1","true")
-            require(value.isNotBlank() && value.length>=7 && !value.any{it=='\n' || it=='\r' || it=='\u0000'}){"Invalid Croc sharing code"}
+            require(value.isNotBlank() && value.length>=7 && !value.any{it=='\n' || it=='\r' || it=='\u0000'}){if(basic)"Invalid sharing code" else "Invalid Croc sharing code"}
             return Payload(value,false,true,peerVpn=peerVpn,pakeMode=pakeMode,relay=relay,browserLink=browserLink)
         }
-        require(!text.contains("://") && text.length>=7 && !text.any{it.isWhitespace() || it=='\u0000'}){"This QR is not a sharing code or Sendme ticket"}
+        require(!text.contains("://") && text.length>=7 && !text.any{it.isWhitespace() || it=='\u0000'}){if(basic)"Not a valid sharing code" else "This QR is not a sharing code or Sendme ticket"}
         return Payload(text,text.startsWith("blob"))
     }
 
     /** Extracts a validated code or ticket from a scanned QR for resuming an interrupted transfer. */
-    fun reconnectValue(raw:String,mode:String,isSendmeTicket:(String)->Boolean):String {
+    fun reconnectValue(raw:String,mode:String,isSendmeTicket:(String)->Boolean):String =
+        reconnectValueForProfile(raw,mode,basic=false,isSendmeTicket=isSendmeTicket)
+
+    fun reconnectValueForProfile(raw:String,mode:String,basic:Boolean=false,isSendmeTicket:(String)->Boolean):String {
         if(mode=="Sendme") {
             val value=raw.trim()
             if(isSendmeTicket(value))return value
-            val parsed=parse(value)
-            require(parsed.sendme && isSendmeTicket(parsed.value)){"Scan the sender’s Sendme ticket"}
+            val parsed=parse(value,basic=basic)
+            require(parsed.sendme && isSendmeTicket(parsed.value)){if(basic)"Scan the sender’s code" else "Scan the sender’s Sendme ticket"}
             return parsed.value
         }
-        val parsed=parse(raw)
+        val parsed=parse(raw,basic=basic)
         if(mode=="EasySendMe") {
-            require(parsed.easySendMe){"Scan the sender’s EasySendMe code"}
+            require(parsed.easySendMe){if(basic)"Scan the sender’s sharing code" else "Scan the sender’s EasySendMe code"}
             return parsed.value
         }
         require(!parsed.easySendMe) {
-            "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe."
+            if(basic)"That code needs the regular backup route. Ask the sender to resend with Try backup route."
+            else "That is an EasySendMe code (-esm). Ask the sender to share the same files using Croc, not EasySendMe."
         }
-        require(!isSendmeTicket(parsed.value)) { "Enter a Croc code for this partial receive" }
+        require(!isSendmeTicket(parsed.value)) {
+            if(basic)"Enter a valid backup code for this download"
+            else "Enter a Croc code for this partial receive"
+        }
         return parsed.value
     }
 }

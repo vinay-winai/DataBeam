@@ -95,6 +95,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 resettingDefaults=true
                 AppSettings.applySettingsProfile(this@showSettings,if(pro)SettingsProfile.PRO else SettingsProfile.CASUAL)
                 quickActionReturn=null
+                quickActionTargetTab=""
                 setBroadcastCheckedQuietly(AppSettings.broadcast(this@showSettings))
                 refreshEngines(selectedMode())
                 updateSaveLocation()
@@ -123,7 +124,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             isAllCaps=false;gravity=Gravity.START or Gravity.CENTER_VERTICAL
             setTextColor(ThemeTokens.textPrimary);setPadding(dp(14),0,dp(14),0)
             background=rippleRounded(ThemeTokens.bgCard,radiusDp=ThemeTokens.CARD_RADIUS_DP,strokeColor=ThemeTokens.borderSubtle)
-            panel.addView(this,LinearLayout.LayoutParams(-1,dp(46)).apply{topMargin=dp(8)})
+            panel.addView(this,LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)})
         }
         val body=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL;setPadding(dp(10),dp(6),dp(10),dp(10))
@@ -360,7 +361,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         }
         val howToUse=TextView(this).apply{
             text="How to use"
-            setTextColor(accent);textSize=13f
+            setTextColor(ThemeTokens.accentText(accent));textSize=13f
             setPadding(0,dp(2),0,dp(6))
             setOnClickListener{
                 AlertDialog.Builder(this@showSettings)
@@ -632,6 +633,14 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                     require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
                     resettingDefaults=true
                     AppSettings.resetDefaults(this)
+                    quickActionReturn=null
+                    quickActionTargetTab=""
+                    quickCrocRelayKeepLan=false
+                    browserSend=false
+                    sendKind="files"
+                    basicCustomCodeExpanded=false
+                    customRelayHealth.clear()
+                    checkingCustomRelayId=null
                     clearSendSasToken()
                     clearSavedSasToken("send")
                     clearSavedSasToken("receive")

@@ -496,10 +496,15 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
         }
         "offer_send_result" -> {
             val label = ev.optString("target_label")
-            val via = if (ev.optBoolean("used_wan")) "Remote" else "LAN"
+            val isBasic = AppSettings.isBasicProfile(this)
             val msg = if (ev.optBoolean("ok")) {
-                if (ev.optString("ack_status") == "auto_accepted") "Offer sent to $label ($via) · auto-accepted"
-                else "Offer sent to $label ($via)"
+                if (isBasic) {
+                    "Sent to $label"
+                } else {
+                    val via = if (ev.optBoolean("used_wan")) "Remote" else "LAN"
+                    if (ev.optString("ack_status") == "auto_accepted") "Offer sent to $label ($via) · auto-accepted"
+                    else "Offer sent to $label ($via)"
+                }
             } else {
                 ev.optString("error").ifEmpty { "Could not reach $label" }
             }
@@ -508,7 +513,11 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
         "discovery_auto_reverted" -> {
             PairingStore.saveDiscoveryMode(this, PairingStore.DiscoveryMode.PAIRED_ONLY)
             syncPairingConfig()
-            showTopToast("LAN discovery reverted to Paired only.", 3_500L)
+            showTopToast(
+                if (AppSettings.isBasicProfile(this)) "Nearby visibility reverted to My devices only."
+                else "LAN discovery reverted to Paired only.",
+                3_500L,
+            )
         }
         "incoming_offer" -> {
             val nowMs = SystemClock.elapsedRealtime()
@@ -1242,11 +1251,13 @@ private fun MainActivity.dispatchPairingOffer(
             pairingState.recordSentPairedOffer(SentPairedOffer(offerId, id, name, sid, secret))
         }
     }
-    showTopToast("Sending offer to $name…", 2_200L)
+    val isBasic = AppSettings.isBasicProfile(this)
+    showTopToast(if (isBasic) "Sending to $name…" else "Sending offer to $name…", 2_200L)
     return true
 }
 
 private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<Triple<String, String, String>> {
+    val isBasic = AppSettings.isBasicProfile(this)
     val lanPeers = pairingState.snapshot.optJSONArray("lan_peers") ?: JSONArray()
     val nameCounts = peerNameCounts(cfg.peers)
     val items = mutableListOf<Triple<String, String, String>>()
@@ -1257,9 +1268,10 @@ private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<T
         if (pid != null) {
             if (!shown.add(pid)) continue
             val name = disambiguatedPeerName(lp.optString("display_name"), pid, nameCounts)
-            items.add(Triple("paired", pid, "$name (LAN)"))
+            items.add(Triple("paired", pid, if (isBasic) name else "$name (LAN)"))
         } else {
-            items.add(Triple("lan", lp.optString("key"), "${lp.optString("display_name")} (Unpaired LAN)"))
+            val name = lp.optString("display_name")
+            items.add(Triple("lan", lp.optString("key"), if (isBasic) name else "$name (Unpaired LAN)"))
         }
     }
     if (cfg.wanEnabled) {
@@ -1268,7 +1280,7 @@ private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<T
             val pid = peer.optString("id")
             if (pid !in shown) {
                 val name = disambiguatedPeerName(peer.optString("name"), pid, nameCounts)
-                items.add(Triple("paired", pid, "$name (Remote)"))
+                items.add(Triple("paired", pid, if (isBasic) name else "$name (Remote)"))
             }
         }
     }
@@ -1608,10 +1620,10 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             size = 12f,
         )
             .setTextColor(ThemeTokens.warningText)
-        button(container, "Discard unreadable pairing data", styled = false) {
+        button(container, if (isBasic) "Reset saved devices" else "Discard unreadable pairing data", styled = false) {
             AlertDialog.Builder(this)
-                .setTitle("Discard unreadable pairing data?")
-                .setMessage("Deletes the unreadable encrypted pairing store so you can pair devices again.")
+                .setTitle(if (isBasic) "Reset saved devices?" else "Discard unreadable pairing data?")
+                .setMessage(if (isBasic) "Deletes the unreadable saved devices list so you can pair devices again." else "Deletes the unreadable encrypted pairing store so you can pair devices again.")
                 .setPositiveButton("Discard") { _, _ ->
                     PairingStore.discardBlockedStore(this)
                     runCatching { NativeBridge.pairingResetAll() }
@@ -1724,10 +1736,14 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             gravity = Gravity.CENTER_VERTICAL
             cardBox.addView(this, LinearLayout.LayoutParams(-1, -2))
         }
-        val dotColor = when {
-            onLan -> Color.rgb(87, 214, 36)
-            onWan -> Color.rgb(11, 131, 230)
-            else -> Color.rgb(152, 162, 179)
+        val dotColor = if (isBasic) {
+            if (onLan || onWan) ThemeTokens.successText else ThemeTokens.textMuted
+        } else {
+            when {
+                onLan -> ThemeTokens.successText
+                onWan -> ThemeTokens.sendmeAccent
+                else -> ThemeTokens.textMuted
+            }
         }
         val dotView = View(this).apply { background = statusDotDrawable(dotColor) }
         titleRow.addView(dotView, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
@@ -1918,7 +1934,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
             }
             val startHotspot = {
                 if (d.isShowing) applyHotspotUi(checked = true, starting = true)
-                showTopToast("Starting direct Wi-Fi hotspot…", 2_400L)
+                showTopToast(if (isBasic) "Starting direct Wi-Fi…" else "Starting direct Wi-Fi hotspot…", 2_400L)
                 LocalWifiHandoff.startHost(
                     this,
                     onReady = {
@@ -1926,7 +1942,7 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
                             applyHotspotUi(checked = true, starting = false)
                             rebuildTargets()
                         }
-                        showTopToast("Direct Wi-Fi ready. Pick a proximate device.", 2_800L)
+                        showTopToast(if (isBasic) "Direct Wi-Fi ready. Pick a nearby device." else "Direct Wi-Fi ready. Pick a proximate device.", 2_800L)
                     },
                     onError = { err ->
                         if (d.isShowing) applyHotspotUi(checked = false, starting = false)
@@ -1971,14 +1987,19 @@ internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
         val pid = p.optString("id")
         names[pid] = disambiguatedPeerName(p.optString("name", "Device"), pid, nameCounts)
     }
+    val isBasic = AppSettings.isBasicProfile(this)
     for ((pid, badgeView, dotView) in pairingState.settingsPeerStatusViews) {
         if (pid !in names) continue
         val onLan = (0 until lanPeers.length()).any { lanPeers.optJSONObject(it)?.optString("paired_peer_id") == pid }
         val onWan = cfg.wanEnabled && pid in wanSlotIds
-        val dotColor = when {
-            onLan -> Color.rgb(87, 214, 36)
-            onWan -> Color.rgb(11, 131, 230)
-            else -> Color.rgb(152, 162, 179)
+        val dotColor = if (isBasic) {
+            if (onLan || onWan) ThemeTokens.successText else ThemeTokens.textMuted
+        } else {
+            when {
+                onLan -> ThemeTokens.successText
+                onWan -> ThemeTokens.sendmeAccent
+                else -> ThemeTokens.textMuted
+            }
         }
         dotView.background = statusDotDrawable(dotColor)
         if (badgeView != null) stylePeerStatusBadge(badgeView, onLan, onWan)

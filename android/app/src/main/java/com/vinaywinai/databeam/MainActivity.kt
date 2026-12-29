@@ -125,14 +125,14 @@ class MainActivity:ComponentActivity() {
                 runCatching{onCode(raw)}.onFailure{alert(it.message ?: fallback())}
             }
         }
-    private val scanner=registerQrScanner({"Could not read this QR"}){acceptScannedCode(it)}
+    private val scanner=registerQrScanner({if(AppSettings.isBasicProfile(this))"Could not read this code" else "Could not read this QR"}){acceptScannedCode(it)}
     internal val pairQrScanner=registerQrScanner({"Could not read pairing QR"}){startPairingJoin(it)}
-    internal val crocHistoryScanner=registerQrScanner({"Scan the sender’s Croc code"}){crocHistoryInput?.setText(crocResumeCode(it))}
+    internal val crocHistoryScanner=registerQrScanner({if(AppSettings.isBasicProfile(this))"Scan the sender’s code" else "Scan the sender’s Croc code"}){crocHistoryInput?.setText(crocResumeCode(it))}
     private var reconnectInput:EditText?=null
     private var reconnectTicketMode=false
-    private val reconnectScanner=registerQrScanner({if(reconnectTicketMode)"Scan the sender’s Sendme ticket" else "Scan the sender’s EasySendMe code"}){raw->
+    private val reconnectScanner=registerQrScanner({if(AppSettings.isBasicProfile(this))"Scan the sender’s code" else if(reconnectTicketMode)"Scan the sender’s Sendme ticket" else "Scan the sender’s EasySendMe code"}){raw->
         val modeName=if(reconnectTicketMode)"Sendme" else "EasySendMe"
-        reconnectInput?.setText(QrSharing.reconnectValue(raw,modeName){NativeBridge.hash(it).isNotEmpty()})
+        reconnectInput?.setText(QrSharing.reconnectValueForProfile(raw,modeName,basic=AppSettings.isBasicProfile(this)){NativeBridge.hash(it).isNotEmpty()})
     }
     internal lateinit var mode:Spinner
     internal lateinit var code:EditText
@@ -144,7 +144,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var clearSendCode:ImageButton
     private lateinit var sendCodeActions:LinearLayout
     private lateinit var basicCustomCodeToggle:Button
-    private var basicCustomCodeExpanded=false
+    internal var basicCustomCodeExpanded=false
     private lateinit var sendRecent:Button
     private lateinit var receiveRecent:Button
     private var codeMode=""
@@ -182,7 +182,10 @@ class MainActivity:ComponentActivity() {
     }
     internal fun ensureOnlineForTransfer(allowLanCroc:Boolean=false):Boolean{
         if(allowLanCroc || NetworkStatus.isDeviceOnline(this))return true
-        showOfflineToast(NetworkStatus.OFFLINE_TRANSFER_MESSAGE)
+        showOfflineToast(
+            if(AppSettings.isBasicProfile(this))NetworkStatus.OFFLINE_TRANSFER_MESSAGE_BASIC
+            else NetworkStatus.OFFLINE_TRANSFER_MESSAGE
+        )
         return false
     }
     internal fun ensureOnlineForAction():Boolean{
@@ -275,6 +278,7 @@ class MainActivity:ComponentActivity() {
     internal val ink:Int get()=ThemeTokens.textPrimary
     private val brandAccent=ThemeTokens.brandAccent
     internal var accent=brandAccent
+    private var appliedAccent:Int?=null
     private var transferAccent=brandAccent
     private lateinit var sendPanel:LinearLayout
     private lateinit var receivePanel:LinearLayout
@@ -375,11 +379,15 @@ class MainActivity:ComponentActivity() {
     private var temporaryEngine:String?=null
     private lateinit var quickBack:Button
     internal var quickActionReturn:JSONObject?=null
+    internal var quickActionTargetTab=""
     internal var quickCrocRelayKeepLan=false
     internal var slowRelayDialog:AlertDialog?=null
     internal var slowRelaySwitchDialog:AlertDialog?=null
     internal var shownSlowRelayPromptId=""
     private lateinit var browserGuidance:TextView
+    private lateinit var browserExitButton:Button
+    private lateinit var historyStatusSpinner:Spinner
+    private lateinit var historyEngineSpinner:Spinner
     private lateinit var sendCodeHint:TextView
     private lateinit var receiveCodeHint:TextView
     private lateinit var sendRelayBadge:TextView
@@ -602,10 +610,10 @@ class MainActivity:ComponentActivity() {
             textSize=14f;minHeight=0;minimumHeight=0
             applyTone(if(emphasized) ButtonTone.PRIMARY else ButtonTone.SECONDARY, radiusDp=12)
             setPadding(dp(14),0,dp(14),0)
-            val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(46),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
+            val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(0,dp(48),1f).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,dp(48)).apply{topMargin=dp(8)}
             parent.addView(this,params)
         } else {
-            textSize=13.5f;minHeight=dp(44);minimumHeight=dp(44)
+            textSize=13.5f;minHeight=dp(48);minimumHeight=dp(48)
             applyTone(ButtonTone.SECONDARY, radiusDp=10)
             setPadding(dp(14),dp(10),dp(14),dp(10))
             val params=if(parent.orientation==LinearLayout.HORIZONTAL)LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(6)} else LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)}
@@ -875,9 +883,9 @@ class MainActivity:ComponentActivity() {
             }
             contentDescription="Return from quick action";visibility=View.GONE
             setSafeClick("Cannot change the active transfer"){returnFromQuickAction()}
-            header.addView(this,LinearLayout.LayoutParams(dp(44),dp(44)).apply{marginEnd=dp(6)})
+            header.addView(this,LinearLayout.LayoutParams(dp(48),dp(48)).apply{marginEnd=dp(6)})
         }
-        val help=FrameLayout(this).also{helpHeaderFrame=it;header.addView(it,LinearLayout.LayoutParams(dp(44),dp(44)))}
+        val help=FrameLayout(this).also{helpHeaderFrame=it;header.addView(it,LinearLayout.LayoutParams(dp(48),dp(48)))}
         quickEdgeHandle=FrameLayout(this).apply{
             contentDescription="Quick actions"
             isClickable=true;isFocusable=true
@@ -910,7 +918,7 @@ class MainActivity:ComponentActivity() {
             pill.addView(quickEdgeBar,FrameLayout.LayoutParams(dp(4),dp(40),Gravity.CENTER))
             addView(pill,FrameLayout.LayoutParams(dp(18),dp(76),Gravity.END or Gravity.CENTER_VERTICAL))
             setSafeClick{showQuickActions()}
-            root.addView(this,FrameLayout.LayoutParams(dp(32),dp(96),Gravity.END or Gravity.CENTER_VERTICAL))
+            root.addView(this,FrameLayout.LayoutParams(dp(48),dp(96),Gravity.END or Gravity.CENTER_VERTICAL))
             if (Build.VERSION.SDK_INT >= 29) {
                 addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                     v.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, v.width, v.height))
@@ -939,7 +947,7 @@ class MainActivity:ComponentActivity() {
             textSize=11.5f;setTextColor(Color.BLACK);setTypeface(typeface,android.graphics.Typeface.BOLD)
             background=rounded(Color.rgb(125,211,252)).apply{cornerRadius=dp(12).toFloat()}
             setPadding(dp(10),dp(4),dp(10),dp(4))
-            minimumHeight=dp(28)
+            minimumHeight=dp(32)
             gravity=Gravity.CENTER_VERTICAL
             isClickable=true;isFocusable=true
             headerUpdateRow.addView(this,LinearLayout.LayoutParams(-2,-2))
@@ -949,10 +957,18 @@ class MainActivity:ComponentActivity() {
             setOnClickListener{showSettings("background")}
         }
         browserGuidance=label(layout,"Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR. Transfers here use public relays only.",14f).apply{
-            setTextColor(accent);setLinkTextColor(accent);visibility=View.GONE
+            val textAccent=ThemeTokens.accentText(accent)
+            setTextColor(textAccent);setLinkTextColor(textAccent);visibility=View.GONE
             android.text.util.Linkify.addLinks(this,android.text.util.Linkify.WEB_URLS)
             movementMethod=android.text.method.LinkMovementMethod.getInstance()
         }
+        browserExitButton=actionButton(layout,"Back",ButtonTone.GHOST,ButtonSize.SMALL,iconRes=R.drawable.ic_back){
+            browserSend=false;quickActionReturn=null;quickActionTargetTab="";quickCrocRelayKeepLan=false
+            if(AppSettings.isBasicProfile(this)){
+                selectMode(AppSettings.defaultEngine(this))
+            }
+            updatePanels()
+        }.apply{visibility=View.GONE}
         val engine=card(layout);enginePanel=engine;label(engine,"Transfer engine",12f)
         val enabledEngines=AppSettings.modes(this)
         temporaryEngine=(savedInstanceState?.getString("modeName")
@@ -1031,7 +1047,7 @@ class MainActivity:ComponentActivity() {
                 val pad=dp(11)
                 setPadding(pad,pad,pad,pad)
                 visibility=View.GONE
-                val lp=LinearLayout.LayoutParams(dp(42),dp(42)).apply{
+                val lp=LinearLayout.LayoutParams(dp(48),dp(48)).apply{
                     this.gravity=gravity
                     marginEnd=dp(4)
                     if(gravity==Gravity.TOP)topMargin=dp(4)
@@ -1163,7 +1179,7 @@ class MainActivity:ComponentActivity() {
         actionButton(receiveActions,"Scan QR",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_scan){scan()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         receiveRecent=actionButton(receivePanel,"Recent codes",ButtonTone.GHOST,ButtonSize.SMALL,iconRes=R.drawable.ic_history){showRecent("receive",code)}
         verifySasReceiveChoice=sasCheckBox(receivePanel,isSend=false)
-        saveLocation=label(receivePanel,"",12f).apply{setTextColor(accent)}
+        saveLocation=label(receivePanel,"",12f).apply{setTextColor(ThemeTokens.accentText(accent))}
         updateSaveLocation()
         receiveRelayBadge=label(receivePanel,"",12f).apply{
             setTextColor(ThemeTokens.textSecondary);visibility=View.GONE
@@ -1204,7 +1220,7 @@ class MainActivity:ComponentActivity() {
         resend=actionButton(transfer,"Resend",ButtonTone.PRIMARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_send){restoreSendPayload()}
         openReceived=actionButton(transfer,"Open folder",ButtonTone.SUCCESS,ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){openReceivedFolder()}
         endPaused=actionButton(transfer,"End transfer",ButtonTone.DESTRUCTIVE,ButtonSize.STANDARD,iconRes=R.drawable.ic_stop){pendingCrocRestartId="";pendingBasicCrocSwitch=null;pairingState.clearActivePairedOffer();pairingState.discardPendingReplacement();startService(Intent(this,TransferService::class.java).setAction("stop"))}
-        newTransfer=actionButton(transfer,"Clear transfer card",ButtonTone.LINK,ButtonSize.LINK){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};pendingCrocRestartId="";pendingBasicCrocSwitch=null;pairingState.clearSentPairedOffers();pairingState.clearActivePairedOffer();pairingState.discardPendingReplacement();inlineTransferDismissedSession="";TransferService.clearState(this,sync=false);previous="";renderedSession="";code.setText("");render()}
+        newTransfer=actionButton(transfer,"Clear transfer card",ButtonTone.LINK,ButtonSize.LINK){val saved=TransferService.state(this);require(saved.optString("status") !in listOf("running","stopping") && !saved.optBoolean("connectionRetained")){"End the current transfer first"};pendingCrocRestartId="";pendingBasicCrocSwitch=null;browserSend=false;quickActionReturn=null;quickActionTargetTab="";quickCrocRelayKeepLan=false;setBroadcastCheckedQuietly(false);if(AppSettings.isBasicProfile(this)){sendKind="files";selectMode(AppSettings.defaultEngine(this))};pairingState.clearSentPairedOffers();pairingState.clearActivePairedOffer();pairingState.discardPendingReplacement();inlineTransferDismissedSession="";TransferService.clearState(this,sync=false);previous="";renderedSession="";code.setText("");render()}
         clearTransferNote=label(transfer,"Clears this card. Saved files and history remain.",12f).apply{setTextColor(ThemeTokens.textMuted)}
         basicTransferActions=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL;visibility=View.GONE
@@ -1248,8 +1264,10 @@ class MainActivity:ComponentActivity() {
             adapter=spinnerAdapter(labels)
             onItemSelected{pos->onSelect(pos);renderedHistorySignature="";refreshHistoryPanel(true)}
         }
-        historyFiltersRow.addView(filterSpinner(HistoryStatusFilter.entries.map{it.label}){historyStatusFilter=HistoryStatusFilter.entries[it]},LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(6)})
-        historyFiltersRow.addView(filterSpinner(HistoryEngineFilter.entries.map{it.label}){historyEngineFilter=HistoryEngineFilter.entries[it]},LinearLayout.LayoutParams(0,-2,1f))
+        historyStatusSpinner=filterSpinner(HistoryStatusFilter.entries.map{it.label}){historyStatusFilter=HistoryStatusFilter.entries[it]}
+        historyEngineSpinner=filterSpinner(HistoryEngineFilter.entries.map{it.label}){historyEngineFilter=HistoryEngineFilter.entries[it]}
+        historyFiltersRow.addView(historyStatusSpinner,LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(6)})
+        historyFiltersRow.addView(historyEngineSpinner,LinearLayout.LayoutParams(0,-2,1f))
         historyClearCompleted=actionButton(historyPanel,"Clear completed",ButtonTone.DESTRUCTIVE,ButtonSize.SMALL,iconRes=R.drawable.ic_trash){
             check(!TransferService.isBusy()){"Finish the active transfer first"}
             val direction=historyDirection
@@ -1338,6 +1356,17 @@ class MainActivity:ComponentActivity() {
         message.watchText(onChanged={clearSendSasToken();updatePrimaryLabel()}){s->
             clearText.visibility=if(selectedMode()=="Croc" && sendKind=="text" && !s.isNullOrEmpty())View.VISIBLE else View.GONE
         }
+        savedInstanceState?.getString("autoCrocFallbackSession")?.let{autoCrocFallbackSession=it}
+        savedInstanceState?.getString("quickActionTargetTab")?.let{quickActionTargetTab=it}
+        savedInstanceState?.getString("historyDirection")?.let{historyDirection=it}
+        savedInstanceState?.getString("historyStatusFilter")?.let{name->
+            historyStatusFilter=HistoryStatusFilter.entries.firstOrNull{it.name==name} ?: HistoryStatusFilter.All
+            historyStatusSpinner.setSelection(historyStatusFilter.ordinal)
+        }
+        savedInstanceState?.getString("historyEngineFilter")?.let{name->
+            historyEngineFilter=HistoryEngineFilter.entries.firstOrNull{it.name==name} ?: HistoryEngineFilter.All
+            historyEngineSpinner.setSelection(historyEngineFilter.ordinal)
+        }
         if(savedInstanceState==null)acceptShare(intent)
         refreshSelection()
         if(tab=="settings")showSettings() else selectTab(tab)
@@ -1385,7 +1414,12 @@ class MainActivity:ComponentActivity() {
     }
     private fun receiveCodeValidationError():String? {
         val raw=code.text.toString().trim()
-        if(AppSettings.isBasicProfile(this)){
+        val isBasic=AppSettings.isBasicProfile(this)
+        if(Regex("""(^|\s)--(relay|pass)(\s|=|$)""").containsMatchIn(raw)){
+            return if(isBasic)"Custom relay commands aren't supported here. Switch to Advanced mode in Settings."
+                else "Custom relay CLI commands aren't supported here. Add the relay in Settings -> Relays."
+        }
+        if(isBasic){
             if(raw.isEmpty() || QrSharing.looksLikeLink(raw) || (raw.startsWith("blob") && NativeBridge.hash(raw).isNotEmpty()))return null
             val looksValid=QrSharing.easySendMeCode(raw)!=null || (!raw.endsWith("-esm",ignoreCase=true) && raw.codePointCount(0,raw.length)>=7)
             return if(looksValid)null else "Enter a valid code."
@@ -1408,9 +1442,13 @@ class MainActivity:ComponentActivity() {
             receiveCodeHint.visibility=if(tab=="receive" && recvErr!=null)View.VISIBLE else View.GONE
         }
         val locked=if(state!=null)configurationLocked(state) else configurationLocked()
+        val panelLocked=if(state!=null)panelConfigurationLocked(state) else panelConfigurationLocked()
         val blocked=(tab=="send" && sendErr!=null) || (tab=="receive" && recvErr!=null)
-        primary.isEnabled=!locked && !blocked
-        primary.alpha=if(locked || blocked).45f else 1f
+        primary.isEnabled=!panelLocked && !blocked
+        primary.alpha=if(panelLocked || blocked).45f else 1f
+        if(panelLocked && !locked){
+            updateQuickEdgeVisibility()
+        }
     }
     private fun updatePrimaryLabel(){
         if(::primary.isInitialized){
@@ -1433,6 +1471,7 @@ class MainActivity:ComponentActivity() {
         return state.optString("action")==tab && statusVal in listOf("running","stopping","paused","interrupted","complete")
     }
     internal fun configurationLocked(state:JSONObject=TransferService.state(this))=cleanupBusy || pendingStartId.isNotEmpty() || state.optString("status") in listOf("running","stopping")
+    private fun panelConfigurationLocked(state:JSONObject=TransferService.state(this))=configurationLocked(state) || state.optBoolean("connectionRetained")
     private fun enableTree(view:View,enabled:Boolean){
         view.isEnabled=enabled
         if(view is ViewGroup)for(index in 0 until view.childCount)enableTree(view.getChildAt(index),enabled)
@@ -1458,24 +1497,28 @@ class MainActivity:ComponentActivity() {
         if(persist)AppSettings.setVerifySas(this,if(send)"send" else "receive",checked)
     }
     private var lastAppliedLocked:Boolean?=null
+    private var lastAppliedPanelLocked:Boolean?=null
     internal fun lockConfiguration(locked:Boolean,state:JSONObject?=null,force:Boolean=false){
+        val currentState=state ?: TransferService.state(this)
+        val panelLocked=locked || currentState.optBoolean("connectionRetained")
         // The panel tree-walk is pure churn when the locked state did not
         // change (constant during a running transfer); validation still runs.
         // Rebuilt screens (e.g. showSettings) pass force=true.
-        if(!force && lastAppliedLocked==locked){updateValidationAndPrimary(state);return}
+        if(!force && lastAppliedLocked==locked && lastAppliedPanelLocked==panelLocked){updateValidationAndPrimary(currentState);return}
         lastAppliedLocked=locked
+        lastAppliedPanelLocked=panelLocked
         quickEdgeHandle.isEnabled=!locked
         updateQuickEdgeVisibility()
         quickBack.isEnabled=!locked;quickBack.alpha=if(locked).45f else 1f
-        for(panel in listOf(enginePanel,sendPanel,receivePanel)){enableTree(panel,!locked);panel.alpha=if(locked).55f else 1f}
+        for(panel in listOf(enginePanel,sendPanel,receivePanel)){enableTree(panel,!panelLocked);panel.alpha=if(panelLocked).55f else 1f}
         refreshPairingSendBar()
-        updateValidationAndPrimary(state)
-        settingsConfiguration.forEach{enableTree(it,!locked);it.alpha=if(locked).45f else 1f}
+        updateValidationAndPrimary(currentState)
+        settingsConfiguration.forEach{enableTree(it,!panelLocked);it.alpha=if(panelLocked).45f else 1f}
         val canChangeEngines=!locked && !TransferService.isBusy()
         verifySasSendChoice.isEnabled=canChangeEngines
         verifySasReceiveChoice.isEnabled=canChangeEngines
-        listOfNotNull(sendmeEngineToggle,crocEngineToggle,easySendMeEngineToggle).forEach{it.isEnabled=canChangeEngines}
-        defaultEngineButton?.isEnabled=canChangeEngines
+        listOfNotNull(sendmeEngineToggle,crocEngineToggle,easySendMeEngineToggle).forEach{it.isEnabled=canChangeEngines;it.alpha=if(canChangeEngines)1f else .45f}
+        defaultEngineButton?.let{it.isEnabled=canChangeEngines;it.alpha=if(canChangeEngines)1f else .45f}
     }
     private fun sourceName(uri:Uri):String=restartedNames.getOrPut(uri) {
         runCatching{
@@ -1493,8 +1536,8 @@ class MainActivity:ComponentActivity() {
             val name=sourceName(uri)
             val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
             row.addView(TextView(this).apply{text=name;setTextColor(ink);textSize=14f;maxLines=3;setPadding(0,dp(6),dp(8),dp(6))},LinearLayout.LayoutParams(0,-2,1f))
-            compactSymbolButton(row,"Remove $name",22f,accent,28,LinearLayout.LayoutParams(dp(48),dp(48))){
-                if(!configurationLocked() && sources.remove(uri)){
+            compactSymbolButton(row,"Remove $name",22f,ThemeTokens.accentText(accent),28,LinearLayout.LayoutParams(dp(48),dp(48))){
+                if(!panelConfigurationLocked() && sources.remove(uri)){
                     clearSendSasToken();shareAttachmentMimes.remove(uri.toString())
                     if(sources.isEmpty())clearShareAlternate()
                     refreshSelection()
@@ -1502,7 +1545,7 @@ class MainActivity:ComponentActivity() {
             }
             selectionList.addView(row,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(6)})
         }
-        enableTree(selectionList,!configurationLocked())
+        enableTree(selectionList,!panelConfigurationLocked())
         updateShareSwitchChip()
     }
     private fun clearShareAlternate(){
@@ -1705,7 +1748,7 @@ class MainActivity:ComponentActivity() {
             clearScannedLinkMeta()
             selectMode("Sendme");selectTab("receive");code.setText(value);return
         }
-        val parsed=QrSharing.parse(raw)
+        val parsed=QrSharing.parse(raw,basic=AppSettings.isBasicProfile(this))
         applyParsedLinkMeta(parsed)
         selectMode(when {
             parsed.easySendMe->"EasySendMe"
@@ -1804,8 +1847,9 @@ class MainActivity:ComponentActivity() {
         val color=engineAccent(mode)
         if(transferAccent==color)return
         transferAccent=color
-        route.setTextColor(color)
-        ticket.setTextColor(color)
+        val textAccent=ThemeTokens.accentText(color)
+        route.setTextColor(textAccent)
+        ticket.setTextColor(textAccent)
         val tint=tintOf(color)
         bar.progressTintList=tint
         bar.indeterminateTintList=tint
@@ -1823,11 +1867,14 @@ class MainActivity:ComponentActivity() {
     }
     private fun updateAccent(mode:String){
         val color=engineAccent(mode)
-        if(accent==color)return
+        if(appliedAccent==color)return
+        appliedAccent=color
         accent=color
         val tint=tintOf(color)
         val textAccent=ThemeTokens.accentText(color)
-        primary.background=rippleRounded(color,radiusDp=ThemeTokens.BUTTON_RADIUS_DP+2);primary.setTextColor(contrastInk(color))
+        primary.background=rippleRounded(color,radiusDp=ThemeTokens.BUTTON_RADIUS_DP+2)
+        primary.setPadding(dp(20),primary.paddingTop,dp(20),primary.paddingBottom)
+        primary.setTextColor(contrastInk(color))
         listOf(browserGuidance,saveLocation,settingsFolder).forEach{it?.setTextColor(textAccent)}
         browserGuidance.setLinkTextColor(textAccent)
         broadcastChoice.buttonTintList=tint
@@ -1871,7 +1918,7 @@ class MainActivity:ComponentActivity() {
         val setupPage=tab in listOf("send","receive")
         val inlineTransfer=isInlineTransferVisible()
         updateQuickEdgeVisibility()
-        quickBack.visibility=if(setupPage && quickActionReturn!=null && !inlineTransfer)View.VISIBLE else View.GONE
+        quickBack.visibility=if(setupPage && quickActionReturn!=null && (quickActionTargetTab.isEmpty() || tab==quickActionTargetTab) && !inlineTransfer)View.VISIBLE else View.GONE
         if(::helpHeaderFrame.isInitialized)helpHeaderFrame.visibility=View.VISIBLE
         enginePanel.visibility=if(!isBasic && setupPage && (AppSettings.isProProfile(this) || temporaryEngine!=null))View.VISIBLE else View.GONE
         showTransferPage()
@@ -1885,6 +1932,9 @@ class MainActivity:ComponentActivity() {
             android.text.util.Linkify.addLinks(browserGuidance,android.text.util.Linkify.WEB_URLS)
         }
         browserGuidance.visibility=if(basicGroupShare || (tab=="send" && selected=="Croc" && browserSend && !inlineTransfer))View.VISIBLE else View.GONE
+        if(::browserExitButton.isInitialized){
+            browserExitButton.visibility=if(tab=="send" && selected=="Croc" && browserSend && !inlineTransfer && quickBack.visibility!=View.VISIBLE)View.VISIBLE else View.GONE
+        }
         if(codeMode!=selected){
             if(codeMode.isNotEmpty())flushPendingSendCodeSave()
             codeMode=selected;setSendCodeQuietly(AppSettings.code(this,selected))
@@ -2034,7 +2084,7 @@ class MainActivity:ComponentActivity() {
         QrSharing.crocCommandCode(value)?.let{crocCode->clearScannedLinkMeta();selectMode("Croc");code.setText(crocCode);return}
         QrSharing.easySendMeCode(value)?.let{wireCode->clearScannedLinkMeta();selectMode("EasySendMe");code.setText(wireCode);return}
         if(QrSharing.looksLikeLink(value)){
-            val parsed=QrSharing.parse(value)
+            val parsed=QrSharing.parse(value,basic=AppSettings.isBasicProfile(this))
             applyParsedLinkMeta(parsed)
             when{parsed.sendme->selectMode("Sendme");parsed.crocLink->selectMode("Croc")}
             code.setText(parsed.value)
@@ -2073,7 +2123,7 @@ class MainActivity:ComponentActivity() {
         return QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay,localVpn)
             .also{cachedBrowserUrlKey=key;cachedBrowserUrl=it}
     }
-    override fun onSaveInstanceState(out:Bundle){out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("basicCustomCodeExpanded",basicCustomCodeExpanded);out.putString("inlineTransferDismissedSession",inlineTransferDismissedSession);pendingBasicCrocSwitch?.let{out.putString("pendingBasicCrocSwitch",it.toString())};pairingState.saveReplacementState(out);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimeKeys",ArrayList(shareAttachmentMimes.keys));out.putStringArrayList("shareAttachmentMimeValues",ArrayList(shareAttachmentMimes.values.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("scannedPakeCode",scannedPakeCode);out.putString("scannedPakeMode",scannedPakeMode);out.putString("scannedRelayCode",scannedRelayCode);out.putString("scannedRelay",scannedRelay);out.putBoolean("scannedRelayFromBrowser",scannedRelayFromBrowser);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){out.putString("autoCrocFallbackSession",autoCrocFallbackSession);out.putString("quickActionTargetTab",quickActionTargetTab);out.putString("historyDirection",historyDirection);out.putString("historyStatusFilter",historyStatusFilter.name);out.putString("historyEngineFilter",historyEngineFilter.name);out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("basicCustomCodeExpanded",basicCustomCodeExpanded);out.putString("inlineTransferDismissedSession",inlineTransferDismissedSession);pendingBasicCrocSwitch?.let{out.putString("pendingBasicCrocSwitch",it.toString())};pairingState.saveReplacementState(out);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimeKeys",ArrayList(shareAttachmentMimes.keys));out.putStringArrayList("shareAttachmentMimeValues",ArrayList(shareAttachmentMimes.values.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("scannedPakeCode",scannedPakeCode);out.putString("scannedPakeMode",scannedPakeMode);out.putString("scannedRelayCode",scannedRelayCode);out.putString("scannedRelay",scannedRelay);out.putBoolean("scannedRelayFromBrowser",scannedRelayFromBrowser);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
     internal fun launch(action:String,overrideCode:String?=null,persistCode:Boolean=true,preserveRandom:Boolean=false,keepPairedReplacements:Boolean=false,replaceFromSessionId:String?=null,bypassEasyCache:Boolean=false) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
@@ -2108,7 +2158,7 @@ class MainActivity:ComponentActivity() {
                             val actualPublic=RelayRecovery.normalizeRelayForMatch(state.optString("publicRelay"))
                             val desiredPublic=RelayRecovery.normalizeRelayForMatch(requestedPublicRelay)
                             if(state.optString("relay").isNotEmpty() || actualPublic==null || actualPublic!=desiredPublic){
-                                error("Tap End transfer to close the paused connection, then tap Receive again.")
+                                error(if(isBasic)"Tap Stop to close the paused connection, then tap Continue." else "Tap End transfer to close the paused connection, then tap Receive again.")
                             }
                         }
                         resumed.put("resumingCroc",true)
@@ -2183,7 +2233,7 @@ class MainActivity:ComponentActivity() {
             c.put("preferredPublicRelay",scannedRelay)
             scannedRelayCode="";scannedRelay="";scannedRelayFromBrowser=false
         }
-        if(action=="receive") require(code.text.isNotBlank()){"Enter a code or ticket"}
+        if(action=="receive") require(code.text.isNotBlank()){if(isBasic)"Enter a code" else "Enter a code or ticket"}
         if(action=="receive")c.remove("payloadNames")
         if(action=="send" && preserveRandom) c.put("randomCode",true)
         if(action=="send" && !sendingText)c.put("sourceNames",c.getJSONArray("payloadNames"))
@@ -2351,17 +2401,18 @@ class MainActivity:ComponentActivity() {
         }
         val current=TransferService.state(this)
         if(current.optBoolean("connectionRetained") && c.optString("mode")=="Croc" && current.optString("id")==c.optString("id") && current.optString("status")=="paused"){
-            require(current.optString("code")==c.optString("code")){"Tap End transfer to close the paused connection, then tap Resume with the new code."}
-            require(current.optString("relay")==c.optString("relay")){"Tap End transfer to close the paused connection, then tap Receive again."}
+            val basic=AppSettings.isBasicProfile(this)
+            require(current.optString("code")==c.optString("code")){if(basic)"Tap Stop to close the paused connection, then tap Continue." else "Tap End transfer to close the paused connection, then tap Resume with the new code."}
+            require(current.optString("relay")==c.optString("relay")){if(basic)"Tap Stop to close the paused connection, then tap Continue." else "Tap End transfer to close the paused connection, then tap Receive again."}
             val preferredPublic=c.optString("preferredPublicRelay").trim()
             if(preferredPublic.isNotEmpty()){
                 val actual=RelayRecovery.normalizeRelayForMatch(current.optString("publicRelay"))
                 val desired=RelayRecovery.normalizeRelayForMatch(preferredPublic)
-                require(actual!=null && actual==desired){"Tap End transfer to close the paused connection, then tap Receive again."}
+                require(actual!=null && actual==desired){if(basic)"Tap Stop to close the paused connection, then tap Continue." else "Tap End transfer to close the paused connection, then tap Receive again."}
             }
             startService(Intent(this,TransferService::class.java).setAction("resume"));selectTransferTab(c.optString("action"));return
         }
-        TransferLabels.startRejectionReason(current,c,TransferService.isBusy())?.let{error(it)}
+        TransferLabels.startRejectionReason(current,c,TransferService.isBusy(),basic=AppSettings.isBasicProfile(this))?.let{error(it)}
         c.remove("log");c.remove("message");pendingStartId=c.optString("id");pendingStartAtMs=android.os.SystemClock.elapsedRealtime();lockConfiguration(true)
         var handoff:File?=null
         try{
@@ -2550,6 +2601,9 @@ class MainActivity:ComponentActivity() {
             restartedNames.clear()
             if(!s.optBoolean("browserSend") && !s.optBoolean("randomCode") && s.optString("mode")!="Sendme" && selectedMode()==s.optString("mode") && s.optString("code").isNotEmpty())setSendCodeQuietly(s.optString("code"))
         }
+        if(pendingSwitch!=null && (s.optString("status")=="complete" || (pendingSwitch.optString("id").isNotEmpty() && s.optString("id")!=pendingSwitch.optString("id")))){
+            pendingBasicCrocSwitch=null
+        }
         if(canRunPendingSwitch && pendingSwitch!=null){
             pendingBasicCrocSwitch=null
             val matchesSource=pendingSwitch.optString("id").isEmpty() || s.optString("id")==pendingSwitch.optString("id")
@@ -2601,7 +2655,7 @@ class MainActivity:ComponentActivity() {
         lockConfiguration(locked,s)
         layoutTransferActions(isBasic)
         pause.visibility=if(running || stopping)View.VISIBLE else View.GONE;pause.isEnabled=!stopping;pause.text=if(receiving)"Pause" else if(isBasic)"Cancel" else "Stop sharing"
-        resumeButton.visibility=if(paused && receiving)View.VISIBLE else View.GONE
+        resumeButton.visibility=if(paused && receiving && (!isBasic || s.optString("status")=="paused" || TransferLabels.isResumableBasicError(s)))View.VISIBLE else View.GONE
         resumeButton.text=if(isBasic)"Continue" else "Resume"
         resend.visibility=if(TransferLabels.canResend(s))View.VISIBLE else View.GONE
         resend.text=if(isBasic)"Send again" else "Resend"
@@ -2762,10 +2816,12 @@ class MainActivity:ComponentActivity() {
         shareAlternateText=decision.alternateText
         shareAttachmentMimes.clear()
         attachments.forEach{shareAttachmentMimes[it.uriString]=it.resolvedMime}
+        browserSend=false;quickActionReturn=null;quickActionTargetTab="";quickCrocRelayKeepLan=false;setBroadcastCheckedQuietly(false)
         if(decision.defaultKind=="text"){
             sendKind="text";selectMode("Croc");message.setText(decision.textValue)
         } else {
             sendKind="files";message.setText("")
+            if(AppSettings.isBasicProfile(this)){selectMode(AppSettings.defaultEngine(this))}
         }
         inlineTransferDismissedSession=TransferService.state(this).optString("id")
         refreshSelection();selectTab("send")
