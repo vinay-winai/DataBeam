@@ -216,4 +216,17 @@ class QrSharingTest {
             )
         )
     }
+
+    @Test fun crocCommandCodeExtractsSimpleCommandsAndRejectsUnsafeFlags() {
+        assertEquals("1234-river-lamp", QrSharing.crocCommandCode("croc 1234-river-lamp"))
+        assertEquals("1234-river-lamp", QrSharing.crocCommandCode("croc --yes 1234-river-lamp"))
+        assertEquals("1234-river-lamp", QrSharing.crocCommandCode("croc -y --overwrite 1234-river-lamp"))
+        assertEquals("1234-river-lamp", QrSharing.crocCommandCode("CROC_SECRET=1234-river-lamp croc --yes"))
+        assertNull(QrSharing.crocCommandCode("1234-river-lamp"))
+        assertNull(QrSharing.crocCommandCode("croc send file.txt"))
+        assertNull(QrSharing.crocCommandCode("croc --yes --relay 3.getcroc.com:9009 1234-river-lamp"))
+        assertNull(QrSharing.crocCommandCode("croc --pass secret 1234-river-lamp"))
+        assertNull(QrSharing.crocCommandCode("croc short"))
+        assertNull(QrSharing.crocCommandCode("croc https://getcroc.com/?code=1234-river-lamp"))
+    }
 }

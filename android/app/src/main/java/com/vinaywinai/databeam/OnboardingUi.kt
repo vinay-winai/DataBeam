@@ -119,14 +119,14 @@ internal fun MainActivity.buildOnboardingGate(): LinearLayout {
     optionCard(
         title = "Basic",
         badge = "Recommended",
-        body = "Just send and receive files in a tap. Everything technical runs automatically in the background.",
+        body = "Just send and receive files in a tap. Uses DataBeam codes by default — everything technical runs automatically.",
         emphasized = true,
         profile = SettingsProfile.CASUAL,
     )
     optionCard(
         title = "Advanced",
         badge = null,
-        body = "Full engine picker, routing options, custom relays, 2FA code words, and diagnostics.",
+        body = "Unlocks the engine picker (Croc, Sendme, EasySendMe) and additional options like routing, custom relays, 2FA code words, and diagnostics.",
         emphasized = false,
         profile = SettingsProfile.PRO,
     )

@@ -1061,7 +1061,7 @@ impl DataBeamApp {
 
     // ── Settings UI ──────────────────────────────────────────────────
 
-    fn apply_discovery_mode_change(&mut self, prev_mode: DiscoveryMode) {
+    pub(crate) fn apply_discovery_mode_change(&mut self, prev_mode: DiscoveryMode) {
         if prev_mode != self.pairing.store.discovery_mode {
             self.pairing.store.everyone_until_secs = (self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan)
                 .then(|| unix_now_secs().saturating_add(EVERYONE_ON_LAN_TTL_SECS));

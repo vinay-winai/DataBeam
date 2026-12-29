@@ -2891,8 +2891,14 @@ impl DataBeamApp {
             self.show_toast("Enter a valid code.".to_owned(), WARNING);
             return;
         }
+        let croc_cmd_code = (easy_code.is_none()
+            && (is_basic || self.selected_tool == SelectedTool::Croc))
+            .then(|| normalize_croc_command_code(trimmed_receive))
+            .flatten();
         let effective_tool = if easy_code.is_some() {
             SelectedTool::EazySendme
+        } else if croc_cmd_code.is_some() {
+            SelectedTool::Croc
         } else if is_basic && !trimmed_receive.is_empty() {
             if normalize_sendme_ticket(trimmed_receive).is_some() {
                 SelectedTool::Sendme
@@ -2963,6 +2969,10 @@ impl DataBeamApp {
         if self.selected_tool == SelectedTool::Sendme {
             if let Some(ticket) = normalize_sendme_ticket(&self.receive_code) {
                 self.receive_code = ticket;
+            }
+        } else if self.selected_tool == SelectedTool::Croc {
+            if let Some(code) = croc_cmd_code {
+                self.receive_code = code;
             }
         }
         if self.receive_code.trim().is_empty() {

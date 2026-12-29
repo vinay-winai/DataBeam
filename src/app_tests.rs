@@ -6103,3 +6103,110 @@ fn basic_mode_live_transfer_e2e() {
         None
     }
 }
+
+#[test]
+fn normalize_croc_command_code_parses_simple_commands_and_preserves_relay_flags() {
+    use crate::normalize_croc_command_code;
+    assert_eq!(normalize_croc_command_code("croc 1234-river-lamp").as_deref(), Some("1234-river-lamp"));
+    assert_eq!(normalize_croc_command_code("croc --yes 1234-river-lamp").as_deref(), Some("1234-river-lamp"));
+    assert_eq!(normalize_croc_command_code("croc -y --overwrite 1234-river-lamp").as_deref(), Some("1234-river-lamp"));
+    assert_eq!(normalize_croc_command_code("CROC_SECRET=1234-river-lamp croc --yes").as_deref(), Some("1234-river-lamp"));
+    assert_eq!(normalize_croc_command_code("1234-river-lamp"), None);
+    assert_eq!(normalize_croc_command_code("croc send file.txt"), None);
+    assert_eq!(normalize_croc_command_code("croc --yes --relay 3.getcroc.com:9009 1234-river-lamp"), None);
+    assert_eq!(normalize_croc_command_code("croc --pass secret 1234-river-lamp"), None);
+    assert_eq!(normalize_croc_command_code("croc short"), None);
+    assert_eq!(normalize_croc_command_code("croc https://getcroc.com/?code=1234-river-lamp"), None);
+}
+
+#[test]
+fn onboarding_esm_hint_and_basic_quick_actions_render() {
+    use crate::UiMode;
+    let _env = TestSettingsEnv::new();
+    let capture = |draw: &mut dyn FnMut(&egui::Context)| -> String {
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        let out = ctx.run(egui::RawInput::default(), |c| draw(c));
+        for clipped in out.shapes {
+            if let egui::Shape::Text(t) = clipped.shape {
+                texts.push(t.galley.job.text.clone());
+            }
+        }
+        texts.join(" | ")
+    };
+
+    let mut app = DataBeamApp::default();
+    let onboarding = capture(&mut |c| app.show_onboarding_chooser(c));
+    assert!(onboarding.contains("Uses DataBeam codes by default"), "{onboarding}");
+    assert!(onboarding.contains("Unlocks the engine picker (Croc, Sendme, EasySendMe)"), "{onboarding}");
+
+    app.apply_ui_mode(UiMode::Basic);
+    app.view = AppView::Send;
+    app.selected_tool = SelectedTool::EazySendme;
+    app.transfer_state = TransferState::Running;
+    app.transfer_code = Some("amber-river-cloud-esm".to_string());
+    let top_bar = capture(&mut |c| app.show_top_bar(c));
+    assert!(!top_bar.contains("Home"), "{top_bar}");
+    let mut ctx_info = String::new();
+    let ctx = egui::Context::default();
+    let out = ctx.run(egui::RawInput::default(), |c| {
+        app.show_top_bar(c);
+        egui::CentralPanel::default().show(c, |ui| app.show_transfer_status(ui));
+    });
+    for clipped in out.shapes {
+        if let egui::Shape::Text(t) = clipped.shape {
+            ctx_info.push_str(&t.galley.job.text);
+            ctx_info.push(' ');
+        }
+    }
+    assert!(ctx_info.contains("Only works with DataBeam apps."), "{ctx_info}");
+
+    // Verify the top-bar Basic Quick actions button (bolt icon) exposes its AccessKit label
+    // and opens the popup with Send to web browser and device actions.
+    let a11y_ctx = egui::Context::default();
+    a11y_ctx.enable_accesskit();
+    let _ = a11y_ctx.run(egui::RawInput::default(), |c| app.show_top_bar(c));
+    let out = a11y_ctx.run(egui::RawInput::default(), |c| app.show_top_bar(c));
+    let mut qa_node_pos: Option<egui::Pos2> = None;
+    if let Some(update) = out.platform_output.accesskit_update {
+        for (_, node) in update.nodes {
+            if node.label() == Some("Quick actions") {
+                if let Some(bounds) = node.bounds() {
+                    qa_node_pos = Some(egui::pos2(
+                        ((bounds.x0 + bounds.x1) * 0.5) as f32,
+                        ((bounds.y0 + bounds.y1) * 0.5) as f32,
+                    ));
+                }
+            }
+        }
+    }
+    let pos = qa_node_pos.expect("Desktop Basic top bar should expose Quick actions");
+    let mut click_input = egui::RawInput::default();
+    click_input.events.push(egui::Event::PointerMoved(pos));
+    click_input.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = a11y_ctx.run(click_input, |c| app.show_top_bar(c));
+    let mut release_input = egui::RawInput::default();
+    release_input.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = a11y_ctx.run(release_input, |c| app.show_top_bar(c));
+    let popup_out = a11y_ctx.run(egui::RawInput::default(), |c| app.show_top_bar(c));
+    let mut popup_text = String::new();
+    for clipped in popup_out.shapes {
+        if let egui::Shape::Text(t) = clipped.shape {
+            popup_text.push_str(&t.galley.job.text);
+            popup_text.push(' ');
+        }
+    }
+    for expected in ["Send to web browser", "Show pairing QR", "Enter pairing code", "Visible to nearby"] {
+        assert!(popup_text.contains(expected), "missing {expected:?} in Basic Quick actions popup: {popup_text}");
+    }
+}

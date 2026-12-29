@@ -1153,6 +1153,47 @@ pub(crate) fn normalize_sendme_ticket(text: &str) -> Option<String> {
     None
 }
 
+/// Extracts a sharing code from a simple `croc <code>` or `CROC_SECRET=<code> croc` command.
+/// Leaves commands carrying `--relay` or `--pass` untouched so relay overrides are never dropped.
+pub(crate) fn normalize_croc_command_code(text: &str) -> Option<String> {
+    let tokens: Vec<&str> = text
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .split_whitespace()
+        .collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let is_safe_flag = |t: &str| matches!(t, "--yes" | "-y" | "--overwrite");
+    let candidate = if let Some(secret) = tokens[0].strip_prefix("CROC_SECRET=") {
+        if !tokens[1].eq_ignore_ascii_case("croc") || !tokens[2..].iter().all(|t| is_safe_flag(t)) {
+            return None;
+        }
+        secret
+    } else if tokens[0].eq_ignore_ascii_case("croc") {
+        let middle = &tokens[1..tokens.len() - 1];
+        if !middle.iter().all(|t| is_safe_flag(t)) {
+            return None;
+        }
+        tokens[tokens.len() - 1]
+    } else {
+        return None;
+    };
+    let clean = candidate
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';')
+        .trim();
+    if clean.starts_with('-')
+        || clean.eq_ignore_ascii_case("send")
+        || clean.contains("://")
+        || clean.chars().count() < 7
+        || clean.chars().any(|c| c.is_whitespace() || c == '\0')
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
 pub(crate) fn is_probable_croc_text_payload_line(line: &str) -> bool {
     let candidate = line.trim().trim_matches('"');
     if candidate.is_empty() || candidate.len() > 2000 {

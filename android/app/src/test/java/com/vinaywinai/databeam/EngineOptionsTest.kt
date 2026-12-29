@@ -6,10 +6,10 @@ import org.junit.Test
 class EngineOptionsTest {
     @Test fun summariesAndDetailsCoverAllEngines() {
         assertEquals(EngineOptions.all, EngineOptions.details.map { it.name })
-        assertEquals("Fast relay · Low disk · Text & web", EngineOptions.summary("Croc"))
+        assertEquals("Fast relay · Text & web · Works with croc CLI", EngineOptions.summary("Croc"))
         assertEquals("Best direct & roaming · Broadcast", EngineOptions.summary("Sendme"))
-        assertEquals("Short code + Sendme transfer", EngineOptions.summary("EasySendMe"))
-        assertEquals("Short code + Sendme transfer", EngineOptions.summary("Unknown"))
+        assertEquals("Short code + Sendme · DataBeam apps only", EngineOptions.summary("EasySendMe"))
+        assertEquals("Short code + Sendme · DataBeam apps only", EngineOptions.summary("Unknown"))
     }
 
     @Test fun prosAndConsReflectFinalizedTradeoffs() {

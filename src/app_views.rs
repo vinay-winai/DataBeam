@@ -26,14 +26,14 @@ impl DataBeamApp {
                             UiMode::Basic,
                             "Basic",
                             Some("Recommended"),
-                            "Just send and receive files in a few clicks. Everything technical runs automatically in the background.",
+                            "Just send and receive files in a few clicks. Uses DataBeam codes by default - everything technical runs automatically.",
                             true,
                         ),
                         (
                             UiMode::Advanced,
                             "Advanced",
                             None,
-                            "Full engine picker, routing options, custom relays, 2FA code words, and diagnostics.",
+                            "Unlocks the engine picker (Croc, Sendme, EasySendMe) and additional options like routing, custom relays, 2FA code words, and diagnostics.",
                             false,
                         ),
                     ] {
@@ -278,12 +278,14 @@ impl DataBeamApp {
                     });
 
                     if is_basic {
-                        let settings_width = 28.0;
-                        let space = ui.available_size_before_wrap().x - settings_width - ui.spacing().item_spacing.x;
+                        let icon_w = 28.0;
+                        let right_w = icon_w * 2.0 + ui.spacing().item_spacing.x;
+                        let space = ui.available_size_before_wrap().x - right_w - ui.spacing().item_spacing.x;
                         if space > 0.0 {
                             ui.add_space(space);
                         }
-                        self.show_settings_icon_button(ui, settings_width, true);
+                        self.show_basic_quick_actions_button(ui, icon_w);
+                        self.show_settings_icon_button(ui, icon_w, true);
                     } else {
                         let tools_width = status_badge_width(ui, engine_name)
                             + ui.spacing().item_spacing.x
@@ -306,6 +308,88 @@ impl DataBeamApp {
                     }
                 }
             });
+    }
+
+    fn show_basic_quick_actions_button(&mut self, ui: &mut egui::Ui, size: f32) {
+        let p = Palette::for_ui(ui);
+        let popup_id = ui.make_persistent_id("basic_quick_actions_popup");
+        let resp = icon_button(ui, UiIcon::Bolt, SemanticTone::Secondary, "Quick actions", size);
+        if resp.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+        }
+        let locked = self.transfer_state == TransferState::Running;
+        let croc_available = self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available);
+        let mut close_popup = false;
+        let mut open_host = false;
+        let mut open_join = false;
+        egui::popup::popup_below_widget(
+            ui,
+            popup_id,
+            &resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(225.0);
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                ui.label(RichText::new("SEND").size(10.5).strong().color(p.text_muted));
+                if tone_button_enabled(
+                    ui,
+                    !locked && croc_available,
+                    "Send to web browser",
+                    Some(UiIcon::Globe),
+                    SemanticTone::Secondary,
+                    ButtonSize::Small,
+                )
+                .clicked()
+                {
+                    self.clear_send_sas_resume_token();
+                    self.switch_tool(SelectedTool::Croc);
+                    self.reset_transfer();
+                    self.basic_broadcast_mode = false;
+                    self.croc_text_mode = false;
+                    self.croc_browser_send = true;
+                    self.view = AppView::Send;
+                    close_popup = true;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("DEVICES").size(10.5).strong().color(p.text_muted));
+                if tone_button(ui, "Show pairing QR", Some(UiIcon::Qr), SemanticTone::Secondary, ButtonSize::Small)
+                    .clicked()
+                {
+                    open_host = true;
+                    close_popup = true;
+                }
+                if tone_button(ui, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Secondary, ButtonSize::Small)
+                    .clicked()
+                {
+                    open_join = true;
+                    close_popup = true;
+                }
+                if !self.pairing.load_blocked {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Visible to nearby").size(11.0).color(p.text_secondary));
+                    let prev_mode = self.pairing.store.discovery_mode;
+                    for (mode, label) in [
+                        (crate::pairing::identity::DiscoveryMode::Off, "Off"),
+                        (crate::pairing::identity::DiscoveryMode::PairedOnly, "My devices only"),
+                        (crate::pairing::identity::DiscoveryMode::EveryoneOnLan, "Everyone nearby"),
+                    ] {
+                        ui.selectable_value(&mut self.pairing.store.discovery_mode, mode, label);
+                    }
+                    self.apply_discovery_mode_change(prev_mode);
+                    self.render_discovery_warning(ui);
+                }
+            },
+        );
+        if close_popup {
+            ui.memory_mut(|mem| mem.close_popup());
+        }
+        if open_host {
+            let ctx = ui.ctx().clone();
+            self.start_host_modal(&ctx);
+        }
+        if open_join {
+            self.open_pairing_join_modal();
+        }
     }
 
     fn show_settings_icon_button(&mut self, ui: &mut egui::Ui, settings_width: f32, is_basic: bool) {
@@ -667,7 +751,7 @@ impl DataBeamApp {
         ui.add_enabled_ui(!locked, |ui| {
             if let Some(croc) = &croc_status {
                 if tool_card(
-                    ui, "Croc", "Fast relay · Low disk · Text & web", croc.available,
+                    ui, "Croc", "Fast relay · Text & web · Works with croc CLI", croc.available,
                     croc.version.as_deref(), CROC_COLOR, self.selected_tool == SelectedTool::Croc,
                 ).clicked() && croc.available {
                     self.switch_tool(SelectedTool::Croc);
@@ -677,7 +761,7 @@ impl DataBeamApp {
             if let Some(sendme) = &sendme_status {
                 let selected = matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme);
                 let summary = if self.selected_tool == SelectedTool::EazySendme {
-                    "Short code + Sendme transfer"
+                    "Short code + Sendme · DataBeam apps only"
                 } else {
                     "Best direct & roaming · Broadcast"
                 };
@@ -2581,6 +2665,13 @@ impl DataBeamApp {
                         !browser_send,
                     ) {
                         self.show_toast("Code copied".to_string(), SUCCESS);
+                    }
+                    if self.selected_tool == SelectedTool::EazySendme {
+                        ui.label(
+                            RichText::new("Only works with DataBeam apps.")
+                                .size(10.5)
+                                .color(p.text_muted),
+                        );
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {

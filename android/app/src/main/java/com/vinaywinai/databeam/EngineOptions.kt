@@ -9,7 +9,7 @@ object EngineOptions {
     val details=listOf(
         Info(
             name="Croc",
-            summary="Fast relay · Low disk · Text & web",
+            summary="Fast relay · Text & web · Works with croc CLI",
             pros=listOf(
                 "Faster free public relays",
                 "Can resume even when payload is modified (after review)",
@@ -41,7 +41,7 @@ object EngineOptions {
         ),
         Info(
             name="EasySendMe",
-            summary="Short code + Sendme transfer",
+            summary="Short code + Sendme · DataBeam apps only",
             pros=listOf(
                 "Sendme's direct speed and network-switch resilience",
                 "Uses Croc's short code (+ optional 2FA) instead of long tickets",

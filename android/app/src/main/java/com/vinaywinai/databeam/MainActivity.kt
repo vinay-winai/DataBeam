@@ -154,6 +154,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var saveLocation:TextView
     internal lateinit var status:TextView
     internal lateinit var ticket:TextView
+    private lateinit var esmCodeNote:TextView
     private lateinit var relayNotice:TextView
     private lateinit var sendmeFallback:Button
     private lateinit var crocFallback:Button
@@ -1189,6 +1190,9 @@ class MainActivity:ComponentActivity() {
         detail=label(transfer,"").apply{setTextColor(ThemeTokens.textSecondary)}
         bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
         ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
+        esmCodeNote=label(transfer,"Only works with DataBeam apps.",11.5f).apply{
+            setTextColor(ThemeTokens.textMuted);visibility=View.GONE
+        }
         relayNotice=label(transfer,"").apply{setTextColor(ThemeTokens.warningText)}
         sharing=wrappingActionRow(transfer)
         copyCode=actionButton(sharing,"Copy code",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){copyTextToClipboard("DataBeam",shareValue(),"Copied")}
@@ -2027,6 +2031,7 @@ class MainActivity:ComponentActivity() {
         val value=code.text.toString().trim()
         if(NativeBridge.hash(value).isNotEmpty()){clearScannedLinkMeta();selectMode("Sendme");code.setText(value);return}
         QrSharing.sendmeCommandTicket(value)?.let{ticket->clearScannedLinkMeta();selectMode("Sendme");code.setText(ticket);return}
+        QrSharing.crocCommandCode(value)?.let{crocCode->clearScannedLinkMeta();selectMode("Croc");code.setText(crocCode);return}
         QrSharing.easySendMeCode(value)?.let{wireCode->clearScannedLinkMeta();selectMode("EasySendMe");code.setText(wireCode);return}
         if(QrSharing.looksLikeLink(value)){
             val parsed=QrSharing.parse(value)
@@ -2039,7 +2044,7 @@ class MainActivity:ComponentActivity() {
             if(scannedPeerVpnCode!=value)scannedPeerVpnCode=""
             if(scannedPakeCode!=value){scannedPakeCode="";scannedPakeMode=""}
             if(scannedRelayCode!=value){scannedRelayCode="";scannedRelay="";scannedRelayFromBrowser=false}
-            if(value.endsWith("esm",ignoreCase=true)){
+            if(value.endsWith("-esm",ignoreCase=true)){
                 selectMode("EasySendMe")
             }else{
                 selectMode("Croc")
@@ -2612,6 +2617,7 @@ class MainActivity:ComponentActivity() {
             else s.optString(if(s.optString("mode")=="Sendme")"ticket" else "code")
         } else "")
         ticket.visibility=if(ticket.text.isNotEmpty())View.VISIBLE else View.GONE
+        esmCodeNote.visibility=if(ticket.text.isNotEmpty() && s.optString("mode")=="EasySendMe")View.VISIBLE else View.GONE
         sharing.visibility=if(running && !receiving && ticket.text.isNotEmpty())View.VISIBLE else View.GONE
         sendToPairedDevice.visibility=if(running && !receiving && !browserSendActive && ticket.text.isNotEmpty() && !s.optBoolean("troubleshooting") && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF)View.VISIBLE else View.GONE
         copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE
