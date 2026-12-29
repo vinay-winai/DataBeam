@@ -459,7 +459,12 @@ impl DataBeamApp {
                             return;
                         }
                         if let Some(reason) = unsupported_croc_link_feature(&self.history_code) {
-                            self.show_toast(reason, WARNING);
+                            let msg = if is_basic {
+                                "This link uses an unsupported feature. Switch to Advanced or ask for a regular code.".to_string()
+                            } else {
+                                reason
+                            };
+                            self.show_toast(msg, WARNING);
                             return;
                         }
                         let parsed = parse_croc_receive_input(&self.history_code);
@@ -681,6 +686,7 @@ impl DataBeamApp {
         ) {
             Ok((rx, handle)) => {
                 self.switch_tool(SelectedTool::Croc);
+                self.croc_browser_send = false;
                 self.reset_transfer();
                 self.transfer_is_send = Some(false);
                 if req.apply_peer_vpn {

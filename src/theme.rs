@@ -179,6 +179,27 @@ impl Palette {
         Self::for_visuals(ui.visuals())
     }
 
+    /// High-contrast foreground variant of an engine/brand accent for text and thin icons.
+    pub fn engine_text_color(&self, color: Color32) -> Color32 {
+        if !self.dark {
+            if color == CROC_COLOR {
+                Color32::from_rgb(26, 128, 12)
+            } else if color == SENDME_COLOR {
+                Color32::from_rgb(8, 92, 168)
+            } else if color == EAZYSENDME_COLOR || color == ACCENT_BLUE {
+                Color32::from_rgb(184, 48, 22)
+            } else {
+                color
+            }
+        } else if color == EAZYSENDME_COLOR || color == ACCENT_BLUE {
+            Color32::from_rgb(245, 118, 86)
+        } else if color == SENDME_COLOR {
+            Color32::from_rgb(96, 178, 245)
+        } else {
+            color
+        }
+    }
+
     pub fn for_ctx(ctx: &egui::Context) -> Self {
         if !matches!(ctx.theme(), Theme::Dark) {
             Self::LIGHT

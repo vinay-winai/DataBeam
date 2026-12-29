@@ -807,6 +807,7 @@ impl DataBeamApp {
     }
 
     pub(crate) fn apply_ui_mode(&mut self, mode: UiMode) {
+        let completing_onboarding = !self.onboarding_done;
         self.ui_mode = mode;
         self.onboarding_done = true;
         self.basic_custom_code_expanded = false;
@@ -821,6 +822,10 @@ impl DataBeamApp {
             if self.settings_return_view == AppView::Home {
                 self.settings_return_view = AppView::Send;
             }
+            self.engine_info_open = false;
+            self.cleanup_prompt_open = false;
+            self.croc_relay_help_open = false;
+            self.pairing.reset_confirm_open = false;
             self.cancel_custom_croc_relay_verification();
             self.sync_custom_croc_relay_cache();
             if self.transfer_state != TransferState::Running {
@@ -828,7 +833,11 @@ impl DataBeamApp {
                 if !(self.selected_tool == SelectedTool::Croc && self.croc_text_mode) {
                     self.selected_tool = SelectedTool::EazySendme;
                 }
+                self.receive_code.clear();
+                self.reset_transfer();
             }
+        } else if completing_onboarding && self.reopened_send.is_none() {
+            self.view = AppView::Home;
         }
         self.mark_settings_dirty();
     }
@@ -908,12 +917,7 @@ impl DataBeamApp {
         {
             return;
         }
-        if let Some(abandoned) = self.active_send_entry.take() {
-            if let Some(dir) = Self::send_history_path() {
-                let _ = croc_history::discard_send(&dir, &abandoned.id);
-                self.invalidate_history_cache();
-            }
-        }
+        let abandoned = self.active_send_entry.clone();
         self.pairing.promote_paired_offers_for_replacement();
         let keep_items = std::mem::take(&mut self.send_items);
         self.reset_transfer();
@@ -926,13 +930,28 @@ impl DataBeamApp {
         self.start_send(false);
         self.pairing.preserving_paired_replacements = false;
         if self.transfer_state == TransferState::Running {
+            if let Some(abandoned) = abandoned {
+                if let Some(dir) = Self::send_history_path() {
+                    let _ = croc_history::discard_send(&dir, &abandoned.id);
+                    self.invalidate_history_cache();
+                }
+            }
             self.show_toast(toast.to_string(), WARNING);
+        } else {
+            self.active_send_entry = abandoned;
+            self.pairing.pending_replacement_targets.clear();
         }
     }
 
     pub(crate) fn basic_error_text(raw: &str, receiving: bool) -> &'static str {
         let lower = raw.to_ascii_lowercase();
-        if lower.contains("no space") || lower.contains("disk space") || lower.contains("storage") {
+        if lower.contains("cancelled") || lower.contains("canceled") {
+            "Transfer cancelled."
+        } else if lower.contains("auto-retrying") {
+            "Connection dropped. Retrying automatically…"
+        } else if lower.contains("already exists") || lower.contains("file exists") {
+            "A file with that name already exists. Clear or rename it and try again."
+        } else if lower.contains("no space") || lower.contains("disk space") || lower.contains("storage") {
             "Not enough storage space on this device."
         } else if lower.contains("requires a relay password") {
             if receiving {
@@ -1572,7 +1591,7 @@ impl DataBeamApp {
             .croc_last_frame_at
             .is_some_and(|t| self.animation_time - t > 8.0)
             && !self.transfer_rate_updated_at.is_some_and(|at| at.elapsed().as_secs_f64() < 6.0);
-        let verb = if self.view == AppView::Send {
+        let verb = if self.active_transfer_is_send() {
             "Sending"
         } else {
             "Receiving"
@@ -1621,7 +1640,7 @@ impl DataBeamApp {
 
     pub(crate) fn build_preparation_panel_data(&self) -> Option<CrocPanelData> {
         if self.transfer_phase != TransferPhase::Preparing
-            || self.view != AppView::Send
+            || !self.active_transfer_is_send()
             || !matches!(
                 self.selected_tool,
                 SelectedTool::Croc | SelectedTool::Sendme | SelectedTool::EazySendme
@@ -1715,7 +1734,7 @@ impl DataBeamApp {
         done: u64,
         total: u64,
     ) -> CrocPanelData {
-        let verb = if self.view == AppView::Send {
+        let verb = if self.active_transfer_is_send() {
             "Sending"
         } else {
             "Receiving"
@@ -1844,16 +1863,18 @@ impl DataBeamApp {
         }
     }
 
-    pub(crate) fn add_paths(&mut self, paths: Vec<PathBuf>) {
+    pub(crate) fn add_paths(&mut self, paths: Vec<PathBuf>) -> bool {
         if paths.is_empty() {
-            return;
+            return false;
         }
         if self.selected_tool == SelectedTool::Croc && self.croc_text_mode {
-            self.show_toast(
-                "Disable Croc text mode to add files/folders".to_string(),
-                WARNING,
-            );
-            return;
+            let msg = if self.is_basic_mode() {
+                "Switch to Files to add files or folders"
+            } else {
+                "Disable Croc text mode to add files/folders"
+            };
+            self.show_toast(msg.to_string(), WARNING);
+            return false;
         }
         let mut seen: std::collections::HashSet<PathBuf> =
             self.send_items.iter().map(|item| item.path.clone()).collect();
@@ -1885,10 +1906,11 @@ impl DataBeamApp {
         if added_any {
             self.clear_send_sas_resume_token();
         }
+        added_any
     }
 
     pub(crate) fn add_path(&mut self, path: PathBuf) {
-        self.add_paths(vec![path]);
+        let _ = self.add_paths(vec![path]);
     }
 
     pub(crate) fn total_size(&self) -> u64 {
@@ -1916,6 +1938,9 @@ impl DataBeamApp {
         self.respond_croc_sas_prompt(false);
         self.respond_croc_partial_prompt(backend::CrocPartialDecision::Cancel);
         self.eazysendme_confirm_sas = false;
+        self.eazy_retry_count = 0;
+        self.eazy_next_retry_time = None;
+        self.eazysendme_retry_confirm_sas = false;
         self.native_receive_entry = None;
         self.recorded_send_active = false;
         self.transfer_is_send = None;
@@ -2869,11 +2894,19 @@ impl DataBeamApp {
                 || self.custom_croc_relay().is_none())
     }
 
+    pub(crate) fn offline_transfer_toast(&self) -> &'static str {
+        if self.is_basic_mode() {
+            OFFLINE_TRANSFER_TOAST_BASIC
+        } else {
+            OFFLINE_TRANSFER_TOAST
+        }
+    }
+
     pub(crate) fn ensure_online_for_transfer(&mut self, allow_lan_croc: bool) -> bool {
         if allow_lan_croc || (self.online_check)() {
             return true;
         }
-        self.show_toast(OFFLINE_TRANSFER_TOAST.to_owned(), WARNING);
+        self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
         false
     }
 

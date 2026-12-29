@@ -5131,9 +5131,19 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
     assert!(app.croc_relay_editor_open);
     click_label_in_ui(&ctx, tall_size, "How to use", |ui_ctx| render_settings_tall(&mut app, ui_ctx));
     assert!(app.croc_relay_help_open);
+    let _ = ctx.run(
+        egui::RawInput { screen_rect: Some(tall_screen), ..Default::default() },
+        |ui_ctx| {
+            render_settings_tall(&mut app, ui_ctx);
+            app.render_popups(ui_ctx);
+        },
+    );
     let help_labels = extract_test_labels(&ctx.run(
         egui::RawInput { screen_rect: Some(tall_screen), ..Default::default() },
-        |ui_ctx| render_settings_tall(&mut app, ui_ctx),
+        |ui_ctx| {
+            render_settings_tall(&mut app, ui_ctx);
+            app.render_popups(ui_ctx);
+        },
     ));
     for example in ["Custom relay address", "host:port", "relay.example.com:9009", "192.168.1.50:9009", "[2001:db8::1]:9009", "localhost:9009"] {
         assert!(has(&help_labels, example), "Relay help modal missing {example:?}");

@@ -179,7 +179,11 @@ impl DataBeamApp {
                             );
                             let size = Vec2::new(14.0 + 5.0 + text_galley.size().x + 16.0, 26.0);
                             let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-                            let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                            let resp = if enabled {
+                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            } else {
+                                resp.on_disabled_hover_text("Finish or stop the active transfer first.")
+                            };
                             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, enabled, *label));
                             if ui.is_rect_visible(rect) {
                                 let fill = if active {
@@ -337,6 +341,11 @@ impl DataBeamApp {
                     SemanticTone::Secondary,
                     ButtonSize::Small,
                 )
+                .on_disabled_hover_text(if locked {
+                    "Finish or cancel the active transfer first."
+                } else {
+                    "Browser sharing is not available right now."
+                })
                 .clicked()
                 {
                     self.clear_send_sas_resume_token();
@@ -707,11 +716,11 @@ impl DataBeamApp {
                             ui.add_space(pad_x);
                         }
                         ui.allocate_ui(Vec2::new(hero_w, 42.0), |ui| {
-                            if tone_button(ui, "Send", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Hero).clicked() {
+                            if tone_button_enabled(ui, !locked, "Send", Some(UiIcon::Send), SemanticTone::Primary, ButtonSize::Hero).clicked() {
                                 self.view = AppView::Send;
                             }
                         });
-                        if tone_button(ui, "Receive", Some(UiIcon::Receive), SemanticTone::Info, ButtonSize::Standard).clicked() {
+                        if tone_button_enabled(ui, !locked, "Receive", Some(UiIcon::Receive), SemanticTone::Info, ButtonSize::Standard).clicked() {
                             self.view = AppView::Receive;
                         }
                     },
@@ -807,6 +816,7 @@ impl DataBeamApp {
                         self.clear_send_sas_resume_token();
                     }
                     self.switch_tool(SelectedTool::Croc);
+                    self.reset_transfer();
                     self.croc_browser_send = false;
                     self.croc_text_mode = text_mode;
                     self.view = AppView::Send;
@@ -830,6 +840,7 @@ impl DataBeamApp {
             }
             if tone_button_enabled(ui, !locked && sendme_available, "Broadcast", Some(UiIcon::Broadcast), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                 self.switch_tool(SelectedTool::Sendme);
+                self.reset_transfer();
                 self.sendme_one_shot = false;
                 self.mark_settings_dirty();
                 self.view = AppView::Send;
@@ -839,17 +850,25 @@ impl DataBeamApp {
         ui.add_space(8.0);
         ui.label(RichText::new("DEVICES").size(10.5).strong().color(p.text_muted));
         ui.add_space(2.0);
+        let pairing_enabled = !self.pairing.load_blocked;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            if tone_button(ui, "Show pairing QR", Some(UiIcon::Qr), SemanticTone::Secondary, ButtonSize::Small).clicked() {
+            if tone_button_enabled(ui, pairing_enabled, "Show pairing QR", Some(UiIcon::Qr), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                 let ctx = ui.ctx().clone();
                 self.start_host_modal(&ctx);
             }
-            if tone_button(ui, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Secondary, ButtonSize::Small).clicked() {
+            if tone_button_enabled(ui, pairing_enabled, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Secondary, ButtonSize::Small).clicked() {
                 self.open_pairing_join_modal();
             }
             self.render_discovery_pill(ui);
         });
+        if self.pairing.load_blocked {
+            ui.label(
+                RichText::new("Paired devices storage could not be decrypted. Existing file preserved.")
+                    .size(10.5)
+                    .color(p.warning_text),
+            );
+        }
         self.render_discovery_warning(ui);
     }
 
@@ -1268,7 +1287,10 @@ impl DataBeamApp {
                             }
                         }
                         if accent_button_sized(ui, "Text", text_color, Vec2::new(82.0, 28.0)).clicked() && !is_text {
-                            self.send_items.clear();
+                            if !self.send_items.is_empty() {
+                                self.send_items.clear();
+                                self.show_toast("Cleared selected files to send text.".to_string(), WARNING);
+                            }
                             self.basic_broadcast_mode = false;
                             self.basic_restored_tool = None;
                             self.croc_text_mode = true;
@@ -1914,9 +1936,9 @@ impl DataBeamApp {
                     SelectedTool::Sendme => None,
                 };
                 if let Some((recent_id, recent_list)) = receive_recent {
-                    let receive_running = self.transfer_state == TransferState::Running;
+                    let receive_locked = matches!(self.transfer_state, TransferState::Running | TransferState::Completed);
                     match ui
-                        .add_enabled_ui(!receive_running, |ui| {
+                        .add_enabled_ui(!receive_locked, |ui| {
                             show_recent_codes_ui(
                                 ui,
                                 egui::Id::new(recent_id),
@@ -1945,7 +1967,7 @@ impl DataBeamApp {
                         ui.label(
                             RichText::new("This browser link uses public relays only. Your custom relay will be skipped for this transfer.")
                                 .size(11.5)
-                                .color(WARNING),
+                                .color(p.warning_text),
                         );
                         ui.add_space(4.0);
                     } else {
@@ -2227,8 +2249,10 @@ impl DataBeamApp {
                 TransferState::Idle => {}
                 TransferState::Running => {
                     let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
+                    let text_accent = p.engine_text_color(accent);
+                    let is_send = self.active_transfer_is_send();
                     let sendme_serve_mode = self.selected_tool == SelectedTool::Sendme
-                        && self.view == AppView::Send
+                        && is_send
                         && !self.effective_send_one_shot();
                     let effective_progress = self.effective_progress();
                     let total = self.transfer_total_bytes.unwrap_or(0);
@@ -2248,7 +2272,7 @@ impl DataBeamApp {
                                 if sendme_serve_mode { "Waiting for others to join…" } else { "Waiting for the other device…" }
                             }
                             TransferPhase::Transferring => {
-                                if self.view == AppView::Receive {
+                                if !is_send {
                                     if effective_progress >= 0.999 { "Saving…" } else { "Receiving…" }
                                 } else if sendme_serve_mode {
                                     "Sharing with multiple people…"
@@ -2263,7 +2287,7 @@ impl DataBeamApp {
                                     self.cancel_transfer();
                                 }
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.add(egui::Label::new(RichText::new(status_text).color(accent).strong().size(13.0)).truncate());
+                                    ui.add(egui::Label::new(RichText::new(status_text).color(text_accent).strong().size(13.0)).truncate());
                                     if let Some(start) = self.transfer_start_time {
                                         let e = self.animation_time - start;
                                         ui.label(RichText::new(format_mm_ss(e)).color(p.text_muted).size(11.0));
@@ -2276,7 +2300,7 @@ impl DataBeamApp {
                             let phase = (self.animation_time * 3.0) as usize % 4;
                             ui.label(
                                 RichText::new(["◐", "◓", "◑", "◒"][phase])
-                                    .color(accent)
+                                    .color(text_accent)
                                     .monospace(),
                             );
 
@@ -2291,7 +2315,7 @@ impl DataBeamApp {
                                     }
                                 }
                                 TransferPhase::Transferring => {
-                                    if self.view == AppView::Receive {
+                                    if !is_send {
                                         if effective_progress >= 0.999 {
                                             "Building and verifying content…"
                                         } else {
@@ -2308,7 +2332,7 @@ impl DataBeamApp {
                                 TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
                                 TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
                             };
-                            ui.label(RichText::new(status_text).color(accent).strong().size(13.0));
+                            ui.label(RichText::new(status_text).color(text_accent).strong().size(13.0));
 
                             if let Some(start) = self.transfer_start_time {
                                 let e = self.animation_time - start;
@@ -2411,7 +2435,7 @@ impl DataBeamApp {
                                 }
                             }
                             TransferPhase::Transferring => {
-                                let is_send_view = self.view == AppView::Send;
+                                let is_send_view = is_send;
                                 let progress_label = if is_send_view {
                                     format!("Upload progress (sender): {}", pct_text)
                                 } else {
@@ -2504,7 +2528,7 @@ impl DataBeamApp {
                     });
                     let done = self.transfer_done_bytes.unwrap_or(0);
                     let total = self.transfer_total_bytes.unwrap_or(0);
-                    let is_send_view = self.view == AppView::Send;
+                    let is_send_view = self.active_transfer_is_send();
                     // Show the whole-transfer average (bytes / elapsed) like
                     // getcroc's Rate; the last live sample is a wire burst and
                     // wildly overstates real throughput.
@@ -2586,7 +2610,7 @@ impl DataBeamApp {
             }
             if show_basic_slow {
                 ui.add_space(6.0);
-                if self.view == AppView::Send {
+                if self.active_transfer_is_send() {
                     let msg = if slow_done > 0 {
                         "Transfer is slow on this connection. Switching restarts from the beginning on another route."
                     } else {
@@ -2648,7 +2672,6 @@ impl DataBeamApp {
                 && self.transfer_state == TransferState::Running
                 && self.active_transfer_is_send()
                 && !(self.selected_tool == SelectedTool::Croc
-                    && self.view == AppView::Send
                     && self.transfer_phase == TransferPhase::Preparing);
             if show_code {
                 if let Some(code) = &self.transfer_code.clone() {
@@ -2683,7 +2706,7 @@ impl DataBeamApp {
                         display_label,
                         display_value,
                         color,
-                        !is_basic && self.selected_tool == SelectedTool::EazySendme && self.view == AppView::Send,
+                        !is_basic && self.selected_tool == SelectedTool::EazySendme && self.active_transfer_is_send(),
                         !browser_send,
                     ) {
                         self.show_toast("Code copied".to_string(), SUCCESS);

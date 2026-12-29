@@ -431,6 +431,9 @@ impl DataBeamApp {
         self.reset_transfer();
         self.start_send_inner(is_auto, !is_auto);
         self.pairing.preserving_paired_replacements = false;
+        if self.transfer_state != TransferState::Running {
+            self.pairing.pending_replacement_targets.clear();
+        }
     }
 
     pub(crate) fn retry_receive(&mut self, is_auto: bool) {
@@ -2403,7 +2406,12 @@ impl DataBeamApp {
                                     failed = true;
                                     break;
                                 } else {
-                                    self.show_toast(format!("Croc error: {}", e), ERROR);
+                                    let msg = if self.is_basic_mode() {
+                                        Self::basic_error_text(&e, !self.active_transfer_is_send()).to_string()
+                                    } else {
+                                        format!("Croc error: {}", e)
+                                    };
+                                    self.show_toast(msg, ERROR);
                                 }
                             }
                             TransferMsg::Completed => {
@@ -2524,12 +2532,13 @@ impl DataBeamApp {
         if self.view != AppView::Send {
             self.view = AppView::Send;
         }
-        self.add_paths(paths);
-        let count = self.send_items.len();
-        self.show_toast(
-            format!("{} item{} ready", count, if count == 1 { "" } else { "s" }),
-            SUCCESS,
-        );
+        if self.add_paths(paths) {
+            let count = self.send_items.len();
+            self.show_toast(
+                format!("{} item{} ready", count, if count == 1 { "" } else { "s" }),
+                SUCCESS,
+            );
+        }
     }
 
     pub(crate) fn show_toast(&mut self, msg: String, color: Color32) {
@@ -2551,7 +2560,7 @@ impl DataBeamApp {
             if is_auto && tool == SelectedTool::EazySendme {
                 self.eazy_next_retry_time = Some(self.animation_time + 5.0);
             } else if !is_auto {
-                self.show_toast(OFFLINE_TRANSFER_TOAST.to_owned(), WARNING);
+                self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
             }
             return false;
         }
@@ -2568,10 +2577,12 @@ impl DataBeamApp {
             if is_auto && self.selected_tool == SelectedTool::EazySendme {
                 self.eazy_next_retry_time = Some(self.animation_time + 5.0);
             } else if !is_auto {
-                self.show_toast(
-                    "croc is updating itself, try again in a moment".to_string(),
-                    WARNING,
-                );
+                let msg = if self.is_basic_mode() {
+                    "Updating transfer engine, try again in a moment."
+                } else {
+                    "croc is updating itself, try again in a moment"
+                };
+                self.show_toast(msg.to_string(), WARNING);
             }
             return false;
         }
@@ -2651,7 +2662,12 @@ impl DataBeamApp {
             SelectedTool::Croc => match self.get_tool_binary(&Tool::Croc) {
                 Some(b) => b,
                 None => {
-                    self.show_toast("Croc not found".to_string(), ERROR);
+                    let msg = if self.is_basic_mode() {
+                        "Something went wrong. Please try again."
+                    } else {
+                        "Croc not found"
+                    };
+                    self.show_toast(msg.to_string(), ERROR);
                     return;
                 }
             },
@@ -2986,7 +3002,12 @@ impl DataBeamApp {
         }
         let croc_relay_config = if self.selected_tool == SelectedTool::Croc {
             if let Some(reason) = unsupported_croc_link_feature(&self.receive_code) {
-                self.show_toast(reason, WARNING);
+                let msg = if is_basic {
+                    "This link uses an unsupported feature. Switch to Advanced or ask for a regular code.".to_string()
+                } else {
+                    reason
+                };
+                self.show_toast(msg, WARNING);
                 return;
             }
             if is_basic || browser_public_relay.is_some() {
@@ -3005,7 +3026,12 @@ impl DataBeamApp {
         };
         let binary = if needs_croc {
             let Some(binary) = self.get_tool_binary(&Tool::Croc) else {
-                self.show_toast("Croc not found".to_string(), ERROR);
+                let msg = if is_basic {
+                    "Something went wrong. Please try again."
+                } else {
+                    "Croc not found"
+                };
+                self.show_toast(msg.to_string(), ERROR);
                 return;
             };
             binary
@@ -3208,15 +3234,17 @@ impl DataBeamApp {
                     let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
                     let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
                     let fg = Color32::from_rgba_unmultiplied(0, 0, 0, alpha);
+                    let max_w = (ctx.screen_rect().width() - 40.0).max(200.0);
                     egui::Frame::NONE
                         .fill(bg)
                         .corner_radius(BUTTON_ROUNDING)
                         .stroke(egui::Stroke::new(1.0_f32, border))
                         .inner_margin(egui::Margin::symmetric(14, 6))
                         .show(ui, |ui| {
+                            ui.set_max_width(max_w);
                             ui.add(
                                 egui::Label::new(RichText::new(msg).color(fg).size(12.0))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
                             );
                         });
                 });
@@ -3250,7 +3278,9 @@ impl DataBeamApp {
             egui::Stroke::new(2.0_f32, p.drag_overlay_stroke),
             egui::StrokeKind::Inside,
         );
-        let is_croc_text = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
+        let is_croc_text = self.view == AppView::Send
+            && self.selected_tool == SelectedTool::Croc
+            && self.croc_text_mode;
         let text = if is_croc_text {
             "TEXT MODE SELECTED"
         } else {
@@ -3284,8 +3314,24 @@ impl DataBeamApp {
         if self.history_view_text.is_some() {
             self.render_history_text_popup(ctx);
         }
-        if self.cleanup_prompt_open {
+        if self.cleanup_prompt_open && !self.is_basic_mode() {
             self.render_cleanup_popup(ctx);
+        }
+        if self.croc_relay_help_open && !self.is_basic_mode() {
+            egui::Window::new("Custom relay address")
+                .open(&mut self.croc_relay_help_open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .max_width((ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0))
+                .show(ctx, |ui| {
+                    ui.label("Enter the relay as host:port. The port is required; IPv6 addresses must be in brackets. Private/LAN addresses are allowed — no https://, paths, or spaces.");
+                    ui.add_space(4.0);
+                    ui.label("Valid examples:");
+                    for example in ["relay.example.com:9009", "192.168.1.50:9009", "myrelay:9009", "[2001:db8::1]:9009", "localhost:9009"] {
+                        ui.monospace(format!("· {example}"));
+                    }
+                });
         }
         self.render_pairing_modals(ctx);
     }

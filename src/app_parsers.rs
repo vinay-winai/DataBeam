@@ -358,7 +358,7 @@ pub(crate) fn render_qr_blocks(ui: &mut egui::Ui, code: &str, max_side: f32) {
     let scale_for = |qr_width: usize| -> usize {
         ((avail * ppp) / (qr_width + 8) as f32).floor().max(1.0) as usize
     };
-    let id = egui::Id::new("desktop-transfer-qr-texture");
+    let id = ui.id().with("desktop-transfer-qr-texture");
     let cached = ui.ctx().data_mut(|d| {
         d.get_temp::<(String, usize, usize, egui::TextureHandle)>(id)
     });

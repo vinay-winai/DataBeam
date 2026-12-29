@@ -698,7 +698,7 @@ pub fn tone_button_enabled(
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, false, label));
         if ui.is_rect_visible(rect) {
             if tc.fill != Color32::TRANSPARENT {
-                ui.painter().rect_filled(rect, radius, darken(tc.fill, 14));
+                ui.painter().rect_filled(rect, radius, p.bg_button_muted);
             }
             if tc.has_border {
                 ui.painter().rect_stroke(rect, radius, Stroke::new(1.0_f32, tc.border), StrokeKind::Inside);
@@ -954,7 +954,7 @@ pub fn link_button(ui: &mut egui::Ui, label: &str, tone: SemanticTone) -> egui::
     let p = Palette::for_ui(ui);
     let tc = p.tone(tone);
     let base_color = if tone == SemanticTone::Primary {
-        ACCENT_BLUE
+        p.engine_text_color(ACCENT_BLUE)
     } else {
         tc.text
     };
@@ -1017,7 +1017,7 @@ pub fn accent_button_sized(
         let is_light_fill =
             (color.r() as u32 * 299 + color.g() as u32 * 587 + color.b() as u32 * 114) > 170_000;
         let bg = if !enabled {
-            if is_light_fill { darken(color, 10) } else { darken(color, 18) }
+            Palette::for_ui(ui).bg_button_muted
         } else if pressed {
             darken(color, 20)
         } else if hovered {

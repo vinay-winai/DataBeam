@@ -1,6 +1,6 @@
 use crate::*;
 use eframe::egui;
-use egui::{Color32, RichText, Vec2};
+use egui::{RichText, Vec2};
 use std::path::PathBuf;
 use std::sync::mpsc;
 
@@ -39,11 +39,13 @@ impl DataBeamApp {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
                         let basic_active = is_basic;
                         if toggle_button_sized(ui, "Basic", basic_active, ACCENT_BLUE, Vec2::new(72.0, 26.0))
+                            .on_disabled_hover_text("Finish or cancel the active transfer first.")
                             .clicked() && !basic_active
                         {
                             self.apply_ui_mode(UiMode::Basic);
                         }
                         if toggle_button_sized(ui, "Advanced", !basic_active, ACCENT_BLUE, Vec2::new(88.0, 26.0))
+                            .on_disabled_hover_text("Finish or cancel the active transfer first.")
                             .clicked() && basic_active
                         {
                             self.apply_ui_mode(UiMode::Advanced);
@@ -91,6 +93,7 @@ impl DataBeamApp {
                                     tone_button(ui, "Change", None, SemanticTone::Secondary, ButtonSize::Small)
                                 })
                                 .inner
+                                .on_disabled_hover_text("Finish or cancel the active transfer first.")
                                 .clicked()
                             {
                                 self.launch_picker(ctx, PickerRequest::ReceiveFolder);
@@ -131,6 +134,11 @@ impl DataBeamApp {
                                     tone_button(ui, update_label, None, update_tone, ButtonSize::Small)
                                 })
                                 .inner
+                                .on_disabled_hover_text(if transfer_active {
+                                    "Finish or cancel the active transfer before updating."
+                                } else {
+                                    "Update check is already running."
+                                })
                                 .clicked()
                             {
                                 self.updater_manual_click = true;
@@ -194,41 +202,43 @@ impl DataBeamApp {
                         self.transfer_state == TransferState::Running,
                     );
                 });
-                egui::CollapsingHeader::new("Window and tray").show(ui, |ui| {
-                    // NOTE: checkbox edits a LOCAL copy on purpose. Binding `&mut
-                    // self.minimize_to_tray` directly would flip the field before
-                    // `set_minimize_to_tray` runs, making its changed-guard always
-                    // true and silently skipping init/drop/persist.
-                    let mut tray_toggle = self.minimize_to_tray;
-                    if widgets::checkbox(
-                        ui,
-                        &mut tray_toggle,
-                        "Keep running in system tray when closed",
-                        ACCENT_BLUE,
-                    )
-                    .changed()
-                    {
-                        let ctx = ui.ctx().clone();
-                        self.set_minimize_to_tray(&ctx, tray_toggle);
-                    }
-                    #[cfg(all(windows, debug_assertions))]
-                    {
-                        let mut debug_toggle = self.tray_debug_log;
+                if tray::supported() {
+                    egui::CollapsingHeader::new("Window and tray").show(ui, |ui| {
+                        // NOTE: checkbox edits a LOCAL copy on purpose. Binding `&mut
+                        // self.minimize_to_tray` directly would flip the field before
+                        // `set_minimize_to_tray` runs, making its changed-guard always
+                        // true and silently skipping init/drop/persist.
+                        let mut tray_toggle = self.minimize_to_tray;
                         if widgets::checkbox(
                             ui,
-                            &mut debug_toggle,
-                            "Tray debug log (temp file)",
+                            &mut tray_toggle,
+                            "Keep running in system tray when closed",
                             ACCENT_BLUE,
                         )
-                        .on_hover_text("Writes tray events to databeam-tray-debug.log in the temp dir")
                         .changed()
                         {
-                            self.tray_debug_log = debug_toggle;
-                            tray::set_debug_enabled(debug_toggle);
-                            self.mark_settings_dirty();
+                            let ctx = ui.ctx().clone();
+                            self.set_minimize_to_tray(&ctx, tray_toggle);
                         }
-                    }
-                });
+                        #[cfg(all(windows, debug_assertions))]
+                        {
+                            let mut debug_toggle = self.tray_debug_log;
+                            if widgets::checkbox(
+                                ui,
+                                &mut debug_toggle,
+                                "Tray debug log (temp file)",
+                                ACCENT_BLUE,
+                            )
+                            .on_hover_text("Writes tray events to databeam-tray-debug.log in the temp dir")
+                            .changed()
+                            {
+                                self.tray_debug_log = debug_toggle;
+                                tray::set_debug_enabled(debug_toggle);
+                                self.mark_settings_dirty();
+                            }
+                        }
+                    });
+                }
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(RichText::new("ADVANCED").size(10.5).strong().color(p.text_muted));
@@ -304,7 +314,8 @@ impl DataBeamApp {
                         } else {
                             p.text_muted
                         };
-                        horizontal_center_row(ui, 27.0, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             if ui.radio(is_selected, &relay.endpoint).clicked() {
                                 self.select_saved_custom_croc_relay(Some(relay.id.clone()));
                             }
@@ -434,22 +445,6 @@ impl DataBeamApp {
                                 }
                             });
                         });
-                    }
-                    if self.croc_relay_help_open {
-                        egui::Window::new("Custom relay address")
-                            .open(&mut self.croc_relay_help_open)
-                            .collapsible(false)
-                            .resizable(false)
-                            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                            .max_width((ui.ctx().screen_rect().width() - 32.0).clamp(260.0, 420.0))
-                            .show(ui.ctx(), |ui| {
-                                ui.label("Enter the relay as host:port. The port is required; IPv6 addresses must be in brackets. Private/LAN addresses are allowed — no https://, paths, or spaces.");
-                                ui.add_space(4.0);
-                                ui.label("Valid examples:");
-                                for example in ["relay.example.com:9009", "192.168.1.50:9009", "myrelay:9009", "[2001:db8::1]:9009", "localhost:9009"] {
-                                    ui.monospace(format!("· {example}"));
-                                }
-                            });
                     }
                     ui.label(
                         RichText::new("Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).")
@@ -650,7 +645,7 @@ impl DataBeamApp {
                         }
                     });
                     if ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui|
-                        accent_button_sized(ui, "Delete Files", Color32::from_rgb(200, 60, 60), Vec2::new(120.0, 32.0))
+                        destructive_button(ui, "Delete Files", false)
                     ).inner.clicked() {
                         let targets = self.cleanup_targets.clone();
                         let roots = self.sendme_blob_scan_roots();

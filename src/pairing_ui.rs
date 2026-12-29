@@ -690,10 +690,14 @@ impl DataBeamApp {
                 }
             }
             PairingEvent::OfferSendResult { target_label, ok, ack_status, used_wan, error, .. } => {
-                let path_tag = if used_wan { "Remote" } else { "LAN" };
                 let (msg, color) = if ok {
-                    let suffix = if ack_status == "auto_accepted" { " - auto-accepted" } else { "" };
-                    (format!("Sent offer to {target_label} ({path_tag}){suffix}"), SUCCESS)
+                    if self.is_basic_mode() {
+                        (format!("Sent to {target_label}"), SUCCESS)
+                    } else {
+                        let path_tag = if used_wan { "Remote" } else { "LAN" };
+                        let suffix = if ack_status == "auto_accepted" { " - auto-accepted" } else { "" };
+                        (format!("Sent offer to {target_label} ({path_tag}){suffix}"), SUCCESS)
+                    }
                 } else {
                     (error.unwrap_or_else(|| format!("Could not reach {target_label}")), WARNING)
                 };
@@ -705,7 +709,12 @@ impl DataBeamApp {
                 self.pairing.store.everyone_until_secs = None;
                 self.persist_pairing_store();
                 self.sync_pairing_manager();
-                self.show_toast("LAN discovery reverted to Paired only.".into(), WARNING);
+                let msg = if self.is_basic_mode() {
+                    "Nearby visibility reverted to My devices only."
+                } else {
+                    "LAN discovery reverted to Paired only."
+                };
+                self.show_toast(msg.into(), WARNING);
             }
             PairingEvent::Error { message } => self.pairing.status_note = Some(message),
             PairingEvent::IncomingOffer {
@@ -1009,6 +1018,7 @@ impl DataBeamApp {
         };
         self.pairing.replacing_incoming_offer = replacing;
         self.switch_tool(target_tool);
+        self.croc_browser_send = false;
         self.reset_transfer();
         self.view = AppView::Receive;
         self.receive_code = prompt.secret_value;
@@ -1077,9 +1087,10 @@ impl DataBeamApp {
         let p = Palette::for_ui(ui);
         let rem = self.pairing.snapshot.as_ref().map(|s| s.everyone_remaining_secs).unwrap_or(0);
         ui.add_space(4.0);
+        let target_label = if self.is_basic_mode() { "My devices only" } else { "Paired only" };
         ui.label(
             RichText::new(format!(
-                "Unsafe on public Wi-Fi - use only around trusted people. Unpaired devices always require Accept/Decline. Auto-reverts to Paired only in {}:{:02}.",
+                "Unsafe on public Wi-Fi - use only around trusted people. Unpaired devices always require Accept/Decline. Auto-reverts to {target_label} in {}:{:02}.",
                 rem / 60, rem % 60
             ))
             .size(10.5)
@@ -1300,8 +1311,10 @@ impl DataBeamApp {
                     self.sync_pairing_manager();
                 }
             }
-            if let Some(note) = &self.pairing.status_note {
-                ui.label(RichText::new(note).size(10.5).color(p.text_muted));
+            if !is_basic {
+                if let Some(note) = &self.pairing.status_note {
+                    ui.label(RichText::new(note).size(10.5).color(p.text_muted));
+                }
             }
         });
     }
@@ -1447,8 +1460,9 @@ impl DataBeamApp {
                     });
                 }
                 PairingModalState::JoinEntry { code_input, error, connecting } => {
+                    let hint = if self.is_basic_mode() { "Paste pairing code" } else { "dbpair1:..." };
                     ui.label("Paste the pairing code shown on the other device:");
-                    ui.add(egui::TextEdit::multiline(code_input).desired_rows(3).desired_width(f32::INFINITY).hint_text("dbpair1:..."));
+                    ui.add(egui::TextEdit::multiline(code_input).desired_rows(3).desired_width(f32::INFINITY).hint_text(hint));
                     if let Some(err) = error.as_deref() {
                         ui.label(RichText::new(err).size(11.0).color(p.warning_text));
                     }
@@ -1547,7 +1561,7 @@ impl DataBeamApp {
         let (mut accept, mut decline, mut join_wifi) = (false, false, false);
         let title = if prompt.is_replacement_prompt {
             if self.is_basic_mode() { "Updated files" } else { "Updated transfer offer" }
-        } else if prompt.paired {
+        } else if prompt.paired || self.is_basic_mode() {
             "Incoming transfer"
         } else {
             "Incoming LAN transfer"
@@ -1584,6 +1598,7 @@ impl DataBeamApp {
                 spread: 0,
                 color: Color32::from_rgba_unmultiplied(0, 0, 0, if p.dark { 140 } else { 45 }),
             });
+        let modal_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 392.0);
         egui::Window::new(title)
             .id(egui::Id::new("incoming_offer_modal"))
             .title_bar(false)
@@ -1591,13 +1606,13 @@ impl DataBeamApp {
             .resizable(false)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .min_width(392.0)
-            .max_width(392.0)
+            .min_width(modal_w)
+            .max_width(modal_w)
             .frame(modal_frame)
             .show(ctx, |ui| {
                 let full_w = ui.available_width();
                 let rem = INCOMING_OFFER_TTL.saturating_sub(prompt.received_at.elapsed()).as_secs();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(title).size(16.5).strong().color(p.text_primary));
                     let (badge, badge_color) = if prompt.paired {
                         ("Paired", p.success_text)

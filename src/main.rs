@@ -1018,6 +1018,8 @@ impl Drop for VpnMonitor {
 
 const OFFLINE_TRANSFER_TOAST: &str =
     "Device is offline. Use direct Wi-Fi hotspot or a local custom Croc relay, or connect to the internet.";
+const OFFLINE_TRANSFER_TOAST_BASIC: &str =
+    "Device is offline. Use direct Wi-Fi hotspot or connect to the internet.";
 
 /// Returns `true` when `endpoint` targets a loopback, private RFC1918/ULA, link-local, or `.local`
 /// relay host that can operate over LAN without internet connectivity.
@@ -1426,7 +1428,7 @@ impl DataBeamApp {
                 self.hide_to_tray(ctx);
             }
         }
-        if !self.initialized_once {
+        if self.onboarding_done && !self.initialized_once {
             if self.reopened_send.is_none() {
                 self.view = if self.is_basic_mode() {
                     AppView::Send
@@ -1552,22 +1554,26 @@ impl DataBeamApp {
 
         let mut window_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         if let TransferState::Failed(_) = self.transfer_state {
-            if let Some(retry_time) = self.eazy_next_retry_time {
-                if self.animation_time >= retry_time {
-                    self.eazy_next_retry_time = None;
-                    if self.active_transfer_is_send() {
-                        self.retry_send(true);
+            if self.selected_tool == SelectedTool::EazySendme {
+                if let Some(retry_time) = self.eazy_next_retry_time {
+                    if self.animation_time >= retry_time {
+                        self.eazy_next_retry_time = None;
+                        if self.active_transfer_is_send() {
+                            self.view = AppView::Send;
+                            self.retry_send(true);
+                        } else {
+                            self.view = AppView::Receive;
+                            self.retry_receive(true);
+                        }
                     } else {
-                        self.retry_receive(true);
+                        let remaining = (retry_time - self.animation_time).max(0.0);
+                        let delay = if self.window_in_tray || window_minimized {
+                            remaining
+                        } else {
+                            remaining.min(0.3)
+                        };
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
                     }
-                } else {
-                    let remaining = (retry_time - self.animation_time).max(0.0);
-                    let delay = if self.window_in_tray || window_minimized {
-                        remaining
-                    } else {
-                        remaining.min(0.3)
-                    };
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
                 }
             }
         }
@@ -1632,14 +1638,13 @@ impl DataBeamApp {
             // Poll background work above; hidden or minimized UI widgets must not animate.
             return;
         }
-        self.show_croc_history(ctx);
-        self.show_engine_info_modal(ctx);
-
         let p = Palette::for_ctx(ctx);
         if !self.onboarding_done {
             self.show_onboarding_chooser(ctx);
             return;
         }
+        self.show_croc_history(ctx);
+        self.show_engine_info_modal(ctx);
         self.show_top_bar(ctx);
 
         let show_footer = !self.is_basic_mode()
@@ -1691,7 +1696,9 @@ impl DataBeamApp {
         }
 
         // ── Status Bar ──────────────────────────────────────
-        if self.transfer_state == TransferState::Running && !self.is_basic_mode() {
+        let is_basic_running_away = self.is_basic_mode()
+            && matches!(self.view, AppView::History | AppView::Settings);
+        if self.transfer_state == TransferState::Running && (!self.is_basic_mode() || is_basic_running_away) {
             egui::TopBottomPanel::bottom("status_bar")
                 .frame(
                     egui::Frame::NONE
@@ -1716,6 +1723,28 @@ impl DataBeamApp {
                                     .monospace()
                                     .size(11.0),
                             );
+                        }
+
+                        if is_basic_running_away {
+                            let label = if self.active_transfer_is_send() { "Sending…" } else { "Receiving…" };
+                            ui.label(RichText::new(label).color(p.text_secondary).size(11.0));
+                            let pct = self.effective_progress();
+                            if self.transfer_phase == TransferPhase::Transferring && pct > 0.01 {
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", pct * 100.0))
+                                        .color(p.engine_text_color(accent))
+                                        .monospace()
+                                        .size(11.0),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if accent_button_sized(ui, "Cancel", p.bg_button_muted, Vec2::new(72.0, 22.0))
+                                    .clicked()
+                                {
+                                    self.cancel_transfer();
+                                }
+                            });
+                            return;
                         }
 
                         match self.transfer_phase {
