@@ -1956,18 +1956,25 @@ class MainActivity:ComponentActivity() {
         refreshPairingSendBar()
         updatePrimaryLabel()
     }
-    private fun activeBrowserPublicRelay(entered:String=code.text.toString().trim()):String?=
-        scannedRelay.takeIf{
+    private fun activeBrowserPublicRelay(entered:String=code.text.toString().trim(),allowRawLink:Boolean=false):String? {
+        if(allowRawLink && QrSharing.looksLikeLink(entered)){
+            val parsed=runCatching{QrSharing.parse(entered)}.getOrNull() ?: return null
+            return parsed.relay.takeIf{
+                parsed.crocLink && parsed.browserLink && it.isNotEmpty() && RelayRecovery.isKnownPublicCrocRelay(it)
+            }
+        }
+        return scannedRelay.takeIf{
             selectedMode()=="Croc" &&
                 scannedRelayFromBrowser &&
                 scannedRelayCode==entered &&
                 RelayRecovery.isKnownPublicCrocRelay(it)
         }
+    }
     private fun updateReceiveRelayNotice(){
         if(!::receiveRelayBadge.isInitialized)return
         val isBasic=AppSettings.isBasicProfile(this)
         val activeCustomRelay=AppSettings.relay(this)
-        val showBrowserOverride=!isBasic && selectedMode()=="Croc" && activeCustomRelay.isNotEmpty() && activeBrowserPublicRelay()!=null
+        val showBrowserOverride=!isBasic && activeCustomRelay.isNotEmpty() && activeBrowserPublicRelay(allowRawLink=true)!=null
         if(showBrowserOverride){
             receiveRelayBadge.visibility=View.VISIBLE
             receiveRelayBadge.setTextColor(ThemeTokens.warningText)
@@ -2090,8 +2097,13 @@ class MainActivity:ComponentActivity() {
                     if(selectedMode()=="Sendme")resumed.put("ticket",entered)
                     if(selectedMode()=="EasySendMe")EasyReceive.reuseSavedTicket(resumed,NativeBridge::hash)
                     if(selectedMode()=="Croc"){
-                        if(state.optBoolean("connectionRetained") && browserPublicRelay!=null && state.optString("relay").isNotEmpty()){
-                            error("Tap End transfer to close the paused connection, then tap Receive again.")
+                        val requestedPublicRelay=browserPublicRelay ?: scannedRelay.takeIf{it.isNotEmpty() && scannedRelayCode==entered}
+                        if(state.optBoolean("connectionRetained") && requestedPublicRelay!=null){
+                            val actualPublic=RelayRecovery.normalizeRelayForMatch(state.optString("publicRelay"))
+                            val desiredPublic=RelayRecovery.normalizeRelayForMatch(requestedPublicRelay)
+                            if(state.optString("relay").isNotEmpty() || actualPublic==null || actualPublic!=desiredPublic){
+                                error("Tap End transfer to close the paused connection, then tap Receive again.")
+                            }
                         }
                         resumed.put("resumingCroc",true)
                         if(scannedPakeMode.isNotEmpty() && scannedPakeCode==entered){
@@ -2333,6 +2345,12 @@ class MainActivity:ComponentActivity() {
         if(current.optBoolean("connectionRetained") && c.optString("mode")=="Croc" && current.optString("id")==c.optString("id") && current.optString("status")=="paused"){
             require(current.optString("code")==c.optString("code")){"Tap End transfer to close the paused connection, then tap Resume with the new code."}
             require(current.optString("relay")==c.optString("relay")){"Tap End transfer to close the paused connection, then tap Receive again."}
+            val preferredPublic=c.optString("preferredPublicRelay").trim()
+            if(preferredPublic.isNotEmpty()){
+                val actual=RelayRecovery.normalizeRelayForMatch(current.optString("publicRelay"))
+                val desired=RelayRecovery.normalizeRelayForMatch(preferredPublic)
+                require(actual!=null && actual==desired){"Tap End transfer to close the paused connection, then tap Receive again."}
+            }
             startService(Intent(this,TransferService::class.java).setAction("resume"));selectTransferTab(c.optString("action"));return
         }
         TransferLabels.startRejectionReason(current,c,TransferService.isBusy())?.let{error(it)}

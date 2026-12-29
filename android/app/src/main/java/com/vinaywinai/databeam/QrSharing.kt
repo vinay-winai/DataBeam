@@ -86,27 +86,16 @@ object QrSharing {
 
     private fun parseHttpHost(rawAuthority:String):String? {
         if(rawAuthority.isEmpty() || rawAuthority.any{it=='@' || it=='\\' || it.isWhitespace()})return null
+        if(rawAuthority.startsWith('['))return null
         val host:String
         val port:String?
-        if(rawAuthority.startsWith('[')){
-            val close=rawAuthority.indexOf(']')
-            if(close<0)return null
-            host=rawAuthority.substring(1,close)
-            val after=rawAuthority.substring(close+1)
-            port=when{
-                after.isEmpty()->null
-                after.startsWith(':')->after.substring(1)
-                else->return null
-            }
+        val colon=rawAuthority.indexOf(':')
+        if(colon>=0){
+            host=rawAuthority.substring(0,colon)
+            port=rawAuthority.substring(colon+1)
         } else {
-            val colon=rawAuthority.indexOf(':')
-            if(colon>=0){
-                host=rawAuthority.substring(0,colon)
-                port=rawAuthority.substring(colon+1)
-            } else {
-                host=rawAuthority
-                port=null
-            }
+            host=rawAuthority
+            port=null
         }
         if(port!=null){
             if(port.isEmpty() || !port.all{it in '0'..'9'})return null

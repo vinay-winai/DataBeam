@@ -4215,6 +4215,8 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
         "https://getcroc.com\\@evil.example/?code=goodboy&relay=3.getcroc.com%3A9009",
         "https://getcroc.com:badport/?code=goodboy&relay=3.getcroc.com%3A9009",
         "https://getcroc.com:99999/?code=goodboy&relay=3.getcroc.com%3A9009",
+        "https://[getcroc.com]/?code=goodboy&relay=3.getcroc.com%3A9009",
+        "https://[getcroc.com]:443/?code=goodboy&relay=3.getcroc.com%3A9009",
     ] {
         assert_eq!(super::browser_public_relay_override(spoof), None, "{spoof}");
         assert!(!super::parse_croc_receive_input(spoof).browser_link, "{spoof}");

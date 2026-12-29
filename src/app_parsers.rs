@@ -72,6 +72,9 @@ fn parse_http_host(raw_authority: &str) -> Option<String> {
     }
     let (host, port) = if let Some(rest) = raw_authority.strip_prefix('[') {
         let (h, after) = rest.split_once(']')?;
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
         let p = after.strip_prefix(':');
         if !after.is_empty() && p.is_none() {
             return None;

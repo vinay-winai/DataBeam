@@ -90,6 +90,7 @@ class QrSharingTest {
         assertTrue(runCatching{QrSharing.parse("app.dashbeam.net?ticket=$ticket")}.isFailure)
         assertTrue(runCatching{QrSharing.parse("https://getcroc.com:x@evil.example/?code=goodboy&relay=3.getcroc.com%3A9009")}.isFailure)
         assertTrue(runCatching{QrSharing.parse("https://getcroc.com:badport/?code=goodboy")}.isFailure)
+        assertTrue(runCatching{QrSharing.parse("https://[getcroc.com]/?code=goodboy&relay=3.getcroc.com%3A9009")}.isFailure)
         assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net:x@evil.example/receive?ticket=$ticket")}.isFailure)
         assertEquals(ticket,QrSharing.parse("sendme receive $ticket").value)
         assertTrue(QrSharing.parse("sendme receive $ticket").sendme)
