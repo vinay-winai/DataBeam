@@ -1185,7 +1185,16 @@ class TransferService : Service() {
             LocalWifiHandoff.joinedRelayEndpoint()
         } else null
         val receiveCandidates=if(action=="receive" && customRelayInput.isEmpty() && directHotspotRelay==null) {
-            if(isEasyMode) RelayRecovery.easySendMeReceiveCandidates(code) else RelayRecovery.receiveCandidates(code)
+            val baseCandidates=if(isEasyMode) RelayRecovery.easySendMeReceiveCandidates(code) else RelayRecovery.receiveCandidates(code)
+            val publicHint=if(!isEasyMode) {
+                c.optString("preferredPublicRelay").trim().takeIf { hint ->
+                    hint.isNotEmpty() && (RelayRecovery.relays.any { it.equals(hint,ignoreCase=true) } ||
+                        hint.equals("croc.schollz.com:9009",ignoreCase=true))
+                }
+            } else null
+            if(publicHint!=null) {
+                listOf(publicHint)+baseCandidates.filterNot{it.equals(publicHint,ignoreCase=true)}
+            } else baseCandidates
         } else emptyList()
         val relay=customRelayInput.ifEmpty {
             directHotspotRelay ?: when {

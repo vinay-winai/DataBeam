@@ -41,8 +41,11 @@ class QrSharingTest {
 
         val pinned=QrSharing.parse("https://getcroc.com/?code=goodboy&relay=3.getcroc.com%3A9009")
         assertEquals("goodboy",pinned.value)
+        assertEquals("3.getcroc.com:9009",pinned.relay)
         assertTrue(pinned.crocLink)
         assertFalse(pinned.sendme)
+        assertEquals("",QrSharing.parse("https://getcroc.com/?code=goodboy&relay=not-a-relay").relay)
+        assertEquals("",QrSharing.parse("crocapp://receive?code=goodboy&relay=3.getcroc.com%3A9009").relay)
 
         for(pqLink in listOf(
             "https://getcroc.com/?code=goodboy&pake=pq",
