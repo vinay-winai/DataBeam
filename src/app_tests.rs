@@ -6347,8 +6347,15 @@ fn basic_pairing_error_and_narrow_relays_render_within_bounds() {
             let txt = t.galley.job.text.as_str();
             if matches!(txt, "Check" | "Edit" | "Delete") {
                 found.insert(txt);
+                let bounds = clipped.clip_rect.intersect(tall_narrow_screen);
+                let left = t.pos.x;
                 let right = t.pos.x + t.galley.size().x;
-                assert!(right <= 460.0, "{txt:?} overflowed 460 px narrow window: right={right}");
+                assert!(
+                    left >= bounds.left() - 0.5 && right <= bounds.right() + 0.5,
+                    "{txt:?} clipped in 460 px narrow window: [{left}, {right}] vs clip [{}, {}]",
+                    bounds.left(),
+                    bounds.right()
+                );
             }
         }
     }
