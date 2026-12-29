@@ -6293,3 +6293,66 @@ fn auto_retry_preserves_retry_budget_and_sas_requirement() {
     assert_eq!(app.eazy_retry_count, 0);
     assert!(!app.eazysendme_retry_confirm_sas);
 }
+
+#[test]
+fn basic_pairing_error_and_narrow_relays_render_within_bounds() {
+    use crate::UiMode;
+    let _env = TestSettingsEnv::new();
+    let mut app = DataBeamApp::default();
+    app.ui_mode = UiMode::Basic;
+    app.onboarding_done = true;
+    app.view = AppView::Settings;
+    app.pairing.status_note = Some("Pairing socket failed to bind".to_string());
+    app.pairing.status_note_is_error = true;
+
+    let ctx = egui::Context::default();
+    let narrow_size = egui::vec2(460.0, 900.0);
+    let narrow_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, narrow_size);
+    let render_settings = |a: &mut DataBeamApp, ui_ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| a.show_settings_page(ui, ui_ctx));
+        });
+    };
+    let _ = ctx.run(egui::RawInput { screen_rect: Some(narrow_screen), ..Default::default() }, |c| render_settings(&mut app, c));
+    click_label_in_ui(&ctx, narrow_size, "My devices", |c| render_settings(&mut app, c));
+    let err_labels = extract_test_labels(&ctx.run(egui::RawInput { screen_rect: Some(narrow_screen), ..Default::default() }, |c| render_settings(&mut app, c)));
+    assert!(err_labels.iter().any(|l| l.0.contains("Pairing socket failed to bind")), "Basic must show error note: {err_labels:?}");
+
+    app.pairing.status_note_is_error = false;
+    let info_labels = extract_test_labels(&ctx.run(egui::RawInput { screen_rect: Some(narrow_screen), ..Default::default() }, |c| render_settings(&mut app, c)));
+    assert!(!info_labels.iter().any(|l| l.0.contains("Pairing socket failed to bind")), "Basic must hide non-error note: {info_labels:?}");
+
+    // Advanced 460 px narrow window: long saved custom relay row actions must stay within 460 px.
+    let tall_narrow = egui::vec2(460.0, 1800.0);
+    let tall_narrow_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, tall_narrow);
+    app.apply_ui_mode(UiMode::Advanced);
+    app.view = AppView::Settings;
+    app.croc_saved_relays.push(SavedCustomCrocRelay {
+        id: "long-relay".to_string(),
+        endpoint: "my-very-long-custom-relay.example.com:9009".to_string(),
+        password: String::new(),
+    });
+    let _ = ctx.run(egui::RawInput { screen_rect: Some(tall_narrow_screen), ..Default::default() }, |c| render_settings(&mut app, c));
+    let out = ctx.run(egui::RawInput { screen_rect: Some(tall_narrow_screen), ..Default::default() }, |c| render_settings(&mut app, c));
+    let labels_now = extract_test_labels(&out);
+    let out = if !labels_now.iter().any(|l| l.0.contains("my-very-long-custom-relay")) {
+        click_label_in_ui(&ctx, tall_narrow, "Relays", |c| render_settings(&mut app, c));
+        ctx.run(egui::RawInput { screen_rect: Some(tall_narrow_screen), ..Default::default() }, |c| render_settings(&mut app, c))
+    } else {
+        out
+    };
+    let mut found = std::collections::HashSet::new();
+    for clipped in &out.shapes {
+        if let egui::Shape::Text(t) = &clipped.shape {
+            let txt = t.galley.job.text.as_str();
+            if matches!(txt, "Check" | "Edit" | "Delete") {
+                found.insert(txt);
+                let right = t.pos.x + t.galley.size().x;
+                assert!(right <= 460.0, "{txt:?} overflowed 460 px narrow window: right={right}");
+            }
+        }
+    }
+    for required in ["Check", "Edit", "Delete"] {
+        assert!(found.contains(required), "missing {required:?} button in narrow Relays view");
+    }
+}

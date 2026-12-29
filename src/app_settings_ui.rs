@@ -320,37 +320,39 @@ impl DataBeamApp {
                                 self.select_saved_custom_croc_relay(Some(relay.id.clone()));
                             }
                             ui.label(RichText::new(format!("({tag})")).size(11.0).color(tag_color));
-                            let this_checking = checking_id.as_deref() == Some(relay.id.as_str());
-                            if ui
-                                .add_enabled_ui(checking_id.is_none(), |ui| {
-                                    tone_button(
-                                        ui,
-                                        if this_checking { "Checking…" } else { "Check" },
-                                        None,
-                                        SemanticTone::Info,
-                                        ButtonSize::Small,
-                                    )
-                                })
-                                .inner
+                        });
+                        ui.indent(("relay_actions", &relay.id), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let this_checking = checking_id.as_deref() == Some(relay.id.as_str());
+                                if tone_button_enabled(
+                                    ui,
+                                    checking_id.is_none(),
+                                    if this_checking { "Checking…" } else { "Check" },
+                                    None,
+                                    SemanticTone::Info,
+                                    ButtonSize::Small,
+                                )
                                 .clicked()
-                            {
-                                let allow_offline = is_private_or_local_host(&relay.endpoint)
-                                    || croc_relays::is_loopback_relay_endpoint(&relay.endpoint);
-                                if allow_offline || self.ensure_online_for_action() {
-                                    self.croc_custom_relay_health.remove(&relay.id);
-                                    self.croc_custom_relay_check_rx = Some((
-                                        relay.id.clone(),
-                                        backend::check_custom_croc_relay(relay.endpoint.clone()),
-                                    ));
-                                    ctx.request_repaint();
+                                {
+                                    let allow_offline = is_private_or_local_host(&relay.endpoint)
+                                        || croc_relays::is_loopback_relay_endpoint(&relay.endpoint);
+                                    if allow_offline || self.ensure_online_for_action() {
+                                        self.croc_custom_relay_health.remove(&relay.id);
+                                        self.croc_custom_relay_check_rx = Some((
+                                            relay.id.clone(),
+                                            backend::check_custom_croc_relay(relay.endpoint.clone()),
+                                        ));
+                                        ctx.request_repaint();
+                                    }
                                 }
-                            }
-                            if tone_button(ui, "Edit", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
-                                self.open_custom_croc_relay_editor(Some(relay));
-                            }
-                            if link_button(ui, "Delete", SemanticTone::Destructive).clicked() {
-                                self.delete_saved_custom_croc_relay(&relay.id);
-                            }
+                                if tone_button(ui, "Edit", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
+                                    self.open_custom_croc_relay_editor(Some(relay));
+                                }
+                                if link_button(ui, "Delete", SemanticTone::Destructive).clicked() {
+                                    self.delete_saved_custom_croc_relay(&relay.id);
+                                }
+                            });
                         });
                         if let Some(health) = self.croc_custom_relay_health.get(&relay.id) {
                             let (status_text, status_color) = match health {
