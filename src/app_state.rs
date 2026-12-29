@@ -2217,7 +2217,9 @@ impl DataBeamApp {
 
     #[cfg(target_os = "windows")]
     pub(crate) fn poll_shell_send_paths(&mut self, ctx: &egui::Context) {
+        #[cfg_attr(not(feature = "release-single-instance"), allow(unused_mut))]
         let mut paths = std::mem::take(&mut self.startup_send_paths);
+        #[cfg(feature = "release-single-instance")]
         paths.extend(activation::drain_send_paths());
         if paths.is_empty() {
             return;

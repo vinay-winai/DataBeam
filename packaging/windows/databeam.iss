@@ -40,11 +40,14 @@ Name: "{autodesktop}\DataBeam"; Filename: "{app}\databeam.exe"; Tasks: desktopic
 
 [Registry]
 ; Explorer invokes one process per selected item; DataBeam coalesces --send calls into one Send list.
+; MultiSelectModel=Player raises Windows' legacy multi-select limit from 15 to 100 items.
 Root: HKCU; Subkey: "Software\Classes\*\shell\DataBeam"; ValueType: string; ValueName: ""; ValueData: "Send with DataBeam"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\DataBeam"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\databeam.exe"",0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\DataBeam"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\DataBeam\command"; ValueType: string; ValueName: ""; ValueData: """{app}\databeam.exe"" --send ""%1"""; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\DataBeam"; ValueType: string; ValueName: ""; ValueData: "Send with DataBeam"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\DataBeam"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\databeam.exe"",0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\DataBeam"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\DataBeam\command"; ValueType: string; ValueName: ""; ValueData: """{app}\databeam.exe"" --send ""%1"""; Tasks: contextmenu
 
 [Run]

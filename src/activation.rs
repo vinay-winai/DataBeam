@@ -106,19 +106,19 @@ pub fn parse_send_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Ve
 }
 
 fn validate_send_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_SEND_PATH_BYTES || trimmed.contains('\0') {
+    if raw.is_empty() || raw.len() > MAX_SEND_PATH_BYTES || raw.contains('\0') {
         return None;
     }
-    let path = PathBuf::from(trimmed);
-    path.exists().then_some(path)
+    let path = PathBuf::from(raw);
+    let abs = std::path::absolute(&path).ok()?;
+    abs.exists().then_some(abs)
 }
 
+#[cfg(feature = "release-single-instance")]
 pub fn pending_send_queue_dir() -> Option<PathBuf> {
-    if let Some(settings_file) = std::env::var_os("DATABEAM_SETTINGS_FILE") {
-        let path = PathBuf::from(settings_file);
-        return path.parent().map(|dir| dir.join("pending-send-queue"));
-    }
+    // Keep the queue path aligned with the fixed single-instance lock and
+    // activation event so a primary started with DATABEAM_SETTINGS_FILE still
+    // receives Explorer --send launches that lack that env var.
     dirs::data_local_dir().map(|dir| dir.join("DataBeam").join("pending-send-queue"))
 }
 
@@ -130,6 +130,7 @@ pub fn enqueue_send_paths(paths: &[PathBuf]) -> std::io::Result<()> {
     enqueue_send_paths_in(&dir, paths)
 }
 
+#[cfg(any(test, feature = "release-single-instance"))]
 fn enqueue_send_paths_in(dir: &Path, paths: &[PathBuf]) -> std::io::Result<()> {
     if paths.is_empty() {
         return Ok(());
@@ -160,6 +161,7 @@ fn enqueue_send_paths_in(dir: &Path, paths: &[PathBuf]) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "release-single-instance")]
 pub fn drain_send_paths() -> Vec<PathBuf> {
     let Some(dir) = pending_send_queue_dir() else {
         return Vec::new();
@@ -167,6 +169,7 @@ pub fn drain_send_paths() -> Vec<PathBuf> {
     drain_send_paths_in(&dir)
 }
 
+#[cfg(any(test, feature = "release-single-instance"))]
 fn drain_send_paths_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -373,5 +376,24 @@ mod tests {
         let drained = drain_send_paths_in(&queue);
         assert_eq!(drained, vec![f1, f2]);
         assert!(drain_send_paths_in(&queue).is_empty());
+
+        // Trailing Unicode whitespace is preserved, and relative paths resolve to absolute.
+        let ws_name = "space\u{3000}.txt";
+        let ws_file = dir.path().join(ws_name);
+        std::fs::write(&ws_file, b"w").unwrap();
+        let ws_parsed = parse_send_args(vec![
+            std::ffi::OsString::from("--send"),
+            ws_file.clone().into_os_string(),
+        ]);
+        assert_eq!(ws_parsed, vec![ws_file]);
+
+        let expected_cargo = std::env::current_dir().unwrap().join("Cargo.toml");
+        if expected_cargo.exists() {
+            let rel_parsed = parse_send_args(vec![
+                std::ffi::OsString::from("--send"),
+                std::ffi::OsString::from("Cargo.toml"),
+            ]);
+            assert_eq!(rel_parsed, vec![expected_cargo]);
+        }
     }
 }

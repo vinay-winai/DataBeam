@@ -1407,8 +1407,6 @@ impl DataBeamApp {
         self.poll_tray_startup(ctx);
         #[cfg(all(any(windows, target_os = "linux"), feature = "release-single-instance"))]
         self.poll_activation(ctx);
-        #[cfg(target_os = "windows")]
-        self.poll_shell_send_paths(ctx);
         // Handlers wake the native window; apply each queued action here.
         let tray_actions = match self.tray_action_rx.as_ref() {
             Some(rx) => tray::drain_actions_global(rx),
@@ -1437,6 +1435,8 @@ impl DataBeamApp {
             self.clear_aged_transfers(ctx);
             self.start_blob_cleanup_scan(ctx, true);
         }
+        #[cfg(target_os = "windows")]
+        self.poll_shell_send_paths(ctx);
         self.poll_relay_checks();
 
         let finished_aged_cleanup = if let Some((rx, _)) = &self.aged_cleanup {
