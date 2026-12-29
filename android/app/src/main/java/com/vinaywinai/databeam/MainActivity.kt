@@ -944,7 +944,7 @@ class MainActivity:ComponentActivity() {
             setTextColor(ThemeTokens.warningText);visibility=View.GONE;minHeight=dp(48)
             setOnClickListener{showSettings("background")}
         }
-        browserGuidance=label(layout,"Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR.",14f).apply{
+        browserGuidance=label(layout,"Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR. Transfers here use public relays only.",14f).apply{
             setTextColor(accent);setLinkTextColor(accent);visibility=View.GONE
             android.text.util.Linkify.addLinks(this,android.text.util.Linkify.WEB_URLS)
             movementMethod=android.text.method.LinkMovementMethod.getInstance()
@@ -1857,7 +1857,7 @@ class MainActivity:ComponentActivity() {
             browserGuidance.text=if(basicGroupShare)"Share one code with multiple people. Keeps sharing until you tap Cancel."
                 else "Share files or text with anyone using a web browser. Tap Send to get a link or QR code."
         }else{
-            browserGuidance.text="Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR."
+            browserGuidance.text="Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR. Transfers here use public relays only."
             android.text.util.Linkify.addLinks(browserGuidance,android.text.util.Linkify.WEB_URLS)
         }
         browserGuidance.visibility=if(basicGroupShare || (tab=="send" && selected=="Croc" && browserSend && !inlineTransfer))View.VISIBLE else View.GONE

@@ -864,7 +864,7 @@ impl DataBeamApp {
                 if self.croc_browser_send {
                     ui.label(RichText::new("Browser link (fastest relay)").strong().size(11.5).color(p.text_primary));
                     ui.label(
-                        RichText::new("Custom codes are disabled in Send to browser so the link uses your fastest relay reliably.")
+                        RichText::new("Custom codes are disabled in Send to browser so the link uses your fastest relay reliably. Transfers here use public relays only.")
                             .size(10.5)
                             .color(p.text_muted),
                     );
