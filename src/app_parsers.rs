@@ -23,16 +23,45 @@ pub(crate) fn encode_uri_query_component(value: &str) -> String {
     encoded
 }
 
+fn looks_like_link(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "getcroc.com/",
+        "getcroc.com?",
+        "www.getcroc.com/",
+        "www.getcroc.com?",
+        "crocapp.dev/",
+        "crocapp.dev?",
+        "www.crocapp.dev/",
+        "www.crocapp.dev?",
+        "app.dashbeam.net/",
+        "app.dashbeam.net?",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn valid_sendme_ticket(candidate: &str) -> bool {
+    candidate.starts_with("blob")
+        && candidate.len() > 20
+        && candidate
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
 pub(crate) fn unsupported_croc_link_feature(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !trimmed.contains("://") && !lower.starts_with("getcroc.com/") && !lower.starts_with("getcroc.com?") {
+    if !looks_like_link(trimmed) {
         return None;
     }
     let query = trimmed.split('#').next()?.split_once('?')?.1;
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else { continue };
-        if k.eq_ignore_ascii_case("pake") {
+        if k.trim().eq_ignore_ascii_case("pake") {
             let val_lower = v.trim().to_ascii_lowercase();
             if !val_lower.is_empty()
                 && val_lower != "auto"
@@ -77,70 +106,116 @@ pub(crate) struct ParsedCrocReceiveInput {
 
 pub(crate) fn parse_croc_receive_input(raw: &str) -> ParsedCrocReceiveInput {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let after_scheme = if lower.starts_with("https://") {
-        Some(&trimmed[8..])
-    } else if lower.starts_with("http://") {
-        Some(&trimmed[7..])
-    } else if lower.starts_with("getcroc.com/") || lower.starts_with("getcroc.com?") {
-        Some(trimmed)
-    } else {
-        None
-    };
     let plain = || ParsedCrocReceiveInput {
         code: trimmed.to_string(),
         relay: None,
         peer_vpn: false,
         pake_mode: None,
     };
-    let Some(rest) = after_scheme else {
-        return plain();
-    };
-    let no_frag = rest.split('#').next().unwrap_or(rest);
-    let Some((authority_and_path, query)) = no_frag.split_once('?') else {
-        return plain();
-    };
-    let host = authority_and_path
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-    if !host.eq_ignore_ascii_case("getcroc.com") {
+    if !looks_like_link(trimmed) {
         return plain();
     }
+    let (scheme_lower, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+        (s.to_ascii_lowercase(), r)
+    } else {
+        ("https".to_string(), trimmed)
+    };
+    let (before_frag, raw_frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (rest, None),
+    };
+    let (authority_and_path, raw_query) = match before_frag.split_once('?') {
+        Some((ap, q)) => (ap, Some(q)),
+        None => (before_frag, None),
+    };
+    let (raw_authority, raw_path) = match authority_and_path.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (authority_and_path, ""),
+    };
+
     let mut code = None;
     let mut relay = None;
     let mut peer_vpn = false;
     let mut pake_mode = None;
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = decode_uri_query_component(v.trim());
-        if key.eq_ignore_ascii_case("code") && !val.trim().is_empty() {
-            code = Some(val.trim().to_string());
-        } else if key.eq_ignore_ascii_case("relay") && !val.trim().is_empty() {
-            relay = croc_relays::validate_custom_relay_endpoint(val.trim()).ok();
-        } else if key.eq_ignore_ascii_case("vpn") {
-            let vlower = val.trim().to_ascii_lowercase();
-            peer_vpn = vlower == "1" || vlower == "true";
-        } else if key.eq_ignore_ascii_case("pake") {
-            let vlower = val.trim().to_ascii_lowercase();
-            pake_mode = matches!(vlower.as_str(), "pq" | "spake2").then_some(vlower);
+    if let Some(query) = raw_query {
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = decode_uri_query_component(v.trim());
+            if key.eq_ignore_ascii_case("code") && !val.trim().is_empty() {
+                code = Some(val.trim().to_string());
+            } else if key.eq_ignore_ascii_case("relay") && !val.trim().is_empty() {
+                relay = croc_relays::validate_custom_relay_endpoint(val.trim()).ok();
+            } else if key.eq_ignore_ascii_case("vpn") {
+                let vlower = val.trim().to_ascii_lowercase();
+                peer_vpn = vlower == "1" || vlower == "true";
+            } else if key.eq_ignore_ascii_case("pake") {
+                let vlower = val.trim().to_ascii_lowercase();
+                pake_mode = matches!(vlower.as_str(), "pq" | "spake2").then_some(vlower);
+            }
         }
     }
-    if let Some(code) = code {
-        ParsedCrocReceiveInput {
-            code,
-            relay,
-            peer_vpn,
-            pake_mode,
+
+    let host_lower = raw_authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let frag = raw_frag
+        .filter(|f| !f.is_empty())
+        .map(decode_uri_query_component);
+    let extracted_code = match scheme_lower.as_str() {
+        "https" | "http" => {
+            let is_web_croc = matches!(
+                host_lower.as_str(),
+                "getcroc.com" | "www.getcroc.com" | "crocapp.dev" | "www.crocapp.dev"
+            );
+            if !is_web_croc {
+                return plain();
+            }
+            let valid_path = matches!(raw_path, "" | "r" | "r/");
+            code.or_else(|| frag.filter(|_| valid_path))
         }
-    } else {
-        plain()
+        "crocapp" => {
+            let target = raw_authority.to_ascii_lowercase();
+            let valid_host = matches!(target.as_str(), "" | "receive" | "r");
+            let valid_path = matches!(raw_path, "" | "r" | "r/" | "receive" | "receive/");
+            code.or_else(|| frag.filter(|_| valid_host && valid_path))
+                .or_else(|| {
+                    (!raw_authority.is_empty() && !valid_host && raw_path.is_empty())
+                        .then(|| decode_uri_query_component(raw_authority))
+                })
+        }
+        "croc" => {
+            let target = raw_authority.to_ascii_lowercase();
+            code.or(frag).or_else(|| {
+                (!raw_authority.is_empty() && target != "receive" && raw_path.is_empty())
+                    .then(|| decode_uri_query_component(raw_authority))
+            })
+        }
+        _ => return plain(),
+    };
+
+    let Some(extracted_code) = extracted_code else {
+        return plain();
+    };
+    let clean_code = extracted_code.trim();
+    if clean_code.chars().count() < 7
+        || clean_code.chars().any(|c| c == '\n' || c == '\r' || c == '\0')
+    {
+        return plain();
+    }
+    ParsedCrocReceiveInput {
+        code: clean_code.to_string(),
+        relay: if matches!(scheme_lower.as_str(), "https" | "http") {
+            relay
+        } else {
+            None
+        },
+        peer_vpn,
+        pake_mode,
     }
 }
 
@@ -961,17 +1036,45 @@ pub(crate) fn normalize_sendme_ticket(text: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    if looks_like_link(trimmed) {
+        let (scheme_lower, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+            (s.to_ascii_lowercase(), r)
+        } else {
+            ("https".to_string(), trimmed)
+        };
+        if matches!(scheme_lower.as_str(), "https" | "http") {
+            let before_frag = rest.split('#').next().unwrap_or(rest);
+            if let Some((authority_and_path, query)) = before_frag.split_once('?') {
+                let (raw_authority, raw_path) = match authority_and_path.split_once('/') {
+                    Some((a, p)) => (a, p),
+                    None => (authority_and_path, ""),
+                };
+                let host = raw_authority.split(':').next().unwrap_or("");
+                if host.eq_ignore_ascii_case("app.dashbeam.net")
+                    && matches!(raw_path, "receive" | "receive/")
+                {
+                    for pair in query.split('&') {
+                        let Some((k, v)) = pair.split_once('=') else { continue };
+                        if k.trim().eq_ignore_ascii_case("ticket") {
+                            let candidate = decode_uri_query_component(v.trim());
+                            let candidate = candidate.trim();
+                            if valid_sendme_ticket(candidate) {
+                                return Some(candidate.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
     // Accept either a raw "blob..." ticket or a full command line like
     // "sendme receive blob...".
     for token in trimmed.split_whitespace() {
         let t = token
             .trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';')
             .trim();
-        if t.starts_with("blob")
-            && t.len() > 20
-            && t.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        {
+        if valid_sendme_ticket(t) {
             return Some(t.to_string());
         }
     }

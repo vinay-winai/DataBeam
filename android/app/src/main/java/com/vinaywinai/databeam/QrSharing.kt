@@ -39,9 +39,21 @@ object QrSharing {
         val text=raw.trim()
         if(text.contains("://"))return true
         val lower=text.lowercase()
-        return lower.startsWith("getcroc.com/") || lower.startsWith("www.getcroc.com/") ||
-            lower.startsWith("crocapp.dev/") || lower.startsWith("www.crocapp.dev/") ||
-            lower.startsWith("app.dashbeam.net/")
+        return lower.startsWith("getcroc.com/") || lower.startsWith("getcroc.com?") ||
+            lower.startsWith("www.getcroc.com/") || lower.startsWith("www.getcroc.com?") ||
+            lower.startsWith("crocapp.dev/") || lower.startsWith("crocapp.dev?") ||
+            lower.startsWith("www.crocapp.dev/") || lower.startsWith("www.crocapp.dev?") ||
+            lower.startsWith("app.dashbeam.net/") || lower.startsWith("app.dashbeam.net?")
+    }
+
+    private fun isValidSendmeTicket(candidate:String):Boolean =
+        candidate.startsWith("blob") && candidate.length>20 &&
+            candidate.all{ch->ch in 'a'..'z' || ch in '0'..'9'}
+
+    fun sendmeCommandTicket(raw:String):String? {
+        val match=Regex("^sendme\\s+receive\\s+([a-z0-9]+)$",RegexOption.IGNORE_CASE)
+            .matchEntire(raw.trim().trim('"','\'')) ?: return null
+        return match.groupValues[1].takeIf(::isValidSendmeTicket)
     }
 
     private fun percentDecode(input:String):String {
@@ -77,6 +89,7 @@ object QrSharing {
         val text=raw.trim()
         require(text.isNotEmpty() && text.length<=8192){"QR code is empty or too large"}
         easySendMeCode(text)?.let{return Payload(it,false,easySendMe=true)}
+        sendmeCommandTicket(text)?.let{return Payload(it,sendme=true)}
         if(looksLikeLink(text)) {
             val link=if(text.contains("://")) text else "https://$text"
             val schemeEnd=link.indexOf("://")
@@ -96,7 +109,7 @@ object QrSharing {
                 require(rawPath in listOf("receive","receive/")){"This DashBeam link has no Sendme ticket"}
                 val ticket=queryParam(rawQuery,"ticket","Invalid Sendme ticket")
                     ?: error("This DashBeam link has no Sendme ticket")
-                require(ticket.startsWith("blob") && ticket.length>=7 && !ticket.any{it.isWhitespace() || it=='\u0000'}){"Invalid Sendme ticket"}
+                require(isValidSendmeTicket(ticket)){"Invalid Sendme ticket"}
                 return Payload(ticket,sendme=true)
             }
             val value=when(scheme) {

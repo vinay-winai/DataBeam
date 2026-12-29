@@ -4132,6 +4132,53 @@ fn peer_vpn_signaling_updates_badge_timeout_and_qr_link_parsing() {
     assert!(!blob.peer_vpn);
     assert_eq!(blob.code, "blobafake1234");
 
+    // Cross-platform link parity with Android QrSharing: www/bare-?, fragments, crocapp/croc schemes, and DashBeam tickets.
+    for link in [
+        "https://www.getcroc.com/?code=amber-river-cloud",
+        "getcroc.com?code=amber-river-cloud",
+        "https://getcroc.com/r/#amber-river-cloud",
+        "https://crocapp.dev/r/#amber-river-cloud",
+        "https://www.crocapp.dev/r/#amber-river-cloud",
+        "http://crocapp.dev/r#amber-river-cloud",
+        "crocapp.dev/r/#amber-river-cloud",
+        "crocapp.dev?code=amber-river-cloud",
+        "https://crocapp.dev/r/?code=amber-river-cloud",
+        "crocapp://receive?code=amber-river-cloud",
+        "crocapp://receive#amber-river-cloud",
+        "crocapp://r/#amber-river-cloud",
+        "crocapp://amber-river-cloud",
+        "croc://amber-river-cloud",
+        "croc://receive?code=amber-river-cloud",
+    ] {
+        assert_eq!(super::parse_croc_receive_input(link).code, "amber-river-cloud", "{link}");
+    }
+    assert_eq!(super::parse_croc_receive_input("https://crocapp.dev/r/#custom+123").code, "custom+123");
+    assert_eq!(
+        super::unsupported_croc_link_feature("crocapp.dev?code=amber-river-cloud&pake=weird").as_deref(),
+        Some("Croc transfer feature pake=weird is not yet supported.")
+    );
+    assert_eq!(
+        super::parse_croc_receive_input("https://crocapp.dev/faq#privacy").code,
+        "https://crocapp.dev/faq#privacy"
+    );
+    assert_eq!(
+        super::parse_croc_receive_input("https://example.com/?code=custom123").code,
+        "https://example.com/?code=custom123"
+    );
+    let dash_ticket = "blobacnapbsj2m6et54djhzluy76ucccswh";
+    for link in [
+        format!("https://app.dashbeam.net/receive?ticket={dash_ticket}"),
+        format!("https://app.dashbeam.net/receive/?ticket={dash_ticket}"),
+        format!("http://app.dashbeam.net/receive?ticket={dash_ticket}"),
+        format!("app.dashbeam.net/receive?ticket={dash_ticket}"),
+        format!("https://app.dashbeam.net/receive?ticket={dash_ticket}&source=qr"),
+    ] {
+        assert_eq!(super::normalize_sendme_ticket(&link).as_deref(), Some(dash_ticket), "{link}");
+    }
+    assert_eq!(super::normalize_sendme_ticket(&format!("https://app.dashbeam.net/?ticket={dash_ticket}")), None);
+    assert_eq!(super::normalize_sendme_ticket("https://app.dashbeam.net/receive?ticket=blobshort"), None);
+    assert_eq!(super::normalize_sendme_ticket("https://app.dashbeam.net/receive?ticket=blobUPPERCASE0123456789"), None);
+
     // Pending peer-VPN hint (e.g. `?vpn=1` before state reaches Running) still initializes a 30s
     // engine budget in Auto mode, while SevenSec overrides it and stale Completed cards do not.
     let mut init_app = DataBeamApp::default();

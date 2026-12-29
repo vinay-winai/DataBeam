@@ -75,7 +75,14 @@ class QrSharingTest {
         }
         assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net/receive")}.isFailure)
         assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net/receive?ticket=notaticket")}.isFailure)
+        assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net/receive?ticket=blobshort")}.isFailure)
+        assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net/receive?ticket=blobUPPERCASE0123456789")}.isFailure)
         assertTrue(runCatching{QrSharing.parse("https://app.dashbeam.net/?ticket=$ticket")}.isFailure)
+        assertTrue(runCatching{QrSharing.parse("app.dashbeam.net?ticket=$ticket")}.isFailure)
+        assertEquals(ticket,QrSharing.parse("sendme receive $ticket").value)
+        assertTrue(QrSharing.parse("sendme receive $ticket").sendme)
+        assertEquals("amber-river-cloud",QrSharing.parse("getcroc.com?code=amber-river-cloud").value)
+        assertEquals("amber-river-cloud",QrSharing.parse("crocapp.dev?code=amber-river-cloud").value)
     }
     @Test fun shareQrAppendsBrowserUrlOnlyForCrocBrowserSend() {
         val expectedAmberRelay=QrSharing.encodeQueryComponent(RelayRecovery.relay("amber-river-cloud"))

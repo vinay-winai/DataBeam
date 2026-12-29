@@ -1971,6 +1971,7 @@ class MainActivity:ComponentActivity() {
     private fun normalizeInput(){
         val value=code.text.toString().trim()
         if(NativeBridge.hash(value).isNotEmpty()){scannedPeerVpnCode="";scannedPakeCode="";scannedPakeMode="";selectMode("Sendme");code.setText(value);return}
+        QrSharing.sendmeCommandTicket(value)?.let{ticket->scannedPeerVpnCode="";scannedPakeCode="";scannedPakeMode="";selectMode("Sendme");code.setText(ticket);return}
         QrSharing.easySendMeCode(value)?.let{wireCode->scannedPeerVpnCode="";scannedPakeCode="";scannedPakeMode="";selectMode("EasySendMe");code.setText(wireCode);return}
         if(QrSharing.looksLikeLink(value)){
             val parsed=QrSharing.parse(value)
