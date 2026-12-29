@@ -1153,15 +1153,24 @@ pub(crate) fn normalize_sendme_ticket(text: &str) -> Option<String> {
     None
 }
 
+fn unwrap_matching_quotes(s: &str) -> Option<&str> {
+    if s.len() >= 2 {
+        if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+            return Some(inner);
+        }
+        if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            return Some(inner);
+        }
+    }
+    None
+}
+
 /// Extracts a sharing code from a simple `croc <code>` or `CROC_SECRET=<code> croc` command.
 /// Leaves commands carrying `--relay` or `--pass` untouched so relay overrides are never dropped.
 pub(crate) fn normalize_croc_command_code(text: &str) -> Option<String> {
-    let tokens: Vec<&str> = text
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .split_whitespace()
-        .collect();
+    let trimmed = text.trim();
+    let unwrapped = unwrap_matching_quotes(trimmed).unwrap_or(trimmed);
+    let tokens: Vec<&str> = unwrapped.split_whitespace().collect();
     if tokens.len() < 2 {
         return None;
     }
@@ -1180,9 +1189,8 @@ pub(crate) fn normalize_croc_command_code(text: &str) -> Option<String> {
     } else {
         return None;
     };
-    let clean = candidate
-        .trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';')
-        .trim();
+    let without_prose = candidate.trim_end_matches(|c: char| c == ',' || c == ';');
+    let clean = unwrap_matching_quotes(without_prose).unwrap_or(without_prose).trim();
     if clean.starts_with('-')
         || clean.eq_ignore_ascii_case("send")
         || clean.contains("://")

@@ -1872,7 +1872,7 @@ class MainActivity:ComponentActivity() {
         val inlineTransfer=isInlineTransferVisible()
         updateQuickEdgeVisibility()
         quickBack.visibility=if(setupPage && quickActionReturn!=null && !inlineTransfer)View.VISIBLE else View.GONE
-        if(::helpHeaderFrame.isInitialized)helpHeaderFrame.visibility=if(isBasic)View.GONE else View.VISIBLE
+        if(::helpHeaderFrame.isInitialized)helpHeaderFrame.visibility=View.VISIBLE
         enginePanel.visibility=if(!isBasic && setupPage && (AppSettings.isProProfile(this) || temporaryEngine!=null))View.VISIBLE else View.GONE
         showTransferPage()
         if(selected!="Croc"){browserSend=false;quickCrocRelayKeepLan=false}

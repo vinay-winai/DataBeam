@@ -6111,6 +6111,11 @@ fn normalize_croc_command_code_parses_simple_commands_and_preserves_relay_flags(
     assert_eq!(normalize_croc_command_code("croc --yes 1234-river-lamp").as_deref(), Some("1234-river-lamp"));
     assert_eq!(normalize_croc_command_code("croc -y --overwrite 1234-river-lamp").as_deref(), Some("1234-river-lamp"));
     assert_eq!(normalize_croc_command_code("CROC_SECRET=1234-river-lamp croc --yes").as_deref(), Some("1234-river-lamp"));
+    assert_eq!(normalize_croc_command_code("croc 'custom123;'").as_deref(), Some("custom123;"));
+    assert_eq!(normalize_croc_command_code("croc \"custom123,\"").as_deref(), Some("custom123,"));
+    assert_eq!(normalize_croc_command_code("croc 'custom123;';").as_deref(), Some("custom123;"));
+    assert_eq!(normalize_croc_command_code("CROC_SECRET='custom123;' croc --yes").as_deref(), Some("custom123;"));
+    assert_eq!(normalize_croc_command_code("croc custom123;").as_deref(), Some("custom123"));
     assert_eq!(normalize_croc_command_code("1234-river-lamp"), None);
     assert_eq!(normalize_croc_command_code("croc send file.txt"), None);
     assert_eq!(normalize_croc_command_code("croc --yes --relay 3.getcroc.com:9009 1234-river-lamp"), None);

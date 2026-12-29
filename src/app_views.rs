@@ -246,33 +246,31 @@ impl DataBeamApp {
                             }
                         }
 
-                        if !is_basic {
-                            let unread_news = self.troubleshoot_news.has_unread();
-                            let troubleshoot_button = icon_button(
-                                ui,
-                                UiIcon::Help,
-                                SemanticTone::Secondary,
-                                if unread_news {
-                                    "New troubleshooting guide or release news"
-                                } else {
-                                    "Open troubleshooting guide and release news"
-                                },
-                                header_icon_size,
-                            );
+                        let unread_news = self.troubleshoot_news.has_unread();
+                        let troubleshoot_button = icon_button(
+                            ui,
+                            UiIcon::Help,
+                            SemanticTone::Secondary,
                             if unread_news {
-                                notification_dot(ui, &troubleshoot_button);
-                            }
-                            if troubleshoot_button.clicked() && self.ensure_online_for_action() {
-                                match open::that(troubleshoot::GUIDE_URL) {
-                                    Ok(()) => {
-                                        if self.troubleshoot_news.mark_read() {
-                                            self.mark_settings_dirty();
-                                        }
+                                "New troubleshooting guide or release news"
+                            } else {
+                                "Open troubleshooting guide and release news"
+                            },
+                            header_icon_size,
+                        );
+                        if unread_news {
+                            notification_dot(ui, &troubleshoot_button);
+                        }
+                        if troubleshoot_button.clicked() && self.ensure_online_for_action() {
+                            match open::that(troubleshoot::GUIDE_URL) {
+                                Ok(()) => {
+                                    if self.troubleshoot_news.mark_read() {
+                                        self.mark_settings_dirty();
                                     }
-                                    Err(error) => self.show_toast(
-                                        format!("Could not open troubleshooting guide: {error}"), ERROR,
-                                    ),
                                 }
+                                Err(error) => self.show_toast(
+                                    format!("Could not open troubleshooting guide: {error}"), ERROR,
+                                ),
                             }
                         }
                     });
@@ -352,19 +350,26 @@ impl DataBeamApp {
                 }
                 ui.add_space(4.0);
                 ui.label(RichText::new("DEVICES").size(10.5).strong().color(p.text_muted));
-                if tone_button(ui, "Show pairing QR", Some(UiIcon::Qr), SemanticTone::Secondary, ButtonSize::Small)
+                let pairing_enabled = !self.pairing.load_blocked;
+                if tone_button_enabled(ui, pairing_enabled, "Show pairing QR", Some(UiIcon::Qr), SemanticTone::Secondary, ButtonSize::Small)
                     .clicked()
                 {
                     open_host = true;
                     close_popup = true;
                 }
-                if tone_button(ui, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Secondary, ButtonSize::Small)
+                if tone_button_enabled(ui, pairing_enabled, "Enter pairing code", Some(UiIcon::Scan), SemanticTone::Secondary, ButtonSize::Small)
                     .clicked()
                 {
                     open_join = true;
                     close_popup = true;
                 }
-                if !self.pairing.load_blocked {
+                if self.pairing.load_blocked {
+                    ui.label(
+                        RichText::new("Paired devices storage could not be decrypted. Existing file preserved.")
+                            .size(10.5)
+                            .color(p.warning_text),
+                    );
+                } else {
                     ui.add_space(2.0);
                     ui.label(RichText::new("Visible to nearby").size(11.0).color(p.text_secondary));
                     let prev_mode = self.pairing.store.discovery_mode;

@@ -56,10 +56,17 @@ object QrSharing {
         return match.groupValues[1].takeIf(::isValidSendmeTicket)
     }
 
+    private fun unwrapMatchingQuotes(s:String):String? =
+        if(s.length>=2 && ((s.startsWith('\'') && s.endsWith('\'')) || (s.startsWith('"') && s.endsWith('"'))))
+            s.substring(1,s.length-1)
+        else null
+
     /** Extracts a sharing code from a simple `croc <code>` or `CROC_SECRET=<code> croc` command.
      * Leaves commands carrying `--relay` or `--pass` untouched so relay overrides are never dropped. */
     fun crocCommandCode(raw:String):String? {
-        val tokens=raw.trim().trim('"','\'').split(Regex("\\s+")).filter{it.isNotEmpty()}
+        val trimmed=raw.trim()
+        val unwrapped=unwrapMatchingQuotes(trimmed) ?: trimmed
+        val tokens=unwrapped.split(Regex("\\s+")).filter{it.isNotEmpty()}
         if(tokens.size<2)return null
         val candidate=if(tokens[0].startsWith("CROC_SECRET=")) {
             if(!tokens[1].equals("croc",ignoreCase=true))return null
@@ -72,7 +79,8 @@ object QrSharing {
         } else {
             return null
         }
-        val clean=candidate.trim('"','\'',',',';')
+        val withoutProse=candidate.trimEnd(',',';')
+        val clean=(unwrapMatchingQuotes(withoutProse) ?: withoutProse).trim()
         if(clean.startsWith("-") || clean.equals("send",ignoreCase=true) || clean.contains("://"))return null
         return clean.takeIf{it.codePointCount(0,it.length)>=7 && it.none{ch->ch=='\u0000' || ch.isWhitespace()}}
     }
