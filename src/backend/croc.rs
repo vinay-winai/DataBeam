@@ -633,6 +633,10 @@ where
         let env_custom_relay = ["CROC_RELAY", "CROC_RELAY6"]
             .iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
         let custom_relay = relay_override.is_some() || env_custom_relay;
+        let initial_custom_relay = env_custom_relay
+            || relay_override
+                .as_deref()
+                .is_some_and(|ep| !crate::croc_relays::is_known_public_croc_relay(ep));
         let resolve_or_raw = |ep: &String| {
             resolve_relay(ep)
                 .filter(|v| !v.trim().is_empty())
@@ -728,7 +732,7 @@ where
             // Use `custom_relay` (immutable initial classification) rather than
             // `relay_override.is_some()`, because DNS retry can store a resolved
             // public relay IP in `relay_override`.
-            let joined_custom_relay = custom_relay;
+            let joined_custom_relay = initial_custom_relay;
             let joined_relay = effective_relay.map(str::to_owned).or_else(|| {
                 if custom_relay || easy_sendme {
                     None
