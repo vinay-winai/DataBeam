@@ -920,6 +920,38 @@ impl DataBeamApp {
         }
     }
 
+    pub(crate) fn render_cleanup_result_popup(&mut self, ctx: &egui::Context) {
+        let Some(message) = self.cleanup_result_message.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut dismiss = false;
+        let title = if self.is_basic_mode() {
+            "Free up space"
+        } else {
+            "Transfer storage"
+        };
+        let max_modal_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
+        egui::Window::new(title)
+            .id(egui::Id::new("cleanup_result_modal"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(max_modal_w)
+            .max_width(max_modal_w)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(message);
+                ui.add_space(10.0);
+                if ui.add_sized([72.0, 30.0], egui::Button::new("OK")).clicked() {
+                    dismiss = true;
+                }
+            });
+        if !open || dismiss {
+            self.cleanup_result_message = None;
+        }
+    }
+
 
     pub(crate) fn render_croc_qr_popup(&mut self, ctx: &egui::Context) {
         let mut open = self.croc_qr_popup_open;

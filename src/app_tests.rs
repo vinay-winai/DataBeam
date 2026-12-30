@@ -5360,12 +5360,15 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
     assert!(!app.cleanup_deleting);
     assert!(!fake_partial.exists());
     assert!(
-        app.toast_msg
-            .as_ref()
-            .is_some_and(|t| t.0.starts_with("Freed ") && t.0.contains("Saved files")),
-        "unexpected cleanup toast: {:?}",
-        app.toast_msg
+        app.cleanup_result_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Freed ") && m.contains("Saved files")),
+        "unexpected cleanup result dialog: {:?}",
+        app.cleanup_result_message
     );
+    let (result_labels, _) = click_label_in_ui(&ctx, size, "OK", |ui_ctx| app.render_cleanup_result_popup(ui_ctx));
+    assert!(has(&result_labels, "Freed "), "Result dialog missing freed amount: {result_labels:?}");
+    assert!(app.cleanup_result_message.is_none(), "OK should dismiss cleanup result dialog");
 
     // History confirm modal & Received text popup.
     let mut confirm_choice = None;

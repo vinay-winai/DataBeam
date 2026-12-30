@@ -3631,6 +3631,9 @@ impl DataBeamApp {
         if self.cleanup_prompt_open {
             self.render_cleanup_popup(ctx);
         }
+        if self.cleanup_result_message.is_some() {
+            self.render_cleanup_result_popup(ctx);
+        }
         if self.croc_relay_help_open && !self.is_basic_mode() {
             egui::Window::new("Custom relay address")
                 .open(&mut self.croc_relay_help_open)

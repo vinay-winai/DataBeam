@@ -768,6 +768,7 @@ struct DataBeamApp {
     cleanup_prompt_is_manual: bool,
     cleanup_deleting: bool,
     cleanup_prompt_open: bool,
+    cleanup_result_message: Option<String>,
 
     // System tray (close hides to tray when enabled).
     // Icon ownership stays here (dropping removes the icon); quit intent
@@ -1352,6 +1353,7 @@ impl Default for DataBeamApp {
             cleanup_prompt_is_manual: false,
             cleanup_deleting: false,
             cleanup_prompt_open: false,
+            cleanup_result_message: None,
             minimize_to_tray: cfg!(target_os = "windows"),
             window_in_tray: false,
             #[cfg(any(target_os = "macos", test))]

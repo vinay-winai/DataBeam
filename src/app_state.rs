@@ -1525,29 +1525,23 @@ impl DataBeamApp {
     pub(crate) fn apply_blob_cleanup_scan(&mut self, scan: blob_cleanup::Scan) {
         if let Some((freed, errors)) = scan.delete_report {
             self.cleanup_deleting = false;
-            if errors == 0 {
-                self.show_toast(
-                    format!(
-                        "Freed {}. Saved files and paused downloads were kept.",
-                        backend::format_size_unit(freed)
-                    ),
-                    SUCCESS,
-                );
+            self.cleanup_result_message = Some(if errors == 0 {
+                format!(
+                    "Freed {}. Saved files and paused downloads were kept.",
+                    backend::format_size_unit(freed)
+                )
             } else if freed > 0 {
-                self.show_toast(
-                    format!(
-                        "Freed {}, but {} folder(s) could not be removed.",
-                        backend::format_size_unit(freed),
-                        errors
-                    ),
-                    WARNING,
-                );
+                format!(
+                    "Freed {}, but {} folder(s) could not be removed.",
+                    backend::format_size_unit(freed),
+                    errors
+                )
             } else {
-                self.show_toast(
-                    format!("Could not remove {} folder(s). Close any app using them and try again.", errors),
-                    WARNING,
-                );
-            }
+                format!(
+                    "Could not remove {} folder(s). Close any app using them and try again.",
+                    errors
+                )
+            });
         }
         let before = self.sendme_blob_cleanup_dirs.clone();
         let active = (self.transfer_state == TransferState::Running)
