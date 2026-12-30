@@ -5,6 +5,14 @@ mod app_update {
         true
     }
 }
+#[allow(dead_code)]
+mod pairing {
+    pub(crate) mod transport {
+        pub(crate) fn local_lan_ips() -> Vec<std::net::IpAddr> {
+            Vec::new()
+        }
+    }
+}
 #[allow(dead_code, unused_imports)]
 #[path = "../src/croc_relays.rs"]
 mod croc_relays;
