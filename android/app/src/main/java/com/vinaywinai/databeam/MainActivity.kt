@@ -2429,6 +2429,7 @@ class MainActivity:ComponentActivity() {
                 val old=if(effectiveMode=="Sendme")state.optString("ticket") else state.optString("code")
                 val same=entered==old || (effectiveMode=="Sendme" && NativeBridge.hash(entered).isNotEmpty() && NativeBridge.hash(entered)==NativeBridge.hash(old))
                 val changedSendme=effectiveMode=="Sendme" && !same &&
+                    !state.optBoolean("nativeReadyToSave") &&
                     NativeBridge.hash(entered).isNotEmpty() && NativeBridge.hash(old).isNotEmpty()
                 if(same || changedSendme){
                     val resumed=TransferCleanup.recoverEasyReceive(this,state)

@@ -20,6 +20,10 @@ pub fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+pub fn canonical_or_absolute(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| absolute(path))
+}
+
 fn dir_size(path: &Path) -> u64 {
     fs::read_dir(path)
         .into_iter()
@@ -45,7 +49,10 @@ pub fn scan_with_options(
 ) -> Scan {
     let mut result = Scan {
         show_prompt,
-        protected_paths: protected.into_iter().map(|path| absolute(&path)).collect(),
+        protected_paths: protected
+            .into_iter()
+            .map(|path| canonical_or_absolute(&path))
+            .collect(),
         ..Default::default()
     };
     for root in roots {
@@ -77,9 +84,9 @@ pub fn scan_with_options(
                 continue;
             }
             let path = entry.path();
-            let abs_path = absolute(&path);
+            let norm_path = canonical_or_absolute(&path);
             let size = dir_size(&path);
-            if result.protected_paths.contains(&abs_path) {
+            if result.protected_paths.contains(&norm_path) {
                 result.protected_bytes = result.protected_bytes.saturating_add(size);
             } else if size > min_bytes {
                 result.targets.push((path, size));
@@ -94,10 +101,21 @@ pub fn scan_with_options(
     result
 }
 
-pub fn delete_targets(targets: Vec<PathBuf>, roots: Vec<PathBuf>) -> Scan {
+pub fn delete_targets(
+    targets: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+    protected: HashSet<PathBuf>,
+) -> Scan {
+    let protected_norm: HashSet<PathBuf> = protected
+        .into_iter()
+        .map(|path| canonical_or_absolute(&path))
+        .collect();
     let mut freed = 0u64;
     let mut errors = 0usize;
     for path in targets {
+        if protected_norm.contains(&canonical_or_absolute(&path)) {
+            continue;
+        }
         let size = dir_size(&path);
         match fs::remove_dir_all(&path) {
             Ok(()) => freed = freed.saturating_add(size),
@@ -236,5 +254,26 @@ mod tests {
         assert_eq!(res.protected_bytes, 2048);
         assert_eq!(res.targets.len(), 1);
         assert_eq!(res.targets[0].0, rel_orphan);
+    }
+
+    #[test]
+    fn delete_targets_skips_protected_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("blobs");
+        let keep = root.join(format!(".sendme-recv-{}", "d".repeat(64)));
+        let remove = root.join(format!(".sendme-recv-{}", "e".repeat(64)));
+        fs::create_dir_all(&keep).unwrap();
+        fs::create_dir_all(&remove).unwrap();
+        fs::write(keep.join("data"), vec![1; 1024]).unwrap();
+        fs::write(remove.join("data"), vec![2; 2048]).unwrap();
+
+        let res = delete_targets(
+            vec![keep.clone(), remove.clone()],
+            vec![root],
+            HashSet::from([keep.clone()]),
+        );
+        assert_eq!(res.delete_report, Some((2048, 0)));
+        assert!(keep.is_dir(), "protected path must be preserved at delete time");
+        assert!(!remove.exists(), "unprotected path should be removed");
     }
 }

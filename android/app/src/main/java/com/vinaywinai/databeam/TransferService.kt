@@ -767,18 +767,24 @@ class TransferService : Service() {
                                 }
                                 TransferCleanup.record(this,oldSnap,"paused",expectedSequence=oldRev)
                                 val freshId=java.util.UUID.randomUUID().toString()
+                                val currentSaveFolder=AppSettings.folder(this)
+                                val currentSaveFolderLabel=AppSettings.folderLabel(this)
                                 config.put("id",freshId).put("ticket",candidateTicket)
+                                    .put("saveFolder",currentSaveFolder)
+                                    .put("saveFolderLabel",currentSaveFolderLabel)
                                     .remove("candidateTicket")
                                 config.remove("cacheBase")
                                 synchronized(this){
                                     state.put("id",freshId).put("ticket",candidateTicket)
+                                        .put("saveFolder",currentSaveFolder)
+                                        .put("saveFolderLabel",currentSaveFolderLabel)
                                         .remove("candidateTicket")
-                                    state.remove("cacheBase")
-                                    state.remove("cachedReceiveBytes")
-                                    state.remove("done")
-                                    state.remove("total")
-                                    state.remove("nativeReadyToSave")
-                                    state.remove("nativeWrapper")
+                                    listOf(
+                                        "cacheBase","cachedReceiveBytes","done","total",
+                                        "nativeReadyToSave","nativeWrapper","nativeMoved",
+                                        "nativeMoveTargets","published","publishedDirectories",
+                                        "workingCleaned","directLinkKind",
+                                    ).forEach(state::remove)
                                     timing=TransferTiming().apply{resume(SystemClock.elapsedRealtime());save(state)}
                                 };persist()
                                 true
@@ -1104,8 +1110,17 @@ class TransferService : Service() {
         val rekeyRes=runCatching{
             JSONObject(NativeBridge.rekeySendmeStore(previousTicket,newTicket,baseDir))
         }.getOrNull()
-        if(rekeyRes==null || !rekeyRes.optBoolean("rekeyed")){
-            log("sendme-rekey-failed err=${rekeyRes?.optString("error").orEmpty()}")
+        val rekeyed=rekeyRes?.optBoolean("rekeyed")==true
+        if(!rekeyed){
+            val err=rekeyRes?.optString("error").orEmpty()
+            log("sendme-rekey-failed err=$err")
+            val oldHash=NativeBridge.hash(previousTicket)
+            val newHash=NativeBridge.hash(newTicket)
+            val oldStoreExists=oldHash.isNotEmpty() && File(baseDir,".sendme-recv-$oldHash").isDirectory
+            val newStoreExists=newHash.isNotEmpty() && File(baseDir,".sendme-recv-$newHash").isDirectory
+            if(oldStoreExists && !newStoreExists){
+                error("Could not reuse your saved partial files${if(err.isNotEmpty())": $err" else ""}. Your existing files were kept.")
+            }
         }
         config.put("ticket",newTicket).put("cacheBase",baseDir).remove("candidateTicket")
         if(isEasySendMe){

@@ -321,6 +321,24 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_rekeySendmeStor
         let old_ticket: String = env.get_string(&old_ticket)?.into();
         let new_ticket: String = env.get_string(&new_ticket)?.into();
         let base: String = env.get_string(&base)?.into();
+        {
+            let mut current = CANCEL
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            anyhow::ensure!(
+                current.is_none(),
+                "Another native operation is still running"
+            );
+            *current = Some(Arc::new(AtomicBool::new(false)));
+        }
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                *CANCEL.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _guard = Clear;
         let rekeyed = shared_runtime()?.block_on(sendme::rekey_recv_store(
             &old_ticket,
             &new_ticket,

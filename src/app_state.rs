@@ -1237,6 +1237,37 @@ impl DataBeamApp {
         self.spawn_blob_cleanup_scan(ctx, show_prompt, min_bytes, protect_history);
     }
 
+    pub(crate) fn spawn_blob_cleanup_delete(&mut self, ctx: &egui::Context) {
+        let targets = self.cleanup_targets.clone();
+        let roots = self.sendme_blob_scan_roots();
+        let mut seed_protected = std::collections::HashSet::new();
+        if let Some(path) = self.native_receive_draft.as_ref().and_then(|d| d.native_cache()) {
+            seed_protected.insert(blob_cleanup::canonical_or_absolute(&path));
+        }
+        let history_dir = Self::croc_history_path();
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.cleanup_deleting = true;
+        self.cleanup_manual_pending = false;
+        self.eazy_next_retry_time = None;
+        self.eazy_retry_count = 0;
+        self.cleanup_scan_rx = Some(rx);
+        backend::spawn_worker(move || {
+            let mut protected = seed_protected;
+            if let Some(dir) = history_dir {
+                for entry in croc_history::entries(&dir) {
+                    if !entry.complete {
+                        if let Some(path) = entry.native_cache() {
+                            protected.insert(blob_cleanup::canonical_or_absolute(&path));
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(blob_cleanup::delete_targets(targets, roots, protected));
+            ctx.request_repaint();
+        });
+    }
+
     fn spawn_blob_cleanup_scan(
         &mut self,
         ctx: &egui::Context,
@@ -1561,8 +1592,8 @@ impl DataBeamApp {
             self.cleanup_bytes = 0;
             self.cleanup_protected_bytes = scan.protected_bytes;
             for (path, size) in scan.targets {
-                let abs_path = blob_cleanup::absolute(&path);
-                if active.as_deref() != path.parent() && !scan.protected_paths.contains(&abs_path) {
+                let norm_path = blob_cleanup::canonical_or_absolute(&path);
+                if active.as_deref() != path.parent() && !scan.protected_paths.contains(&norm_path) {
                     self.cleanup_targets.push(path);
                     self.cleanup_bytes = self.cleanup_bytes.saturating_add(size);
                 }

@@ -1642,6 +1642,7 @@ impl DataBeamApp {
             if self.selected_tool == SelectedTool::EazySendme
                 && self.eazysendme_auto_retry
                 && !self.cleanup_deleting
+                && !self.cleanup_manual_pending
                 && !self.cleanup_prompt_open
             {
                 if let Some(retry_time) = self.eazy_next_retry_time {

@@ -2,7 +2,6 @@ use crate::*;
 use eframe::egui;
 use egui::{RichText, Vec2};
 use std::path::PathBuf;
-use std::sync::mpsc;
 
 impl DataBeamApp {
     pub(crate) fn show_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -799,19 +798,7 @@ impl DataBeamApp {
                                 }
                             }).inner.clicked()
                         {
-                            let targets = self.cleanup_targets.clone();
-                            let roots = self.sendme_blob_scan_roots();
-                            let ctx = ctx.clone();
-                            let (tx, rx) = mpsc::channel();
-                            self.cleanup_deleting = true;
-                            self.cleanup_manual_pending = false;
-                            self.eazy_next_retry_time = None;
-                            self.eazy_retry_count = 0;
-                            self.cleanup_scan_rx = Some(rx);
-                            backend::spawn_worker(move || {
-                                let _ = tx.send(blob_cleanup::delete_targets(targets, roots));
-                                ctx.request_repaint();
-                            });
+                            self.spawn_blob_cleanup_delete(ctx);
                             close_modal = true;
                         }
                         let dismiss = if self.cleanup_targets.is_empty() { "Close" } else { "Keep" };
@@ -867,19 +854,7 @@ impl DataBeamApp {
                     if ui.add_enabled_ui(self.transfer_state != TransferState::Running && !self.cleanup_deleting, |ui|
                         destructive_button(ui, "Delete Files", false)
                     ).inner.clicked() {
-                        let targets = self.cleanup_targets.clone();
-                        let roots = self.sendme_blob_scan_roots();
-                        let ctx = ctx.clone();
-                        let (tx, rx) = mpsc::channel();
-                        self.cleanup_deleting = true;
-                        self.cleanup_manual_pending = false;
-                        self.eazy_next_retry_time = None;
-                        self.eazy_retry_count = 0;
-                        self.cleanup_scan_rx = Some(rx);
-                        backend::spawn_worker(move || {
-                            let _ = tx.send(blob_cleanup::delete_targets(targets, roots));
-                            ctx.request_repaint();
-                        });
+                        self.spawn_blob_cleanup_delete(ctx);
                         close_modal = true;
                     }
                     if ui.add_sized([80.0, 32.0], egui::Button::new("Keep Files")).clicked() {

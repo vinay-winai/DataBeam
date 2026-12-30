@@ -100,12 +100,18 @@ object SendmeDiffReviewRegression {
             val oldStarted = waitForState(45) {
                 it.optString("ticket") == oldTicket &&
                     it.optString("id").isNotEmpty() &&
-                    it.optString("id") !in startIds &&
-                    it.optLong("done") >= 128L * 1024L &&
-                    (it.optLong("total") == 0L || it.optLong("done") < it.optLong("total"))
+                    it.optString("id") !in startIds
             }
             val oldId = oldStarted.getString("id")
             sessions.add(oldId)
+            collectPublished(oldStarted)
+            waitForState(45) {
+                val matched = it.optString("id") == oldId
+                if (matched) collectPublished(it)
+                matched &&
+                    it.optLong("done") >= 128L * 1024L &&
+                    (it.optLong("total") == 0L || it.optLong("done") < it.optLong("total"))
+            }
             render()
             main { (field("pause") as Button).performClick() }
             val oldPaused = waitForState(30) {
@@ -181,15 +187,21 @@ object SendmeDiffReviewRegression {
                 (field("code") as EditText).setText(unrelatedTicket)
                 (field("primary") as Button).performClick()
             }
-            val unrelatedDone = waitForState(60) {
+            val unrelatedStarted = waitForState(45) {
                 if (it.has("sendmeReview")) error("Unexpected review dialog for unrelated ticket: $it")
                 it.optString("ticket") == unrelatedTicket &&
-                    it.optString("status") == "complete" &&
-                    !TransferService.isBusy()
+                    it.optString("id").isNotEmpty() &&
+                    it.optString("id") != oldId
             }
-            val unrelatedId = unrelatedDone.getString("id")
+            val unrelatedId = unrelatedStarted.getString("id")
             sessions.add(unrelatedId)
-            collectPublished(unrelatedDone)
+            collectPublished(unrelatedStarted)
+            val unrelatedDone = waitForState(60) {
+                if (it.has("sendmeReview")) error("Unexpected review dialog for unrelated ticket: $it")
+                val matched = it.optString("id") == unrelatedId
+                if (matched) collectPublished(it)
+                matched && it.optString("status") == "complete" && !TransferService.isBusy()
+            }
             check(unrelatedId != oldId) { "Unrelated ticket reused paused oldId=$oldId" }
             val unrelatedPub = unrelatedDone.getJSONObject("published")
             val notesKey = unrelatedPub.keys().asSequence().firstOrNull { it.endsWith("notes.txt") }
