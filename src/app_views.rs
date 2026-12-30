@@ -2363,6 +2363,15 @@ impl DataBeamApp {
                                         let e = self.animation_time - start;
                                         ui.label(RichText::new(format_mm_ss(e)).color(p.text_muted).size(11.0));
                                     }
+                                    Self::render_transfer_route_labels(
+                                        ui,
+                                        p,
+                                        self.sendme_route,
+                                        self.selected_tool,
+                                        self.croc_route,
+                                        self.active_transfer_direct_kind,
+                                        false,
+                                    );
                                 });
                             });
                         });
@@ -2802,7 +2811,7 @@ impl DataBeamApp {
                             self.copy_browser_link_button(ui, link, color);
                         }
                     });
-                    if !is_basic && self.active_transfer_is_send() && !browser_send {
+                    if self.active_transfer_is_send() && !browser_send {
                         self.show_pairing_active_send_row(ui);
                     }
                 }

@@ -240,4 +240,20 @@ class TransferCleanupTest {
         assertTrue(File(ctx.filesDir,"transfer-records/$unsavedId.json").isFile)
         assertFalse(File(ctx.filesDir,"transfer-records/$savedId.json").isFile)
     }
+
+    @Test fun buildRecordPayloadPreservesDirectLinkAndSenderRoutes(){
+        val id="cccccccccccccccccccccccccccccccc"
+        val src=org.json.JSONObject()
+            .put("id",id)
+            .put("action","send")
+            .put("mode","Sendme")
+            .put("status","complete")
+            .put("localOnly",true)
+            .put("directLinkKind","offline_lan")
+            .put("lastSenderRoutes",org.json.JSONObject().put("peer1","direct"))
+        val saved=TransferCleanup.buildRecordPayload(src,"complete",1234L)!!
+        assertEquals("offline_lan",saved.optString("directLinkKind"))
+        assertTrue(saved.optBoolean("localOnly"))
+        assertEquals("direct",saved.getJSONObject("lastSenderRoutes").optString("peer1"))
+    }
 }

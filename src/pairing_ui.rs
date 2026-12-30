@@ -906,7 +906,7 @@ impl DataBeamApp {
 
     pub(crate) fn maybe_dispatch_pending_pairing_offer(&mut self) {
         if self.transfer_state != TransferState::Running || !self.active_transfer_is_send() {
-            if self.transfer_state != TransferState::Running {
+            if self.transfer_state != TransferState::Running && self.pending_offline_lan.is_none() {
                 self.pairing.dispatched_offer_for_code = None;
                 self.pairing.pending_offer_target = None;
             }

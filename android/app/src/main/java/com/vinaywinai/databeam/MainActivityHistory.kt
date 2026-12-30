@@ -218,12 +218,174 @@ internal fun MainActivity.confirmRemoveSendHistory(entry:JSONObject,onChanged:()
         {TransferCleanup.discardSend(this,entry.getString("id"))},{onChanged();render()})
 internal fun MainActivity.historyDetailsWithFallback(entry:JSONObject):List<String> =
     crocHistoryDetails(entry).ifEmpty{entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()}
+internal fun MainActivity.buildHistoryDetailView(
+    entry:JSONObject,
+    isSend:Boolean,
+    isBasic:Boolean,
+    complete:Boolean,
+    textBody:String?=null,
+    extraNote:String?=null,
+):View {
+    val scroll=ScrollView(this).apply{
+        isFillViewport=false
+    }
+    val root=LinearLayout(this).apply{
+        orientation=LinearLayout.VERTICAL
+        setPadding(dp(20),dp(8),dp(20),dp(6))
+    }
+    scroll.addView(root)
+
+    fun badge(label:String,bgColor:Int,fgColor:Int,strokeColor:Int=0):TextView=TextView(this).apply{
+        text=label
+        textSize=11.5f
+        setTextColor(fgColor)
+        setTypeface(typeface,android.graphics.Typeface.BOLD)
+        setPadding(dp(10),dp(4),dp(10),dp(4))
+        background=android.graphics.drawable.GradientDrawable().apply{
+            setColor(bgColor)
+            cornerRadius=dp(999).toFloat()
+            if(strokeColor!=0)setStroke(dp(1),strokeColor)
+        }
+    }
+
+    val chips=LinearLayout(this).apply{
+        orientation=LinearLayout.HORIZONTAL
+        gravity=Gravity.CENTER_VERTICAL
+    }
+    val statusText=if(isBasic)TransferLabels.basicTitle(entry) else TransferLabels.title(entry)
+    val statusColor=when {
+        complete->ThemeTokens.successText
+        entry.optString("status") in listOf("running","stopping")->accent
+        else->ThemeTokens.warningText
+    }
+    val badgeAlpha=if(ThemeTokens.isDark)44 else 28
+    val statusBg=when {
+        complete->(badgeAlpha shl 24) or (ThemeTokens.successText and 0x00FFFFFF)
+        entry.optString("status") in listOf("running","stopping")->(badgeAlpha shl 24) or (accent and 0x00FFFFFF)
+        else->ThemeTokens.warningFill
+    }
+    chips.addView(badge(statusText,statusBg,statusColor))
+    val modeName=entry.optString("mode")
+    if(!isBasic && modeName.isNotBlank()){
+        val modeLabel=if(isSend && TransferLabels.broadcast(entry))"$modeName · Broadcast" else modeName
+        chips.addView(badge(modeLabel,ThemeTokens.bgCard,ThemeTokens.textSecondary,ThemeTokens.borderSubtle),
+            LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(6)})
+    }
+    val routeBadge=TransferRoute.historyRouteText(entry)
+    val hasModeChip=!isBasic && modeName.isNotBlank()
+    if(routeBadge!=null && hasModeChip){
+        val routeRow=LinearLayout(this).apply{
+            orientation=LinearLayout.HORIZONTAL
+            addView(badge(routeBadge,ThemeTokens.bgCard,ThemeTokens.textPrimary,ThemeTokens.borderSubtle))
+        }
+        root.addView(chips)
+        root.addView(routeRow,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(6)})
+    } else {
+        if(routeBadge!=null){
+            chips.addView(badge(routeBadge,ThemeTokens.bgCard,ThemeTokens.textPrimary,ThemeTokens.borderSubtle),
+                LinearLayout.LayoutParams(-2,-2).apply{marginStart=dp(6)})
+        }
+        root.addView(chips)
+    }
+
+    val rows=mutableListOf<Pair<String,String>>()
+    val total=entry.optLong("total").takeIf{it>0L} ?: entry.optLong("textBytes")
+    val done=entry.optLong("done")
+    if(total>0L){
+        val sizeValue=if(complete || isSend || done<=0L || done>=total) ProgressEvents.size(total)
+            else "${ProgressEvents.size(done)} of ${ProgressEvents.size(total)}"
+        rows.add("Size" to sizeValue)
+    }
+    val ts=entry.optLong("completedAt").takeIf{complete && it>0L} ?: entry.optLong("updatedAt").takeIf{it>0L}
+    if(ts!=null) rows.add((if(complete)"Completed" else "Updated") to formatTimestamp(ts))
+    TransferTiming.elapsedText(entry).removePrefix("Elapsed ").takeIf{it.isNotBlank()}?.let{rows.add("Elapsed" to it)}
+    TransferTiming.averageText(entry).takeIf{it.isNotBlank()}?.let{avg->
+        val parts=avg.split(" · ",limit=2)
+        if(parts.size==2) rows.add(parts[0] to parts[1]) else rows.add("Speed" to avg)
+    }
+    val fileCount=entry.optJSONArray("payloadNames")?.length() ?: 0
+    if(fileCount>1 && !entry.optBoolean("isText")) rows.add("Items" to "$fileCount items")
+
+    if(rows.isNotEmpty()){
+        val metaCard=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            background=cardSurface(ThemeTokens.bgCard,radiusDp=12)
+            setPadding(dp(14),dp(8),dp(14),dp(8))
+        }
+        rows.forEachIndexed { idx,(label,value)->
+            if(idx>0){
+                metaCard.addView(View(this).apply{
+                    setBackgroundColor(ThemeTokens.borderSubtle)
+                    alpha=0.55f
+                },LinearLayout.LayoutParams(-1,dp(1)).apply{topMargin=dp(6);bottomMargin=dp(6)})
+            }
+            val row=LinearLayout(this).apply{
+                orientation=LinearLayout.HORIZONTAL
+                gravity=Gravity.CENTER_VERTICAL
+            }
+            row.addView(TextView(this).apply{
+                text=label
+                textSize=12.5f
+                setTextColor(ThemeTokens.textMuted)
+            },LinearLayout.LayoutParams(0,-2,0.38f))
+            row.addView(TextView(this).apply{
+                text=value
+                textSize=13f
+                setTextColor(ThemeTokens.textPrimary)
+                setTypeface(typeface,android.graphics.Typeface.BOLD)
+                gravity=Gravity.END
+            },LinearLayout.LayoutParams(0,-2,0.62f))
+            metaCard.addView(row)
+        }
+        root.addView(metaCard,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(12)})
+    }
+
+    val msg=if(complete) extraNote.orEmpty() else {
+        val raw=if(isBasic)TransferLabels.basicMessage(entry) else TransferLabels.message(entry)
+        raw.takeIf{it.isNotBlank() && !it.equals(statusText,ignoreCase=true)}.orEmpty()
+    }
+    if(msg.isNotBlank()){
+        val noteCard=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            background=cardSurface(if(complete)ThemeTokens.bgCard else ThemeTokens.warningFill,radiusDp=10)
+            setPadding(dp(12),dp(10),dp(12),dp(10))
+            addView(TextView(this@buildHistoryDetailView).apply{
+                text=msg
+                textSize=12.5f
+                setTextColor(if(complete)ThemeTokens.textSecondary else ThemeTokens.warningText)
+                setLineSpacing(0f,1.15f)
+            })
+        }
+        root.addView(noteCard,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(10)})
+    }
+
+    if(textBody!=null){
+        val bodyCard=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            background=android.graphics.drawable.GradientDrawable().apply{
+                setColor(ThemeTokens.bgInput)
+                cornerRadius=dp(10).toFloat()
+                setStroke(dp(1),ThemeTokens.borderSubtle)
+            }
+            setPadding(dp(12),dp(10),dp(12),dp(10))
+            addView(TextView(this@buildHistoryDetailView).apply{
+                text=textBody
+                textSize=13f
+                setTextColor(ThemeTokens.textPrimary)
+                setTextIsSelectable(true)
+                setLineSpacing(0f,1.18f)
+            })
+        }
+        root.addView(bodyCard,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(10)})
+    }
+    return scroll
+}
+
 internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObject)->String,onChanged:()->Unit){
     val mode=entry.optString("mode")
     val isBasic=AppSettings.isBasicProfile(this)
+    val complete=entry.optString("status")=="complete"
     val active=entry.optString("status") in listOf("running","stopping")
-    val details=historyDetailsWithFallback(entry)
-    val summary=if(isBasic) listOf(TransferLabels.basicTitle(entry),TransferLabels.basicMessage(entry))+details else listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
     val isSendText=entry.optBoolean("isText") || entry.optString("text").isNotEmpty()
     if(isSendText){
         val id=entry.optString("id")
@@ -236,9 +398,8 @@ internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObj
                 savedText.length>4000->savedText.take(4000)+"\n… (copy for full text)"
                 else->savedText
             }
-            val messageText=(summary.filter(String::isNotBlank).distinct()+body).joinToString("\n\n")
             val dialog=AlertDialog.Builder(this).setTitle(previewTitle)
-                .setMessage(messageText)
+                .setView(buildHistoryDetailView(entry,isSend=true,isBasic=isBasic,complete=complete,textBody=body))
                 .setNegativeButton("Close",null)
             if(savedText!=null)dialog.setPositiveButton("Copy text"){_,_->
                 copyTextToClipboard("Sent text",savedText)
@@ -258,7 +419,7 @@ internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObj
         return
     }
     val dialog=AlertDialog.Builder(this).setTitle(titleOf(entry))
-        .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
+        .setView(buildHistoryDetailView(entry,isSend=true,isBasic=isBasic,complete=complete))
         .setNegativeButton("Close",null)
     if(!active && TransferLabels.hasSendPayload(entry) && mode in AppSettings.modes(this)){
         dialog.setPositiveButton(if(isBasic)"Send again" else "Resend"){_,_->
@@ -287,8 +448,7 @@ internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->U
     val active=entry.optString("status") in listOf("running","stopping") || entry.optBoolean("connectionRetained")
     val wrapper=TransferCleanup.receiveWrapper(entry)
     val availableFolder=wrapper.takeUnless{entry.optBoolean("crocMoved") || entry.optBoolean("nativeMoved")}.orEmpty()
-    val details=if(complete) crocHistoryDetails(entry).ifEmpty{entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()} else entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()
-    val summary=if(isBasic) listOf(TransferLabels.basicTitle(entry),TransferLabels.basicMessage(entry))+details else listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
+    val extraNote=if(!isBasic && entry.optBoolean("textTruncated"))"Preview saved · copy for full text." else null
     if(entry.optBoolean("isText")){
         val id=entry.optString("id")
         runAsyncUi({TransferCleanup.readReceivedText(this,id)}){outcome->
@@ -299,9 +459,8 @@ internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->U
                 savedText.length>4000->savedText.take(4000)+"\n… (copy for full text)"
                 else->savedText
             }
-            val messageText=(summary.filter(String::isNotBlank).distinct()+body).joinToString("\n\n")
             val dialog=AlertDialog.Builder(this).setTitle(previewTitle)
-                .setMessage(messageText)
+                .setView(buildHistoryDetailView(entry,isSend=false,isBasic=isBasic,complete=complete,textBody=body,extraNote=if(savedText!=null)extraNote else null))
                 .setNegativeButton("Close",null)
             if(savedText!=null)dialog.setPositiveButton("Copy text"){_,_->
                 copyTextToClipboard("Received text",savedText)
@@ -314,7 +473,7 @@ internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->U
         return
     }
     val dialog=AlertDialog.Builder(this).setTitle(wrapper.ifBlank{if(isBasic)"Download" else "$mode receive"})
-        .setMessage(summary.filter(String::isNotBlank).distinct().joinToString("\n"))
+        .setView(buildHistoryDetailView(entry,isSend=false,isBasic=isBasic,complete=complete,extraNote=extraNote))
         .setNegativeButton("Close",null)
     if(!active)dialog.setPositiveButton(if(complete)"Open folder" else if(isBasic)"Continue" else "Resume"){_,_->
         runCatching{

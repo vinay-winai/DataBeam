@@ -6501,3 +6501,20 @@ fn offline_lan_classification_matches_supported_modes() {
         None
     );
 }
+
+#[test]
+fn pending_pairing_offer_target_survives_offline_lan_modal() {
+    let mut app = DataBeamApp::default();
+    app.transfer_state = TransferState::Idle;
+    app.pairing.pending_offer_target = Some(crate::pairing_ui::PendingOfferTarget::PairedPeer {
+        peer_id: "peer-1".to_string(),
+        name: "Phone".to_string(),
+    });
+    app.pending_offline_lan = Some(super::PendingOfflineLanAction::StartSend);
+    app.maybe_dispatch_pending_pairing_offer();
+    assert!(app.pairing.pending_offer_target.is_some());
+
+    app.pending_offline_lan = None;
+    app.maybe_dispatch_pending_pairing_offer();
+    assert!(app.pairing.pending_offer_target.is_none());
+}
