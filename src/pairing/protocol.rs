@@ -141,6 +141,7 @@ impl std::fmt::Debug for LocalWifiInfo {
 
 pub fn validate_local_wifi_info(info: &mut LocalWifiInfo) -> Result<(), String> {
     if info.ssid.is_empty()
+        || info.ssid.starts_with('-')
         || info.ssid.len() > 32
         || info.ssid.chars().any(|c| c.is_control())
     {
@@ -900,6 +901,7 @@ mod tests {
 
         for bad in [
             LocalWifiInfo { ssid: "".into(), password: "password123".into(), host_ip: "192.168.49.1".into() },
+            LocalWifiInfo { ssid: "-leading-dash".into(), password: "password123".into(), host_ip: "192.168.49.1".into() },
             LocalWifiInfo { ssid: "bad\nssid".into(), password: "password123".into(), host_ip: "192.168.49.1".into() },
             LocalWifiInfo { ssid: "ok".into(), password: "short".into(), host_ip: "192.168.49.1".into() },
             LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "127.0.0.1".into() },

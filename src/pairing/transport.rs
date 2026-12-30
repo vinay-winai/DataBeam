@@ -861,12 +861,19 @@ impl PairingManager {
             if !inner.lan_peers.contains_key(key) && inner.lan_peers.len() >= MAX_LAN_PEERS {
                 inner.prune_stale_lan_peers(now);
                 if inner.lan_peers.len() >= MAX_LAN_PEERS {
-                    if let Some(oldest_key) = inner
+                    let evict_key = inner
                         .lan_peers
                         .iter()
+                        .filter(|(_, e)| match_lan_peer_by_tags(&inner.peers, &e.tags, now).is_none())
                         .min_by_key(|(_, e)| e.last_seen_secs)
-                        .map(|(k, _)| k.clone())
-                    {
+                        .or_else(|| {
+                            inner
+                                .lan_peers
+                                .iter()
+                                .min_by_key(|(_, e)| e.last_seen_secs)
+                        })
+                        .map(|(k, _)| k.clone());
+                    if let Some(oldest_key) = evict_key {
                         if let Some(evicted) = inner.lan_peers.remove(&oldest_key) {
                             inner.remove_lookup_if_unused(evicted.endpoint_id);
                         }
@@ -2057,7 +2064,15 @@ async fn send_paired_offer_lan(
     addrs: &[SocketAddr],
     offer: &OfferPayload,
 ) -> Result<OfferAck, String> {
-    with_lan_endpoint(existing_ep, endpoint_addr(target_id, addrs), |ep, addr| async move {
+    let lan_addrs: Vec<SocketAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|addr| is_lan_ip(addr.ip()))
+        .collect();
+    if lan_addrs.is_empty() {
+        return Err("No LAN addresses available for this device.".into());
+    }
+    with_lan_endpoint(existing_ep, endpoint_addr(target_id, &lan_addrs), |ep, addr| async move {
         send_offer_over(&ep, addr, Some(psk), offer, Duration::from_secs(4)).await
     })
     .await
@@ -2069,7 +2084,15 @@ async fn send_unpaired_offer_lan(
     addrs: &[SocketAddr],
     offer: &OfferPayload,
 ) -> Result<OfferAck, String> {
-    with_lan_endpoint(existing_ep, endpoint_addr(target_id, addrs), |ep, addr| async move {
+    let lan_addrs: Vec<SocketAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|addr| is_lan_ip(addr.ip()))
+        .collect();
+    if lan_addrs.is_empty() {
+        return Err("No LAN addresses available for this device.".into());
+    }
+    with_lan_endpoint(existing_ep, endpoint_addr(target_id, &lan_addrs), |ep, addr| async move {
         send_offer_over(&ep, addr, None, offer, Duration::from_secs(5)).await
     })
     .await
@@ -2102,9 +2125,11 @@ async fn send_paired_offer_wan(peer: &PairedPeer, offer: &OfferPayload) -> Resul
 
 pub fn is_usable_lan_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast() && !v4.is_loopback(),
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
-            !v6.is_unspecified() && !v6.is_multicast() && !v6.is_loopback() && !v6.is_unicast_link_local()
+            v6.is_unique_local()
+                || v6.to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_private() || v4.is_link_local())
         }
     }
 }
@@ -2472,6 +2497,51 @@ mod tests {
         assert_eq!(snap.lan_peers[0].paired_peer_id, None);
         assert_eq!(snap.lan_peers[0].key, "udp:new");
         assert_eq!(snap.lan_peers[0].display_name, "SM-M336BU");
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn usable_lan_ip_rejects_public_and_loopback() {
+        assert!(is_usable_lan_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))));
+        assert!(is_usable_lan_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+        assert!(is_usable_lan_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2))));
+        assert!(is_usable_lan_ip("fd00::1".parse().unwrap()));
+        assert!(!is_usable_lan_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(!is_usable_lan_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_usable_lan_ip("2001:db8::1".parse().unwrap()));
+        assert!(!is_usable_lan_ip("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn lan_peer_cap_evicts_unpaired_before_paired() {
+        let now = unix_now_secs();
+        let psk = [7u8; 32];
+        let peer = mk_peer("peer-keep", psk, PairRole::Responder, PeerPolicy::Ask);
+        let mgr = PairingManager::new(
+            "Node".into(),
+            DiscoveryMode::EveryoneOnLan,
+            Some(now + 600),
+            false,
+            vec![peer],
+        )
+        .unwrap();
+        let ip = [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 40))];
+        let tag = crate::pairing::identity::lan_tag_hex(&psk, crate::pairing::identity::lan_bucket(now));
+        let mut paired_txt = HashMap::new();
+        paired_txt.insert("v".into(), "1".into());
+        paired_txt.insert("e".into(), hex_encode(SecretKey::generate().public().as_bytes()));
+        paired_txt.insert("t0".into(), tag);
+        mgr.update_lan_peer_from_txt("paired-old", &ip, 1234, &paired_txt);
+        mgr.inner.lock().unwrap().lan_peers.get_mut("paired-old").unwrap().last_seen_secs = now.saturating_sub(10);
+        for i in 0..MAX_LAN_PEERS {
+            let mut txt = HashMap::new();
+            txt.insert("v".into(), "1".into());
+            txt.insert("m".into(), "e".into());
+            txt.insert("n".into(), format!("Spam-{i}"));
+            txt.insert("e".into(), hex_encode(SecretKey::generate().public().as_bytes()));
+            mgr.update_lan_peer_from_txt(&format!("unpaired-{i}"), &ip, 2000 + i as u16, &txt);
+        }
+        assert!(mgr.inner.lock().unwrap().lan_peers.contains_key("paired-old"));
         mgr.shutdown();
     }
 }

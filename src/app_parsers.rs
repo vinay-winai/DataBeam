@@ -156,8 +156,11 @@ pub(crate) fn unsupported_croc_link_feature(raw: &str) -> Option<String> {
     let query = parts.raw_query?;
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else { continue };
-        if k.trim().eq_ignore_ascii_case("pake") {
-            let val_lower = v.trim().to_ascii_lowercase();
+        let key = decode_uri_query_component(k.trim());
+        if key.eq_ignore_ascii_case("pake") {
+            let val_lower = decode_uri_query_component(v.trim())
+                .trim()
+                .to_ascii_lowercase();
             if !val_lower.is_empty()
                 && val_lower != "auto"
                 && val_lower != "spake2"

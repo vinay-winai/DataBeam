@@ -30,6 +30,7 @@ impl DataBeamApp {
         self.slow_relay_croc_hint = false;
         self.eazy_retry_count = 0;
         self.eazy_next_retry_time = None;
+        self.pending_after_aged_cleanup = None;
         self.transfer_end_time = Some(self.animation_time);
         self.transfer_state = TransferState::Failed("Transfer cancelled".to_string());
         self.update_send_history(false, Some("Transfer cancelled".to_string()));
@@ -373,7 +374,11 @@ impl DataBeamApp {
             && !ticket_expired
             && !non_retryable_easy_error
             && !sas_failure
-            && (self.active_transfer_is_send() || matches!(self.easy_receive_attempt, EasyReceiveAttempt::New))
+            && (self.active_transfer_is_send()
+                || matches!(
+                    self.easy_receive_attempt,
+                    EasyReceiveAttempt::New | EasyReceiveAttempt::SavedTicket
+                ))
             && self.eazy_retry_count < 3
             && !self.sendme_suggest_croc
             && !e.starts_with("Croc public relay")
@@ -421,18 +426,46 @@ impl DataBeamApp {
     }
 
     pub(crate) fn retry_send(&mut self, is_auto: bool) {
-        if !is_auto && !self.ensure_online_for_transfer(self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send)) {
+        if self.app_updater.installing {
+            self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
+            return;
+        }
+        let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
+        if !is_auto && !self.ensure_online_for_transfer(allow_lan_croc) {
+            return;
+        }
+        if !self.check_not_updating_and_online(!is_auto, allow_lan_croc, self.selected_tool, is_auto)
+            || !self.ensure_croc_not_updating(
+                matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme),
+                is_auto,
+            )
+        {
+            return;
+        }
+        let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
+        if croc_text_mode && !self.send_items.is_empty() {
+            self.show_toast(
+                "Croc text mode cannot send files/folders at the same time".to_string(),
+                WARNING,
+            );
+            return;
+        }
+        if !croc_text_mode && self.send_items.is_empty() {
+            self.show_toast("Add files first".to_string(), WARNING);
             return;
         }
         if let Some(handle) = &self.transfer_handle {
             handle.request_cancel();
         }
+        let saved_last_offers = self.pairing.last_paired_offers.clone();
+        let saved_replacements = self.pairing.pending_replacement_targets.clone();
         self.pairing.promote_paired_offers_for_replacement();
         self.reset_transfer_inner(is_auto);
         self.start_send_inner(is_auto, !is_auto);
         self.pairing.preserving_paired_replacements = false;
         if self.transfer_state != TransferState::Running {
-            self.pairing.pending_replacement_targets.clear();
+            self.pairing.last_paired_offers = saved_last_offers;
+            self.pairing.pending_replacement_targets = saved_replacements;
         }
     }
 
@@ -2050,8 +2083,12 @@ impl DataBeamApp {
                                         }
 
                                         if let Some(ticket) = self.croc_received_text.clone() {
-                                            let normalized_ticket =
-                                                normalize_sendme_ticket(&ticket).unwrap_or(ticket);
+                                            let Some(normalized_ticket) = normalize_sendme_ticket(&ticket) else {
+                                                self.fail_transfer(
+                                                    "Croc finished but no valid Sendme ticket found".to_string(),
+                                                );
+                                                return;
+                                            };
                                             if let EasyReceiveAttempt::RefreshingTicket(expected) = &self.easy_receive_attempt {
                                                 if native_ticket_to_hex_hash(&normalized_ticket).as_ref() != Some(expected) {
                                                     self.require_fresh_easy_ticket(
@@ -2396,9 +2433,9 @@ impl DataBeamApp {
                                 }
                             }
                             TransferMsg::Error(e) => {
-                                if e.starts_with("Croc public relay")
-                                    || Self::is_sas_error_message(&e)
-                                    || (self.transfer_state == TransferState::Running
+                                if Self::is_sas_error_message(&e)
+                                    || ((e.starts_with("Croc public relay")
+                                        || self.transfer_state == TransferState::Running)
                                         && !self.sendme_peer_connected
                                         && !self.sendme_had_transfer)
                                 {
@@ -2659,6 +2696,7 @@ impl DataBeamApp {
             self.show_toast("Add files first".to_string(), WARNING);
             return;
         }
+        self.pending_after_aged_cleanup = None;
 
         let binary = match self.selected_tool {
             SelectedTool::Croc => match self.get_tool_binary(&Tool::Croc) {
@@ -3012,7 +3050,10 @@ impl DataBeamApp {
                 self.show_toast(msg, WARNING);
                 return;
             }
-            if is_basic || browser_public_relay.is_some() {
+            if is_basic
+                || browser_public_relay.is_some()
+                || self.pairing.active_local_wifi.is_some()
+            {
                 None
             } else {
                 match self.active_custom_croc_relay_and_password() {
@@ -3091,16 +3132,23 @@ impl DataBeamApp {
         match self.selected_tool {
             SelectedTool::Croc => {
                 let parsed = croc_input.unwrap_or_else(|| parse_croc_receive_input(&self.receive_code));
-                let (relay, relay_password, no_local) = match croc_relay_config {
-                    Some((ep, pass)) => (Some(ep), pass, false),
-                    None => {
-                        let hotspot_relay = self
-                            .pairing
-                            .active_local_wifi
-                            .as_ref()
-                            .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
-                        let is_hotspot = hotspot_relay.is_some();
-                        (hotspot_relay.or(parsed.relay), None, is_hotspot)
+                let hotspot_relay = self
+                    .pairing
+                    .active_local_wifi
+                    .as_ref()
+                    .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
+                let (relay, relay_password, no_local) = if let Some(hs) = hotspot_relay {
+                    (Some(hs), None, true)
+                } else {
+                    match croc_relay_config {
+                        Some((ep, pass)) => (Some(ep), pass, false),
+                        None => (
+                            parsed
+                                .relay
+                                .filter(|r| croc_relays::is_known_public_croc_relay(r)),
+                            None,
+                            false,
+                        ),
                     }
                 };
                 let alternate_wait = backend::croc_alternate_relay_wait(false, wait_duration);

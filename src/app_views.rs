@@ -1870,6 +1870,10 @@ impl DataBeamApp {
             .on_hover_text("Automatically retries connection failures up to 3 times (resets to enabled on launch).")
             .changed()
             {
+                if !self.eazysendme_auto_retry {
+                    self.eazy_next_retry_time = None;
+                    self.eazy_retry_count = 0;
+                }
                 self.mark_settings_dirty();
             }
         });
@@ -1916,15 +1920,31 @@ impl DataBeamApp {
                             .clicked()
                     {
                         self.receive_code.clear();
+                        self.eazy_next_retry_time = None;
+                        self.eazy_retry_count = 0;
+                        if matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_)) {
+                            self.easy_receive_attempt = EasyReceiveAttempt::New;
+                        }
                     }
-                    ui.add_enabled(
-                        !running,
-                        egui::TextEdit::singleline(&mut self.receive_code)
-                            .id(egui::Id::new("receive_code_input"))
-                            .hint_text(hint)
-                            .desired_width(ui.available_width())
-                            .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
-                    );
+                    if ui
+                        .add_enabled(
+                            !running,
+                            egui::TextEdit::singleline(&mut self.receive_code)
+                                .id(egui::Id::new("receive_code_input"))
+                                .hint_text(hint)
+                                .desired_width(ui.available_width())
+                                .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
+                        )
+                        .changed()
+                    {
+                        if matches!(self.transfer_state, TransferState::Failed(_)) {
+                            self.eazy_next_retry_time = None;
+                            self.eazy_retry_count = 0;
+                        }
+                        if matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_)) {
+                            self.easy_receive_attempt = EasyReceiveAttempt::New;
+                        }
+                    }
                 });
             });
 
@@ -1949,7 +1969,18 @@ impl DataBeamApp {
                         })
                         .inner
                     {
-                        Some(RecentCodeAction::Pick(code)) => self.receive_code = code,
+                        Some(RecentCodeAction::Pick(code)) => {
+                            if code != self.receive_code {
+                                self.receive_code = code;
+                                if matches!(self.transfer_state, TransferState::Failed(_)) {
+                                    self.eazy_next_retry_time = None;
+                                    self.eazy_retry_count = 0;
+                                }
+                                if matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_)) {
+                                    self.easy_receive_attempt = EasyReceiveAttempt::New;
+                                }
+                            }
+                        }
                         Some(RecentCodeAction::Clear) => {
                             recent_list.clear();
                             self.mark_settings_dirty();
@@ -1960,6 +1991,17 @@ impl DataBeamApp {
 
                 if self.selected_tool == SelectedTool::Croc {
                     if !is_basic
+                        && self.custom_croc_relay().is_some()
+                        && self.pairing.active_local_wifi.is_some()
+                    {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Connects directly to the sender over Wi-Fi — no relay server used.")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                    } else if !is_basic
                         && self.custom_croc_relay().is_some()
                         && browser_public_relay_override(&self.receive_code).is_some()
                     {

@@ -1406,6 +1406,12 @@ pub fn start(
                 let mut elapsed_before = entry.elapsed_ms.unwrap_or(0);
                 let mut received_text = None::<String>;
                 let mut connect_deadline = (!is_fresh).then(|| Instant::now() + connection_wait);
+                let overall_connect_deadline = (!is_fresh).then(|| {
+                    Instant::now()
+                        + connection_wait
+                            .saturating_mul(4)
+                            .min(std::time::Duration::from_secs(120))
+                });
                 loop {
                     let event = if let Some(deadline) = connect_deadline {
                         let next = deadline.checked_duration_since(Instant::now())
@@ -1549,6 +1555,18 @@ pub fn start(
                                 || status.starts_with("DATABEAM_REVIEW_V1 ")
                             {
                                 connect_deadline = None;
+                            } else if connect_deadline.is_some()
+                                && ((status.starts_with("Could not reach ")
+                                    && status.contains("; checking compatible relay "))
+                                    || (status.starts_with("EasySendMe relay ")
+                                        && status.contains("; trying alternate relay ")))
+                            {
+                                if let Some(cap) = overall_connect_deadline {
+                                    let refreshed = (Instant::now() + connection_wait).min(cap);
+                                    if refreshed > Instant::now() {
+                                        connect_deadline = Some(refreshed);
+                                    }
+                                }
                             }
                             if let Some(route) = parse_croc_direction(line) {
                                 entry.route = Some(route);

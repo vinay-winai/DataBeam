@@ -416,10 +416,12 @@ impl DataBeamApp {
                 .max_width(resume_w)
                 .show(ctx, |ui| {
                 if !entry.ready_to_save {
+                    let preview_input = normalize_croc_command_code(self.history_code.trim())
+                        .unwrap_or_else(|| self.history_code.trim().to_string());
                     ui.label(if can_change { "Enter the sender’s current code. You’ll review any changes to the file list." }
                         else { "Ask the sender to share the same files using the original code." });
                     ui.add_enabled(can_change, egui::TextEdit::singleline(&mut self.history_code));
-                    if !entry.ready_to_save && has_easy_sendme_wire_suffix(&self.history_code) {
+                    if has_easy_sendme_wire_suffix(&preview_input) {
                         let p = Palette::for_ui(ui);
                         let msg = if is_basic {
                             "This download needs the sender's regular backup code. Ask them to resend using Try backup route."
@@ -431,8 +433,23 @@ impl DataBeamApp {
                                 .color(p.warning_text)
                                 .size(11.0),
                         );
+                    } else if !is_basic && self.custom_croc_relay().is_some() {
+                        let p = Palette::for_ui(ui);
+                        if self.pairing.active_local_wifi.is_some() {
+                            ui.label(
+                                RichText::new("Connects directly to the sender over Wi-Fi — no relay server used.")
+                                    .color(p.text_muted)
+                                    .size(11.0),
+                            );
+                        } else if browser_public_relay_override(&preview_input).is_some() {
+                            ui.label(
+                                RichText::new("This browser link uses public relays only. Your custom relay will be skipped for this transfer.")
+                                    .color(p.warning_text)
+                                    .size(11.0),
+                            );
+                        }
                     }
-                    if !is_basic && !entry.ready_to_save {
+                    if !is_basic {
                         ui.add_space(4.0);
                         self.render_sas_verify_checkbox(ui, false, !busy);
                     }
@@ -448,17 +465,25 @@ impl DataBeamApp {
                         self.history_resume = None;
                         self.cached_resume_can_change_code = None;
                     }
-                    let valid_code = entry.ready_to_save || self.history_code.trim().len() >= 7;
+                    let normalized_input = normalize_croc_command_code(self.history_code.trim())
+                        .unwrap_or_else(|| self.history_code.trim().to_string());
+                    let valid_code = entry.ready_to_save || normalized_input.trim().chars().count() >= 7;
                     if ui.add_enabled(!busy && valid_code, egui::Button::new("Resume")).clicked() {
-                        if !entry.ready_to_save
-                            && !self.ensure_online_for_transfer(
+                        let browser_public_relay = (!entry.ready_to_save)
+                            .then(|| browser_public_relay_override(&normalized_input))
+                            .flatten();
+                        if !entry.ready_to_save {
+                            let allow_offline = if browser_public_relay.is_some() {
+                                self.allows_offline_hotspot_croc(SelectedTool::Croc, true)
+                            } else {
                                 self.allows_offline_lan_croc(SelectedTool::Croc, false)
-                                    || self.allows_offline_hotspot_croc(SelectedTool::Croc, false),
-                            )
-                        {
-                            return;
+                                    || self.allows_offline_hotspot_croc(SelectedTool::Croc, false)
+                            };
+                            if !self.ensure_online_for_transfer(allow_offline) {
+                                return;
+                            }
                         }
-                        if let Some(reason) = unsupported_croc_link_feature(&self.history_code) {
+                        if let Some(reason) = unsupported_croc_link_feature(&normalized_input) {
                             let msg = if is_basic {
                                 "This link uses an unsupported feature. Switch to Advanced or ask for a regular code.".to_string()
                             } else {
@@ -467,7 +492,7 @@ impl DataBeamApp {
                             self.show_toast(msg, WARNING);
                             return;
                         }
-                        let parsed = parse_croc_receive_input(&self.history_code);
+                        let parsed = parse_croc_receive_input(&normalized_input);
                         let code = parsed.code;
                         if !entry.ready_to_save && has_easy_sendme_wire_suffix(&code) {
                             let msg = if is_basic {
@@ -485,21 +510,31 @@ impl DataBeamApp {
                                 self.show_toast(if is_basic { "Backup transfer component is unavailable." } else { "Croc not found" }.to_string(), ERROR);
                                 return;
                             };
+                            let hotspot_relay = self
+                                .pairing
+                                .active_local_wifi
+                                .as_ref()
+                                .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
                             let (resume_relay, resume_relay_password, no_local) =
-                                match self.active_custom_croc_relay_and_password() {
-                                    Ok(Some((ep, pass))) => (Some(ep), pass, false),
-                                    Ok(None) => {
-                                        let hotspot_relay = self
-                                            .pairing
-                                            .active_local_wifi
-                                            .as_ref()
-                                            .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
-                                        let is_hotspot = hotspot_relay.is_some();
-                                        (hotspot_relay.or_else(|| parsed.relay.clone()), None, is_hotspot)
-                                    }
-                                    Err(error) => {
-                                        self.show_toast(error, ERROR);
-                                        return;
+                                if let Some(hs) = hotspot_relay {
+                                    (Some(hs), None, true)
+                                } else if let Some(public_relay) = browser_public_relay.clone() {
+                                    (Some(public_relay), None, false)
+                                } else {
+                                    match self.active_custom_croc_relay_and_password() {
+                                        Ok(Some((ep, pass))) => (Some(ep), pass, false),
+                                        Ok(None) => (
+                                            parsed
+                                                .relay
+                                                .clone()
+                                                .filter(|r| croc_relays::is_known_public_croc_relay(r)),
+                                            None,
+                                            false,
+                                        ),
+                                        Err(error) => {
+                                            self.show_toast(error, ERROR);
+                                            return;
+                                        }
                                     }
                                 };
                             (binary, resume_relay, resume_relay_password, no_local)

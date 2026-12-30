@@ -756,7 +756,7 @@ pub(super) fn classify_custom_relay_password_probe(lines: &[String], exited: boo
             .find(|line| !line.is_empty())
             .map(|mut line| {
                 if !password.is_empty() {
-                    line = line.replace(password, "•••");
+                    line = line.replace(password, "***");
                 }
                 if line.chars().count() > 140 {
                     line.chars().take(140).collect()
@@ -880,6 +880,15 @@ pub(super) fn verify_custom_relay_password_with_dir(
     let mut child = cmd
         .spawn()
         .map_err(|error| format!("Could not verify the relay password: {error}"))?;
+    let child_pid = child.id();
+    super::track_child_pid(child_pid);
+    struct TrackedProbePid(u32);
+    impl Drop for TrackedProbePid {
+        fn drop(&mut self) {
+            super::untrack_child_pid(self.0);
+        }
+    }
+    let _tracked_pid = TrackedProbePid(child_pid);
     let (chunk_tx, chunk_rx) = mpsc::channel::<String>();
     let mut streams: Vec<Box<dyn Read + Send>> = Vec::new();
     if let Some(stdout) = child.stdout.take() {

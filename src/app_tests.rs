@@ -3026,7 +3026,7 @@ fn offline_prechecks_block_online_actions_with_expected_messages() {
     app.croc_custom_relay = "relay.example.com:9009".to_string();
     assert!(!app.allows_offline_lan_croc(SelectedTool::Croc, false));
 
-    // Joined direct Wi-Fi hotspot allows offline Croc receive only when no remote custom relay pin applies.
+    // Joined direct Wi-Fi hotspot bypasses relay servers (including custom Croc relays).
     app.pairing.active_local_wifi = Some(crate::local_wifi::LocalWifiSession {
         hotspot_ssid: "Direct-Test".to_string(),
         profile_name: "Direct-Test".to_string(),
@@ -3035,7 +3035,7 @@ fn offline_prechecks_block_online_actions_with_expected_messages() {
         added_preferred_network: false,
         host_ip: "192.168.49.1".to_string(),
     });
-    assert!(!app.allows_offline_hotspot_croc(SelectedTool::Croc, false));
+    assert!(app.allows_offline_hotspot_croc(SelectedTool::Croc, false));
     assert!(app.allows_offline_hotspot_croc(SelectedTool::Croc, true));
     assert!(!app.allows_offline_hotspot_croc(SelectedTool::Sendme, false));
     app.croc_custom_relay.clear();
@@ -6362,4 +6362,48 @@ fn basic_pairing_error_and_narrow_relays_render_within_bounds() {
     for required in ["Check", "Edit", "Delete"] {
         assert!(found.contains(required), "missing {required:?} button in narrow Relays view");
     }
+}
+
+#[test]
+fn common_path_hardening_checks() {
+    use crate::{EasyReceiveAttempt, PendingAfterAgedCleanup, UiMode};
+
+    // Percent-encoded pake query parameters must still be rejected.
+    assert!(super::unsupported_croc_link_feature("https://getcroc.com/?code=1234-a-b&%70ake=spake2plus").is_some());
+    assert!(super::unsupported_croc_link_feature("https://getcroc.com/?code=1234-a-b&pake=%70%71").is_none());
+
+    let _env = TestSettingsEnv::new();
+    let mut app = DataBeamApp::default();
+    app.apply_ui_mode(UiMode::Advanced);
+    app.croc_saved_relays.push(SavedCustomCrocRelay {
+        id: "r1".to_string(),
+        endpoint: "relay.example.com:9009".to_string(),
+        password: "secret".to_string(),
+    });
+    app.croc_active_relay_id = Some("r1".to_string());
+    app.pairing.active_local_wifi = Some(crate::local_wifi::LocalWifiSession {
+        hotspot_ssid: "DIRECT-Test".to_string(),
+        profile_name: "DIRECT-Test".to_string(),
+        previous_ssid: None,
+        previous_connection_id: None,
+        added_preferred_network: false,
+        host_ip: "192.168.49.1".to_string(),
+    });
+    // Direct Wi-Fi bypasses relay servers even when a custom Croc relay is configured.
+    assert!(app.allows_offline_hotspot_croc(SelectedTool::Croc, false));
+
+    // Basic switch closes the custom relay editor.
+    app.croc_relay_editor_open = true;
+    app.croc_relay_draft_endpoint = "relay.example.com:9009".to_string();
+    app.apply_ui_mode(UiMode::Basic);
+    assert!(!app.croc_relay_editor_open);
+    assert!(app.croc_relay_draft_endpoint.is_empty());
+
+    // Cancelling clears queued post-cleanup actions.
+    app.pending_after_aged_cleanup = Some(PendingAfterAgedCleanup::StartEasySendMe {
+        ticket: "blob123".to_string(),
+        attempt: EasyReceiveAttempt::New,
+    });
+    app.cancel_transfer();
+    assert!(app.pending_after_aged_cleanup.is_none());
 }

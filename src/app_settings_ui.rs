@@ -284,7 +284,16 @@ impl DataBeamApp {
                     });
                 });
                 egui::CollapsingHeader::new("Relays").show(ui, |ui| {
+                    let relays_locked = self.transfer_state == TransferState::Running;
                     ui.label("Custom Croc relays");
+                    if relays_locked {
+                        ui.label(
+                            RichText::new("Finish or stop the active transfer to change relays.")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    }
+                    ui.add_enabled_ui(!relays_locked, |ui| {
                     if ui
                         .radio(self.croc_active_relay_id.is_none(), "None (Auto public relays)")
                         .clicked()
@@ -453,6 +462,7 @@ impl DataBeamApp {
                             .size(11.0)
                             .color(p.text_muted),
                     );
+                    });
                     ui.separator();
                     ui.label(RichText::new("Checks reachability from this device.").size(11.0).color(p.text_muted));
                     if ui.add_enabled_ui(self.croc_relay_check_rx.is_none(), |ui| {

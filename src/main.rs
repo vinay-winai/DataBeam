@@ -1052,6 +1052,7 @@ fn is_private_or_local_host(endpoint: &str) -> bool {
 
 impl Drop for DataBeamApp {
     fn drop(&mut self) {
+        self.cancel_custom_croc_relay_verification();
         self.pairing.shutdown();
         if self.settings_dirty_at.is_some() {
             self.persist_user_settings();
@@ -1554,7 +1555,7 @@ impl DataBeamApp {
 
         let mut window_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         if let TransferState::Failed(_) = self.transfer_state {
-            if self.selected_tool == SelectedTool::EazySendme {
+            if self.selected_tool == SelectedTool::EazySendme && self.eazysendme_auto_retry {
                 if let Some(retry_time) = self.eazy_next_retry_time {
                     if self.animation_time >= retry_time {
                         self.eazy_next_retry_time = None;

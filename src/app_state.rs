@@ -826,7 +826,7 @@ impl DataBeamApp {
             self.cleanup_prompt_open = false;
             self.croc_relay_help_open = false;
             self.pairing.reset_confirm_open = false;
-            self.cancel_custom_croc_relay_verification();
+            self.close_custom_croc_relay_editor();
             self.sync_custom_croc_relay_cache();
             if self.transfer_state != TransferState::Running {
                 self.croc_browser_send = false;
@@ -918,6 +918,8 @@ impl DataBeamApp {
             return;
         }
         let abandoned = self.active_send_entry.clone();
+        let saved_last_offers = self.pairing.last_paired_offers.clone();
+        let saved_replacements = self.pairing.pending_replacement_targets.clone();
         self.pairing.promote_paired_offers_for_replacement();
         let keep_items = std::mem::take(&mut self.send_items);
         self.reset_transfer();
@@ -939,7 +941,8 @@ impl DataBeamApp {
             self.show_toast(toast.to_string(), WARNING);
         } else {
             self.active_send_entry = abandoned;
-            self.pairing.pending_replacement_targets.clear();
+            self.pairing.last_paired_offers = saved_last_offers;
+            self.pairing.pending_replacement_targets = saved_replacements;
         }
     }
 
@@ -1404,7 +1407,9 @@ impl DataBeamApp {
     pub(crate) fn run_pending_after_aged_cleanup(&mut self, pending: PendingAfterAgedCleanup) {
         match pending {
             PendingAfterAgedCleanup::StartEasySendMe { ticket, attempt } => {
-                self.start_easy_sendme_download(ticket, attempt);
+                if self.transfer_state != TransferState::Running {
+                    self.start_easy_sendme_download(ticket, attempt);
+                }
             }
             PendingAfterAgedCleanup::StartReceive {
                 is_auto,
@@ -1440,7 +1445,9 @@ impl DataBeamApp {
                 }
             }
             PendingAfterAgedCleanup::ResumeCrocHistory(req) => {
-                self.finish_croc_history_resume(*req);
+                if self.transfer_state != TransferState::Running {
+                    self.finish_croc_history_resume(*req);
+                }
             }
         }
     }
@@ -2301,6 +2308,7 @@ impl DataBeamApp {
             }
             tray::TrayAction::Quit => {
                 self.tray_quit_requested = true;
+                self.cancel_custom_croc_relay_verification();
                 self.respond_croc_sas_prompt(false);
                 self.respond_croc_partial_prompt(backend::CrocPartialDecision::Cancel);
                 backend::kill_all_tracked_children();
@@ -2891,13 +2899,9 @@ impl DataBeamApp {
     pub(crate) fn allows_offline_hotspot_croc(
         &self,
         tool: SelectedTool,
-        browser_public_relay: bool,
+        _browser_public_relay: bool,
     ) -> bool {
-        tool == SelectedTool::Croc
-            && self.pairing.active_local_wifi.is_some()
-            && (self.is_basic_mode()
-                || browser_public_relay
-                || self.custom_croc_relay().is_none())
+        tool == SelectedTool::Croc && self.pairing.active_local_wifi.is_some()
     }
 
     pub(crate) fn offline_transfer_toast(&self) -> &'static str {

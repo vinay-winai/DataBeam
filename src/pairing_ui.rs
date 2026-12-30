@@ -798,6 +798,9 @@ impl DataBeamApp {
                     }
                     return;
                 }
+                let browser_public_override = engine == OfferEngine::Croc
+                    && self.custom_croc_relay().is_some()
+                    && crate::browser_public_relay_override(&prompt.secret_value).is_some();
                 let can_auto = !prompt.is_replacement_prompt
                     && auto_accept
                     && paired
@@ -805,7 +808,8 @@ impl DataBeamApp {
                     && !self.pairing.local_wifi_connecting
                     && self.transfer_state != TransferState::Running
                     && !self.has_deferred_receive()
-                    && !(engine == OfferEngine::Croc && uses_custom_relay);
+                    && !(engine == OfferEngine::Croc && uses_custom_relay)
+                    && !browser_public_override;
                 let mut did_auto = false;
                 if can_auto {
                     let dest = self.effective_native_receive_folder().unwrap_or_else(|| PathBuf::from("."));
@@ -1716,16 +1720,50 @@ impl DataBeamApp {
                             );
                         });
                 }
+                let browser_public_override = !self.is_basic_mode()
+                    && prompt.engine == OfferEngine::Croc
+                    && self.custom_croc_relay().is_some()
+                    && crate::browser_public_relay_override(&prompt.secret_value).is_some();
+                if browser_public_override && !needs_hotspot_join {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            p.warning_text.r(),
+                            p.warning_text.g(),
+                            p.warning_text.b(),
+                            if p.dark { 22 } else { 20 },
+                        ))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(p.warning_text.r(), p.warning_text.g(), p.warning_text.b(), 64),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(full_w - 22.0);
+                            ui.label(
+                                RichText::new("This browser link uses public relays only. Your custom relay will be skipped for this transfer.")
+                                    .size(11.0)
+                                    .color(p.warning_text),
+                            );
+                        });
+                }
                 if needs_hotspot_join {
                     if let Some(wifi) = wifi_opt.as_ref() {
                         ui.add_space(8.0);
-                        let msg = if self.is_basic_mode() {
+                        let mut msg = if self.is_basic_mode() {
                             "Temporarily connects directly for faster speed.".to_string()
                         } else if prompt.paired {
                             format!("Direct Wi-Fi available ({}). Joining pauses regular Wi-Fi during the transfer.", wifi.ssid)
                         } else {
                             format!("Unpaired device's direct Wi-Fi ({}). Joining pauses regular Wi-Fi during the transfer.", wifi.ssid)
                         };
+                        if !self.is_basic_mode()
+                            && prompt.engine == OfferEngine::Croc
+                            && self.custom_croc_relay().is_some()
+                        {
+                            msg.push_str(" Connects directly to the sender over Wi-Fi — no relay server used.");
+                        }
                         egui::Frame::new()
                             .fill(Color32::from_rgba_unmultiplied(
                                 SENDME_COLOR.r(),
