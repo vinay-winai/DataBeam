@@ -591,6 +591,10 @@ impl DataBeamApp {
     }
 
     pub(crate) fn start_easy_sendme_download(&mut self, ticket: String, attempt: EasyReceiveAttempt) {
+        if self.cleanup_deleting {
+            self.show_toast("Finishing cleanup first. Try again in a moment.".to_owned(), WARNING);
+            return;
+        }
         if self.defer_for_aged_cleanup(PendingAfterAgedCleanup::StartEasySendMe {
             ticket: ticket.clone(),
             attempt: attempt.clone(),
@@ -3133,6 +3137,10 @@ impl DataBeamApp {
             effective_tool
         };
         let accepted_paired_offer = self.pairing.pending_active_paired_offer.take().map(Box::new);
+        if self.cleanup_deleting {
+            self.show_toast("Finishing cleanup first. Try again in a moment.".to_owned(), WARNING);
+            return;
+        }
         if self.defer_for_aged_cleanup(PendingAfterAgedCleanup::StartReceive {
             is_auto,
             expected_hash: expected_hash.clone(),

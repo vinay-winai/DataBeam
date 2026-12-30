@@ -766,6 +766,7 @@ struct DataBeamApp {
     cleanup_protected_bytes: u64,
     cleanup_manual_pending: bool,
     cleanup_prompt_is_manual: bool,
+    cleanup_deleting: bool,
     cleanup_prompt_open: bool,
 
     // System tray (close hides to tray when enabled).
@@ -1349,6 +1350,7 @@ impl Default for DataBeamApp {
             cleanup_protected_bytes: 0,
             cleanup_manual_pending: false,
             cleanup_prompt_is_manual: false,
+            cleanup_deleting: false,
             cleanup_prompt_open: false,
             minimize_to_tray: cfg!(target_os = "windows"),
             window_in_tray: false,
@@ -1558,6 +1560,8 @@ impl DataBeamApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.cleanup_scan_rx = None;
+                    self.cleanup_deleting = false;
+                    self.cleanup_manual_pending = false;
                 }
                 _ => {}
             }
@@ -1633,7 +1637,11 @@ impl DataBeamApp {
 
         let mut window_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         if let TransferState::Failed(_) = self.transfer_state {
-            if self.selected_tool == SelectedTool::EazySendme && self.eazysendme_auto_retry {
+            if self.selected_tool == SelectedTool::EazySendme
+                && self.eazysendme_auto_retry
+                && !self.cleanup_deleting
+                && !self.cleanup_prompt_open
+            {
                 if let Some(retry_time) = self.eazy_next_retry_time {
                     if self.animation_time >= retry_time {
                         self.eazy_next_retry_time = None;

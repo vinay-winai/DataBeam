@@ -13,6 +13,7 @@ pub struct Scan {
     pub show_prompt: bool,
     pub protected_paths: HashSet<PathBuf>,
     pub protected_bytes: u64,
+    pub delete_report: Option<(u64, usize)>,
 }
 
 pub fn absolute(path: &Path) -> PathBuf {
@@ -44,7 +45,7 @@ pub fn scan_with_options(
 ) -> Scan {
     let mut result = Scan {
         show_prompt,
-        protected_paths: protected,
+        protected_paths: protected.into_iter().map(|path| absolute(&path)).collect(),
         ..Default::default()
     };
     for root in roots {
@@ -90,6 +91,21 @@ pub fn scan_with_options(
             result.empty.push(root);
         }
     }
+    result
+}
+
+pub fn delete_targets(targets: Vec<PathBuf>, roots: Vec<PathBuf>) -> Scan {
+    let mut freed = 0u64;
+    let mut errors = 0usize;
+    for path in targets {
+        let size = dir_size(&path);
+        match fs::remove_dir_all(&path) {
+            Ok(()) => freed = freed.saturating_add(size),
+            Err(_) => errors += 1,
+        }
+    }
+    let mut result = scan(roots, false);
+    result.delete_report = Some((freed, errors));
     result
 }
 
@@ -191,5 +207,34 @@ mod tests {
             fs::read(empty.join("keep.txt")).unwrap(),
             b"downloaded file"
         );
+    }
+
+    #[test]
+    fn scan_with_options_normalizes_relative_protected_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let rel_name = format!(
+            "target/tmp-blob-norm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let rel_root = PathBuf::from(&rel_name);
+        let rel_protected = rel_root.join(format!(".sendme-recv-{}", "b".repeat(64)));
+        let rel_orphan = rel_root.join(format!(".sendme-recv-{}", "c".repeat(64)));
+        let _ = temp;
+        fs::create_dir_all(&rel_protected).unwrap();
+        fs::create_dir_all(&rel_orphan).unwrap();
+        fs::write(rel_protected.join("data"), vec![1; 2048]).unwrap();
+        fs::write(rel_orphan.join("data"), vec![2; 1024]).unwrap();
+
+        let protected = HashSet::from([rel_protected.clone()]);
+        let res = scan_with_options(vec![rel_root.clone()], true, 0, protected);
+        let _ = fs::remove_dir_all(&rel_root);
+
+        assert_eq!(res.protected_bytes, 2048);
+        assert_eq!(res.targets.len(), 1);
+        assert_eq!(res.targets[0].0, rel_orphan);
     }
 }

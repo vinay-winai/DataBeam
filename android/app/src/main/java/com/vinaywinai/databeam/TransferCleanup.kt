@@ -871,15 +871,15 @@ object TransferCleanup {
         return JSONObject().put("id",directory.name).put("action","receive").put("output",directory.absolutePath).put("published",published).put("publishedDirectories",dirs)
     }
     /** Run while idle. Unknown legacy caches are offered for deletion, never silently aged out. */
-    fun scan(c:Context,extra:List<String> = emptyList(),migrate:Boolean=true):Report {
+    fun scan(c:Context,extra:List<String> = emptyList(),migrate:Boolean=true,runMaintenance:Boolean=true):Report {
         fun idle(){check(!TransferService.isBusy()){"Finish or pause the transfer before cleaning storage"}}
         idle()
         lock.lock()
         try {
-            idle();var reclaimed=clearAgedTransfers(c);var kept=0L;val found=mutableListOf<Candidate>();val loaded=readRecordsWithUnreadable(c);val known=loaded.first
+            idle();var reclaimed=if(runMaintenance)clearAgedTransfers(c) else 0L;var kept=0L;val found=mutableListOf<Candidate>();val loaded=readRecordsWithUnreadable(c);val known=loaded.first
             // File senders now require fresh selection, so no inactive private
             // sender snapshot is reusable. Never prompt to keep these copies.
-            reclaimed+=clearInactiveSenders(c)
+            if(runMaintenance)reclaimed+=clearInactiveSenders(c)
             for(entry in known.values.filter{it.optString("action")=="receive" && it.optString("status")=="complete" && it.optBoolean("workingCleaned")}){
                 val id=entry.optString("id");if(validId.matches(id)){idle();reclaimed+=remove(c.filesDir,"blobs/$id")}
             }

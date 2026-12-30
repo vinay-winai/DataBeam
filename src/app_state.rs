@@ -1219,10 +1219,14 @@ impl DataBeamApp {
         if self.transfer_state == TransferState::Running {
             return;
         }
-        self.cleanup_manual_pending = true;
-        if self.cleanup_scan_rx.is_some() {
+        if self.cleanup_deleting {
+            self.show_toast("Finishing cleanup first. Try again in a moment.".to_owned(), WARNING);
             return;
         }
+        self.eazy_next_retry_time = None;
+        self.eazy_retry_count = 0;
+        self.cleanup_manual_pending = true;
+        // Replace any in-flight automatic scan so manual cleanup never reuses unprotected options.
         self.spawn_blob_cleanup_scan(ctx, true, 0, true);
     }
 
@@ -1519,6 +1523,32 @@ impl DataBeamApp {
     }
 
     pub(crate) fn apply_blob_cleanup_scan(&mut self, scan: blob_cleanup::Scan) {
+        if let Some((freed, errors)) = scan.delete_report {
+            self.cleanup_deleting = false;
+            if errors == 0 {
+                self.show_toast(
+                    format!(
+                        "Freed {}. Saved files and paused downloads were kept.",
+                        backend::format_size_unit(freed)
+                    ),
+                    SUCCESS,
+                );
+            } else if freed > 0 {
+                self.show_toast(
+                    format!(
+                        "Freed {}, but {} folder(s) could not be removed.",
+                        backend::format_size_unit(freed),
+                        errors
+                    ),
+                    WARNING,
+                );
+            } else {
+                self.show_toast(
+                    format!("Could not remove {} folder(s). Close any app using them and try again.", errors),
+                    WARNING,
+                );
+            }
+        }
         let before = self.sendme_blob_cleanup_dirs.clone();
         let active = (self.transfer_state == TransferState::Running)
             .then(|| blob_cleanup::absolute(&self.effective_sendme_blob_dir().unwrap_or_else(std::env::temp_dir)));
@@ -1527,7 +1557,11 @@ impl DataBeamApp {
         }
         self.sendme_blob_cleanup_dirs.retain(|root| !scan.empty.contains(root) || active.as_ref() == Some(root));
         if before != self.sendme_blob_cleanup_dirs { self.mark_settings_dirty(); }
-        let manual = std::mem::take(&mut self.cleanup_manual_pending);
+        let manual = if scan.delete_report.is_some() {
+            false
+        } else {
+            std::mem::take(&mut self.cleanup_manual_pending)
+        };
         if manual || scan.show_prompt {
             self.cleanup_targets.clear();
             self.cleanup_bytes = 0;

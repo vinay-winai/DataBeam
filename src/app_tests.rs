@@ -5349,7 +5349,23 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
     for expected in ["Incomplete Downloads Detected", "1 folder(s)", "Continue transfer", "Delete Files"] {
         assert!(has(&cleanup_labels, expected), "Cleanup modal missing {expected:?}: {cleanup_labels:?}");
     }
-    assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Deleted incomplete downloads"));
+    assert!(app.cleanup_deleting);
+    let scan = app
+        .cleanup_scan_rx
+        .take()
+        .unwrap()
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    app.apply_blob_cleanup_scan(scan);
+    assert!(!app.cleanup_deleting);
+    assert!(!fake_partial.exists());
+    assert!(
+        app.toast_msg
+            .as_ref()
+            .is_some_and(|t| t.0.starts_with("Freed ") && t.0.contains("Saved files")),
+        "unexpected cleanup toast: {:?}",
+        app.toast_msg
+    );
 
     // History confirm modal & Received text popup.
     let mut confirm_choice = None;

@@ -791,7 +791,7 @@ impl DataBeamApp {
                     ui.add_space(12.0);
                     ui.horizontal_wrapped(|ui| {
                         if !self.cleanup_targets.is_empty()
-                            && ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                            && ui.add_enabled_ui(self.transfer_state != TransferState::Running && !self.cleanup_deleting, |ui| {
                                 if is_basic {
                                     tone_button(ui, "Free up space", Some(UiIcon::Trash), SemanticTone::Warning, ButtonSize::Small)
                                 } else {
@@ -801,21 +801,17 @@ impl DataBeamApp {
                         {
                             let targets = self.cleanup_targets.clone();
                             let roots = self.sendme_blob_scan_roots();
-                            let freed = self.cleanup_bytes;
                             let ctx = ctx.clone();
                             let (tx, rx) = mpsc::channel();
+                            self.cleanup_deleting = true;
+                            self.cleanup_manual_pending = false;
+                            self.eazy_next_retry_time = None;
+                            self.eazy_retry_count = 0;
                             self.cleanup_scan_rx = Some(rx);
                             backend::spawn_worker(move || {
-                                for path in targets {
-                                    let _ = std::fs::remove_dir_all(&path);
-                                }
-                                let _ = tx.send(blob_cleanup::scan(roots, false));
+                                let _ = tx.send(blob_cleanup::delete_targets(targets, roots));
                                 ctx.request_repaint();
                             });
-                            self.show_toast(
-                                format!("Freed {}. Saved files and paused downloads were kept.", backend::format_size_unit(freed)),
-                                SUCCESS,
-                            );
                             close_modal = true;
                         }
                         let dismiss = if self.cleanup_targets.is_empty() { "Close" } else { "Keep" };
@@ -868,22 +864,22 @@ impl DataBeamApp {
                             });
                         }
                     });
-                    if ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui|
+                    if ui.add_enabled_ui(self.transfer_state != TransferState::Running && !self.cleanup_deleting, |ui|
                         destructive_button(ui, "Delete Files", false)
                     ).inner.clicked() {
                         let targets = self.cleanup_targets.clone();
                         let roots = self.sendme_blob_scan_roots();
                         let ctx = ctx.clone();
                         let (tx, rx) = mpsc::channel();
+                        self.cleanup_deleting = true;
+                        self.cleanup_manual_pending = false;
+                        self.eazy_next_retry_time = None;
+                        self.eazy_retry_count = 0;
                         self.cleanup_scan_rx = Some(rx);
                         backend::spawn_worker(move || {
-                            for path in targets {
-                                let _ = std::fs::remove_dir_all(&path);
-                            }
-                            let _ = tx.send(blob_cleanup::scan(roots, false));
+                            let _ = tx.send(blob_cleanup::delete_targets(targets, roots));
                             ctx.request_repaint();
                         });
-                        self.show_toast("Deleted incomplete downloads".to_string(), SUCCESS);
                         close_modal = true;
                     }
                     if ui.add_sized([80.0, 32.0], egui::Button::new("Keep Files")).clicked() {

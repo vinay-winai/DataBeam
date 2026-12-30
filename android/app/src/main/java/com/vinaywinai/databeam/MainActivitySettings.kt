@@ -880,7 +880,7 @@ internal fun MainActivity.showStorageCleanup(manual:Boolean){
     cleanupScanning=true
     if(manual)showTopToast("Checking transfer storage…",2_200L)
     Thread{
-        val result=runCatching{TransferCleanup.scan(this,extra)}
+        val result=runCatching{TransferCleanup.scan(this,extra,runMaintenance=!manual)}
         runOnUiThread{
             cleanupScanning=false;if(isDestroyed || isFinishing || configurationLocked() || TransferService.isBusy())return@runOnUiThread
             result.onFailure{if(manual)alert(it.message ?: "Could not check transfer storage")}.onSuccess{report->
