@@ -85,6 +85,14 @@ class LocalWifiHandoffTest {
         assertNotNull(second)
         assertFalse(first == second)
         assertNull(LocalWifiHandoff.prepareLocalRelayPassForSend("sess-2", needsEphemeralPass = false))
+
+        assertFalse(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = ""))
+        assertTrue(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = true, customRelay = ""))
+        assertTrue(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = "relay.example.com:9009"))
+        assertTrue(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = "127.0.0.1:19009"))
+        assertFalse(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = "127.0.0.1:9009"))
+        assertFalse(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = true, customRelay = "127.0.0.1:9009"))
+        assertFalse(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = true, customRelay = "localhost:9010"))
     }
 
     @Test

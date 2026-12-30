@@ -134,6 +134,15 @@ object LocalWifiHandoff {
 
     fun joinedRelayPass(): String? = synchronized(lock) { if (joined) joinedRelayPass else null }
 
+    fun shouldUseEphemeralLocalRelayPass(isHosting: Boolean, customRelay: String): Boolean {
+        val trimmed = customRelay.trim()
+        val port = RelayDns.parseEndpoint(trimmed)?.second?.toIntOrNull() ?: 9009
+        val isLoopbackBridgedPort = trimmed.isNotEmpty() &&
+            RelayDns.isLoopbackEndpoint(trimmed) &&
+            port in 9009..9013
+        return !isLoopbackBridgedPort && (isHosting || trimmed.isNotEmpty())
+    }
+
     fun prepareLocalRelayPassForSend(sessionId: String, needsEphemeralPass: Boolean): String? = synchronized(lock) {
         if (!needsEphemeralPass || sessionId.isEmpty()) {
             sendLocalRelaySessionId = null
@@ -153,6 +162,14 @@ object LocalWifiHandoff {
 
     fun isJoinedTo(info: Info): Boolean =
         synchronized(lock) { joined && joinedInfo?.ssid == info.ssid && joinedInfo?.hostIp == info.hostIp }
+
+    fun updateJoinedRelayMeta(info: Info, usesCustomRelay: Boolean) = synchronized(lock) {
+        if (joined && joinedInfo?.ssid == info.ssid && joinedInfo?.hostIp == info.hostIp) {
+            joinedInfo = info
+            joinedUsesCustomRelay = usesCustomRelay
+            joinedRelayPass = info.relayPass
+        }
+    }
 
 
     /** Loopback relay endpoint forwarded over the bound hotspot `Network` (Go children lack `fwmark`). */

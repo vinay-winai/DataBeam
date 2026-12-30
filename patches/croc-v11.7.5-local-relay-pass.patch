@@ -9,7 +9,7 @@ diff --git a/src/croc/local_relay.go b/src/croc/local_relay.go
  	"strconv"
  	"strings"
  	"sync"
-@@ -57,6 +58,13 @@
+@@ -57,6 +58,20 @@
  		err = fmt.Errorf("%w: %w", err, lastErr)
  	}
  	return nil, err
@@ -20,10 +20,17 @@ diff --git a/src/croc/local_relay.go b/src/croc/local_relay.go
 +		return pass
 +	}
 +	return c.Options.RelayPassword
++}
++
++func (c *Client) relayPasswordForControlAddress(address string) string {
++	if c.Options.IsSender && c.localRelayPort != "" && normalizeRelayAddress(address) == net.JoinHostPort("127.0.0.1", c.localRelayPort) {
++		return c.localRelayPassword()
++	}
++	return c.Options.RelayPassword
  }
  
  func (c *Client) setupLocalRelay() error {
-@@ -114,7 +122,7 @@
+@@ -114,7 +129,7 @@
  	if c.Options.Debug {
  		debugLevel = "debug"
  	}
@@ -44,10 +51,36 @@ diff --git a/src/croc/croc.go b/src/croc/croc.go
  	log.Debugf("banner: %s", banner)
  	if err != nil {
  		err = fmt.Errorf("could not connect to 127.0.0.1:%s: %w", c.localRelayPort, err)
+@@ -2105,7 +2105,7 @@
+ 			candidateBudget = remaining
+ 		}
+ 		attemptCtx, cancelAttempt := context.WithTimeout(c.stop.ctx, candidateBudget)
+-		conn, banner, ipaddr, capability, err := tcp.ConnectToTCPServerControlContext(attemptCtx, address, c.Options.RelayPassword, room, candidateBudget)
++		conn, banner, ipaddr, capability, err := tcp.ConnectToTCPServerControlContext(attemptCtx, address, c.relayPasswordForControlAddress(address), room, candidateBudget)
+ 		cancelAttempt()
+ 		if err != nil {
+ 			if errors.Is(err, context.DeadlineExceeded) && c.stop.ctx.Err() == nil {
+@@ -3351,6 +3351,7 @@
+ 	if err != nil {
+ 		return fmt.Errorf("bad relay address %s: %w", relayControlAddress, err)
+ 	}
++	relayPassword := c.relayPasswordForControlAddress(relayControlAddress)
+ 
+ 	errc := make(chan error, len(indices))
+ 	wg.Add(len(indices))
+@@ -3368,7 +3369,7 @@
+ 			dataConn, _, _, fast, connErr := tcp.ConnectToTCPServerWithCapabilityContext(
+ 				ctx,
+ 				server,
+-				c.Options.RelayPassword,
++				relayPassword,
+ 				fmt.Sprintf("%s-%d", c.Options.RoomName, j),
+ 				relayCapability,
+ 			)
 diff --git a/src/croc/local_relay_test.go b/src/croc/local_relay_test.go
 --- a/src/croc/local_relay_test.go
 +++ b/src/croc/local_relay_test.go
-@@ -143,6 +143,37 @@
+@@ -143,6 +143,52 @@
  	}
  	c.stop.Cancel()
  	waitForLocalRelayPortsReleased(t, ports)
@@ -55,7 +88,7 @@ diff --git a/src/croc/local_relay_test.go b/src/croc/local_relay_test.go
 +
 +func TestLocalRelayPasswordEnvOverride(t *testing.T) {
 +	c := &Client{
-+		Options: Options{RelayPorts: []string{freeConsecutiveTestPorts(t, 2)[0], "unused"}, RelayPassword: "remote-secret"},
++		Options: Options{IsSender: true, RelayPorts: []string{freeConsecutiveTestPorts(t, 2)[0], "unused"}, RelayPassword: "remote-secret"},
 +		stop:    newStop(t.Context()),
 +	}
 +	defer c.stop.Cancel()
@@ -73,15 +106,30 @@ diff --git a/src/croc/local_relay_test.go b/src/croc/local_relay_test.go
 +	ports := append([]string(nil), c.Options.RelayPorts...)
 +	waitForRelayPorts(t, ports)
 +	controlAddress := net.JoinHostPort("127.0.0.1", c.localRelayPort)
++	if got := c.relayPasswordForControlAddress(controlAddress); got != "ephemeral-local-pass" {
++		t.Fatalf("local control password = %q; want ephemeral-local-pass", got)
++	}
++	if got := c.relayPasswordForControlAddress("relay.example.com:9009"); got != "remote-secret" {
++		t.Fatalf("remote control password = %q; want remote-secret", got)
++	}
++	if got := c.relayPasswordForControlAddress("127.0.0.1:19009"); got != "remote-secret" {
++		t.Fatalf("other loopback password = %q; want remote-secret", got)
++	}
 +	if conn, _, _, err := tcp.ConnectToTCPServer(controlAddress, "remote-secret", "local-env-bad"); err == nil {
 +		conn.Close()
 +		t.Fatal("expected remote relay password to be rejected by local relay")
 +	}
-+	conn, _, _, err := tcp.ConnectToTCPServer(controlAddress, "ephemeral-local-pass", "local-env-ok")
++	conn, _, _, err := tcp.ConnectToTCPServer(controlAddress, c.relayPasswordForControlAddress(controlAddress), "local-env-ok")
 +	if err != nil {
 +		t.Fatalf("expected ephemeral password to authenticate local relay: %v", err)
 +	}
 +	conn.Close()
++	dataAddress := net.JoinHostPort("127.0.0.1", ports[1])
++	dataConn, _, _, err := tcp.ConnectToTCPServer(dataAddress, c.relayPasswordForControlAddress(controlAddress), "local-env-ok-1")
++	if err != nil {
++		t.Fatalf("expected ephemeral password to authenticate local data port: %v", err)
++	}
++	dataConn.Close()
  }
  
  func TestLocalRelayStartupWorkerFailureClosesGroup(t *testing.T) {

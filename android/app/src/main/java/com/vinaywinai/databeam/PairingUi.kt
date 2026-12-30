@@ -663,6 +663,10 @@ internal fun MainActivity.acceptIncomingOffer(
     }
     val engine = ev.optString("engine")
     val secret = ev.optString("secret_value")
+    val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
+    if (engine == "croc" && localWifi != null && LocalWifiHandoff.isJoinedTo(localWifi)) {
+        LocalWifiHandoff.updateJoinedRelayMeta(localWifi, ev.optBoolean("uses_custom_relay"))
+    }
     val bypassEasyCache = replacing || ev.optBoolean("_isReplacementPrompt") || ev.optPresentString("replaces_offer_id") != null
     scannedPeerVpnCode = if (engine == "croc" && ev.optBoolean("peer_vpn")) secret else ""
     scannedPakeCode = ""

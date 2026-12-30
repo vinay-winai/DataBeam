@@ -567,6 +567,15 @@ class TransferService : Service() {
                 .put("peerVpnDetected",initialPeerVpn)
                 .put("extendedThirtySecActive",extendedActive)
                 .put("connectionWaitMs",initialWaitMs)
+            if(state.optString("action")=="send" && state.optString("mode")=="Croc" && !state.optBoolean("browserSend")){
+                LocalWifiHandoff.prepareLocalRelayPassForSend(
+                    state.optString("id"),
+                    LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(
+                        LocalWifiHandoff.isHosting(),
+                        state.optString("relay"),
+                    ),
+                )
+            }
             Triple(lookup,pDone,pTotal)
         }
         try {
@@ -1190,7 +1199,10 @@ class TransferService : Service() {
         val localRelayPass=if(action=="send" && c.optString("mode")=="Croc" && !isBrowserCrocSend) {
             LocalWifiHandoff.prepareLocalRelayPassForSend(
                 c.optString("id"),
-                LocalWifiHandoff.isHosting() || customRelayInput.isNotEmpty(),
+                LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(
+                    LocalWifiHandoff.isHosting(),
+                    customRelayInput,
+                ),
             )
         } else null
         if(c.optString("mode")=="Croc" && !isBrowserCrocSend && customRelayInput.isNotEmpty() &&

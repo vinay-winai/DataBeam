@@ -1045,6 +1045,19 @@ impl DataBeamApp {
         self.view = AppView::Receive;
         self.receive_code = prompt.secret_value;
         self.peer_vpn_detected = prompt.peer_vpn;
+        if prompt.engine == OfferEngine::Croc {
+            if let Some(wifi) = prompt.local_wifi.as_ref() {
+                if self
+                    .pairing
+                    .active_local_wifi
+                    .as_ref()
+                    .is_some_and(|s| s.hotspot_ssid == wifi.ssid && s.host_ip == wifi.host_ip)
+                {
+                    self.pairing.active_local_wifi_uses_custom_relay = prompt.uses_custom_relay;
+                    self.pairing.active_local_wifi_relay_pass = wifi.relay_pass.clone();
+                }
+            }
+        }
         self.pairing.pending_active_paired_offer = tracked.clone();
         self.start_receive_inner(false, None, false, prompt.peer_vpn);
         if self.transfer_state == TransferState::Running {
