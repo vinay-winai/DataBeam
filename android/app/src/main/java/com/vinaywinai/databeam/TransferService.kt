@@ -959,6 +959,7 @@ class TransferService : Service() {
         c.put("output",File(filesDir,"received/${c.getString("id")}").apply{mkdirs()}.absolutePath)
         val (initRecord,initRev)=recordStateSnapshot{
             state.put("output",c.getString("output")).put("cacheBase",c.getString("cache"))
+            if(c.optBoolean("localOnly")) state.put("directLinkKind","offline_lan") else state.remove("directLinkKind")
         }
         TransferCleanup.record(this,initRecord,expectedSequence=initRev)
         val nativeConfig=JSONObject(c.toString()).apply {
@@ -1273,6 +1274,13 @@ class TransferService : Service() {
         val relayHost=RelayDns.parseEndpoint(relay)?.first ?: relay
         synchronized(this){
             state.put("relayHost",relayHost)
+            if(directHotspotRelay!=null){
+                state.put("directLinkKind","hotspot")
+            } else if(directLanEndpoint!=null || isLocalOnly){
+                state.put("directLinkKind","offline_lan")
+            } else {
+                state.remove("directLinkKind")
+            }
             if(directPeerRelay!=null || isLocalOnly){
                 state.remove("customRelay");state.remove("customRelayJoined")
                 state.remove("publicRelay");state.remove("publicRelayJoined")

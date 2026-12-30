@@ -55,12 +55,19 @@ object TransferRoute {
         return if(known.isNotEmpty() && routes.any{it !in known})"$result · other connection pending" else result
     }
 
+    private fun directLinkSuffix(s:org.json.JSONObject):String = when {
+        s.optString("directLinkKind")=="hotspot" -> " · Hotspot"
+        s.optString("directLinkKind")=="offline_lan" || s.optBoolean("localOnly") -> " · Offline LAN"
+        else -> ""
+    }
+
     fun connectionSummary(s:org.json.JSONObject):String? {
         val receiving=s.optString("action")=="receive"
         val running=s.optString("status")=="running"
         val stopping=s.optString("status")=="stopping"
         val completedSender=TransferLabels.senderFinished(s)
         val prefix=if(completedSender || (!running && !stopping))"Connection used" else "Connection"
+        val suffix=directLinkSuffix(s)
         if(!receiving && s.optString("mode")!="Croc"){
             val paths=if(completedSender || (!running && !stopping))
                 s.optJSONObject("lastSenderRoutes") ?: s.optJSONObject("senderRoutes")
@@ -71,10 +78,10 @@ object TransferRoute {
                     ?: lastPaths?.optString(it,"unknown") ?: "unknown"
             }?.toList() ?: emptyList()
             if(pathValues.none(::isKnown))return null
-            return "$prefix · ${label(pathValues)}"
+            return "$prefix · ${label(pathValues)}$suffix"
         }
         val crocRoute=s.optString("route","unknown")
         if(!isKnown(crocRoute))return null
-        return "$prefix · ${label(listOf(crocRoute))}"
+        return "$prefix · ${label(listOf(crocRoute))}$suffix"
     }
 }

@@ -203,7 +203,12 @@ class MainActivity:ComponentActivity() {
                 else "If the other device is on the same Wi-Fi/LAN network, you can continue directly over LAN."
             )
             .setNegativeButton("Cancel"){_,_->pairingState.clearPendingTarget()}
-            .setPositiveButton("Continue on LAN"){_,_->onContinue()}
+            .setPositiveButton("Continue on LAN"){_,_->
+                if(pairingState.pendingTargetId.isNotEmpty()){
+                    pairingState.pendingTargetAtMs=SystemClock.elapsedRealtime()
+                }
+                onContinue()
+            }
             .create().also{d->
                 d.setOnDismissListener{if(offlineLanDialog===d)offlineLanDialog=null}
                 d.setOnCancelListener{pairingState.clearPendingTarget()}
@@ -2303,7 +2308,7 @@ class MainActivity:ComponentActivity() {
                 }
             }
         }
-        val sendingText=action=="send" && effectiveMode=="Croc" && sendKind=="text" && overrideMode==null
+        val sendingText=action=="send" && effectiveMode=="Croc" && sendKind=="text" && (overrideMode==null || selectedMode()=="Croc")
         val rawOutgoing=when{
             effectiveMode=="Croc" && browserSend && !localOnly -> ""
             action=="send" && localOnly && effectiveMode=="Croc" && selectedMode()=="EasySendMe" -> ""
@@ -2413,7 +2418,7 @@ class MainActivity:ComponentActivity() {
         val effectiveRelay=if(isBasic)"" else saved.optString("relay").ifBlank{AppSettings.relay(this)}
         val savedMode=saved.optString("mode")
         val savedBrowser=saved.optBoolean("browserSend")
-        val allowLanResend=NetworkStatus.allowsOfflineLanCroc(savedMode,savedBrowser,effectiveRelay)
+        val allowLanResend=localOnly || NetworkStatus.allowsOfflineLanCroc(savedMode,savedBrowser,effectiveRelay)
         if(!allowLanResend && !NetworkStatus.isDeviceOnline(this)){
             if(!(savedMode=="Croc" && savedBrowser)){
                 confirmOfflineLan{restoreSendPayload(saved,allowCompleted,localOnly=true)}

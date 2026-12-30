@@ -2854,6 +2854,7 @@ impl DataBeamApp {
         let (wait_duration, verify_sas, allow_peer_vpn_wait) =
             self.init_transfer_session(true, is_auto, !is_basic && self.croc_verify_sas_send, false);
         self.active_transfer_local_only = local_only;
+        self.active_transfer_direct_kind = local_only.then_some("Offline LAN");
         let croc_confirm_sas = !self.croc_browser_send && verify_sas;
         let known_total = self.known_total_size().filter(|_| !self.effective_skip_duplicate_files());
 
@@ -3054,6 +3055,8 @@ impl DataBeamApp {
             peer_vpn_override,
             receive_code: self.receive_code.clone(),
             selected_tool: self.selected_tool,
+            local_only,
+            direct_lan_ip: direct_lan_ip.clone(),
             accepted_paired_offer: accepted_paired_offer.clone(),
         }) {
             return;
@@ -3166,6 +3169,14 @@ impl DataBeamApp {
         let peer_vpn = peer_vpn_override || croc_input.as_ref().is_some_and(|parsed| parsed.peer_vpn);
         let (wait_duration, verify_sas, allow_peer_vpn_wait) =
             self.init_transfer_session(false, is_auto, !is_basic && self.croc_verify_sas_receive, peer_vpn);
+        self.active_transfer_local_only = local_only;
+        self.active_transfer_direct_kind = if self.selected_tool == SelectedTool::Croc && self.pairing.active_local_wifi.is_some() {
+            Some("Hotspot")
+        } else if local_only || (self.selected_tool == SelectedTool::Croc && direct_lan_ip.is_some()) {
+            Some("Offline LAN")
+        } else {
+            None
+        };
         if matches!(self.selected_tool, SelectedTool::Sendme | SelectedTool::EazySendme) {
             self.ticket_verification_deadline = Some(Instant::now() + wait_duration);
             self.ticket_verification_status = if cached_ticket.is_some() {

@@ -1406,7 +1406,13 @@ impl PairingManager {
             };
             let mut last_err = None;
             if let Some((eid, addrs)) = lan_target {
-                match send_paired_offer_lan(lan_ep.as_ref(), &peer.pair_psk, eid, &addrs, &offer).await {
+                let mut lan_offer = offer.clone();
+                if lan_offer.local_lan.is_some() {
+                    if let Some(ip) = preferred_local_lan_ip_for_peer(&addrs) {
+                        lan_offer.local_lan = Some(LocalLanInfo { host_ip: ip.to_string() });
+                    }
+                }
+                match send_paired_offer_lan(lan_ep.as_ref(), &peer.pair_psk, eid, &addrs, &lan_offer).await {
                     Ok(ack) => {
                         mgr.emit(make_offer_result(
                             rid,
@@ -1516,13 +1522,18 @@ impl PairingManager {
         let mgr = Arc::clone(self);
         let rid = req_id.clone();
         self.rt().spawn(async move {
-            let offer = match draft_to_offer(draft, &sender_name, 0) {
+            let mut offer = match draft_to_offer(draft, &sender_name, 0) {
                 Ok(o) => o,
                 Err(err) => {
                     mgr.emit(make_offer_result(rid, target_name, false, String::new(), false, Some(err)));
                     return;
                 }
             };
+            if offer.local_lan.is_some() {
+                if let Some(ip) = preferred_local_lan_ip_for_peer(&addrs) {
+                    offer.local_lan = Some(LocalLanInfo { host_ip: ip.to_string() });
+                }
+            }
             match send_unpaired_offer_lan(lan_ep.as_ref(), eid, &addrs, &offer).await {
                 Ok(ack) => mgr.emit(make_offer_result(
                     rid,
@@ -2143,6 +2154,27 @@ pub fn is_usable_lan_ip(ip: IpAddr) -> bool {
 }
 
 /// Discovers local LAN IPs (preferring RFC1918/ULA routes so VPN default routes don't hijack).
+fn preferred_local_lan_ip_for_peer(addrs: &[SocketAddr]) -> Option<IpAddr> {
+    let bind_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    for target in addrs {
+        if !target.is_ipv4() || !is_usable_lan_ip(target.ip()) {
+            continue;
+        }
+        if let Ok(sock) = std::net::UdpSocket::bind(bind_v4) {
+            if sock.connect(target).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if let IpAddr::V4(v4) = local.ip() {
+                        if v4.is_private() || v4.is_link_local() {
+                            return Some(IpAddr::V4(v4));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn local_lan_ips() -> Vec<IpAddr> {
     let mut ips = Vec::new();
     let probe = |bind: SocketAddr, target: &str, out: &mut Vec<IpAddr>| {

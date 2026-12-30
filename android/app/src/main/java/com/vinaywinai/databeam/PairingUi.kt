@@ -1249,6 +1249,7 @@ private fun MainActivity.currentOfferDraft(saved: JSONObject): JSONObject? {
 
 private fun MainActivity.maybeDispatchPendingPairingOffer() {
     if (pairingState.pendingTargetId.isEmpty()) return
+    if (offlineLanDialog?.isShowing == true) return
     val ageMs = SystemClock.elapsedRealtime() - pairingState.pendingTargetAtMs
     if (pairingState.pendingTargetAtMs > 0L && ageMs > PENDING_TARGET_TTL_MS) {
         pairingState.clearPendingTarget()

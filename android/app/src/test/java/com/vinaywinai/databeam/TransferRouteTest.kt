@@ -94,5 +94,8 @@ class TransferRouteTest {
             .put("status","running")
             .put("route","derp")
         assertEquals("Connection · DERP relay",TransferRoute.connectionSummary(derpCroc))
+        assertEquals("Connection used · Direct · Hotspot", TransferRoute.connectionSummary(org.json.JSONObject().put("action","receive").put("mode","Croc").put("status","complete").put("route","direct").put("directLinkKind","hotspot")))
+        assertEquals("Connection · Direct · Offline LAN", TransferRoute.connectionSummary(org.json.JSONObject().put("action","receive").put("mode","Croc").put("status","running").put("route","direct").put("directLinkKind","offline_lan")))
+        assertEquals("Connection used · Direct · Offline LAN", TransferRoute.connectionSummary(org.json.JSONObject().put("action","send").put("mode","Sendme").put("status","complete").put("localOnly",true).put("lastSenderRoutes",org.json.JSONObject().put("p1","direct"))))
     }
 }

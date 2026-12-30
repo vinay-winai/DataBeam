@@ -805,6 +805,14 @@ impl DataBeamApp {
                 self.croc_browser_send = false;
                 self.reset_transfer();
                 self.transfer_is_send = Some(false);
+                self.active_transfer_local_only = req.local_only;
+                self.active_transfer_direct_kind = if self.pairing.active_local_wifi.is_some() {
+                    Some("Hotspot")
+                } else if req.local_only {
+                    Some("Offline LAN")
+                } else {
+                    None
+                };
                 if req.apply_peer_vpn {
                     self.peer_vpn_detected = true;
                 }

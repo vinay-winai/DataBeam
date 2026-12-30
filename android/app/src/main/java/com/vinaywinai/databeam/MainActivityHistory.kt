@@ -451,13 +451,18 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
                             directUsesCustom -> AppSettings.activeCustomRelayConfig(this).getOrThrow()?.second.orEmpty()
                             else -> ""
                         }
-                        nextConfig.put("relay","").put("relayPassword",directRelayPassword).put("directWifiUsesCustomRelay",directUsesCustom).put("localOnly",false).remove("preferredPublicRelay")
+                        nextConfig.put("relay","").put("relayPassword",directRelayPassword).put("directWifiUsesCustomRelay",directUsesCustom).put("localOnly",false)
+                        nextConfig.remove("preferredPublicRelay")
+                        nextConfig.remove("directLanIp")
                     } else if(browserPublic!=null){
-                        nextConfig.put("relay","").put("relayPassword","").put("preferredPublicRelay",browserPublic).put("localOnly",false).remove("directWifiUsesCustomRelay")
+                        nextConfig.put("relay","").put("relayPassword","").put("preferredPublicRelay",browserPublic).put("localOnly",false)
+                        nextConfig.remove("directWifiUsesCustomRelay")
+                        nextConfig.remove("directLanIp")
                     } else if(useLocalOnly){
                         nextConfig.put("relay","").put("relayPassword","").put("localOnly",true)
                         nextConfig.remove("preferredPublicRelay")
                         nextConfig.remove("directWifiUsesCustomRelay")
+                        nextConfig.remove("directLanIp")
                     } else {
                         val activeRelay=AppSettings.relay(this)
                         val savedNorm=RelayRecovery.normalizeRelayForMatch(entryRelay)
@@ -468,7 +473,9 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
                             error(if(isBasic)"This download needs a different connection setting. Ask the sender to send again." else "This partial transfer used $savedLabel, which does not match your current relay ($activeLabel). Switch your relay in Settings → Relays to resume it.")
                         }
                         val customConfig=AppSettings.activeCustomRelayConfig(this).getOrThrow()
-                        nextConfig.put("relay",customConfig?.first.orEmpty()).put("relayPassword",customConfig?.second.orEmpty()).put("localOnly",false).remove("directWifiUsesCustomRelay")
+                        nextConfig.put("relay",customConfig?.first.orEmpty()).put("relayPassword",customConfig?.second.orEmpty()).put("localOnly",false)
+                        nextConfig.remove("directWifiUsesCustomRelay")
+                        nextConfig.remove("directLanIp")
                     }
                     val entered=crocResumeCode(normalizedRaw)
                     start(nextConfig.put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",!isBasic && sasCheckbox.isChecked))

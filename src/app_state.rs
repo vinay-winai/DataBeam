@@ -1418,12 +1418,16 @@ impl DataBeamApp {
                 peer_vpn_override,
                 receive_code,
                 selected_tool,
+                local_only,
+                direct_lan_ip,
                 accepted_paired_offer,
             } => {
                 if self.transfer_state != TransferState::Running
                     && self.receive_code == receive_code
                     && self.selected_tool == selected_tool
                 {
+                    self.offline_lan_once = local_only;
+                    self.offline_lan_receive_ip = direct_lan_ip;
                     self.pairing.pending_active_paired_offer = accepted_paired_offer.map(|b| *b);
                     self.start_receive_inner(is_auto, expected_hash, online_verified, peer_vpn_override);
                     if self.transfer_state == TransferState::Running {
@@ -1958,6 +1962,7 @@ impl DataBeamApp {
         self.recorded_send_active = false;
         self.transfer_is_send = None;
         self.active_transfer_local_only = false;
+        self.active_transfer_direct_kind = None;
         self.peer_vpn_detected = false;
         self.active_transfer_wait_secs = NORMAL_CONNECTION_TIMEOUT_SECS;
         self.active_transfer_extended_timeout = false;

@@ -2408,6 +2408,7 @@ impl DataBeamApp {
                                 self.sendme_route,
                                 self.selected_tool,
                                 self.croc_route,
+                                self.active_transfer_direct_kind,
                                 false,
                             );
                             if let Some(peer_badge) = self.peer_vpn_status_badge() {
@@ -2623,6 +2624,7 @@ impl DataBeamApp {
                                 self.sendme_route,
                                 self.selected_tool,
                                 self.croc_route,
+                                self.active_transfer_direct_kind,
                                 true,
                             );
                             if let Some(peer_badge) = self.peer_vpn_status_badge() {
@@ -2900,6 +2902,7 @@ impl DataBeamApp {
         sendme_route: Option<SendmeRoute>,
         tool: SelectedTool,
         croc_route: Option<CrocRoute>,
+        direct_kind: Option<&str>,
         completed: bool,
     ) {
         let size = if completed { 10.0 } else { 11.0 };
@@ -2907,12 +2910,13 @@ impl DataBeamApp {
             let rich = RichText::new(text).color(p.text_muted).size(size);
             if completed { rich.monospace() } else { rich }
         };
+        let suffix = direct_kind.map(|k| format!(" · {k}")).unwrap_or_default();
         if let Some(route) = sendme_route {
-            ui.label(styled(format!("Transfer mode: {}", route.label())));
+            ui.label(styled(format!("Transfer mode: {}{suffix}", route.label())));
         }
         if tool == SelectedTool::Croc {
             if let Some(route) = croc_route {
-                ui.label(styled(route.label().to_string()));
+                ui.label(styled(format!("{}{suffix}", route.label())));
             }
         }
     }
