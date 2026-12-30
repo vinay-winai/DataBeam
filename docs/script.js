@@ -51,7 +51,13 @@ function showAndroidDownload() {
     const secondary = document.getElementById("secondary-download");
     if (secondary) {
         secondary.style.display = "block";
-        secondary.textContent = "Native Android app. Download the APK to install.";
+        secondary.textContent = "Prefer Google Play? ";
+        const playLink = document.createElement("a");
+        playLink.href = "https://groups.google.com/g/databeam-closed-test";
+        playLink.target = "_blank";
+        playLink.rel = "noopener noreferrer";
+        playLink.textContent = "Join the closed test";
+        secondary.appendChild(playLink);
     }
     syncPlatformChips();
 }
@@ -209,10 +215,20 @@ function updateDownloadLinks() {
         secStatus.textContent = "";
     }
 
-    if (gUserOS === "windows" && windowsAsset) {
-        autoUrl = windowsAsset;
-        statusText.textContent = `${versionPrefix} (Windows)`;
+    if (gUserOS === "windows" && (windowsInstallerAsset || windowsAsset)) {
+        autoUrl = windowsInstallerAsset || windowsAsset;
+        statusText.textContent = windowsInstallerAsset
+            ? `${versionPrefix} (Windows Installer)`
+            : `${versionPrefix} (Windows)`;
         btnText.textContent = "Download for Windows";
+        if (secStatus && windowsInstallerAsset && windowsAsset) {
+            secStatus.style.display = "block";
+            secStatus.textContent = "Prefer portable? ";
+            const portableLink = document.createElement("a");
+            portableLink.href = windowsAsset;
+            portableLink.textContent = "Get standalone .exe";
+            secStatus.appendChild(portableLink);
+        }
     } else if (gUserOS === "mac" && (macUnivAsset || macAarchAsset)) {
         autoUrl = macUnivAsset || macAarchAsset;
         statusText.textContent = macUnivAsset
@@ -233,6 +249,18 @@ function updateDownloadLinks() {
             const archLabel = gUserArch === "arm64" ? "AArch64" : "x64";
             statusText.textContent = `${versionPrefix} (Linux ${archLabel})`;
             btnText.textContent = `Download Linux ${archLabel} AppImage`;
+            const altArch = gUserArch === "arm64" ? "x64" : "arm64";
+            const altUrl = linuxAssets[altArch];
+            if (secStatus && altUrl) {
+                secStatus.style.display = "block";
+                secStatus.textContent = altArch === "arm64" ? "On ARM64? " : "On x86_64? ";
+                const altLink = document.createElement("a");
+                altLink.href = altUrl;
+                altLink.textContent = altArch === "arm64"
+                    ? "Get AArch64 AppImage"
+                    : "Get x86_64 AppImage";
+                secStatus.appendChild(altLink);
+            }
         } else if (!gUserArch) {
             autoUrl = "#download-linux";
             statusText.textContent = "Choose your Linux architecture below.";
