@@ -360,9 +360,15 @@ async fn custom_relay_end_to_end_check_transfer_and_pin() -> anyhow::Result<()> 
             .any(|(name, value)| name == "receive-route" && value == "relay"));
         share.router.shutdown().await?;
 
-        // 4. Privacy pin rejects a ticket advertising a different (public) relay.
+        // 4. Privacy pin rejects a ticket advertising a different relay.
         let other_id = iroh::SecretKey::generate().public();
-        let other_relay: iroh::RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse()?;
+        let candidate_a: iroh::RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse()?;
+        let candidate_b: iroh::RelayUrl = "https://euw1-1.relay.n0.iroh.link./".parse()?;
+        let other_relay = if relay_url.signature_canonical() == candidate_a.signature_canonical() {
+            candidate_b
+        } else {
+            candidate_a
+        };
         let mismatched = BlobTicket::new(
             iroh::EndpointAddr::new(other_id).with_relay_url(other_relay),
             parsed_ticket.hash(),
@@ -388,6 +394,59 @@ async fn custom_relay_end_to_end_check_transfer_and_pin() -> anyhow::Result<()> 
         anyhow::Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+#[ignore = "requires live custom Iroh relay via DATABEAM_TEST_CUSTOM_IROH_RELAY and DATABEAM_TEST_TICKET"]
+async fn custom_relay_receive_relay_only_ticket() -> anyhow::Result<()> {
+    let raw_url = std::env::var("DATABEAM_TEST_CUSTOM_IROH_RELAY")?;
+    let relay_url = super::diagnostics::parse_custom_relay_url(&raw_url)?;
+    let raw_ticket = std::env::var("DATABEAM_TEST_TICKET")?;
+    let expected_len: usize = std::env::var("DATABEAM_TEST_EXPECTED_LEN")?.parse()?;
+    let expected_first_bytes = (0..expected_len).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    let parsed: BlobTicket = raw_ticket.trim().parse()?;
+    let mut addr = parsed.addr().clone();
+    // Strip all direct IP addresses so the download must traverse the custom relay.
+    addr.addrs.retain(|ta| !matches!(ta, iroh::TransportAddr::Ip(_)));
+    anyhow::ensure!(addr.relay_urls().count() == 1, "expected 1 relay URL in ticket");
+    anyhow::ensure!(
+        addr.relay_urls().next().unwrap().signature_canonical() == relay_url.signature_canonical(),
+        "ticket relay URL does not match custom relay"
+    );
+    let relay_only_ticket = BlobTicket::new(addr, parsed.hash(), parsed.format());
+    let dir = tempfile::tempdir()?;
+    let events = Arc::new(Events::default());
+    let received = tokio::time::timeout(
+        Duration::from_secs(90),
+        download(
+            relay_only_ticket.to_string(),
+            ReceiveOptions {
+                output_dir: Some(dir.path().join("out")),
+                blob_dir: Some(dir.path().join("recv")),
+                relay_mode: RelayModeOption::Custom(relay_url),
+                ..Default::default()
+            },
+            Some(events.clone()),
+        ),
+    )
+    .await??;
+    let payload_file = if received.file_path.is_dir() {
+        std::fs::read_dir(&received.file_path)?
+            .next()
+            .expect("received file")?
+            .path()
+    } else {
+        received.file_path
+    };
+    assert_eq!(std::fs::read(&payload_file)?, expected_first_bytes);
+    assert!(events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(name, value)| name == "receive-route" && value == "relay"));
+    eprintln!("Verified {expected_len} bytes received relay-only from phone over {raw_url}");
+    Ok(())
 }
 
 #[tokio::test]

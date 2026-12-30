@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
@@ -30,12 +31,18 @@ object CustomIrohRelayRegression {
         val rawUrl = args.getString("custom_iroh_relay_url")?.trim().orEmpty()
         val receiveTicket = args.getString("receive_ticket")?.trim().orEmpty()
         val expectedSha = args.getString("expected_sha256")?.trim()?.lowercase().orEmpty()
+        val skipUi = args.getString("skip_ui") == "true"
+        val sendFixtureBytes = args.getString("send_fixture_bytes")?.toIntOrNull() ?: 0
+        val easyReceiveCode = args.getString("easy_receive_code")?.trim().orEmpty()
+        val easyCrocRelay = args.getString("easy_croc_relay")?.trim().orEmpty()
         val settingsPrefs = c.getSharedPreferences("settings", 0)
         val transferPrefs = c.getSharedPreferences("transfer", 0)
-        val savedSettings = PrefsBackup(settingsPrefs)
-        val savedTransfer = transferPrefs.getString("state", null)
+        var savedSettings: PrefsBackup? = null
+        var savedTransfer: String? = null
+        var ownsTransfer = false
         val publishedUris = mutableListOf<Uri>()
         var receiveId: String? = null
+        var sendId: String? = null
         var activity: MainActivity? = null
         val out = Bundle()
         var exit = 1
@@ -44,74 +51,93 @@ object CustomIrohRelayRegression {
 
         try {
             check(!TransferService.isBusy()) { "TransferService is busy" }
+            savedSettings = PrefsBackup(settingsPrefs)
+            savedTransfer = transferPrefs.getString("state", null)
+            ownsTransfer = true
             val normalized = AppSettings.validateCustomIrohRelayUrl(rawUrl).getOrThrow()
             NativeBridge.initialize(c)
-
-            // 1. Live JNI reachability checks (valid custom relay + unreachable loopback port).
-            val okCheck = JSONObject(NativeBridge.checkCustomSendmeRelay(normalized))
-            check(okCheck.optBoolean("reachable")) { "Custom relay check failed: $okCheck" }
-            check(okCheck.optString("url") == normalized) { "Unexpected checked URL: $okCheck" }
-            val badCheck = JSONObject(NativeBridge.checkCustomSendmeRelay("https://127.0.0.1:1/"))
-            check(!badCheck.optBoolean("reachable")) { "Unreachable relay reported reachable: $badCheck" }
-
-            // 2. Settings UI checks: visible in Advanced (Save + Check), hidden & ignored in Basic.
-            AppSettings.applySettingsProfile(c, SettingsProfile.PRO)
-            AppSettings.clearCustomIrohRelay(c)
-            activity = r.launchMainActivity()
-            r.waitForIdleSync()
-            main { navigationButton(activity, "settings").performClick() }
-            r.waitForIdleSync()
-            val decorAdv = activity!!.window.decorView
-            val headerAdv = findTextView(decorAdv) { it.text?.toString() == "Custom Iroh relay (Sendme)" }
-                ?: error("Missing Custom Iroh relay header in Advanced mode")
-            check(headerAdv.visibility == View.VISIBLE) { "Header not visible in Advanced mode" }
-            val input = findInputWithHint(decorAdv, "https://relay.example.com")
-                ?: error("Missing custom Iroh relay URL input")
-            val container = input.parent as ViewGroup
-            val saveBtn = container.findButton("Save") ?: error("Missing Save button")
-            val checkBtn = container.findButton("Check") ?: error("Missing Check button")
-            main {
-                input.setText(rawUrl)
-                saveBtn.performClick()
-            }
-            r.waitForIdleSync()
-            check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Saved relay mismatch" }
-            val activeLabel = findTextView(container) { it.text?.toString()?.startsWith("Active: ") == true }
-            check(activeLabel?.text?.toString() == "Active: $normalized") {
-                "Unexpected active label: ${activeLabel?.text}"
-            }
-            main { checkBtn.performClick() }
-            val checkDeadline = System.currentTimeMillis() + 30_000L
             var checkText = ""
-            while (System.currentTimeMillis() < checkDeadline) {
-                Thread.sleep(250)
+
+            if (!skipUi) {
+                // 1. Live JNI reachability checks (valid custom relay + unreachable loopback port).
+                val okCheck = JSONObject(NativeBridge.checkCustomSendmeRelay(normalized))
+                check(okCheck.optBoolean("reachable")) { "Custom relay check failed: $okCheck" }
+                check(okCheck.optString("url") == normalized) { "Unexpected checked URL: $okCheck" }
+                val badCheck = JSONObject(NativeBridge.checkCustomSendmeRelay("https://127.0.0.1:1/"))
+                check(!badCheck.optBoolean("reachable")) { "Unreachable relay reported reachable: $badCheck" }
+
+                // 2. Settings UI checks: visible in Advanced (Save + Check), hidden & ignored in Basic.
+                AppSettings.applySettingsProfile(c, SettingsProfile.PRO)
+                AppSettings.clearCustomIrohRelay(c)
+                activity = r.launchMainActivity()
+                r.waitForIdleSync()
+                main { navigationButton(activity, "settings").performClick() }
+                r.waitForIdleSync()
+                val decorAdv = activity!!.window.decorView
+                val headerAdv = findTextView(decorAdv) { it.text?.toString() == "Custom Iroh relay (Sendme)" }
+                    ?: error("Missing Custom Iroh relay header in Advanced mode")
+                check(headerAdv.visibility == View.VISIBLE) { "Header not visible in Advanced mode" }
+                val input = findInputWithHint(decorAdv, "https://relay.example.com")
+                    ?: error("Missing custom Iroh relay URL input")
+                val container = input.parent as ViewGroup
+                val saveBtn = container.findButton("Save") ?: error("Missing Save button")
+                val checkBtn = container.findButton("Check") ?: error("Missing Check button")
                 main {
-                    checkText = findTextView(container) {
-                        val t = it.text?.toString().orEmpty()
-                        t.startsWith("Reachable") || t.startsWith("Unreachable") || t.startsWith("Check failed")
-                    }?.text?.toString().orEmpty()
+                    input.setText(rawUrl)
+                    saveBtn.performClick()
                 }
-                if (checkText.isNotEmpty()) break
-            }
-            check(checkText.startsWith("Reachable") && checkText.contains(normalized)) {
-                "UI Check did not report Reachable: '$checkText'"
+                r.waitForIdleSync()
+                check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Saved relay mismatch" }
+                val activeLabel = findTextView(container) { it.text?.toString()?.startsWith("Active: ") == true }
+                check(activeLabel?.text?.toString() == "Active: $normalized") {
+                    "Unexpected active label: ${activeLabel?.text}"
+                }
+                main { checkBtn.performClick() }
+                val checkDeadline = System.currentTimeMillis() + 30_000L
+                while (System.currentTimeMillis() < checkDeadline) {
+                    Thread.sleep(250)
+                    main {
+                        checkText = findTextView(container) {
+                            val t = it.text?.toString().orEmpty()
+                            t.startsWith("Reachable") || t.startsWith("Unreachable") || t.startsWith("Check failed")
+                        }?.text?.toString().orEmpty()
+                    }
+                    if (checkText.isNotEmpty()) break
+                }
+                check(checkText.startsWith("Reachable") && checkText.contains(normalized)) {
+                    "UI Check did not report Reachable: '$checkText'"
+                }
+                if (args.getString("capture_screenshot") == "true") {
+                    main {
+                        val scroll = activity.mainField("screenScroll") as android.widget.ScrollView
+                        val loc = IntArray(2)
+                        headerAdv.getLocationOnScreen(loc)
+                        val sloc = IntArray(2)
+                        scroll.getLocationOnScreen(sloc)
+                        scroll.smoothScrollBy(0, (loc[1] - sloc[1] - 48).coerceAtLeast(0))
+                    }
+                    Thread.sleep(500)
+                    r.waitForIdleSync()
+                    r.saveScreenshot(c.cacheDir, "custom-iroh-settings.png")
+                }
+
+                // Switch to Basic mode: section hidden, active value empty, saved value preserved.
+                AppSettings.applySettingsProfile(c, SettingsProfile.CASUAL)
+                main { (activity as MainActivity).showSettings() }
+                r.waitForIdleSync()
+                val headerBasic = findTextView(activity!!.window.decorView) {
+                    it.text?.toString() == "Custom Iroh relay (Sendme)"
+                }
+                check(headerBasic == null || headerBasic.visibility == View.GONE) {
+                    "Custom Iroh relay header leaked in Basic mode"
+                }
+                check(AppSettings.activeCustomIrohRelay(c) == "") { "Basic mode exposed custom relay" }
+                check(AppSettings.savedCustomIrohRelay(c) == normalized) { "Basic mode wiped saved relay" }
             }
 
-            // Switch to Basic mode: section hidden, active value empty, saved value preserved.
-            AppSettings.applySettingsProfile(c, SettingsProfile.CASUAL)
-            main { (activity as MainActivity).showSettings() }
-            r.waitForIdleSync()
-            val headerBasic = findTextView(activity!!.window.decorView) {
-                it.text?.toString() == "Custom Iroh relay (Sendme)"
-            }
-            check(headerBasic == null || headerBasic.visibility == View.GONE) {
-                "Custom Iroh relay header leaked in Basic mode"
-            }
-            check(AppSettings.activeCustomIrohRelay(c) == "") { "Basic mode exposed custom relay" }
-            check(AppSettings.savedCustomIrohRelay(c) == normalized) { "Basic mode wiped saved relay" }
-
-            // Restore Advanced mode for native mismatch + optional live PC -> phone receive test.
+            // Restore Advanced mode for native mismatch + optional live transfers.
             AppSettings.applySettingsProfile(c, SettingsProfile.PRO)
+            AppSettings.saveCustomIrohRelay(c, normalized).getOrThrow()
             check(AppSettings.activeCustomIrohRelay(c) == normalized)
 
             // 3. Privacy pin check: pinned receiver rejects a ticket advertising a different relay.
@@ -134,27 +160,40 @@ object CustomIrohRelayRegression {
                 File(c.cacheDir, "ciroh-mismatch-out").deleteRecursively()
             }
 
-            // 4. Optional live Desktop -> Phone Sendme transfer over the custom Iroh relay.
-            if (receiveTicket.isNotEmpty()) {
+            // 4. Optional live Desktop -> Phone Sendme or EasySendMe transfer over the custom Iroh relay.
+            if (receiveTicket.isNotEmpty() || easyReceiveCode.isNotEmpty()) {
                 val id = "ciroh-${UUID.randomUUID().toString().take(8)}"
                 receiveId = id
                 val config = JSONObject()
                     .put("id", id)
                     .put("action", "receive")
-                    .put("mode", "Sendme")
-                    .put("ticket", receiveTicket)
                     .put("saveFolder", "")
-                    .put("unwrapSendme", false)
                     .put("testTimeoutSeconds", 120)
+                if (easyReceiveCode.isNotEmpty()) {
+                    if (easyCrocRelay.isNotEmpty()) {
+                        AppSettings.upsertCustomRelay(c, null, easyCrocRelay, "").getOrThrow()
+                        config.put("relay", easyCrocRelay)
+                    }
+                    config.put("mode", "EasySendMe")
+                        .put("code", easyReceiveCode)
+                        .put("unwrapSendme", false)
+                } else {
+                    config.put("mode", "Sendme")
+                        .put("ticket", receiveTicket)
+                        .put("unwrapSendme", false)
+                }
                 c.startForegroundService(Intent(c, TransferService::class.java).putExtra("config", config.toString()))
                 val deadline = System.currentTimeMillis() + 90_000L
                 var state = JSONObject()
                 while (System.currentTimeMillis() < deadline) {
                     Thread.sleep(300)
-                    state = TransferService.state(c)
+                    val snap = TransferService.state(c)
+                    if (snap.optString("id") != id) continue
+                    state = snap
                     val st = state.optString("status")
                     if (st in listOf("complete", "interrupted", "stopped", "error")) break
                 }
+                check(state.optString("id") == id) { "Timed out waiting for receive id=$id" }
                 val fileUris = mutableListOf<Uri>()
                 val pubObj = state.optJSONObject("published") ?: JSONObject()
                 pubObj.keys().forEach { key ->
@@ -180,6 +219,44 @@ object CustomIrohRelayRegression {
                 }
                 out.putString("transferRoute", state.optString("route"))
                 out.putString("transferStatus", state.optString("status"))
+                out.putString("transferMode", config.optString("mode"))
+            }
+
+            // 5. Optional live Phone -> Desktop Sendme send (emits ticket for relay-only PC download).
+            if (sendFixtureBytes > 0) {
+                val id = "ciroh-send-${UUID.randomUUID().toString().take(8)}"
+                sendId = id
+                val src = File(c.filesDir, "ciroh-send-fixture.bin")
+                src.writeBytes(ByteArray(sendFixtureBytes) { i -> (i % 251).toByte() })
+                val config = JSONObject()
+                    .put("id", id)
+                    .put("action", "send")
+                    .put("mode", "Sendme")
+                    .put("paths", JSONArray().put(src.absolutePath))
+                    .put("oneShot", true)
+                    .put("testTimeoutSeconds", 120)
+                c.startForegroundService(Intent(c, TransferService::class.java).putExtra("config", config.toString()))
+                val deadline = System.currentTimeMillis() + 120_000L
+                var emitted = false
+                var state = JSONObject()
+                while (System.currentTimeMillis() < deadline) {
+                    Thread.sleep(300)
+                    val snap = TransferService.state(c)
+                    if (snap.optString("id") != id) continue
+                    state = snap
+                    val ticket = state.optString("ticket")
+                    if (!emitted && ticket.isNotEmpty()) {
+                        emitted = true
+                        r.sendStatus(1, Bundle().apply { putString("phone_ticket", ticket) })
+                    }
+                    val st = state.optString("status")
+                    if (st in listOf("complete", "interrupted", "stopped", "error")) break
+                }
+                check(state.optString("id") == id) { "Timed out waiting for send id=$id" }
+                check(emitted) { "Phone sender did not emit a ticket: $state" }
+                check(state.optString("status") == "complete") { "Phone sender did not complete: $state" }
+                out.putString("sendStatus", state.optString("status"))
+                out.putString("sendRoute", state.optString("route"))
             }
 
             out.putString("status", "PASS_CUSTOM_IROH_RELAY_REGRESSION")
@@ -190,20 +267,34 @@ object CustomIrohRelayRegression {
             out.putString("error", android.util.Log.getStackTraceString(t))
             exit = 1
         } finally {
-            for (uri in publishedUris) {
-                runCatching { c.contentResolver.delete(uri, null, null) }
-            }
-            receiveId?.let { id ->
-                runCatching { File(c.filesDir, "received/$id").deleteRecursively() }
-                runCatching { File(c.filesDir, "blobs/$id").deleteRecursively() }
-            }
-            runCatching { File(c.cacheDir, "ciroh-mismatch-cache").deleteRecursively() }
-            runCatching { File(c.cacheDir, "ciroh-mismatch-out").deleteRecursively() }
-            savedSettings.restore()
-            AppSettings.resetCacheForTests()
-            transferPrefs.edit().apply {
-                if (savedTransfer == null) remove("state") else putString("state", savedTransfer)
-                commit()
+            if (ownsTransfer) {
+                val ownedIds = listOfNotNull(receiveId, sendId).toSet()
+                if (ownedIds.isNotEmpty() && TransferService.isBusy() && TransferService.state(c).optString("id") in ownedIds) {
+                    runCatching { c.startService(Intent(c, TransferService::class.java).setAction("stop")) }
+                    val stopDeadline = System.currentTimeMillis() + 10_000L
+                    while (TransferService.isBusy() && System.currentTimeMillis() < stopDeadline) {
+                        Thread.sleep(150)
+                    }
+                }
+                for (uri in publishedUris) {
+                    runCatching { c.contentResolver.delete(uri, null, null) }
+                }
+                receiveId?.let { id ->
+                    runCatching { File(c.filesDir, "received/$id").deleteRecursively() }
+                    runCatching { File(c.filesDir, "blobs/$id").deleteRecursively() }
+                }
+                sendId?.let { id ->
+                    runCatching { File(c.filesDir, "blobs/$id").deleteRecursively() }
+                    runCatching { File(c.filesDir, "ciroh-send-fixture.bin").delete() }
+                }
+                runCatching { File(c.cacheDir, "ciroh-mismatch-cache").deleteRecursively() }
+                runCatching { File(c.cacheDir, "ciroh-mismatch-out").deleteRecursively() }
+                savedSettings?.restore()
+                AppSettings.resetCacheForTests()
+                transferPrefs.edit().apply {
+                    if (savedTransfer == null) remove("state") else putString("state", savedTransfer)
+                    commit()
+                }
             }
             activity?.let { act -> runCatching { main { act.finish() } } }
             r.finish(exit, out)
