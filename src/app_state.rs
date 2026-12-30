@@ -743,6 +743,8 @@ impl DataBeamApp {
         self.croc_saved_relays = settings.croc_saved_relays;
         self.croc_active_relay_id = settings.croc_active_relay_id;
         self.custom_iroh_relay_url = settings.custom_iroh_relay_url.trim().to_owned();
+        self.custom_iroh_relay_enabled = !self.custom_iroh_relay_url.is_empty()
+            && settings.custom_iroh_relay_enabled.unwrap_or(true);
         self.custom_iroh_relay_draft = self.custom_iroh_relay_url.clone();
         let legacy_relay = settings.croc_custom_relay.trim();
         if self.croc_saved_relays.is_empty() && !legacy_relay.is_empty() {
@@ -1057,6 +1059,7 @@ impl DataBeamApp {
             croc_saved_relays: self.croc_saved_relays.clone(),
             croc_active_relay_id: self.croc_active_relay_id.clone(),
             custom_iroh_relay_url: self.custom_iroh_relay_url.clone(),
+            custom_iroh_relay_enabled: Some(self.custom_iroh_relay_enabled),
             native_engines_always_expanded: self.native_engines_always_expanded,
             eazysendme_custom_code: self.eazysendme_custom_code.clone(),
             eazysendme_random_code: self.eazysendme_random_code,
@@ -2762,7 +2765,7 @@ impl DataBeamApp {
     }
 
     pub(crate) fn active_custom_iroh_relay(&self) -> Option<String> {
-        if self.is_basic_mode() {
+        if self.is_basic_mode() || !self.custom_iroh_relay_enabled {
             return None;
         }
         let trimmed = self.custom_iroh_relay_url.trim();
@@ -2780,6 +2783,7 @@ impl DataBeamApp {
     pub(crate) fn save_custom_iroh_relay_draft(&mut self) -> Result<String, String> {
         let normalized = backend::parse_custom_iroh_relay_url(&self.custom_iroh_relay_draft)?;
         self.custom_iroh_relay_url = normalized.clone();
+        self.custom_iroh_relay_enabled = true;
         self.custom_iroh_relay_draft = normalized.clone();
         self.custom_iroh_relay_error = None;
         self.custom_iroh_relay_result = None;
@@ -2788,8 +2792,16 @@ impl DataBeamApp {
         Ok(normalized)
     }
 
-    pub(crate) fn turn_off_custom_iroh_relay(&mut self) {
+    pub(crate) fn set_custom_iroh_relay_enabled(&mut self, enabled: bool) {
+        self.custom_iroh_relay_enabled = enabled && !self.custom_iroh_relay_url.trim().is_empty();
+        self.custom_iroh_relay_error = None;
+        self.custom_iroh_relay_check_rx = None;
+        self.mark_settings_dirty();
+    }
+
+    pub(crate) fn delete_custom_iroh_relay(&mut self) {
         self.custom_iroh_relay_url.clear();
+        self.custom_iroh_relay_enabled = false;
         self.custom_iroh_relay_draft.clear();
         self.custom_iroh_relay_error = None;
         self.custom_iroh_relay_result = None;

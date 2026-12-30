@@ -466,12 +466,19 @@ impl DataBeamApp {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.label("Custom Iroh relay (Sendme)");
-                    let iroh_active_text = if self.custom_iroh_relay_url.trim().is_empty() {
-                        "Active: Off (using default public Iroh relays)".to_string()
-                    } else {
-                        format!("Active: {}", self.custom_iroh_relay_url)
-                    };
-                    ui.label(RichText::new(iroh_active_text).size(11.0).color(p.text_secondary));
+                    let saved_iroh = self.custom_iroh_relay_url.trim().to_owned();
+                    let iroh_active = !saved_iroh.is_empty() && self.custom_iroh_relay_enabled;
+                    if ui
+                        .radio(!iroh_active, "None (Default public Iroh relays)")
+                        .clicked()
+                    {
+                        self.set_custom_iroh_relay_enabled(false);
+                    }
+                    if !saved_iroh.is_empty()
+                        && ui.radio(iroh_active, &saved_iroh).clicked()
+                    {
+                        self.set_custom_iroh_relay_enabled(true);
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.custom_iroh_relay_draft)
                             .desired_width(f32::INFINITY)
@@ -484,11 +491,6 @@ impl DataBeamApp {
                             if let Err(err) = self.save_custom_iroh_relay_draft() {
                                 self.custom_iroh_relay_error = Some(err);
                             }
-                        }
-                        let can_turn_off = !self.custom_iroh_relay_url.trim().is_empty()
-                            || !self.custom_iroh_relay_draft.trim().is_empty();
-                        if tone_button_enabled(ui, can_turn_off, "Turn off", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
-                            self.turn_off_custom_iroh_relay();
                         }
                         if ui.add_enabled_ui(!iroh_checking, |ui| {
                             tone_button(
@@ -527,6 +529,11 @@ impl DataBeamApp {
                                     self.custom_iroh_relay_error = Some(err);
                                 }
                             }
+                        }
+                        if !saved_iroh.is_empty()
+                            && tone_button(ui, "Delete", None, SemanticTone::Destructive, ButtonSize::Link).clicked()
+                        {
+                            self.delete_custom_iroh_relay();
                         }
                     });
                     if iroh_checking {

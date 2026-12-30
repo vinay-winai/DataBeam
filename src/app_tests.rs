@@ -5555,7 +5555,18 @@ fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
     ));
     app.custom_iroh_relay_url = "http://8.8.8.8:3340".to_string();
     assert!(app.sendme_relay_mode(false).is_err());
-    app.turn_off_custom_iroh_relay();
+    // Turning off keeps the saved URL so it can be re-enabled in one click.
+    app.set_custom_iroh_relay_enabled(false);
+    assert!(app.active_custom_iroh_relay().is_none());
+    assert_eq!(app.custom_iroh_relay_url, "http://8.8.8.8:3340");
+    assert!(matches!(
+        app.sendme_relay_mode(false).unwrap(),
+        crate::backend::NativeRelayModeOption::Default
+    ));
+    app.set_custom_iroh_relay_enabled(true);
+    assert_eq!(app.active_custom_iroh_relay().as_deref(), Some("http://8.8.8.8:3340"));
+    app.delete_custom_iroh_relay();
+    assert!(app.custom_iroh_relay_url.is_empty());
     assert!(app.active_custom_iroh_relay().is_none());
     assert!(matches!(
         app.sendme_relay_mode(false).unwrap(),

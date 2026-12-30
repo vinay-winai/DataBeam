@@ -220,7 +220,15 @@ class BasicProfileTest {
         AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
         AppSettings.saveCustomIrohRelay(ctx, "https://relay.example.com").getOrThrow()
         assertEquals("https://relay.example.com/", AppSettings.activeCustomIrohRelay(ctx))
+        // Disabling keeps the saved URL so it can be re-enabled without re-typing.
+        AppSettings.setCustomIrohRelayEnabled(ctx, false)
+        assertEquals("", AppSettings.activeCustomIrohRelay(ctx))
+        assertEquals("https://relay.example.com/", AppSettings.savedCustomIrohRelay(ctx))
+        assertFalse(AppSettings.isCustomIrohRelayEnabled(ctx))
+        AppSettings.setCustomIrohRelayEnabled(ctx, true)
+        assertEquals("https://relay.example.com/", AppSettings.activeCustomIrohRelay(ctx))
         AppSettings.resetDefaults(ctx)
         assertEquals("", AppSettings.savedCustomIrohRelay(ctx))
+        assertFalse(AppSettings.isCustomIrohRelayEnabled(ctx))
     }
 }

@@ -581,12 +581,10 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         orientation=LinearLayout.VERTICAL
         relays.addView(this,LinearLayout.LayoutParams(-1,-2))
     }
-    val customIrohActive=label(customIrohContainer,"").apply{textSize=12f}
-    fun updateCustomIrohActiveLabel(){
-        val saved=AppSettings.savedCustomIrohRelay(this@showSettings)
-        customIrohActive.text=if(saved.isEmpty())"Active: Off (using default public Iroh relays)" else "Active: $saved"
+    val customIrohRadios=LinearLayout(this).apply{
+        orientation=LinearLayout.VERTICAL
+        customIrohContainer.addView(this,LinearLayout.LayoutParams(-1,-2))
     }
-    updateCustomIrohActiveLabel()
     val customIrohInput=EditText(this).apply{
         hint="https://relay.example.com"
         setSingleLine()
@@ -596,14 +594,70 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     val customIrohStatus=label(customIrohContainer,"").apply{textSize=12f;visibility=View.GONE;setTextIsSelectable(true)}
     val customIrohButtons=wrappingActionRow(customIrohContainer,topMarginDp=4,bottomMarginDp=4)
     var customIrohCheckGen=0
-    val customIrohCheck=actionButton(customIrohButtons,"Check",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL){}
+    val customIrohRadioViews=mutableListOf<View>()
+    lateinit var customIrohCheck:Button
+    lateinit var customIrohDelete:Button
+    fun renderCustomIrohRadios(){
+        customIrohRadios.removeAllViews()
+        settingsConfiguration.removeAll(customIrohRadioViews)
+        customIrohRadioViews.clear()
+        val saved=AppSettings.savedCustomIrohRelay(this@showSettings)
+        val active=saved.isNotEmpty() && AppSettings.isCustomIrohRelayEnabled(this@showSettings)
+        val locked=configurationLocked()
+        val noneRadio=RadioButton(this@showSettings).apply{
+            text="None (Default public Iroh relays)"
+            isChecked=!active
+            isEnabled=!locked
+            alpha=if(locked).45f else 1f
+            setOnClickListener{
+                customIrohCheckGen++
+                runCatching{AppSettings.setCustomIrohRelayEnabled(this@showSettings,false)}
+                    .onSuccess{
+                        customIrohCheck.isEnabled=!configurationLocked()
+                        renderCustomIrohRadios()
+                    }
+                    .onFailure{err->
+                        customIrohStatus.visibility=View.VISIBLE
+                        customIrohStatus.setTextColor(ThemeTokens.warningText)
+                        customIrohStatus.text=err.message ?: "Could not update custom Iroh relay."
+                    }
+            }
+        }
+        customIrohRadios.addView(noneRadio)
+        customIrohRadioViews.add(noneRadio)
+        if(saved.isNotEmpty()){
+            val savedRadio=RadioButton(this@showSettings).apply{
+                text=saved
+                isChecked=active
+                isEnabled=!locked
+                alpha=if(locked).45f else 1f
+                setOnClickListener{
+                    customIrohCheckGen++
+                    runCatching{AppSettings.setCustomIrohRelayEnabled(this@showSettings,true)}
+                        .onSuccess{
+                            customIrohCheck.isEnabled=!configurationLocked()
+                            renderCustomIrohRadios()
+                        }
+                        .onFailure{err->
+                            customIrohStatus.visibility=View.VISIBLE
+                            customIrohStatus.setTextColor(ThemeTokens.warningText)
+                            customIrohStatus.text=err.message ?: "Could not update custom Iroh relay."
+                        }
+                }
+            }
+            customIrohRadios.addView(savedRadio)
+            customIrohRadioViews.add(savedRadio)
+        }
+        settingsConfiguration.addAll(customIrohRadioViews)
+        customIrohDelete.visibility=if(saved.isNotEmpty())View.VISIBLE else View.GONE
+    }
     val customIrohSave=actionButton(customIrohButtons,"Save",MainActivity.ButtonTone.PRIMARY,MainActivity.ButtonSize.SMALL){
         customIrohCheckGen++
         runCatching{AppSettings.saveCustomIrohRelay(this@showSettings,customIrohInput.text.toString()).getOrThrow()}
             .onSuccess{normalized->
                 customIrohInput.setText(normalized)
-                updateCustomIrohActiveLabel()
                 customIrohCheck.isEnabled=!configurationLocked()
+                renderCustomIrohRadios()
                 customIrohStatus.visibility=View.VISIBLE
                 customIrohStatus.setTextColor(ThemeTokens.successText)
                 customIrohStatus.text="Saved custom Iroh relay."
@@ -614,23 +668,23 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 customIrohStatus.text=err.message ?: "Could not save custom Iroh relay."
             }
     }
-    val customIrohTurnOff=actionButton(customIrohButtons,"Turn off",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.SMALL){
+    customIrohCheck=actionButton(customIrohButtons,"Check",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL){}
+    customIrohDelete=actionButton(customIrohButtons,"Delete",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.LINK){
         customIrohCheckGen++
         runCatching{AppSettings.clearCustomIrohRelay(this@showSettings)}
             .onSuccess{
                 customIrohInput.setText("")
-                updateCustomIrohActiveLabel()
                 customIrohCheck.isEnabled=!configurationLocked()
+                renderCustomIrohRadios()
                 customIrohStatus.visibility=View.GONE
             }
             .onFailure{err->
                 customIrohStatus.visibility=View.VISIBLE
                 customIrohStatus.setTextColor(ThemeTokens.warningText)
-                customIrohStatus.text=err.message ?: "Could not turn off custom Iroh relay."
+                customIrohStatus.text=err.message ?: "Could not delete custom Iroh relay."
             }
     }
-    customIrohButtons.removeView(customIrohCheck)
-    customIrohButtons.addView(customIrohCheck)
+    renderCustomIrohRadios()
     customIrohCheck.setOnClickListener{
         val candidate=customIrohInput.text.toString().ifBlank{AppSettings.savedCustomIrohRelay(this@showSettings)}
         val validated=AppSettings.validateCustomIrohRelayUrl(candidate)
@@ -662,7 +716,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             }
         }.start()
     }
-    settingsConfiguration.addAll(listOf(customIrohInput,customIrohSave,customIrohTurnOff,customIrohCheck))
+    settingsConfiguration.addAll(listOf(customIrohInput,customIrohSave,customIrohCheck,customIrohDelete))
     val customIrohNote=label(relays,"Applies to Sendme transfers (and EasySendMe payload only). Pairing and EasySendMe's Croc handoff are unaffected.").apply{textSize=12f}
     if(!isPro){
         customRelaysHeader.visibility=View.GONE

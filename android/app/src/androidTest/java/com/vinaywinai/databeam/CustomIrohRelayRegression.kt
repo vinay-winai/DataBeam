@@ -88,10 +88,20 @@ object CustomIrohRelayRegression {
                 }
                 r.waitForIdleSync()
                 check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Saved relay mismatch" }
-                val activeLabel = findTextView(container) { it.text?.toString()?.startsWith("Active: ") == true }
-                check(activeLabel?.text?.toString() == "Active: $normalized") {
-                    "Unexpected active label: ${activeLabel?.text}"
-                }
+                val savedRadio = findTextView(container) { it.text?.toString() == normalized } as? android.widget.RadioButton
+                    ?: error("Missing saved relay radio button")
+                check(savedRadio.isChecked) { "Saved relay radio should be checked" }
+                val noneRadio = findTextView(container) { it.text?.toString() == "None (Default public Iroh relays)" } as? android.widget.RadioButton
+                    ?: error("Missing None radio button")
+                main { noneRadio.performClick() }
+                r.waitForIdleSync()
+                check(AppSettings.activeCustomIrohRelay(c) == "") { "None radio should disable custom relay" }
+                check(AppSettings.savedCustomIrohRelay(c) == normalized) { "None radio must keep saved URL" }
+                val reEnableRadio = findTextView(container) { it.text?.toString() == normalized } as? android.widget.RadioButton
+                    ?: error("Saved relay radio vanished after turning off")
+                main { reEnableRadio.performClick() }
+                r.waitForIdleSync()
+                check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Clicking saved radio should re-enable" }
                 main { checkBtn.performClick() }
                 val checkDeadline = System.currentTimeMillis() + 30_000L
                 while (System.currentTimeMillis() < checkDeadline) {

@@ -384,6 +384,8 @@ struct UserSettings {
     #[serde(default)]
     custom_iroh_relay_url: String,
     #[serde(default)]
+    custom_iroh_relay_enabled: Option<bool>,
+    #[serde(default)]
     native_engines_always_expanded: bool,
     #[serde(default)]
     eazysendme_custom_code: String,
@@ -575,6 +577,7 @@ struct DataBeamApp {
     croc_saved_relays: Vec<SavedCustomCrocRelay>,
     croc_active_relay_id: Option<String>,
     custom_iroh_relay_url: String,
+    custom_iroh_relay_enabled: bool,
     custom_iroh_relay_draft: String,
     custom_iroh_relay_error: Option<String>,
     croc_relay_editor_open: bool,
@@ -1176,6 +1179,7 @@ impl Default for DataBeamApp {
             croc_saved_relays: Vec::new(),
             croc_active_relay_id: None,
             custom_iroh_relay_url: String::new(),
+            custom_iroh_relay_enabled: false,
             custom_iroh_relay_draft: String::new(),
             custom_iroh_relay_error: None,
             croc_relay_editor_open: false,

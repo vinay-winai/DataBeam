@@ -158,7 +158,7 @@ object AppSettings {
     }
 
     private val transferDefaultKeys=listOf(
-        "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","customCrocRelays","activeCustomCrocRelayId","customIrohRelay","crocRoutePreference",
+        "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","customCrocRelays","activeCustomCrocRelayId","customIrohRelay","customIrohRelayEnabled","crocRoutePreference",
         "connectionDelayMode","autoThirtySecReceives","autoThirtySecSends",
         "sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme",
         "transferCleanupDays","transferHistoryCap"
@@ -387,10 +387,17 @@ object AppSettings {
 
     fun savedCustomIrohRelay(c:Context):String = optString(readStore(c),"customIrohRelay","").trim()
 
+    fun isCustomIrohRelayEnabled(c:Context):Boolean {
+        val store=readStore(c)
+        val saved=optString(store,"customIrohRelay","").trim()
+        return saved.isNotEmpty() && optBoolean(store,"customIrohRelayEnabled",true)
+    }
+
     fun activeCustomIrohRelay(c:Context):String {
         val store=readStore(c)
         if(isBasicProfile(store)) return ""
-        return optString(store,"customIrohRelay","").trim()
+        val saved=optString(store,"customIrohRelay","").trim()
+        return if(saved.isNotEmpty() && optBoolean(store,"customIrohRelayEnabled",true)) saved else ""
     }
 
     @Synchronized fun saveCustomIrohRelay(c:Context,raw:String):Result<String> {
@@ -399,13 +406,22 @@ object AppSettings {
         val normalized=validated.getOrThrow()
         updateStore(c,sync=true,"Could not save custom Iroh relay") { store ->
             store.put("customIrohRelay",normalized)
+            store.put("customIrohRelayEnabled",true)
         }
         return Result.success(normalized)
     }
 
+    @Synchronized fun setCustomIrohRelayEnabled(c:Context,enabled:Boolean) {
+        updateStore(c,sync=true,"Could not update custom Iroh relay") { store ->
+            val hasSaved=optString(store,"customIrohRelay","").trim().isNotEmpty()
+            store.put("customIrohRelayEnabled",enabled && hasSaved)
+        }
+    }
+
     @Synchronized fun clearCustomIrohRelay(c:Context) {
-        updateStore(c,sync=true,"Could not clear custom Iroh relay") { store ->
+        updateStore(c,sync=true,"Could not delete custom Iroh relay") { store ->
             store.remove("customIrohRelay")
+            store.remove("customIrohRelayEnabled")
         }
     }
 
