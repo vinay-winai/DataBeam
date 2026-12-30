@@ -219,6 +219,9 @@ pub struct ReceiveEntry {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sas_resume_token: Option<String>,
+    /// `Some("")` = public relays, `Some(ep)` = pinned custom relay, `None` = legacy or direct Wi-Fi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
     #[serde(default)]
     pub error: String,
 }
@@ -613,6 +616,7 @@ pub fn remember_native(
         route: None,
         name: String::new(),
         sas_resume_token: None,
+        relay: None,
         error: String::new(),
     });
     entry.ticket = Some(ticket);
@@ -1248,6 +1252,7 @@ pub fn start(
     previous: Option<ReceiveEntry>,
     unwrap_on_save: bool,
     mut opts: CrocReceiveOptions,
+    relay_pin: Option<String>,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
     let code = std::mem::take(&mut opts.code);
     let connection_wait = *opts
@@ -1289,6 +1294,7 @@ pub fn start(
                 route: None,
                 name: String::new(),
                 sas_resume_token: None,
+                relay: relay_pin,
                 error: String::new(),
             };
             fs::create_dir(entry.work())?;
@@ -1635,6 +1641,7 @@ mod tests {
             route: None,
             name: String::new(),
             sas_resume_token: None,
+            relay: None,
             error: String::new(),
         }
     }
@@ -1751,6 +1758,7 @@ mod tests {
             None,
             false,
             CrocReceiveOptions { code, ..Default::default() },
+            None,
         )
         .unwrap();
         let _receiver = CancelOnDrop(receiver);
@@ -1831,6 +1839,7 @@ mod tests {
             None,
             false,
             CrocReceiveOptions { code, ..Default::default() },
+            None,
         )
         .unwrap();
         let _receiver = CancelOnDrop(receiver);
@@ -1918,6 +1927,7 @@ mod tests {
                 confirm_sas: true,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         let r1_guard = CancelOnDrop(r1);
@@ -1984,6 +1994,7 @@ mod tests {
                 confirm_sas: true,
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         let _r2_guard = CancelOnDrop(r2);
@@ -2357,6 +2368,7 @@ mod tests {
             Some(ready),
             false,
             CrocReceiveOptions { code: "other-code".into(), ..Default::default() },
+            None,
         ) else {
             panic!("completed entry should not resume");
         };
@@ -2374,6 +2386,7 @@ mod tests {
             Some(invalid),
             false,
             CrocReceiveOptions { code: "c".into(), ..Default::default() },
+            None,
         ) else {
             panic!("invalid id should not resume");
         };
@@ -2666,6 +2679,7 @@ mod tests {
             None,
             true,
             CrocReceiveOptions { code: "test-word-code".into(), ..Default::default() },
+            None,
         )
         .unwrap();
 
@@ -2746,5 +2760,32 @@ mod tests {
         clear_all_for_compat_break(&history, &send_dir, &[dest]);
         assert!(entries(&history).is_empty());
         assert!(!entry.text_file(&history).exists());
+    }
+
+    #[test]
+    fn receive_entry_relay_roundtrip_and_legacy_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = test_receive_entry(format!("{:032x}", 902), dir.path().to_path_buf());
+        assert_eq!(entry.relay, None);
+        let legacy_json = serde_json::to_string(&entry).unwrap();
+        assert!(!legacy_json.contains("\"relay\""));
+        let decoded_legacy: ReceiveEntry = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(decoded_legacy.relay, None);
+
+        let public = ReceiveEntry {
+            relay: Some(String::new()),
+            ..entry.clone()
+        };
+        let pub_json = serde_json::to_string(&public).unwrap();
+        let decoded_pub: ReceiveEntry = serde_json::from_str(&pub_json).unwrap();
+        assert_eq!(decoded_pub.relay.as_deref(), Some(""));
+
+        let pinned = ReceiveEntry {
+            relay: Some("3.getcroc.com:9009".into()),
+            ..entry
+        };
+        let pin_json = serde_json::to_string(&pinned).unwrap();
+        let decoded_pin: ReceiveEntry = serde_json::from_str(&pin_json).unwrap();
+        assert_eq!(decoded_pin.relay.as_deref(), Some("3.getcroc.com:9009"));
     }
 }

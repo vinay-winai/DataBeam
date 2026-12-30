@@ -6076,6 +6076,7 @@ fn basic_mode_live_transfer_e2e() {
             confirm_sas: recv_confirm_sas,
             ..Default::default()
         },
+        None,
     )
     .unwrap();
     let _receiver = crate::backend::CancelOnDrop(receiver);

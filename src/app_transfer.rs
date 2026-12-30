@@ -3137,6 +3137,16 @@ impl DataBeamApp {
                     .active_local_wifi
                     .as_ref()
                     .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
+                let recorded_relay = if hotspot_relay.is_some() {
+                    None
+                } else {
+                    Some(
+                        croc_relay_config
+                            .as_ref()
+                            .map(|(ep, _)| ep.clone())
+                            .unwrap_or_default(),
+                    )
+                };
                 let (relay, relay_password, no_local) = if let Some(hs) = hotspot_relay {
                     (Some(hs), None, true)
                 } else {
@@ -3177,6 +3187,7 @@ impl DataBeamApp {
                                 network_watch: Some(self.croc_network_watch(!no_local)),
                                 ..Default::default()
                             },
+                            recorded_relay,
                         )
                     });
                 match result {

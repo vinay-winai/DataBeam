@@ -415,9 +415,37 @@ impl DataBeamApp {
                 .default_width(resume_w)
                 .max_width(resume_w)
                 .show(ctx, |ui| {
+                let preview_input = normalize_croc_command_code(self.history_code.trim())
+                    .unwrap_or_else(|| self.history_code.trim().to_string());
+                let preview_browser_public = (!entry.ready_to_save)
+                    .then(|| browser_public_relay_override(&preview_input))
+                    .flatten();
+                let active_relay = self.custom_croc_relay().unwrap_or_default();
+                let relay_mismatch_msg = if !entry.ready_to_save
+                    && self.pairing.active_local_wifi.is_none()
+                    && preview_browser_public.is_none()
+                {
+                    entry.relay.as_deref().and_then(|saved| {
+                        let saved_norm = croc_relays::normalize_relay_for_match(saved);
+                        let active_norm = croc_relays::normalize_relay_for_match(&active_relay);
+                        if saved_norm != active_norm {
+                            Some(if is_basic {
+                                "This download needs a different connection setting. Ask the sender to send again.".to_string()
+                            } else {
+                                let saved_label = if saved.trim().is_empty() { "public relays" } else { saved.trim() };
+                                let active_label = if active_relay.trim().is_empty() { "public relays" } else { active_relay.trim() };
+                                format!(
+                                    "This partial transfer used {saved_label}, which does not match your current relay ({active_label}). Switch your relay in Settings -> Relays to resume it."
+                                )
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
                 if !entry.ready_to_save {
-                    let preview_input = normalize_croc_command_code(self.history_code.trim())
-                        .unwrap_or_else(|| self.history_code.trim().to_string());
                     ui.label(if can_change { "Enter the sender’s current code. You’ll review any changes to the file list." }
                         else { "Ask the sender to share the same files using the original code." });
                     ui.add_enabled(can_change, egui::TextEdit::singleline(&mut self.history_code));
@@ -433,21 +461,27 @@ impl DataBeamApp {
                                 .color(p.warning_text)
                                 .size(11.0),
                         );
-                    } else if !is_basic && self.custom_croc_relay().is_some() {
+                    } else if !is_basic && self.custom_croc_relay().is_some() && self.pairing.active_local_wifi.is_some() {
                         let p = Palette::for_ui(ui);
-                        if self.pairing.active_local_wifi.is_some() {
-                            ui.label(
-                                RichText::new("Connects directly to the sender over Wi-Fi — no relay server used.")
-                                    .color(p.text_muted)
-                                    .size(11.0),
-                            );
-                        } else if browser_public_relay_override(&preview_input).is_some() {
-                            ui.label(
-                                RichText::new("This browser link uses public relays only. Your custom relay will be skipped for this transfer.")
-                                    .color(p.warning_text)
-                                    .size(11.0),
-                            );
-                        }
+                        ui.label(
+                            RichText::new("Connects directly to the sender over Wi-Fi — no relay server used.")
+                                .color(p.text_muted)
+                                .size(11.0),
+                        );
+                    } else if !is_basic && self.custom_croc_relay().is_some() && preview_browser_public.is_some() {
+                        let p = Palette::for_ui(ui);
+                        ui.label(
+                            RichText::new("This browser link uses public relays only. Your custom relay will be skipped for this transfer.")
+                                .color(p.warning_text)
+                                .size(11.0),
+                        );
+                    } else if let Some(msg) = &relay_mismatch_msg {
+                        let p = Palette::for_ui(ui);
+                        ui.label(
+                            RichText::new(msg)
+                                .color(p.warning_text)
+                                .size(11.0),
+                        );
                     }
                     if !is_basic {
                         ui.add_space(4.0);
@@ -482,6 +516,10 @@ impl DataBeamApp {
                             if !self.ensure_online_for_transfer(allow_offline) {
                                 return;
                             }
+                        }
+                        if let Some(msg) = &relay_mismatch_msg {
+                            self.show_toast(msg.clone(), WARNING);
+                            return;
                         }
                         if let Some(reason) = unsupported_croc_link_feature(&normalized_input) {
                             let msg = if is_basic {
@@ -718,6 +756,7 @@ impl DataBeamApp {
                 network_watch: Some(self.croc_network_watch(!req.no_local)),
                 ..Default::default()
             },
+            None,
         ) {
             Ok((rx, handle)) => {
                 self.switch_tool(SelectedTool::Croc);
