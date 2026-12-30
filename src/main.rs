@@ -1035,9 +1035,9 @@ impl Drop for VpnMonitor {
 }
 
 const OFFLINE_TRANSFER_TOAST: &str =
-    "Device is offline. Use direct Wi-Fi hotspot or a local custom Croc relay, or connect to the internet.";
+    "Device is offline, please check your internet connection.";
 const OFFLINE_TRANSFER_TOAST_BASIC: &str =
-    "Device is offline. Use direct Wi-Fi hotspot or connect to the internet.";
+    "Device is offline, please check your internet connection.";
 
 /// Returns `true` when `endpoint` targets a loopback, private RFC1918/ULA, link-local, or `.local`
 /// relay host that can operate over LAN without internet connectivity.
