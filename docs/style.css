@@ -44,6 +44,7 @@ button:focus-visible {
 }
 
 section[id],
+article[id^="download-"],
 div[id^="download-"] {
     scroll-margin-top: 96px;
 }
@@ -881,6 +882,11 @@ strong {
 }
 
 @media (max-width: 640px) {
+    section[id],
+    article[id^="download-"],
+    div[id^="download-"] {
+        scroll-margin-top: 140px;
+    }
     .container {
         padding: 0 16px;
     }
