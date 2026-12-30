@@ -3,7 +3,7 @@ from pathlib import Path
 import base64,hashlib,json,os,subprocess,sys,time,uuid
 from _e2e_state import assert_idle, clear_state, read_state, stream_state
 sys.stdout.reconfigure(encoding='utf8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe');APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe');C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 def adb(*args,check=True):return subprocess.run([A,*args],capture_output=True,text=True,encoding='utf8',errors='replace',check=check,timeout=20).stdout.strip()
 assert_idle(A,RUNNER,app_id=APP,allow_id_prefix='route-')

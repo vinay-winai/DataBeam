@@ -4,7 +4,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 from pathlib import Path
 import subprocess,os,hashlib,json,base64,uuid,time,sys
 R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';W.mkdir(exist_ok=True)
-ADB='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation';PEER=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe');CROC=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
+ADB=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe');APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation';PEER=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe');CROC=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 f=W/'pause-256MiB.bin';chunk=bytes(i%251 for i in range(1024*1024));h=hashlib.sha256()
 with f.open('wb') as out:
  for i in range(256):out.write(chunk);h.update(chunk)

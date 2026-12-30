@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess,sys,os,time,json,base64,uuid,hashlib
 from _e2e_state import assert_idle, read_state, stream_state
 sys.stdout.reconfigure(encoding='utf-8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe'
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe')
 P=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUN=P+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 PEER=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')

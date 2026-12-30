@@ -23,6 +23,7 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--sdk',type=Path,required=True)
     parser.add_argument('--ndk-version',default='28.2.13676358')
+    parser.add_argument('--arch',choices=('arm64','x86_64'),default='arm64',help='Target Android ABI (default: arm64)')
     tailcat = parser.add_mutually_exclusive_group()
     tailcat.add_argument('--tailcat', action='store_true', help='Build libcroc.so with Tailcat/DERP support (default)')
     tailcat.add_argument('--no-tailcat', dest='tailcat', action='store_false', help='Build a classic Croc engine for compatibility testing')
@@ -31,25 +32,30 @@ def main():
     mode.add_argument('--croc-only',action='store_true',help='Rebuild only libcroc.so when libdatabeam_android.so is already staged')
     mode.add_argument('--rust-only',action='store_true',help='Rebuild only libdatabeam_android.so when libcroc.so is already staged')
     args=parser.parse_args()
+    arch_specs = {
+        'arm64': ('arm64-v8a', 'aarch64-linux-android', 'aarch64_linux_android', 'aarch64-linux-android26-clang', 'arm64'),
+        'x86_64': ('x86_64', 'x86_64-linux-android', 'x86_64_linux_android', 'x86_64-linux-android26-clang', 'amd64'),
+    }
+    abi_dir, rust_target, env_suffix, clang_name, go_arch = arch_specs[args.arch]
     ndk=args.sdk/'ndk'/args.ndk_version
     prebuilt=ndk/'toolchains/llvm/prebuilt'/('windows-x86_64' if os.name=='nt' else 'linux-x86_64')
-    clang=prebuilt/'bin'/('aarch64-linux-android26-clang.cmd' if os.name=='nt' else 'aarch64-linux-android26-clang')
+    clang=prebuilt/'bin'/(clang_name+'.cmd' if os.name=='nt' else clang_name)
     if not clang.exists():raise SystemExit(f'Install NDK (side by side) {args.ndk_version} in Android Studio SDK Manager first: {clang}')
-    output=ANDROID/'app/src/main/jniLibs/arm64-v8a';output.mkdir(parents=True,exist_ok=True)
+    output=ANDROID/'app/src/main/jniLibs'/abi_dir;output.mkdir(parents=True,exist_ok=True)
     env=dict(os.environ)
     if args.croc_only:
         if not (output / 'libdatabeam_android.so').is_file():
-            raise SystemExit('--croc-only requires libdatabeam_android.so to already exist in jniLibs/arm64-v8a')
+            raise SystemExit(f'--croc-only requires libdatabeam_android.so to already exist in jniLibs/{abi_dir}')
     else:
-        env['CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER']=str(clang)
-        env['CC_aarch64_linux_android']=str(clang)
-        env['AR_aarch64_linux_android']=str(prebuilt/'bin'/('llvm-ar.exe' if os.name=='nt' else 'llvm-ar'))
+        env[f'CARGO_TARGET_{env_suffix.upper()}_LINKER']=str(clang)
+        env[f'CC_{env_suffix}']=str(clang)
+        env[f'AR_{env_suffix}']=str(prebuilt/'bin'/('llvm-ar.exe' if os.name=='nt' else 'llvm-ar'))
         run(['cargo','build','--manifest-path',ANDROID/'native/Cargo.toml','--locked',
-             '--features','descriptor-sources','--target','aarch64-linux-android','--release'],env=env,cwd=ROOT)
-        shutil.copy2(ANDROID/'native/target/aarch64-linux-android/release/libdatabeam_android.so',output)
+             '--features','descriptor-sources','--target',rust_target,'--release'],env=env,cwd=ROOT)
+        shutil.copy2(ANDROID/f'native/target/{rust_target}/release/libdatabeam_android.so',output)
     if args.rust_only:
         if not (output / 'libcroc.so').is_file():
-            raise SystemExit('--rust-only requires libcroc.so to already exist in jniLibs/arm64-v8a')
+            raise SystemExit(f'--rust-only requires libcroc.so to already exist in jniLibs/{abi_dir}')
         print('Native Rust engine built; reused existing libcroc.so.')
         return
     recipe=json.loads((ANDROID/'croc-engine.json').read_text())
@@ -106,7 +112,7 @@ def main():
     )
     for key, stamp_name, stale_message in patch_specs:
         apply_croc_patch(source, stamp_name, recipe[key], stale_message)
-    env.update(GOOS='android',GOARCH='arm64',CGO_ENABLED='1',CC=str(clang),GOTOOLCHAIN='go'+recipe['go_version'])
+    env.update(GOOS='android',GOARCH=go_arch,CGO_ENABLED='1',CC=str(clang),GOTOOLCHAIN='go'+recipe['go_version'])
     # The stable engine uses Android's unprivileged netmon fallback and bionic DNS via cgo.
     build_tags = [] if args.tailcat else ['-tags', 'croc_no_tailcat']
     run(['go','build',*build_tags,'-buildmode=pie','-trimpath','-buildvcs=false','-ldflags','-s -w -X github.com/schollz/croc/v11/src/cli.Version='+recipe['engine_version'],'-o',output/'libcroc.so','.'],env=env,cwd=source)

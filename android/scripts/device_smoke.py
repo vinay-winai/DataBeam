@@ -5,7 +5,7 @@ import argparse,base64,hashlib,json,os,re,subprocess,threading,time,uuid
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 WORK=ROOT/'android/.tools/smoke'
-ADB='X:/asproj/platform-tools/adb.exe'
+ADB=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe')
 APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
 CROC=str(ROOT/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 PEER=str(ROOT/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')

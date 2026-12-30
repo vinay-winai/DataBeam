@@ -5,7 +5,7 @@ import argparse,hashlib,json,os,re,shutil,subprocess,time,uuid,xml.etree.Element
 from _e2e_state import assert_idle
 
 ROOT=Path(__file__).resolve().parents[2]
-ADB='X:/asproj/platform-tools/adb.exe'
+ADB=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe')
 APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
 RUNNER='com.vinaywinai.databeam.SmokeInstrumentation'
 PEER=ROOT/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe'

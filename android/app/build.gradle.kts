@@ -13,6 +13,8 @@ val bundleGuide=tasks.register<BundleGuideAsset>("bundleGuide") {
 }
 val releaseSigningFile=rootProject.file(".tools/signing/release.properties")
 val releaseSigning=Properties().apply{if(releaseSigningFile.exists())releaseSigningFile.inputStream().use{load(it)}}
+val targetAbis=(providers.gradleProperty("abiFilters").orNull ?: "arm64-v8a")
+    .split(",").map{it.trim()}.filter{it.isNotEmpty()}
 android {
     namespace = "com.vinaywinai.databeam"
     compileSdk = 36
@@ -26,7 +28,7 @@ android {
         testInstrumentationRunner = "com.vinaywinai.databeam.SmokeInstrumentation"
         versionCode = 827
         versionName = "1.5.0"
-        ndk { abiFilters += "arm64-v8a" }
+        ndk { abiFilters += targetAbis }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     if(releaseSigningFile.exists())signingConfigs.create("publicRelease"){
@@ -61,8 +63,10 @@ androidComponents.onVariants {variant->variant.sources.assets?.addGeneratedSourc
 // Fail before packaging an APK whose transfer engines would be missing.
 val verifyEngines = tasks.register("verifyEngines") {
     doLast {
-        for (name in listOf("libdatabeam_android.so", "libcroc.so")) {
-            check(file("src/main/jniLibs/arm64-v8a/$name").isFile) { "Missing $name. Run python scripts/build.py --sdk <SDK path> first." }
+        for (abi in targetAbis) {
+            for (name in listOf("libdatabeam_android.so", "libcroc.so")) {
+                check(file("src/main/jniLibs/$abi/$name").isFile) { "Missing $abi/$name. Run python scripts/build.py --sdk <SDK path> first." }
+            }
         }
     }
 }

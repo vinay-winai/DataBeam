@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess,os,base64,json,uuid,hashlib,re,sys
 from _e2e_state import assert_idle, clear_state, read_state, stream_state
 sys.stdout.reconfigure(encoding='utf-8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation';C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe');APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation';C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 assert_idle(A,RUNNER,app_id=APP)
 token=uuid.uuid4().hex[:8];code='lan-'+token
 mib=int(sys.argv[1]) if len(sys.argv)>1 else 1

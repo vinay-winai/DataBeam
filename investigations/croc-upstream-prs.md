@@ -57,32 +57,37 @@ All 4 PRs are merged on upstream `schollz/croc` `main` (drop these hunks from `p
   - https://github.com/schollz/croc/pull/1580
   - PR body is stale from before rebase (old description overlapped with merged `#1568` and `#1569`). Actual diff is just `mc.ForceSetNearestDERP(derpRegion)` right after `mc.SetNetworkUp(true)` in `locoBackend.Start()` (`internal/tailcat/tailcat.go`, `+1 -0`) plus the `UPSTREAM.md` hash update. Verified against `tailscale.com@v1.106.8`: starts DERP TCP/TLS immediately instead of waiting on STUN/`netcheck`, keeps `ReSTUN`/direct P2P working, and is idempotent/race-safe. Not currently in DataBeam's patches — will be picked up automatically on the next bump.
 
-## Post-`v11.7.5` Commits Seen on Upstream `main` (Re-check at Bump)
+## Post-`v11.7.5` Commits Seen on Upstream `main` (Re-checked vs `ba5bb7c`, 51 commits ahead)
 
-- **#1579** (`297f450`) — `fix(croc): give first relay candidate a 6s authentication budget` (subsequently tightened in `#1581` to `localProbeReadTimeout + 1s`).
-- **#1581** (`e9fd1f8` / `fae3995`) — `refactor(croc): bound relay selection and consolidate data port handling` (caps concurrent local relay probes at 8, serializes room admission, changes `setRelayPorts` to return `error`, restricts probes to local unicast, splits failure debug logs; refactors `src/croc/relay_dial.go`).
-- Other fixes/changes seen on `main` past `v11.7.5`: `#1574` (`316ff41`, report receiver refusal clearly), `#1576` (`ad57826`, zero-chunk overwrite loop), `#1571` (`30b5c32`, nested `.gitignore`), `c0fb205` (retry counting, Tailcat cleanup, unified file filtering), `b91f9a5` (sender stalls & stdout cleanup), `55f6fd7` (atomic relay health PID files), `9c058ab` (`#1551`), and `615b291` (script-only `publish message` `.sh` → `.py`).
+- **#1579** (`297f450`, `Dking08`) — `fix(croc): give first relay candidate a 6s authentication budget` (preserved in `#1581` as `firstRelayCandidateTimeout = localProbeReadTimeout + time.Second` = `5s + 1s = 6s`; fallbacks remain `3s`).
+- **#1581** (`e9fd1f8` / `fae3995`, `schollz`) — `refactor(croc): bound relay selection and consolidate data port handling` (caps concurrent local relay probes at `8`, serializes room admission, changes `setRelayPorts` to return `error`, restricts probes to local unicast, splits failure debug logs; refactors `src/croc/relay_dial.go` around `relayRace` / `connectLocalRelayControlContext`). Commit explicitly notes: *"Physical Android and VPN testing remains outstanding."*
+- Other fixes/changes seen on `main` past `v11.7.5`: `#1544` (`--rename` leading dot), `#1548` / `2008063` / `#1552` / `#1583` / `3ccca46` / `#1592` (`c20f130`) (`--zip` fixes), `#1550` (`3bf4fa0`, remembered custom relay), `#1570` (`1c44a8e`, `CROC_SECRET` + remembered code on receive), `#1593` (`30555cc`, `--relay6` in receive command), `#1561` / `3c14e8c` (wildcard sends), `#1551` / `b91f9a5` (`--stdout` error reporting & cleanup), `#1574` (`316ff41`, receiver refusal), `#1591` (`99d8c9b`, sender refusal exit code), `#1576` (`ad57826`, zero-chunk overwrite loop), `#1571` (`30b5c32`, nested `.gitignore`), `c555701` / `69261fc` (symlinked cwd), `#1582` (`57f5cd2`, filename validation), `#1585` / `2569b52` (read-only resume/overwrite), `#1589` (`50be992`, empty-folder `--overwrite`/`--rename`), `28d0c95` (lower memory), `b2911fd` (deps), `c0fb205` (retry counting, Tailcat cleanup, unified file filtering), `55f6fd7` (atomic relay health PID files), `615b291` (publish message), `#1554` (Windows CI fail-fast).
 
 ## Batch 3 — New Candidates to Upstream (2026-12-30, from `croc-v11.7.5-local-relay-pass.patch`)
 
-General fixes added after `2026-12-28` that are not DataBeam-specific. Verify each against upstream `schollz/croc` `main` (especially `#1563`, `#1569`, `#1578`, `#1579`, `#1581`) before opening PRs so nothing overlaps with post-`v11.7.5` commits.
+General fixes added after `2026-12-28` that are not DataBeam-specific. All verified unfixed on upstream `schollz/croc` `main` (`ba5bb7c`).
 
-1. **PR-ready — Relay control handshake deadline (`src/croc/relay_dial.go`, `2cac66b`)**
-   - **Problem:** After `raceRelayTCP` connects (`12 s` dial timeout), `tcp.HandshakeTCPServerCapability` calls `c.Receive()` with no client-side deadline. Receiver is protected by `attemptCtx` (`3 s` in `connectReceiverPublicRelayControl`), but Sender passes `c.stop.ctx` (no deadline) and hangs indefinitely if WAN blackholes (no RST/FIN) during the PAKE relay handshake.
-   - **Upstream patch shape:** Wrap `tcp.HandshakeTCPServerCapability` in `context.WithTimeout(ctx, relayControlHandshakeTimeout)` (`12 s`) only when `ctx` has no deadline yet, returning `fmt.Errorf("relay handshake failed: i/o timeout: %w", handshakeErr)` on `context.DeadlineExceeded`. Include `TestRelayControlTimesOutPendingHandshake` (`src/croc/relay_dial_test.go`).
-   - **Server impact:** Client-only. Check `#1563`/`#1581` on `main` first to avoid duplicate work or `relay_dial.go` merge conflicts.
+1. **PR-ready (easiest) — Strip Windows IPv4 interface zones in `displayIP` (`src/croc/terminal_display.go`, `src/croc/terminal_display_test.go`, `78f4389`)**
+   - **Problem:** Windows can attach an interface zone (e.g., `169.254.83.107%Tailscale:55822`) to IPv4 link-local endpoints. `netip.ParseAddrPort` / `ParseAddr` reject IPv4 zones, so Croc prints `unknown` for direct peer addresses.
+   - **Upstream patch shape:** Strip `%zone` for IPv4 endpoints before `ParseAddrPort` / `ParseAddr` (~16 lines) + 2 test cases in `terminal_display_test.go`. Zero overlap with `#1581`.
+   - **Server impact:** Client-only.
 
-2. **PR-ready — `--local` peer discovery budget, early return on Croc reply, and 1x retry (`src/croc/croc.go`, `src/croc/relay_dial.go`, `e08bb61`)**
+2. **PR-ready — Relay control handshake deadline (`src/croc/relay_dial.go`, `2cac66b`)**
+   - **Problem:** After TCP connect succeeds, `tcp.HandshakeTCPServerCapability` (`authenticateTCPServer`) has no client-side deadline. Receiver's `RelayCandidates` loop already carries `#1579`/`#1581`'s `6 s` / `3 s` deadlines (`connectReceiverPublicRelayControl`), but Sender (and single-relay receive with no `RelayCandidates`) passes `c.stop.ctx` (no deadline) and hangs indefinitely if WAN blackholes (no RST/FIN) during the PAKE relay handshake.
+   - **Upstream patch shape:** Rebase onto `#1581`'s `connectRelayControlContext` (`race.run` + `route.connection`). Wrap `tcp.HandshakeTCPServerCapability` in `context.WithTimeout(ctx, relayControlHandshakeTimeout)` (`12 s`) **only when `!hasDeadline`** (leaves `#1579`/`#1581`'s `6 s`/`3 s` budgets completely untouched), returning `fmt.Errorf("relay handshake failed: i/o timeout: %w", handshakeErr)` on `context.DeadlineExceeded`. Include `TestRelayControlTimesOutPendingHandshake` (`src/croc/relay_dial_test.go`).
+   - **Server impact:** Client-only.
+
+3. **PR-ready — `--local` peer discovery budget, early return on Croc reply, and 1x retry (`src/croc/croc.go`, `src/croc/relay_dial.go`, `e08bb61`)**
    - **Problem:** `discoverReceivePeers` uses `200 ms`/`500 ms` even with `--local`, and non-Croc multicast traffic on `239.255.255.250:9999` (e.g., SSDP from routers/TVs) can end discovery before the Croc peer replies. On flaky Wi-Fi/hotspot links, a single local probe wave also misses healthy local relays.
    - **Upstream patch shape:** Keep non-`--local` at `200 ms`/`500 ms`; give `--local` `3 s` timeLimit / `3.5 s` timeout and return early only when `len(discoveredRelayAddresses(discoveries)) > 0`. Include `TestDiscoverReceivePeersOnlyLocalIgnoresNonCrocAndReturnsEarly`. Optionally send the `OnlyLocal` 1x retry (`250 ms` backoff) in a separate small hunk after checking `#1578`/`#1581`'s refactored `relay_dial.go`.
    - **Server impact:** Client-only.
 
-3. **Needs design check (issue/PR) — Android 11+ `netlinkrib` local discovery fallback (`src/croc/databeam_android_discovery.go`, `1e99bc5`)**
+4. **Needs design check (issue/PR) — Android 11+ `netlinkrib` local discovery fallback (`src/croc/databeam_android_discovery.go`, `1e99bc5`)**
    - **Problem:** SELinux blocks Go's `net.Interfaces()` (`netlinkrib`) for regular Android 11+ apps (`u0_a*`), breaking `peerdiscovery.Discover` / `--local` LAN discovery (while `adb shell` succeeds).
    - **Upstream patch shape:** Do **not** PR the `DATABEAM_ANDROID_LOCAL_IFACES` env var name. Check whether `tailscale.com/feature/androidbin` (already wired via merged `#1569`) or an optional interface-provider callback in `schollz/peerdiscovery`/`schollz/croc` can supply Android IPv4 multicast interfaces cleanly without env-var plumbing, and note IPv6 (`s.IPVersion == peerdiscovery.IPv6`) still needs a `netlinkrib`-free path if supported on Android 11+. Keep the non-`croc`/non-`ok` SSDP payload filter so `Limit=1` doesn't exit early on router/TV noise.
    - **Server impact:** Client-only (Android).
 
-4. **Optional (open issue first) — Separate local relay password from remote custom relay `--pass` (`src/croc/local_relay.go`, `src/croc/croc.go`, `d959e93`, `230b1c1`)**
+5. **Optional (open issue first) — Separate local relay password from remote custom relay `--pass` (`src/croc/local_relay.go`, `src/croc/croc.go`, `d959e93`, `230b1c1`)**
    - **Problem:** When a sender runs with a custom remote relay password (`--pass`), the embedded local relay reuses that same secret across control, data channels, and reconnects, requiring receivers on LAN/direct Wi-Fi to share the remote relay secret (or risking leaking it).
    - **Upstream patch shape:** Do **not** PR `DATABEAM_CROC_LOCAL_RELAY_PASS` directly. Only propose upstream if framed as an upstream-friendly feature/security improvement (e.g., flag or optional ephemeral local relay secret exchanged separately). Otherwise keep DataBeam-only.
 
@@ -90,11 +95,19 @@ General fixes added after `2026-12-28` that are not DataBeam-specific. Verify ea
 
 ## Next Engine Bump Checklist (After Next Tagged `schollz/croc` Release)
 
+- **Runtime risks to verify (low; no app breakage expected — `v1.5.0` stays pinned to `v11.7.5`):**
+  - **`#1581` (`fae3995`) local-relay probe changes:** Restricts probes to local unicast, caps concurrency at `8`, and changes `setRelayPorts` to return an error. Because `schollz` explicitly noted physical Android + VPN testing is still outstanding, re-run `lan_direct_smoke`, `pairing_lan_e2e`, and `croc_matrix_e2e` on real Android + VPN/Tailscale.
+  - **`#1579` / `#1581` (`6 s` primary candidate budget):** Receiver candidate #0 now waits up to `6 s` instead of `3 s` before falling back (slower failover when candidate #0 is unreachable, e.g., `croc1.neveda.com.br` on a manual code); confirm `croc_matrix_e2e` and our `7 s` no-join message stay comfortable.
+  - **`#1556` (server-side change):** Update OCI relays (ESM + personal) during the bump.
+  - **Low-risk checks (unlikely to affect DataBeam):** `#1550`/`#1570` change *remembered* relay/code CLI state (DataBeam always passes explicit `--relay` + `CROC_SECRET`); `#1574`/`#1591` change refusal error/exit handling (DataBeam passes `--yes` and checks SAS refusals explicitly — quick check that error strings still match); `#1593` only adds `--relay6` to printed receive commands; `#1580` (`ForceSetNearestDERP`) speeds up Tailcat startup.
+- **Expected patch rebase conflicts (manual cleanup — mostly dropping merged/superseded hunks):**
+  - **Heavy:** `src/croc/relay_dial.go` (drop `croc-v11.6.8-android-local-route.patch`'s disposable-room probe + `51b32d8`, rebase `2cac66b` onto `relayRace`), `src/croc/croc.go`, `src/tcp/tcp.go`, `src/comm/comm.go`, `internal/tailcat/tailcat.go` + `netmon_*.go` (drop `#1568`/`#1569` + dead `#1566`).
+  - **Light/moderate:** `src/cli/cli.go`, `src/croc/staged_transport.go`, `src/croc/bundle.go`, `src/utils/utils.go`.
 - **Re-analyze ALL commits on `schollz/croc` between `v11.7.5` and the new release tag before rebasing and purging `patches/`.** Review every new commit, PR, and refactor against our patch stack (not just the PRs listed above) so any upstream fix that supersedes a DataBeam workaround is dropped and `patches/` is trimmed to the minimum.
-- Drop merged `#1556`–`#1559`, `#1567`, `#1568`, `#1569`, `croc-v11.6.8-android-local-route.patch`'s disposable-room probe (replaced by merged `#1578`), dead `pickregion.go` nil guard (`#1566`), and redundant `tcpip.TCPRecovery(0)`.
-- Confirm `#1580` (`ForceSetNearestDERP(derpRegion)`), `#1579`/`#1581` (checking any `src/croc/relay_dial.go` refactor conflicts), and the `U+202F` filename fix are included in the tagged release.
+- Drop merged `#1556`–`#1559`, `#1567`, `#1568`, `#1569`, `croc-v11.6.8-android-local-route.patch`'s disposable-room probe (replaced by merged `#1578`), `51b32d8`, dead `pickregion.go` nil guard (`#1566`), and redundant `tcpip.TCPRecovery(0)`.
+- Confirm `#1580` (`ForceSetNearestDERP(derpRegion)`), `#1579`/`#1581`, and the `U+202F` filename fix are included in the tagged release.
 - Bound `receiveControlFrameWithTimeouts` (or adopt upstream's absolute deadline) and tighten `isPostAuthReset`'s `"eof"` match.
-- Check whether any Batch 3 items (`2cac66b`, `e08bb61`, `1e99bc5`, `d959e93`/`230b1c1`) merged upstream or were superseded by `#1563`/`#1578`/`#1579`/`#1581`; drop merged hunks and keep only DataBeam env wiring (`DATABEAM_CROC_LOCAL_RELAY_PASS`, `DATABEAM_ANDROID_LOCAL_IFACES`) if still needed.
+- Check whether any Batch 3 items (`78f4389`, `2cac66b`, `e08bb61`, `1e99bc5`, `d959e93`/`230b1c1`) merged upstream or were superseded by later commits; drop merged hunks and keep unmerged ones (plus DataBeam env wiring `DATABEAM_CROC_LOCAL_RELAY_PASS`, `DATABEAM_ANDROID_LOCAL_IFACES`) until upstream merges them.
 - Rebuild Desktop (`prepare_croc.py --target host`) and Android (`android/scripts/build.py --sdk <path> --croc-only`), and update OCI relays (ESM + personal) for `#1556`'s server-side change.
 
 ## DataBeam-Only Patches (Do Not PR Upstream)

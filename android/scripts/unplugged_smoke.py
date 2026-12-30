@@ -1,12 +1,16 @@
-"""Real battery-powered receive: start through the app UI, then survive USB removal."""
+"""Battery-powered receive: start through the app UI, then survive USB removal (or --simulate-unplug)."""
 from pathlib import Path
-import subprocess,sys,os,time,json,hashlib,uuid,re,shlex,xml.etree.ElementTree as ET,psutil
+import argparse,subprocess,sys,os,time,json,hashlib,uuid,re,shlex,xml.etree.ElementTree as ET,psutil
 from _e2e_state import _service_active, assert_idle, read_state
 sys.stdout.reconfigure(encoding='utf-8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';P=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=P+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--simulate-unplug',action='store_true',help='Simulate battery unplug via dumpsys battery unplug (always reset in finally)')
+ARGS=parser.parse_args()
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe');P=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam.preview');RUNNER=P+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe');fixture=W/'background-512MiB.bin'
+if not fixture.is_file():raise SystemExit(f'Missing fixture: {fixture} (run background_smoke.py first)')
 token=uuid.uuid4().hex[:8];code='battery-'+token
-while hashlib.sha256(code.encode()).digest()[-1]%4!=0:code+='x'
+while int.from_bytes(hashlib.sha256(code.encode()).digest(),'big')%2520!=0:code+='x'
 def adb(*args,check=True):return subprocess.run([A,*args],capture_output=True,text=True,encoding='utf-8',errors='replace',check=check,timeout=15).stdout
 def state():
  return read_state(A,RUNNER)
@@ -18,11 +22,11 @@ def click(predicate,last=False):
  node=nodes[-1 if last else 0];x1,y1,x2,y2=map(int,re.findall(r'\d+',node.get('bounds')))
  adb('shell','input','tap',str((x1+x2)//2),str((y1+y2)//2))
 with fixture.open('rb') as file:expected=hashlib.file_digest(file,'sha256').hexdigest()
-record=dict(code=code,expected_sha256=expected,source=str(fixture),unplugged=False)
+record=dict(code=code,expected_sha256=expected,source=str(fixture),unplugged=False,simulated_unplug=ARGS.simulate_unplug)
 def journal():
  (W/('battery-'+token+'-events.json')).write_text(json.dumps(record,indent=2),encoding='utf-8')
 log=(W/('battery-'+token+'-sender.log')).open('w',encoding='utf-8')
-sender=None;paused=False
+sender=None;paused=False;battery_simulated=False
 try:
  assert_idle(A,RUNNER,app_id=P)
  sender=subprocess.Popen([C,'--yes','--ignore-stdin','--relay','1.getcroc.com:9009','--throttleUpload','10m','send','--',str(fixture)],env=dict(os.environ,CROC_SECRET=code),stdout=log,stderr=log)
@@ -51,14 +55,20 @@ try:
  # Save only our notification record, never other apps' notification contents.
  (W/('battery-'+token+'-notification.txt')).write_text(ours.split('\n\n',1)[0][:10000],encoding='utf-8')
  adb('shell','input','keyevent','3');adb('shell','input','keyevent','223')
- psutil.Process(sender.pid).suspend();paused=True
- record['sender_paused_until_usb_removed']=True
- journal()
- print('READY_TO_UNPLUG: sender paused until USB is removed; phone locked; progress notification verified.',flush=True)
+ if ARGS.simulate_unplug:
+  battery_simulated=True
+  adb('shell','dumpsys','battery','unplug')
+  record['unplugged']=True;journal()
+  print('SIMULATED_UNPLUG: dumpsys battery unplug active; phone locked; continuing transfer.',flush=True)
+ else:
+  psutil.Process(sender.pid).suspend();paused=True
+  record['sender_paused_until_usb_removed']=True
+  journal()
+  print('READY_TO_UNPLUG: sender paused until USB is removed; phone locked; progress notification verified.',flush=True)
  deadline=time.monotonic()+260;disconnected_at=None;completed=False
  while time.monotonic()<deadline:
   connected=adb('get-state',check=False).strip()=='device'
-  if not connected and disconnected_at is None:
+  if not ARGS.simulate_unplug and not connected and disconnected_at is None:
    disconnected_at=time.monotonic();record['unplugged']=True
    journal()
    psutil.Process(sender.pid).resume();paused=False
@@ -66,9 +76,9 @@ try:
   if sender.poll() is not None:
    assert sender.returncode==0,'Desktop sender failed; inspect sender log'
    if not completed:
-    completed=True;record['sender_finished_on_battery']=not connected
+    completed=True;record['sender_finished_on_battery']=ARGS.simulate_unplug or not connected
     journal()
-    print('TRANSFER_FINISHED: reconnect USB for saved-file verification.',flush=True)
+    if not ARGS.simulate_unplug:print('TRANSFER_FINISHED: reconnect USB for saved-file verification.',flush=True)
    if connected and not _service_active(A,P,assume_active_on_error=True):
     saved=state()
     if saved.get('code') not in (None,'',code):
@@ -87,8 +97,14 @@ try:
   assert actual==expected,'Saved download hash mismatch'
  record.update(status='PASS',saved_files=list(published),sha256=expected,route=saved.get('route'))
  (W/('battery-'+token+'-verified.json')).write_text(json.dumps(record,indent=2),encoding='utf-8')
- print('PASS physical USB unplug, locked-screen battery transfer, foreground progress notification, automatic saving and SHA256',expected,flush=True)
+ mode_label='simulated battery unplug' if ARGS.simulate_unplug else 'physical USB unplug'
+ print(f'PASS {mode_label}, locked-screen battery transfer, foreground progress notification, automatic saving and SHA256',expected,flush=True)
 finally:
- if paused and sender is not None and sender.poll() is None:psutil.Process(sender.pid).resume()
- if sender is not None and sender.poll() is None:sender.terminate()
- log.close()
+ try:
+  if battery_simulated:adb('shell','dumpsys','battery','reset')
+ except Exception as exc:
+  print(f'WARNING: dumpsys battery reset failed: {exc}',flush=True)
+ finally:
+  if paused and sender is not None and sender.poll() is None:psutil.Process(sender.pid).resume()
+  if sender is not None and sender.poll() is None:sender.terminate()
+  log.close()

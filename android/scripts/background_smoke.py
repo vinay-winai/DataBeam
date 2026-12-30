@@ -5,9 +5,9 @@ sys.stdout.reconfigure(encoding='utf-8')
 from _e2e_state import assert_idle, stream_state
 
 R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke'
-A='X:/asproj/platform-tools/adb.exe';C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
+A=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe');C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe')
 P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')
-APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
+APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam.preview')
 RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 MIB=512
 block=bytes(i%251 for i in range(32768))*32
@@ -20,8 +20,13 @@ assert_idle(A,RUNNER,app_id=APP)
 checks=[tuple(arg.split(':')) for arg in sys.argv[1:]] or [(m,d) for m in ['Sendme','EasySendMe','Croc'] for d in ['receive','send']]
 for mode,direction in checks:
  token=uuid.uuid4().hex[:8];procs=[];files=[];ports=[];phone=None
- test_mib=1 if direction=='send' and mode!='Croc' else MIB
- test_hash=hashlib.sha256(block).hexdigest() if test_mib==1 else expected
+ test_mib=int(os.environ.get('DATABEAM_BG_SEND_MIB','128')) if direction=='send' and mode!='Croc' else MIB
+ if not 1<=test_mib<=1024:raise SystemExit(f'DATABEAM_BG_SEND_MIB must be in 1..1024, got {test_mib}')
+ test_hash=expected
+ if test_mib!=MIB:
+  send_digest=hashlib.sha256()
+  for _ in range(test_mib):send_digest.update(block)
+  test_hash=send_digest.hexdigest()
  def spawn(args,name,pipe=False,env=None):
   log=(W/(token+'-'+name+'.log')).open('w',encoding='utf-8');files.append(log)
   p=subprocess.Popen(args,stdout=subprocess.PIPE if pipe else log,stderr=log,text=True,env=env);procs.append(p);return p

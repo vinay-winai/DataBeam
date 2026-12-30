@@ -1,0 +1,155 @@
+name: Android Emulator Smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 0'
+  push:
+    branches:
+      - main
+    paths:
+      - 'android/**'
+      - 'patches/**'
+      - 'third_party/sendme/**'
+      - '.github/workflows/android-emulator.yml'
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'patches/**'
+      - 'third_party/sendme/**'
+      - '.github/workflows/android-emulator.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  emulator-smoke:
+    name: SmokeInstrumentation (API 34 x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-linux-android
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "android/native -> target"
+
+      - name: Cache Android SDK packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-36
+            /usr/local/lib/android/sdk/build-tools/36.0.0
+            /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: android-sdk-linux-p36-bt36.0.0-ndk28.2.13676358
+
+      - name: Configure JDK 17 and Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${JAVA_HOME_17_X64:-}" ] || [ ! -x "${JAVA_HOME_17_X64}/bin/java" ]; then
+            sudo apt-get update
+            sudo apt-get install -y openjdk-17-jdk-headless
+            JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
+          else
+            JAVA_HOME="${JAVA_HOME_17_X64}"
+          fi
+          echo "JAVA_HOME=${JAVA_HOME}" >> "${GITHUB_ENV}"
+          echo "${JAVA_HOME}/bin" >> "${GITHUB_PATH}"
+
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+
+          missing=()
+          [ -x "${SDK_ROOT}/platform-tools/adb" ] || missing+=("platform-tools")
+          [ -f "${SDK_ROOT}/platforms/android-36/android.jar" ] || missing+=("platforms;android-36")
+          [ -x "${SDK_ROOT}/build-tools/36.0.0/apksigner" ] || missing+=("build-tools;36.0.0")
+          [ -x "${SDK_ROOT}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang" ] || missing+=("ndk;28.2.13676358")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "${SDKMANAGER}" ]; then
+              SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f -executable 2>/dev/null | head -n 1 || true)"
+            fi
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --install "${missing[@]}"
+          fi
+
+      - name: Cache Android x86_64 Croc engine
+        id: android-croc-x86-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            android/app/src/main/jniLibs/x86_64/libcroc.so
+            android/.tools/croc/*.zip
+          key: android-croc-x86_64-1.27.4-ndk28.2.13676358-${{ hashFiles('android/croc-engine.json', 'android/scripts/build.py', 'patches/**') }}
+          restore-keys: |
+            android-croc-x86_64-1.27.4-ndk28.2.13676358-
+
+      - name: Build x86_64 Android native engines
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.android-croc-x86-cache.outputs.cache-hit }}" = "true" ] && [ -s "android/app/src/main/jniLibs/x86_64/libcroc.so" ]; then
+            python android/scripts/build.py --sdk "${ANDROID_HOME}" --arch x86_64 --rust-only
+          else
+            python android/scripts/build.py --sdk "${ANDROID_HOME}" --arch x86_64
+          fi
+
+      - name: Cache Gradle artifacts
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: false
+
+      - name: Build preview debug and androidTest APKs (x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          ./android/gradlew -p android testDebugUnitTest assembleDebug assembleDebugAndroidTest -Ppreview=true -PabiFilters=x86_64 --console=plain
+
+      - name: Run standalone SmokeInstrumentation suites on emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: bash android/scripts/run_emulator_smoke.sh

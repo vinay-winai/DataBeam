@@ -1,0 +1,139 @@
+name: Desktop Smoke (Linux & macOS)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 0'
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'patches/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'third_party/sendme/**'
+      - 'scripts/prepare_croc.py'
+      - '.github/workflows/desktop-smoke.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  desktop-smoke:
+    name: Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Cache prepared Croc payload
+        id: croc-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/croc-bundle
+            target/croc-build/*.zip
+          key: croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          restore-keys: |
+            croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-
+
+      - name: Build patched host Croc engine
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        run: python scripts/prepare_croc.py --target host
+
+      - name: Install Linux build and Xvfb dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libglib2.0-dev \
+            libgtk-3-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxdo-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            mesa-common-dev \
+            libgl1-mesa-dri \
+            xvfb
+
+      - name: Run loopback Croc end-to-end transfer test
+        shell: bash
+        run: |
+          set -euo pipefail
+          CROC_BIN="$(find target/croc-bundle -maxdepth 2 -type f -name croc | head -n 1)"
+          test -x "${CROC_BIN}"
+          DATABEAM_CROC_TEST_BINARY="${PWD}/${CROC_BIN}" \
+            cargo test --locked --bin databeam basic_mode_live_transfer_e2e -- --ignored --nocapture
+
+      - name: Build DataBeam binary
+        run: cargo build --locked --bin databeam
+
+      - name: Smoke-launch Linux GUI under Xvfb
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_CFG="$(mktemp -d)"
+          trap 'rm -rf "${TMP_CFG}"' EXIT
+          DATABEAM_SETTINGS_FILE="${TMP_CFG}/settings.json" \
+            LIBGL_ALWAYS_SOFTWARE=1 \
+            xvfb-run -a ./target/debug/databeam >"${TMP_CFG}/app.log" 2>&1 &
+          APP_PID=$!
+          sleep 5
+          if ! kill -0 "${APP_PID}" 2>/dev/null; then
+            echo "DataBeam exited early under Xvfb:" >&2
+            cat "${TMP_CFG}/app.log" >&2
+            wait "${APP_PID}" || true
+            exit 1
+          fi
+          kill "${APP_PID}" 2>/dev/null || true
+          wait "${APP_PID}" || true
+          echo "Linux Xvfb startup smoke passed."
+
+      - name: Verify macOS binary linkage
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x target/debug/databeam
+          otool -L target/debug/databeam

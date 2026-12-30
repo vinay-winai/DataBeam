@@ -5,7 +5,7 @@ from urllib.parse import unquote,urlparse
 sys.stdout.reconfigure(encoding='utf8')
 from _e2e_state import assert_idle, stream_state
 
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe');APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam')
 RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation'
 C=str(R/'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe');P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe')
 block=bytes(i%251 for i in range(32768))*32;large=hashlib.sha256()

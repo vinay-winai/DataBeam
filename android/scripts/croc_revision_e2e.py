@@ -15,7 +15,7 @@ from urllib.parse import quote, unquote
 from _e2e_state import approve_pc_sas_matching_phone, assert_idle, read_state, stream_state
 
 ROOT = Path(__file__).resolve().parents[2]
-ADB = 'X:/asproj/platform-tools/adb.exe'
+ADB = os.environ.get('ADB','X:/asproj/platform-tools/adb.exe')
 APP = os.environ.get('DATABEAM_TEST_PACKAGE', 'com.vinaywinai.databeam')
 RUNNER = f'{APP}.test/com.vinaywinai.databeam.SmokeInstrumentation'
 CROC = ROOT / 'target/croc-bundle/x86_64-pc-windows-msvc/croc.exe'

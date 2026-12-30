@@ -1,7 +1,7 @@
 from pathlib import Path
 import subprocess,json,base64,os,uuid,sys
 sys.stdout.reconfigure(encoding='utf-8')
-R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A='X:/asproj/platform-tools/adb.exe';APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation';P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe');file=W/'pause-256MiB.bin';token='changed-'+uuid.uuid4().hex[:8];procs=[]
+R=Path(__file__).resolve().parents[2];W=R/'android/.tools/smoke';A=os.environ.get('ADB','X:/asproj/platform-tools/adb.exe');APP=os.environ.get('DATABEAM_TEST_PACKAGE','com.vinaywinai.databeam');RUNNER=APP+'.test/com.vinaywinai.databeam.SmokeInstrumentation';P=str(R/'android/native/target/x86_64-pc-windows-msvc/debug/examples/peer.exe');file=W/'pause-256MiB.bin';token='changed-'+uuid.uuid4().hex[:8];procs=[]
 log=(W/(token+'-peer.log')).open('w')
 def sender(cache):
  p=subprocess.Popen([P,'send',str(file),str(W/cache)],stdout=subprocess.PIPE,stderr=log,text=True);procs.append(p)
