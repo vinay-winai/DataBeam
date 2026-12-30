@@ -79,6 +79,7 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache prepared Croc payload
@@ -86,11 +87,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            target/croc-bundle/x86_64-pc-windows-msvc
+            target/croc-bundle
             target/croc-build/*.zip
-          key: croc-x86_64-pc-windows-msvc-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          key: croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
           restore-keys: |
-            croc-x86_64-pc-windows-msvc-1.27.4-
+            croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-
 
       - name: Build patched Croc engine
         if: steps.croc-cache.outputs.cache-hit != 'true'
@@ -175,7 +176,7 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: macos-${{ matrix.arch }}
+          shared-key: ${{ matrix.arch == 'aarch64' && 'desktop' || 'desktop-macos-x64' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache prepared Croc payload
@@ -183,11 +184,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            target/croc-bundle/${{ matrix.rust_target }}
+            target/croc-bundle
             target/croc-build/*.zip
-          key: croc-${{ matrix.rust_target }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          key: ${{ matrix.arch == 'aarch64' && format('croc-host-{0}-{1}-1.27.4-{2}', runner.os, runner.arch, hashFiles('patches/**', 'scripts/prepare_croc.py')) || format('croc-{0}-1.27.4-{1}', matrix.rust_target, hashFiles('patches/**', 'scripts/prepare_croc.py')) }}
           restore-keys: |
-            croc-${{ matrix.rust_target }}-1.27.4-
+            ${{ matrix.arch == 'aarch64' && format('croc-host-{0}-{1}-1.27.4-', runner.os, runner.arch) || format('croc-{0}-1.27.4-', matrix.rust_target) }}
 
       - name: Build patched Croc engine
         if: steps.croc-cache.outputs.cache-hit != 'true'
@@ -347,6 +348,7 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache prepared Croc payload
@@ -354,11 +356,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            target/croc-bundle/${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
+            target/croc-bundle
             target/croc-build/*.zip
-          key: croc-${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          key: croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
           restore-keys: |
-            croc-${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}-1.27.4-
+            croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-
 
       - name: Build patched Croc engine
         if: steps.croc-cache.outputs.cache-hit != 'true'
@@ -472,6 +474,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "android/native -> target"
+          shared-key: android-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache Android SDK packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6

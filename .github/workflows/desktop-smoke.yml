@@ -58,6 +58,9 @@ jobs:
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache prepared Croc payload
         id: croc-cache
@@ -136,3 +139,15 @@ jobs:
           set -euo pipefail
           test -x target/debug/databeam
           otool -L target/debug/databeam
+
+      - name: Cache cargo-bundle for releases
+        if: github.ref == 'refs/heads/main'
+        id: cargo-bundle-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/cargo-bundle
+          key: cargo-bundle-${{ runner.os }}-${{ runner.arch }}-0.12.0
+
+      - name: Seed cargo-bundle cache for releases
+        if: github.ref == 'refs/heads/main' && steps.cargo-bundle-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-bundle --version 0.12.0 --locked
