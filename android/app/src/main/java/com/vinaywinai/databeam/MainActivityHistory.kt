@@ -637,11 +637,10 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
                 }.onFailure{alert(it.message ?: "Could not resume")}
             }
             if(!allowNow && !NetworkStatus.isDeviceOnline(this)){
-                if(browserPublic==null){
-                    confirmOfflineLan{startResume(true)}
-                } else {
-                    ensureOnlineForTransfer(false)
-                }
+                confirmOfflineLan(
+                    onContinue=if(browserPublic==null) ({startResume(true)}) else null,
+                    onTryOnline={startResume(false)},
+                )
                 return@setPositiveButton
             }
             startResume(false)

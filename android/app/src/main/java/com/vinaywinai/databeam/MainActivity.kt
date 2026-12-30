@@ -41,7 +41,8 @@ class MainActivity:ComponentActivity() {
     internal var sendBarHotspotCard:LinearLayout?=null
     internal var sendBarHotspotControls:HotspotCardControls?=null
     internal var sendBarHotspotStarting=false
-    internal var offlineLanDialog:AlertDialog?=null
+    internal var offlineLanDialog:Dialog?=null
+    internal var enginePickerDialog:Dialog?=null
     internal var qrDialog:AlertDialog?=null
     internal var reconnectDialog:AlertDialog?=null
     internal var resumeDialog:AlertDialog?=null
@@ -193,27 +194,64 @@ class MainActivity:ComponentActivity() {
         )
         return false
     }
-    internal fun confirmOfflineLan(onContinue:()->Unit){
+    internal fun confirmOfflineLan(
+        onContinue:(()->Unit)?,
+        onTryOnline:(()->Unit)?=null,
+    ){
         if(offlineLanDialog?.isShowing==true)return
         val isBasic=AppSettings.isBasicProfile(this)
-        offlineLanDialog=AlertDialog.Builder(this)
-            .setTitle(if(isBasic)"You're offline" else "Device is offline")
-            .setMessage(
-                if(isBasic)"If the other device is on the same Wi-Fi network, you can transfer directly without internet."
-                else "If the other device is on the same Wi-Fi/LAN network, you can continue directly over LAN."
-            )
-            .setNegativeButton("Cancel"){_,_->pairingState.clearPendingTarget()}
-            .setPositiveButton("Continue on LAN"){_,_->
-                if(pairingState.pendingTargetId.isNotEmpty()){
-                    pairingState.pendingTargetAtMs=SystemClock.elapsedRealtime()
+        val unvalidatedUnderVpn=onTryOnline!=null && NetworkStatus.onlineCheck(this)==NetworkStatus.OnlineCheck.UNVALIDATED_UNDER_VPN
+        if(onContinue==null && !unvalidatedUnderVpn){
+            ensureOnlineForTransfer(false)
+            return
+        }
+        val title=when{
+            isBasic->"No internet detected"
+            unvalidatedUnderVpn->"No validated internet connection"
+            else->"Device is offline"
+        }
+        val body=when{
+            onContinue==null && isBasic->"Your Wi-Fi doesn't seem to have internet right now. You can still try online if this network blocks connectivity checks."
+            onContinue==null->"Your VPN or underlying Wi-Fi/mobile network is unvalidated. You can still try online if this network blocks connectivity checks."
+            unvalidatedUnderVpn && isBasic->"Your Wi-Fi doesn't seem to have internet right now. You can continue on the same Wi-Fi without internet, or try online anyway."
+            unvalidatedUnderVpn->"Your VPN or underlying Wi-Fi/mobile network is unvalidated. Continue directly over LAN, or try online anyway if your network blocks connectivity checks."
+            isBasic->"If the other device is on the same Wi-Fi network, you can transfer directly without internet."
+            else->"If the other device is on the same Wi-Fi/LAN network, you can continue directly over LAN."
+        }
+        offlineLanDialog=showPairedSheet(
+            title=title,
+            onCancel={pairingState.clearPendingTarget()},
+            onDismiss={d->if(offlineLanDialog===d)offlineLanDialog=null},
+        ){sheet,d->
+            sheet.addView(TextView(this).apply{
+                text=body
+                textSize=14f
+                setTextColor(ThemeTokens.textSecondary)
+                setLineSpacing(0f,1.2f)
+            },LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(16)})
+            if(onContinue!=null){
+                button(sheet,if(isBasic)"Continue on same Wi-Fi" else "Continue on LAN",emphasized=true){
+                    d.dismiss()
+                    if(pairingState.pendingTargetId.isNotEmpty()){
+                        pairingState.pendingTargetAtMs=SystemClock.elapsedRealtime()
+                    }
+                    onContinue()
                 }
-                onContinue()
             }
-            .create().also{d->
-                d.setOnDismissListener{if(offlineLanDialog===d)offlineLanDialog=null}
-                d.setOnCancelListener{pairingState.clearPendingTarget()}
-                d.show()
+            if(unvalidatedUnderVpn && onTryOnline!=null){
+                button(sheet,"Try online anyway",emphasized=(onContinue==null)){
+                    d.dismiss()
+                    if(pairingState.pendingTargetId.isNotEmpty()){
+                        pairingState.pendingTargetAtMs=SystemClock.elapsedRealtime()
+                    }
+                    onTryOnline()
+                }
             }
+            button(sheet,"Cancel"){
+                pairingState.clearPendingTarget()
+                d.dismiss()
+            }.apply{applyTone(ButtonTone.GHOST)}
+        }
     }
     internal fun offlineLanReceiveMode(mode:String,rawCode:String):String?{
         val trimmed=rawCode.trim()
@@ -459,7 +497,92 @@ class MainActivity:ComponentActivity() {
     }
     internal fun contrastInk(color:Int):Int=ThemeTokens.contrastInk(color)
     internal fun spinnerAdapter(items:List<String>)=
-        ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,items)
+        object:ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,items){
+            override fun getDropDownView(position:Int,convertView:View?,parent:ViewGroup):View{
+                val tv=(super.getDropDownView(position,convertView,parent) as TextView)
+                tv.setTextColor(ink)
+                tv.textSize=14.5f
+                tv.setPadding(dp(16),dp(13),dp(16),dp(13))
+                tv.background=rippleRounded(Color.TRANSPARENT,radiusDp=10)
+                return tv
+            }
+        }
+    internal fun styleSpinnerPopup(spinner:Spinner){
+        spinner.setPopupBackgroundDrawable(cardSurface(ThemeTokens.bgCard,radiusDp=14))
+        spinner.dropDownVerticalOffset=dp(4)
+    }
+    private fun showEnginePickerSheet(){
+        if(enginePickerDialog?.isShowing==true)return
+        val curIndex=mode.selectedItemPosition
+        val count=mode.count
+        enginePickerDialog=showPairedSheet(
+            title="Transfer engine",
+            onDismiss={d->if(enginePickerDialog===d)enginePickerDialog=null},
+        ){sheet,d->
+            for(i in 0 until count){
+                val name=mode.getItemAtPosition(i)?.toString().orEmpty()
+                val selected=i==curIndex
+                val accent=engineAccent(name)
+                val rowBg=if(selected){
+                    rippleRounded(ThemeTokens.bgCardHover,radiusDp=12,strokeColor=accent)
+                }else{
+                    rippleRounded(ThemeTokens.bgInput,radiusDp=12,strokeColor=ThemeTokens.borderSubtle)
+                }
+                val itemRow=LinearLayout(this).apply{
+                    orientation=LinearLayout.HORIZONTAL
+                    gravity=Gravity.CENTER_VERTICAL
+                    setPadding(dp(14),dp(12),dp(14),dp(12))
+                    background=rowBg
+                    isClickable=true
+                    isFocusable=true
+                    setOnClickListener{
+                        if(i!=curIndex)mode.setSelection(i)
+                        d.dismiss()
+                    }
+                }
+                val dot=View(this).apply{
+                    background=android.graphics.drawable.GradientDrawable().apply{
+                        shape=android.graphics.drawable.GradientDrawable.OVAL
+                        setColor(accent)
+                    }
+                }
+                itemRow.addView(dot,LinearLayout.LayoutParams(dp(10),dp(10)).apply{marginEnd=dp(12)})
+                val textCol=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+                val titleLine=LinearLayout(this).apply{
+                    orientation=LinearLayout.HORIZONTAL
+                    gravity=Gravity.CENTER_VERTICAL
+                }
+                titleLine.addView(TextView(this).apply{
+                    text=name
+                    textSize=15f
+                    setTextColor(ink)
+                    setTypeface(typeface,android.graphics.Typeface.BOLD)
+                },LinearLayout.LayoutParams(-2,-2).apply{marginEnd=dp(8)})
+                if(selected){
+                    titleLine.addView(TextView(this).apply{
+                        text="Active"
+                        textSize=10.5f
+                        setTextColor(accent)
+                        setTypeface(typeface,android.graphics.Typeface.BOLD)
+                        setPadding(dp(7),dp(2),dp(7),dp(2))
+                        background=android.graphics.drawable.GradientDrawable().apply{
+                            setColor((0x28 shl 24) or (accent and 0x00FFFFFF))
+                            cornerRadius=dp(999).toFloat()
+                        }
+                    },LinearLayout.LayoutParams(-2,-2))
+                }
+                textCol.addView(titleLine,LinearLayout.LayoutParams(-1,-2))
+                textCol.addView(TextView(this).apply{
+                    text=EngineOptions.summary(name)
+                    textSize=12f
+                    setTextColor(ThemeTokens.textSecondary)
+                },LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(3)})
+                itemRow.addView(textCol,LinearLayout.LayoutParams(0,-2,1f))
+                sheet.addView(itemRow,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(8)})
+            }
+            button(sheet,"Cancel"){d.dismiss()}.apply{applyTone(ButtonTone.GHOST)}
+        }
+    }
     internal fun Spinner.onItemSelected(onSelect:(Int)->Unit){
         onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
             override fun onNothingSelected(parent:AdapterView<*>?){}
@@ -1025,11 +1148,13 @@ class MainActivity:ComponentActivity() {
         val enginePicker=row(engine).apply{gravity=Gravity.CENTER_VERTICAL}
         mode=object:Spinner(this@MainActivity){
             override fun performClick():Boolean {
+                if(!isEnabled)return true
                 if(count<=1){
                     showTopToast("Only 1 engine is enabled. Enable others in Settings.")
                     return true
                 }
-                return super.performClick()
+                showEnginePickerSheet()
+                return true
             }
         }.apply{
             adapter=spinnerAdapter(engines)
@@ -1311,6 +1436,7 @@ class MainActivity:ComponentActivity() {
         this.historyFiltersRow=historyFiltersRow
         fun filterSpinner(labels:List<String>,onSelect:(Int)->Unit)=Spinner(this).apply{
             adapter=spinnerAdapter(labels)
+            styleSpinnerPopup(this)
             onItemSelected{pos->onSelect(pos);renderedHistorySignature="";refreshHistoryPanel(true)}
         }
         historyStatusSpinner=filterSpinner(HistoryStatusFilter.entries.map{it.label}){historyStatusFilter=HistoryStatusFilter.entries[it]}
@@ -2205,6 +2331,7 @@ class MainActivity:ComponentActivity() {
         overrideMode:String?=null,
         localOnly:Boolean=false,
         directLanIp:String?=null,
+        bypassOfflineCheck:Boolean=false,
     ) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
@@ -2229,7 +2356,7 @@ class MainActivity:ComponentActivity() {
         }
         var entered=""
         val willOfferEasyLan=action=="receive" && effectiveMode=="EasySendMe" && !localOnly &&
-            browserPublicRelay==null && !NetworkStatus.isDeviceOnline(this) &&
+            !bypassOfflineCheck && browserPublicRelay==null && !NetworkStatus.isDeviceOnline(this) &&
             offlineLanReceiveMode("EasySendMe",code.text.toString())!=null
         if(action=="send"){
             require(if(sendingText)message.text.isNotBlank() else sources.isNotEmpty()){if(sendingText)"Enter text to send" else "Select files or a folder"}
@@ -2254,31 +2381,43 @@ class MainActivity:ComponentActivity() {
         }
         val customRelayForOffline=if(browserPublicRelay!=null || directHotspotJoin || hasDirectLanIp || localOnly)"" else AppSettings.relay(this)
         val allowOfflineHotspot=directHotspotJoin || hasDirectLanIp || localOnly
-        if(!allowOfflineHotspot && !NetworkStatus.allowsOfflineLanCroc(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,customRelayForOffline) && !NetworkStatus.isDeviceOnline(this)){
+        if(!allowOfflineHotspot && !bypassOfflineCheck && !NetworkStatus.allowsOfflineLanCroc(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,customRelayForOffline) && !NetworkStatus.isDeviceOnline(this)){
+            val retryOnline={
+                runCatching{
+                    launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode,localOnly,directLanIp,bypassOfflineCheck=true)
+                }.onFailure{alert(it.message ?: "Could not start transfer")}
+                Unit
+            }
             if(action=="send" && effectiveMode=="Croc" && !browserSend && LocalWifiHandoff.isHosting()){
                 return launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode="Croc",localOnly=true)
             }
             if(action=="send" && !(effectiveMode=="Croc" && browserSend)){
                 val targetMode=if(effectiveMode=="EasySendMe")"Croc" else effectiveMode
-                confirmOfflineLan{
-                    runCatching{
-                        launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode=targetMode,localOnly=true)
-                    }.onFailure{alert(it.message ?: "Could not start transfer")}
-                }
+                confirmOfflineLan(
+                    onContinue={
+                        runCatching{
+                            launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode=targetMode,localOnly=true)
+                        }.onFailure{alert(it.message ?: "Could not start transfer")}
+                    },
+                    onTryOnline=retryOnline,
+                )
                 return
             }
             if(action=="receive" && browserPublicRelay==null){
                 val lanMode=offlineLanReceiveMode(effectiveMode,code.text.toString())
                 if(lanMode!=null){
-                    confirmOfflineLan{
-                        runCatching{
-                            launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode=lanMode,localOnly=true)
-                        }.onFailure{alert(it.message ?: "Could not start receive")}
-                    }
+                    confirmOfflineLan(
+                        onContinue={
+                            runCatching{
+                                launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode=lanMode,localOnly=true)
+                            }.onFailure{alert(it.message ?: "Could not start receive")}
+                        },
+                        onTryOnline=retryOnline,
+                    )
                     return
                 }
             }
-            ensureOnlineForTransfer(false)
+            confirmOfflineLan(onContinue=null,onTryOnline=retryOnline)
             return
         }
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
@@ -2428,7 +2567,7 @@ class MainActivity:ComponentActivity() {
         }
     }.getOrDefault(false)
 
-    internal fun restoreSendPayload(saved:JSONObject=TransferService.state(this),allowCompleted:Boolean=false,localOnly:Boolean=false){
+    internal fun restoreSendPayload(saved:JSONObject=TransferService.state(this),allowCompleted:Boolean=false,localOnly:Boolean=false,bypassOfflineCheck:Boolean=false){
         val isBasic=AppSettings.isBasicProfile(this)
         if(isBasic && saved.optString("relay").isNotEmpty()){
             alert("This send used a custom relay. Switch to Advanced in Settings to resend it.")
@@ -2437,13 +2576,12 @@ class MainActivity:ComponentActivity() {
         val effectiveRelay=if(isBasic)"" else saved.optString("relay").ifBlank{AppSettings.relay(this)}
         val savedMode=saved.optString("mode")
         val savedBrowser=saved.optBoolean("browserSend")
-        val allowLanResend=localOnly || NetworkStatus.allowsOfflineLanCroc(savedMode,savedBrowser,effectiveRelay)
+        val allowLanResend=localOnly || bypassOfflineCheck || NetworkStatus.allowsOfflineLanCroc(savedMode,savedBrowser,effectiveRelay)
         if(!allowLanResend && !NetworkStatus.isDeviceOnline(this)){
-            if(!(savedMode=="Croc" && savedBrowser)){
-                confirmOfflineLan{restoreSendPayload(saved,allowCompleted,localOnly=true)}
-            } else {
-                ensureOnlineForTransfer(false)
-            }
+            confirmOfflineLan(
+                onContinue=if(!(savedMode=="Croc" && savedBrowser)) ({restoreSendPayload(saved,allowCompleted,localOnly=true)}) else null,
+                onTryOnline={restoreSendPayload(saved,allowCompleted,localOnly=false,bypassOfflineCheck=true)},
+            )
             return
         }
         require(!configurationLocked()){"Stop the active transfer first"}
@@ -2488,26 +2626,26 @@ class MainActivity:ComponentActivity() {
                 replaceFromSessionId=saved.optString("id").takeIf{!allowCompleted},
                 overrideMode=overrideMode,
                 localOnly=localOnly,
+                bypassOfflineCheck=bypassOfflineCheck,
             )
         } else {
             screenScroll.post{screenScroll.smoothScrollTo(0,0)}
             alert("Available items were restored. Select these items again before sending:\n${unavailable.joinToString("\n")}")
         }
     }
-    internal fun resume(replace:Boolean,draftText:String?=null,localOnly:Boolean=false) {
+    internal fun resume(replace:Boolean,draftText:String?=null,localOnly:Boolean=false,bypassOfflineCheck:Boolean=false) {
         val c=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
         val resumeRelay=c.optString("relay").ifBlank{AppSettings.relay(this)}
         val resumeMode=c.optString("mode")
-        val allowLanCroc=localOnly ||
+        val allowLanCroc=localOnly || bypassOfflineCheck ||
             NetworkStatus.allowsOfflineLanCroc(resumeMode,false,resumeRelay) ||
             (resumeMode=="Croc" && LocalWifiHandoff.isJoined())
         if(!allowLanCroc && !NetworkStatus.isDeviceOnline(this)){
             val canLan=resumeMode=="Croc" || (resumeMode=="Sendme" && NativeBridge.isDirectLanTicket(c.optString("ticket")))
-            if(canLan){
-                confirmOfflineLan{resume(replace,draftText,localOnly=true)}
-            } else {
-                ensureOnlineForTransfer(false)
-            }
+            confirmOfflineLan(
+                onContinue=if(canLan) ({resume(replace,draftText,localOnly=true)}) else null,
+                onTryOnline={resume(replace,draftText,localOnly=false,bypassOfflineCheck=true)},
+            )
             return
         }
         if(localOnly)c.put("localOnly",true).put("relay","").put("relayPassword","")

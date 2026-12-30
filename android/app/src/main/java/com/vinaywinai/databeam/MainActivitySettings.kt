@@ -225,6 +225,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     val cleanupOptions=listOf(0,7,30)
     settingsConfiguration.add(Spinner(this).apply{
         adapter=spinnerAdapter(listOf("Off","After 1 week","After 1 month"))
+        styleSpinnerPopup(this)
         setSelection(cleanupOptions.indexOf(AppSettings.cleanupDays(this@showSettings)))
         onItemSelected{pos->
             if(!configurationLocked() && cleanupOptions[pos]!=AppSettings.cleanupDays(this@showSettings)){

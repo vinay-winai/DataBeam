@@ -656,6 +656,9 @@ internal fun MainActivity.acceptIncomingOffer(
     auto: Boolean,
     replacing: Boolean = false,
     toastOverride: String? = null,
+    localOnlyOverride: Boolean = false,
+    bypassOfflineCheck: Boolean = false,
+    onDeferredAccept: (() -> Unit)? = null,
 ): Boolean {
     if (configurationLocked()) {
         showTopToast("Finish or pause the active transfer first.", 3_500L)
@@ -668,6 +671,44 @@ internal fun MainActivity.acceptIncomingOffer(
         LocalWifiHandoff.fromLocalLanJson(ev.optJSONObject("local_lan"))
     } else null
     val sendmeLocalOnly = engine == "sendme" && NativeBridge.isDirectLanTicket(secret)
+    val effectiveLocalOnly = sendmeLocalOnly || localOnlyOverride
+    val modeLabel = engineLabel(engine)
+    val customRelay = if (engine == "croc") AppSettings.relay(this) else ""
+    val directHotspotJoin = engine == "croc" && LocalWifiHandoff.isJoined()
+    if (!effectiveLocalOnly && !directHotspotJoin && directLanIp == null && !bypassOfflineCheck &&
+        !NetworkStatus.allowsOfflineLanCroc(modeLabel, false, customRelay) &&
+        !NetworkStatus.isDeviceOnline(this)
+    ) {
+        if (auto) return false
+        val lanMode = offlineLanReceiveMode(modeLabel, secret)
+        confirmOfflineLan(
+            onContinue = if (lanMode != null) ({
+                if (acceptIncomingOffer(
+                        ev,
+                        auto = false,
+                        replacing = replacing,
+                        toastOverride = toastOverride,
+                        localOnlyOverride = true,
+                    )
+                ) {
+                    onDeferredAccept?.invoke()
+                }
+            }) else null,
+            onTryOnline = {
+                if (acceptIncomingOffer(
+                        ev,
+                        auto = false,
+                        replacing = replacing,
+                        toastOverride = toastOverride,
+                        bypassOfflineCheck = true,
+                    )
+                ) {
+                    onDeferredAccept?.invoke()
+                }
+            },
+        )
+        return false
+    }
     if (engine == "croc" && localWifi != null && LocalWifiHandoff.isJoinedTo(localWifi)) {
         LocalWifiHandoff.updateJoinedRelayMeta(localWifi, ev.optBoolean("uses_custom_relay"))
     }
@@ -675,16 +716,19 @@ internal fun MainActivity.acceptIncomingOffer(
     scannedPeerVpnCode = if (engine == "croc" && ev.optBoolean("peer_vpn")) secret else ""
     scannedPakeCode = ""
     scannedPakeMode = ""
-    selectMode(engineLabel(engine))
+    selectMode(modeLabel)
     selectTab("receive")
     code.setText(secret)
+    val overrideMode = if (localOnlyOverride) offlineLanReceiveMode(modeLabel, secret) else null
     val ok = runCatching {
         launch(
             "receive",
             keepPairedReplacements = replacing,
             bypassEasyCache = bypassEasyCache,
-            localOnly = sendmeLocalOnly,
+            overrideMode = overrideMode,
+            localOnly = effectiveLocalOnly,
             directLanIp = directLanIp,
+            bypassOfflineCheck = bypassOfflineCheck,
         )
     }.onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
     val started = ok && configurationLocked()
@@ -901,11 +945,12 @@ internal fun MainActivity.drainPendingReplacementOffer() {
     }
 }
 
-private fun MainActivity.showPairedSheet(
+internal fun MainActivity.showPairedSheet(
     title: String,
     cancelable: Boolean = true,
     canceledOnTouchOutside: Boolean = cancelable,
     onCancel: (() -> Unit)? = null,
+    onDismiss: ((Dialog) -> Unit)? = null,
     build: (LinearLayout, Dialog) -> Unit,
 ): Dialog {
     val dialog = Dialog(this)
@@ -963,6 +1008,7 @@ private fun MainActivity.showPairedSheet(
     }
     dialog.setOnDismissListener {
         if (activeToastDialog?.get() === dialog) activeToastDialog = null
+        onDismiss?.invoke(dialog)
     }
     dialog.show()
     activeToastDialog = java.lang.ref.WeakReference(dialog)
@@ -1166,24 +1212,24 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
         }
+        val completeAccept = {
+            accepted = true
+            recordAcceptedOffer(ev)
+            pairingState.incomingQueue.removeAll { it === ev }
+            d.dismiss()
+        }
         acceptBtnRef = if (needsHotspotJoin) {
             actionButton(actions, if (isBasic) "Use regular internet" else "Accept without hotspot", MainActivity.ButtonTone.SECONDARY, MainActivity.ButtonSize.STANDARD, singleLine = false) {
-                if (acceptIncomingOffer(ev, auto = false)) {
-                    accepted = true
-                    recordAcceptedOffer(ev)
-                    pairingState.incomingQueue.removeAll { it === ev }
-                    d.dismiss()
+                if (acceptIncomingOffer(ev, auto = false, onDeferredAccept = completeAccept)) {
+                    completeAccept()
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1.3f)
             }
         } else {
             actionButton(actions, "Accept", MainActivity.ButtonTone.PRIMARY, MainActivity.ButtonSize.STANDARD) {
-                if (acceptIncomingOffer(ev, auto = false)) {
-                    accepted = true
-                    recordAcceptedOffer(ev)
-                    pairingState.incomingQueue.removeAll { it === ev }
-                    d.dismiss()
+                if (acceptIncomingOffer(ev, auto = false, onDeferredAccept = completeAccept)) {
+                    completeAccept()
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)

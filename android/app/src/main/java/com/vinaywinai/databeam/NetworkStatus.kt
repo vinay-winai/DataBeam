@@ -2,13 +2,17 @@ package com.vinaywinai.databeam
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.SystemClock
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.URL
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
 
@@ -44,18 +48,111 @@ object NetworkStatus {
     const val OFFLINE_ACTION_MESSAGE =
         "Device is offline, please check your internet connection."
 
+    enum class OnlineCheck {
+        ONLINE,
+        OFFLINE,
+        UNVALIDATED_UNDER_VPN,
+    }
+
+    private val nonVpnValidatedByNetwork = ConcurrentHashMap<Network, Boolean>()
+    private val nonVpnWatcherRegistered = AtomicBoolean(false)
+
+    internal fun classifyOnlineState(
+        activeHasInternet: Boolean,
+        activeIsValidated: Boolean,
+        activeIsVpn: Boolean,
+        hasNonVpnInternetNetwork: Boolean,
+        anyNonVpnValidated: Boolean,
+    ): OnlineCheck = when {
+        !activeHasInternet -> OnlineCheck.OFFLINE
+        activeIsVpn -> when {
+            !hasNonVpnInternetNetwork -> OnlineCheck.OFFLINE
+            !activeIsValidated -> OnlineCheck.UNVALIDATED_UNDER_VPN
+            anyNonVpnValidated -> OnlineCheck.ONLINE
+            else -> OnlineCheck.UNVALIDATED_UNDER_VPN
+        }
+        activeIsValidated -> OnlineCheck.ONLINE
+        else -> OnlineCheck.OFFLINE
+    }
+
+    private fun ensureNonVpnWatcher(context: Context, cm: ConnectivityManager) {
+        if (!nonVpnWatcherRegistered.compareAndSet(false, true)) return
+        val appCm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: cm
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val validated = runCatching {
+                    appCm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                }.getOrDefault(false)
+                nonVpnValidatedByNetwork.putIfAbsent(network, validated)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                nonVpnValidatedByNetwork[network] =
+                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }
+
+            override fun onLost(network: Network) {
+                nonVpnValidatedByNetwork.remove(network)
+            }
+        }
+        runCatching {
+            appCm.registerNetworkCallback(req, cb)
+        }.onFailure {
+            nonVpnWatcherRegistered.set(false)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readNonVpnValidatedSnapshot(cm: ConnectivityManager): List<Boolean> =
+        runCatching {
+            cm.allNetworks.mapNotNull { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }
+        }.getOrDefault(emptyList())
+
     fun hasInternetCapabilities(hasInternet: Boolean, isValidated: Boolean): Boolean =
         hasInternet && isValidated
 
-    fun isDeviceOnline(context: Context): Boolean {
-        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return hasInternetCapabilities(
-            hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-            isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+    fun onlineCheck(context: Context): OnlineCheck {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return OnlineCheck.OFFLINE
+        ensureNonVpnWatcher(context, cm)
+        val network = cm.activeNetwork ?: return OnlineCheck.OFFLINE
+        val caps = cm.getNetworkCapabilities(network) ?: return OnlineCheck.OFFLINE
+        val activeHasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val activeIsValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val activeIsVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        if (!activeIsVpn || !activeHasInternet) {
+            return classifyOnlineState(
+                activeHasInternet = activeHasInternet,
+                activeIsValidated = activeIsValidated,
+                activeIsVpn = activeIsVpn,
+                hasNonVpnInternetNetwork = false,
+                anyNonVpnValidated = false,
+            )
+        }
+        // Android can keep VALIDATED stamped on a VPN even when its underlying
+        // Wi-Fi/mobile network is unvalidated (e.g., router has no internet).
+        val nonVpnStates: Collection<Boolean> = nonVpnValidatedByNetwork.values.ifEmpty {
+            readNonVpnValidatedSnapshot(cm)
+        }
+        return classifyOnlineState(
+            activeHasInternet = true,
+            activeIsValidated = activeIsValidated,
+            activeIsVpn = true,
+            hasNonVpnInternetNetwork = nonVpnStates.isNotEmpty(),
+            anyNonVpnValidated = nonVpnStates.any { it },
         )
     }
+
+    fun isDeviceOnline(context: Context): Boolean =
+        onlineCheck(context) == OnlineCheck.ONLINE
 
     fun isPrivateOrLocalRelayHost(endpoint: String): Boolean {
         val trimmed = endpoint.trim()

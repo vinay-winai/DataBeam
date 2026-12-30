@@ -16,6 +16,80 @@ class NetworkStatusTest {
     }
 
     @Test
+    fun classifyOnlineStateChecksUnderlyingNetworkBehindVpn() {
+        assertEquals(
+            NetworkStatus.OnlineCheck.ONLINE,
+            NetworkStatus.classifyOnlineState(
+                activeHasInternet = true,
+                activeIsValidated = true,
+                activeIsVpn = false,
+                hasNonVpnInternetNetwork = false,
+                anyNonVpnValidated = false,
+            ),
+        )
+        assertEquals(
+            NetworkStatus.OnlineCheck.OFFLINE,
+            NetworkStatus.classifyOnlineState(
+                activeHasInternet = true,
+                activeIsValidated = false,
+                activeIsVpn = false,
+                hasNonVpnInternetNetwork = false,
+                anyNonVpnValidated = false,
+            ),
+        )
+        assertEquals(
+            NetworkStatus.OnlineCheck.OFFLINE,
+            NetworkStatus.classifyOnlineState(
+                activeHasInternet = false,
+                activeIsValidated = true,
+                activeIsVpn = true,
+                hasNonVpnInternetNetwork = true,
+                anyNonVpnValidated = true,
+            ),
+        )
+        assertEquals(
+            NetworkStatus.OnlineCheck.OFFLINE,
+            NetworkStatus.classifyOnlineState(
+                activeHasInternet = true,
+                activeIsValidated = true,
+                activeIsVpn = true,
+                hasNonVpnInternetNetwork = false,
+                anyNonVpnValidated = false,
+            ),
+        )
+        assertEquals(
+            NetworkStatus.OnlineCheck.ONLINE,
+            NetworkStatus.classifyOnlineState(
+                activeHasInternet = true,
+                activeIsValidated = true,
+                activeIsVpn = true,
+                hasNonVpnInternetNetwork = true,
+                anyNonVpnValidated = true,
+            ),
+        )
+        assertEquals(
+            NetworkStatus.OnlineCheck.UNVALIDATED_UNDER_VPN,
+            NetworkStatus.classifyOnlineState(
+                activeHasInternet = true,
+                activeIsValidated = true,
+                activeIsVpn = true,
+                hasNonVpnInternetNetwork = true,
+                anyNonVpnValidated = false,
+            ),
+        )
+        assertEquals(
+            NetworkStatus.OnlineCheck.UNVALIDATED_UNDER_VPN,
+            NetworkStatus.classifyOnlineState(
+                activeHasInternet = true,
+                activeIsValidated = false,
+                activeIsVpn = true,
+                hasNonVpnInternetNetwork = true,
+                anyNonVpnValidated = true,
+            ),
+        )
+    }
+
+    @Test
     fun vpnDetectionAndConnectionDelayModesMatchSettingsAndPhase() {
         assertEquals(ConnectionDelayMode.AUTO, ConnectionDelayMode.fromStored(null))
         assertEquals(7_000L, ConnectionDelayMode.AUTO.waitMillis(vpnDetected = false))
