@@ -445,6 +445,30 @@ fn default_sendme_one_shot() -> bool {
 }
 
 #[derive(Clone)]
+struct PendingSendmeReview {
+    tool: SelectedTool,
+    old_ticket: String,
+    new_ticket: String,
+    code: Option<String>,
+    blob_dir: PathBuf,
+    local_only: bool,
+    diff: backend::NativeCollectionDiff,
+    attempt: EasyReceiveAttempt,
+}
+
+struct SendmeDiffPreviewJob {
+    tool: SelectedTool,
+    old_ticket: String,
+    new_ticket: String,
+    code: Option<String>,
+    blob_dir: PathBuf,
+    local_only: bool,
+    attempt: EasyReceiveAttempt,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: mpsc::Receiver<Result<Option<backend::NativeCollectionDiff>, String>>,
+}
+
+#[derive(Clone)]
 struct CrocSasPromptState {
     words: [String; 2],
     session: String,
@@ -539,6 +563,8 @@ struct DataBeamApp {
     pending_review_cache: Option<(String, Instant, bool)>,
     croc_sas_prompt: Option<CrocSasPromptState>,
     croc_partial_prompt: Option<CrocPartialPromptState>,
+    sendme_diff_job: Option<SendmeDiffPreviewJob>,
+    pending_sendme_review: Option<PendingSendmeReview>,
     active_send_entry: Option<croc_history::SendEntry>,
     native_receive_entry: Option<croc_history::ReceiveEntry>,
     native_receive_draft: Option<croc_history::ReceiveEntry>,
@@ -1147,6 +1173,8 @@ impl Default for DataBeamApp {
             pending_review_cache: None,
             croc_sas_prompt: None,
             croc_partial_prompt: None,
+            sendme_diff_job: None,
+            pending_sendme_review: None,
             active_send_entry: None,
             native_receive_entry: None,
             native_receive_draft: None,
@@ -1486,6 +1514,9 @@ impl DataBeamApp {
         #[cfg(target_os = "windows")]
         self.poll_shell_send_paths(ctx);
         self.poll_relay_checks();
+        if self.sendme_diff_job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         let finished_aged_cleanup = if let Some((rx, _)) = &self.aged_cleanup {
             match rx.try_recv() {

@@ -239,6 +239,102 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_inspectCache(
     };
     into_jstring(env, value.to_string())
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_previewSendmeDiff(
+    mut env: JNIEnv,
+    _: JClass,
+    old_ticket: JString,
+    new_ticket: JString,
+    base: JString,
+    custom_iroh_relay: JString,
+    local_only: jboolean,
+    timeout_ms: i64,
+) -> jstring {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Value> {
+        let old_ticket: String = env.get_string(&old_ticket)?.into();
+        let new_ticket: String = env.get_string(&new_ticket)?.into();
+        let base: String = env.get_string(&base)?.into();
+        let custom_relay: String = env.get_string(&custom_iroh_relay)?.into();
+        let relay_mode = resolve_relay_mode(
+            local_only != 0,
+            (!custom_relay.trim().is_empty()).then_some(custom_relay.as_str()),
+        )?;
+        let deadline = (timeout_ms > 0)
+            .then(|| std::time::Instant::now() + Duration::from_millis(timeout_ms as u64));
+        let cancel = {
+            let mut current = CANCEL
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            anyhow::ensure!(
+                current.is_none(),
+                "Another native operation is still running"
+            );
+            let cancel = Arc::new(AtomicBool::new(STOP_REQUESTED.swap(false, Ordering::SeqCst)));
+            *current = Some(cancel.clone());
+            cancel
+        };
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                *CANCEL.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _guard = Clear;
+        let diff = shared_runtime()?.block_on(sendme::preview_collection_diff(
+            &old_ticket,
+            &new_ticket,
+            std::path::Path::new(&base),
+            relay_mode,
+            deadline,
+            Some(cancel),
+        ))?;
+        match diff {
+            Some(d) if d.has_changes() => {
+                let mut value = serde_json::to_value(&d)?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("hasDiff".into(), json!(true));
+                }
+                Ok(value)
+            }
+            _ => Ok(json!({"hasDiff": false})),
+        }
+    }));
+    let value = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => json!({"hasDiff": false, "error": format!("{error:#}")}),
+        Err(_) => json!({"hasDiff": false, "error": "Could not preview Sendme file changes"}),
+    };
+    into_jstring(env, value.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_rekeySendmeStore(
+    mut env: JNIEnv,
+    _: JClass,
+    old_ticket: JString,
+    new_ticket: JString,
+    base: JString,
+) -> jstring {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Value> {
+        let old_ticket: String = env.get_string(&old_ticket)?.into();
+        let new_ticket: String = env.get_string(&new_ticket)?.into();
+        let base: String = env.get_string(&base)?.into();
+        let rekeyed = shared_runtime()?.block_on(sendme::rekey_recv_store(
+            &old_ticket,
+            &new_ticket,
+            std::path::Path::new(&base),
+        ))?;
+        Ok(json!({"rekeyed": rekeyed}))
+    }));
+    let value = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => json!({"rekeyed": false, "error": format!("{error:#}")}),
+        Err(_) => json!({"rekeyed": false, "error": "Could not reuse saved Sendme data"}),
+    };
+    into_jstring(env, value.to_string())
+}
 fn check_sendme_relay() -> anyhow::Result<Value> {
     shared_runtime()?.block_on(async {
         match sendme::check_public_relay().await {

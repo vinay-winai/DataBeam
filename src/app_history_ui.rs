@@ -401,6 +401,98 @@ impl DataBeamApp {
         } else {
             self.history_review_entry = None;
         }
+        if let Some(review) = self.pending_sendme_review.clone() {
+            let mut open = true;
+            let mut answer = None;
+            let is_basic = self.is_basic_mode();
+            let review_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
+            let title = if is_basic { "Review updated files" } else { "Review updated Sendme files" };
+            egui::Window::new(title)
+                .open(&mut open)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(review_w)
+                .max_width(review_w)
+                .show(ctx, |ui| {
+                    ui.label("Unchanged files keep their progress. Removed files are excluded when saving.");
+                    if review.diff.unchanged_count > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Unchanged: {} file(s) ({})",
+                                review.diff.unchanged_count,
+                                backend::format_size_unit(review.diff.unchanged_bytes)
+                            ))
+                            .size(11.5)
+                            .color(Palette::for_ui(ui).text_secondary),
+                        );
+                    }
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for (label, files) in [
+                            ("Replace", &review.diff.replaced),
+                            ("Add", &review.diff.added),
+                            ("Remove", &review.diff.removed),
+                        ] {
+                            if !files.is_empty() {
+                                ui.label(RichText::new(label).strong());
+                                for file in files {
+                                    ui.label(file.as_str());
+                                }
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let cancel_label = if is_basic { "Keep current" } else { "Keep partial files" };
+                        let apply_label = if is_basic { "Update and continue" } else { "Apply changes and resume" };
+                        if ui.button(cancel_label).clicked() { answer = Some(false); }
+                        if ui.button(apply_label).clicked() { answer = Some(true); }
+                    });
+                });
+            if let Some(apply) = answer.or_else(|| (!open).then_some(false)) {
+                self.pending_sendme_review = None;
+                if apply {
+                    if let Err(err) = backend::rekey_sendme_store(&review.old_ticket, &review.new_ticket, &review.blob_dir) {
+                        self.show_toast(format!("Could not reuse saved files: {err}"), WARNING);
+                    }
+                    if let Some(ref mut draft) = self.native_receive_draft {
+                        draft.ticket = Some(review.new_ticket.clone());
+                        draft.blob_root = Some(review.blob_dir.clone());
+                    }
+                    if review.tool == SelectedTool::EazySendme {
+                        if let Some(code_key) = review.code.clone() {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            self.eazysendme_code_ticket_map.insert(
+                                code_key,
+                                EazyCacheEntry { ticket: review.new_ticket.clone(), timestamp: now },
+                            );
+                            self.mark_settings_dirty();
+                        }
+                        self.start_easy_sendme_download(review.new_ticket, review.attempt);
+                    } else {
+                        self.ticket_verification_deadline = Some(Instant::now() + self.connection_wait_duration());
+                        match self.sendme_relay_mode(review.local_only) {
+                            Ok(relay_mode) => {
+                                let opts = self.native_receive_options(review.new_ticket);
+                                let (rx, handle) = backend::sendme_receive_with_relay_mode(opts, relay_mode);
+                                self.attach_transfer_stream(rx, handle);
+                            }
+                            Err(err) => self.fail_transfer(err),
+                        }
+                    }
+                } else {
+                    self.ticket_verification_status = "";
+                    if review.tool == SelectedTool::EazySendme {
+                        let expected = native_ticket_to_hex_hash(&review.old_ticket).unwrap_or_default();
+                        self.require_fresh_easy_ticket(expected, "Kept your existing partial files.");
+                    } else {
+                        self.transfer_state = TransferState::Idle;
+                        self.show_toast("Kept your existing partial files.".to_string(), ACCENT_BLUE);
+                    }
+                }
+            }
+        }
         if let Some(entry) = self.history_resume.clone() {
             let can_change = if entry.ready_to_save {
                 false

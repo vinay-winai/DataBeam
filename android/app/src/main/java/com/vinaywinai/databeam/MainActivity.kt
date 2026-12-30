@@ -2426,9 +2426,14 @@ class MainActivity:ComponentActivity() {
             if(!bypassEasyCache && !localOnly && !hasDirectLanIp && !(keepPairedReplacements && effectiveMode=="EasySendMe") && state.optString("action")=="receive" && state.optString("mode")==effectiveMode && state.optString("status") in listOf("paused","interrupted")) {
                 val old=if(effectiveMode=="Sendme")state.optString("ticket") else state.optString("code")
                 val same=entered==old || (effectiveMode=="Sendme" && NativeBridge.hash(entered).isNotEmpty() && NativeBridge.hash(entered)==NativeBridge.hash(old))
-                if(same){
+                val changedSendme=effectiveMode=="Sendme" && !same &&
+                    NativeBridge.hash(entered).isNotEmpty() && NativeBridge.hash(old).isNotEmpty()
+                if(same || changedSendme){
                     val resumed=TransferCleanup.recoverEasyReceive(this,state)
-                    if(effectiveMode=="Sendme")resumed.put("ticket",entered)
+                    if(effectiveMode=="Sendme"){
+                        if(changedSendme)resumed.put("previousTicket",old)
+                        resumed.put("ticket",entered)
+                    }
                     if(effectiveMode=="EasySendMe")EasyReceive.reuseSavedTicket(resumed,NativeBridge::hash)
                     if(effectiveMode=="Croc"){
                         val activeRelay=AppSettings.relay(this)
@@ -2849,7 +2854,7 @@ class MainActivity:ComponentActivity() {
     }
     internal fun render() {
         drainPendingReplacementOffer()
-        val s=TransferService.state(this);renderCrocSasPrompt(s);renderCrocReview(s);renderCrocPartialPrompt(s);renderSlowRelayPrompt(s)
+        val s=TransferService.state(this);renderCrocSasPrompt(s);renderCrocReview(s);renderSendmeReview(s);renderCrocPartialPrompt(s);renderSlowRelayPrompt(s)
         if(TransferLabels.isPendingStartStale(pendingStartId,s,TransferService.isBusy(),android.os.SystemClock.elapsedRealtime()-pendingStartAtMs)){
             pendingStartId="";pendingStartAtMs=0L;previous=""
         }

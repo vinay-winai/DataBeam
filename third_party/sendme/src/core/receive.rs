@@ -47,7 +47,7 @@ async fn before_verification_deadline<T>(
     .await
 }
 
-async fn before_verification_idle<T>(
+pub(super) async fn before_verification_idle<T>(
     idle_timeout: Option<Duration>,
     work: impl std::future::Future<Output = T>,
 ) -> anyhow::Result<T> {
@@ -62,7 +62,7 @@ async fn before_verification_idle<T>(
     Ok(work.await)
 }
 
-fn metadata_verification_idle(verification_idle: Option<Duration>) -> Option<Duration> {
+pub(super) fn metadata_verification_idle(verification_idle: Option<Duration>) -> Option<Duration> {
     // Once QUIC connects to the sender node, extend the metadata read stage
     // to at least 30s so slow remote peers do not abort after peer proof.
     verification_idle.map(|timeout| timeout.max(METADATA_VERIFICATION_TIMEOUT))
@@ -199,10 +199,10 @@ fn emit_event_with_payload(app_handle: &AppHandle, event_name: &str, payload: &s
 const DIRECT_HANDSHAKE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
-struct EndpointBindConfig {
-    relay_mode: RelayModeOption,
-    magic_ipv4_addr: Option<std::net::SocketAddrV4>,
-    magic_ipv6_addr: Option<std::net::SocketAddrV6>,
+pub(super) struct EndpointBindConfig {
+    pub(super) relay_mode: RelayModeOption,
+    pub(super) magic_ipv4_addr: Option<std::net::SocketAddrV4>,
+    pub(super) magic_ipv6_addr: Option<std::net::SocketAddrV6>,
 }
 
 fn relay_only_addr(addr: &EndpointAddr) -> Option<EndpointAddr> {
@@ -216,7 +216,7 @@ fn relay_only_addr(addr: &EndpointAddr) -> Option<EndpointAddr> {
     Some(relay_addr)
 }
 
-fn relay_fallback_grace(
+pub(super) fn relay_fallback_grace(
     addr: &EndpointAddr,
     relay_mode: &RelayModeOption,
     verification_idle: Option<Duration>,
@@ -251,11 +251,11 @@ fn format_connect_error(addr: &EndpointAddr, e: ConnectError) -> anyhow::Error {
     }
 }
 
-async fn close_endpoint_bounded(endpoint: Endpoint, timeout: Duration) {
+pub(super) async fn close_endpoint_bounded(endpoint: Endpoint, timeout: Duration) {
     let _ = tokio::time::timeout(timeout, endpoint.close()).await;
 }
 
-fn validate_receive_ticket_for_relay_mode(
+pub(super) fn validate_receive_ticket_for_relay_mode(
     addr: &EndpointAddr,
     relay_mode: &RelayModeOption,
 ) -> anyhow::Result<bool> {
@@ -285,7 +285,7 @@ fn validate_receive_ticket_for_relay_mode(
     }
 }
 
-async fn bind_receive_endpoint(
+pub(super) async fn bind_receive_endpoint(
     cfg: &EndpointBindConfig,
     use_n0_dns: bool,
     secret_key: SecretKey,
@@ -320,7 +320,7 @@ async fn bind_receive_endpoint(
 
 /// Races direct+relay handshake against a fresh relay-only endpoint when asymmetric
 /// direct paths stall the shared initial QUIC handshake on a relay-capable ticket.
-async fn connect_with_relay_fallback(
+pub(super) async fn connect_with_relay_fallback(
     primary_endpoint: Endpoint,
     addr: EndpointAddr,
     bind_cfg: &EndpointBindConfig,

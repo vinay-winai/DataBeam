@@ -1483,3 +1483,45 @@ pub fn get_sendme_blob_directory_size(ticket_str: &str, blob_dir: Option<&Path>)
     }
 }
 
+pub(crate) fn preview_sendme_diff(
+    old_ticket: String,
+    new_ticket: String,
+    blob_dir: PathBuf,
+    relay_mode: NativeRelayModeOption,
+    verification_deadline: Option<Instant>,
+) -> (mpsc::Receiver<Result<Option<NativeCollectionDiff>, String>>, Arc<AtomicBool>) {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel2 = Arc::clone(&cancel);
+    spawn_worker(move || {
+        let result = shared_tokio_runtime().and_then(|runtime| {
+            runtime
+                .block_on(native_preview_collection_diff(
+                    &old_ticket,
+                    &new_ticket,
+                    &blob_dir,
+                    relay_mode,
+                    verification_deadline,
+                    Some(cancel2),
+                ))
+                .map_err(|error| error.to_string())
+        });
+        let _ = tx.send(result);
+    });
+    (rx, cancel)
+}
+
+pub(crate) fn rekey_sendme_store(
+    old_ticket: &str,
+    new_ticket: &str,
+    blob_dir: &Path,
+) -> Result<bool, String> {
+    let _cache = SENDME_RECEIVE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let runtime = shared_tokio_runtime()?;
+    runtime
+        .block_on(native_rekey_recv_store(old_ticket, new_ticket, blob_dir))
+        .map_err(|error| error.to_string())
+}
+

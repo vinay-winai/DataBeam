@@ -8,6 +8,8 @@ object NativeBridge {
     @JvmStatic external fun hash(ticket: String): String
     @JvmStatic external fun isDirectLanTicket(ticket: String): Boolean
     @JvmStatic external fun inspectCache(ticket: String, base: String): String
+    @JvmStatic external fun previewSendmeDiff(oldTicket: String, newTicket: String, base: String, customIrohRelay: String, localOnly: Boolean, timeoutMs: Long): String
+    @JvmStatic external fun rekeySendmeStore(oldTicket: String, newTicket: String, base: String): String
     @JvmStatic external fun prepare()
     @JvmStatic external fun cancel()
     @JvmStatic external fun checkSendmeRelay():String

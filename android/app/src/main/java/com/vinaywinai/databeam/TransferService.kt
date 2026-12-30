@@ -283,6 +283,8 @@ class TransferService : Service() {
     @Volatile private var partialLatch:java.util.concurrent.CountDownLatch?=null
     @Volatile private var sasDecision:String?=null
     @Volatile private var sasLatch:java.util.concurrent.CountDownLatch?=null
+    @Volatile private var sendmeReviewDecision:Boolean?=null
+    @Volatile private var sendmeReviewLatch:java.util.concurrent.CountDownLatch?=null
     @Volatile private var cancelledPartialPrompt=false
     private val slowRelayAdvisor=SlowRelayAdvisor()
     private val poll = object : Runnable {
@@ -476,6 +478,14 @@ class TransferService : Service() {
             }
             return START_NOT_STICKY
         }
+        if(intent?.action=="sendmeReviewDecision") {
+            if(!busy.get()){stopSelf();return START_NOT_STICKY}
+            sendmeReviewLatch?.let{latch->
+                sendmeReviewDecision=intent.getBooleanExtra("apply",false)
+                latch.countDown()
+            }
+            return START_NOT_STICKY
+        }
         if(intent?.action in listOf("stop","pause")) {
             if(!busy.get()){stopSelf();return START_NOT_STICKY}
             val child=abortProcessAndLatches()
@@ -537,6 +547,8 @@ class TransferService : Service() {
             partialLatch=null
             sasDecision=null
             sasLatch=null
+            sendmeReviewDecision=null
+            sendmeReviewLatch=null
             cancelledPartialPrompt=false
             TRANSIENT_START_KEYS.forEach(state::remove)
             if(preserveRandomCode)state.put("randomCode",true)
@@ -602,6 +614,7 @@ class TransferService : Service() {
             TransferCleanup.lock.lock()
             var terminal="complete"
             var terminalMessage="Complete"
+            var keptOldSendmePartial=false
             try {
                 val config=synchronized(this) {JSONObject(state.toString())}
                 if(lookupCode!=null)EasyReceive.requestLookup(config,lookupCode)
@@ -685,25 +698,57 @@ class TransferService : Service() {
                         // A Croc ticket handoff is one-shot. Resume the saved native
                         // ticket unless the user explicitly requests a new handoff.
                         var ticket=config.optString("ticket")
+                        val previousTicket=ticket
                         if(EasyReceive.needsLookup(config)) {
                             synchronized(this){state.put("phase",TICKET_VERIFICATION_PHASE).put("message","Getting the Sendme ticket through Croc")};persist()
                             ticket=croc(config,"receive",null).split(Regex("\\s+")).firstOrNull { NativeBridge.hash(it).isNotEmpty() } ?: error("Sender did not supply a valid Sendme ticket")
                         }
-                        EasyReceive.accept(config,ticket,NativeBridge::hash)
-                        synchronized(this){
-                            state.put("code",config.getString("code")).put("ticket",ticket)
-                                .put("ticketCode",config.getString("ticketCode"))
-                        };persist()
-                        runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
+                        if(previousTicket.isNotEmpty() && NativeBridge.hash(previousTicket).isNotEmpty() &&
+                            NativeBridge.hash(ticket).isNotEmpty() && NativeBridge.hash(previousTicket)!=NativeBridge.hash(ticket)) {
+                            val accepted=maybeReviewChangedSendmeTicket(config,previousTicket,ticket,isEasySendMe=true)
+                            if(!accepted){
+                                // Keep the old history entry intact (do not clear saved state).
+                                keptOldSendmePartial=true
+                            } else {
+                                synchronized(this){
+                                    state.put("code",config.getString("code")).put("ticket",ticket)
+                                        .put("ticketCode",config.getString("code"))
+                                };persist()
+                                runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
+                            }
+                        } else {
+                            EasyReceive.accept(config,ticket,NativeBridge::hash)
+                            synchronized(this){
+                                state.put("code",config.getString("code")).put("ticket",ticket)
+                                    .put("ticketCode",config.getString("ticketCode"))
+                            };persist()
+                            runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
+                        }
                     }
                 } else {
-                    val nativeDeadline=if(config.optString("action")=="receive")
-                        SystemClock.elapsedRealtime()+connectionTimeoutMs() else null
-                    runNative(config,nativeDeadline)
+                    val prevTicket=config.optString("previousTicket")
+                    val curTicket=config.optString("ticket")
+                    val shouldRun=if(config.optString("action")=="receive" && mode=="Sendme" &&
+                        prevTicket.isNotEmpty() && NativeBridge.hash(prevTicket).isNotEmpty() &&
+                        NativeBridge.hash(curTicket).isNotEmpty() && NativeBridge.hash(prevTicket)!=NativeBridge.hash(curTicket)) {
+                        val ok=maybeReviewChangedSendmeTicket(config,prevTicket,curTicket,isEasySendMe=false)
+                        if(!ok){
+                            // Keep the old history entry intact (do not clear saved state).
+                            keptOldSendmePartial=true
+                        }
+                        ok
+                    } else true
+                    if(shouldRun){
+                        val nativeDeadline=if(config.optString("action")=="receive")
+                            SystemClock.elapsedRealtime()+connectionTimeoutMs() else null
+                        runNative(config,nativeDeadline)
+                    }
                 }
                 check(!stopping.get()){ "Paused" }
                 if(cancelledPartialPrompt){
                     terminal="stopped";terminalMessage=""
+                } else if(keptOldSendmePartial){
+                    terminal="paused";terminalMessage="Kept your existing partial files."
                 } else {
                 if(!config.optBoolean("randomCode")) {
                     AppSettings.remember(this,config.getString("mode"),config.getString("action"),config.optString("code"))
@@ -868,6 +913,7 @@ class TransferService : Service() {
                     synchronized(this){
                         state.put("connectionRetained",false)
                         state.remove("crocReview")
+                        state.remove("sendmeReview")
                         state.remove("crocPartialPrompt")
                         state.remove("crocSasPrompt")
                         if(terminal=="complete"){
@@ -949,6 +995,63 @@ class TransferService : Service() {
                 .put("sourceRoot",folder.absolutePath).put("referencedFiles",sources.referenced).put("copiedFiles",sources.copied)
                 .put("skippedDuplicateFiles",selected.size-files.size)
         };persist()
+    }
+    private fun maybeReviewChangedSendmeTicket(
+        config:JSONObject,
+        previousTicket:String,
+        newTicket:String,
+        isEasySendMe:Boolean,
+    ):Boolean {
+        val baseDir=config.optString("cacheBase").takeIf{it.isNotEmpty()}
+            ?: ReceiveCache.inspect(File(filesDir,"blobs"),previousTicket)?.optString("base")
+            ?: File(filesDir,"blobs/${config.getString("id")}").absolutePath
+        val localOnly=config.optBoolean("localOnly")
+        val customIrohRelay=if(!localOnly) AppSettings.activeCustomIrohRelay(this) else ""
+        synchronized(this){state.put("phase",TICKET_VERIFICATION_PHASE).put("message","Checking updated files")};persist()
+        val diffJson=runCatching{
+            JSONObject(NativeBridge.previewSendmeDiff(previousTicket,newTicket,baseDir,customIrohRelay,localOnly,connectionTimeoutMs()))
+        }.getOrElse{JSONObject().put("hasDiff",false).put("error",it.message ?: "Could not preview changes")}
+        if(!diffJson.optBoolean("hasDiff")){
+            if(isEasySendMe){
+                error("This code didn’t provide a ticket for the saved files. Ask the sender to share the original files again, then enter their current EasySendMe code.")
+            }
+            config.remove("previousTicket")
+            return true
+        }
+        val token=java.util.UUID.randomUUID().toString()
+        val review=JSONObject(diffJson.toString()).put("token",token).put("mode",if(isEasySendMe)"EasySendMe" else "Sendme")
+        val latch=java.util.concurrent.CountDownLatch(1)
+        sendmeReviewDecision=null
+        sendmeReviewLatch=latch
+        synchronized(this){
+            state.put("sendmeReview",review).put("phase","Review updated files").put("message","Waiting for review decision")
+        };persist()
+        try {
+            while(!stopping.get()){
+                if(latch.await(250,java.util.concurrent.TimeUnit.MILLISECONDS))break
+            }
+        } finally {
+            sendmeReviewLatch=null
+            synchronized(this){state.remove("sendmeReview")};persist()
+        }
+        val apply=!stopping.get() && sendmeReviewDecision==true
+        if(!apply){
+            synchronized(this){
+                state.put("ticket",previousTicket)
+                state.remove("previousTicket")
+                if(isEasySendMe){
+                    val savedCode=config.optString("ticketCode")
+                    if(savedCode.isNotEmpty())state.put("code",savedCode).put("ticketCode",savedCode)
+                }
+            };persist()
+            return false
+        }
+        runCatching{NativeBridge.rekeySendmeStore(previousTicket,newTicket,baseDir)}
+        config.put("ticket",newTicket).put("cacheBase",baseDir).remove("previousTicket")
+        if(isEasySendMe){
+            config.put("ticketCode",config.getString("code")).remove("refresh")
+        }
+        return true
     }
     private fun runNative(c:JSONObject,deadline:Long?=null) {
         check(!stopping.get()){ "Stopped" }
@@ -2113,6 +2216,7 @@ class TransferService : Service() {
         stopping.set(true)
         sasDecision="reject";sasLatch?.countDown()
         partialDecision="cancel";partialLatch?.countDown()
+        sendmeReviewDecision=false;sendmeReviewLatch?.countDown()
         runCatching{NativeBridge.cancel()}
         val child=process
         val pid=crocPid

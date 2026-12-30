@@ -450,7 +450,9 @@ internal fun MainActivity.renderCrocReview(state:JSONObject){
     if(state.has("crocSasPrompt")){crocReviewDialog?.dismiss();crocReviewDialog=null;return}
     val token=state.optString("crocReview")
     if(token.isEmpty() || state.optString("status")!="running" || !TransferService.isBusy()){
-        crocReviewDialog?.dismiss();crocReviewDialog=null;shownCrocReview=""
+        if(!shownCrocReview.startsWith("sendme:")){
+            crocReviewDialog?.dismiss();crocReviewDialog=null;shownCrocReview=""
+        }
         return
     }
     if(token==shownCrocReview || token==answeredCrocReview)return
@@ -475,6 +477,49 @@ internal fun MainActivity.renderCrocReview(state:JSONObject){
     crocReviewDialog?.dismiss()
     shownCrocReview=token
     crocReviewDialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Review updated files" else "Review updated Croc files").setMessage(message)
+        .setPositiveButton(if(isBasic)"Update and continue" else "Apply changes and resume"){_,_->answer(true)}
+        .setNegativeButton(if(isBasic)"Keep current" else "Keep partial files"){_,_->answer(false)}
+        .setOnCancelListener{answer(false)}
+        .create().also{it.setCanceledOnTouchOutside(false);it.show()}
+}
+
+internal fun MainActivity.renderSendmeReview(state:JSONObject){
+    if(isFinishing || isDestroyed)return
+    val review=state.optJSONObject("sendmeReview")
+    val token=review?.optString("token").orEmpty()
+    if(token.isEmpty() || state.optString("status")!="running" || !TransferService.isBusy()){
+        if(shownCrocReview.startsWith("sendme:")){
+            crocReviewDialog?.dismiss();crocReviewDialog=null;shownCrocReview=""
+        }
+        return
+    }
+    val key="sendme:$token"
+    if(key==shownCrocReview || key==answeredCrocReview)return
+    val message=buildString{
+        append("Unchanged files keep their progress. Removed files are excluded when saving.")
+        val unchangedCount=review!!.optInt("unchangedCount")
+        val unchangedBytes=review.optLong("unchangedBytes")
+        if(unchangedCount>0){
+            append("\n\nUnchanged: $unchangedCount file(s) (${ProgressEvents.size(unchangedBytes)})")
+        }
+        for((k,label) in listOf("replaced" to "Replace","added" to "Add","removed" to "Remove")){
+            val files=review.optJSONArray(k) ?: continue
+            if(files.length()>0){
+                append("\n\n").append(label)
+                for(index in 0 until files.length())append('\n').append(files.getString(index))
+            }
+        }
+    }
+    fun answer(apply:Boolean){
+        answeredCrocReview=key
+        runCatching{
+            startService(Intent(this,TransferService::class.java).setAction("sendmeReviewDecision").putExtra("apply",apply))
+        }.onFailure{alert(it.message ?: "Could not send the review decision")}
+    }
+    val isBasic=AppSettings.isBasicProfile(this)
+    crocReviewDialog?.dismiss()
+    shownCrocReview=key
+    crocReviewDialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Review updated files" else "Review updated Sendme files").setMessage(message)
         .setPositiveButton(if(isBasic)"Update and continue" else "Apply changes and resume"){_,_->answer(true)}
         .setNegativeButton(if(isBasic)"Keep current" else "Keep partial files"){_,_->answer(false)}
         .setOnCancelListener{answer(false)}

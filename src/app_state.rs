@@ -1987,6 +1987,10 @@ impl DataBeamApp {
         if let Some(handle) = &self.eazysendme_croc_handle {
             handle.request_cancel();
         }
+        if let Some(job) = self.sendme_diff_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.pending_sendme_review = None;
         self.transfer_state = TransferState::Idle;
         self.transfer_progress = 0.0;
         self.transfer_code = None;

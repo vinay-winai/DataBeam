@@ -21,6 +21,8 @@ use sendme_native::{
     download as native_sendme_download, existing_storage_ancestor,
     local_ticket_size_on_disk as native_local_ticket_size_on_disk,
     local_ticket_size_on_disk_in as native_local_ticket_size_on_disk_in,
+    preview_collection_diff as native_preview_collection_diff,
+    rekey_recv_store as native_rekey_recv_store,
     remove_dir_sync_with_retries, same_storage_volume,
     start_share as native_sendme_start_share,
     cleanup_sendme_receive_artifacts_for_ticket as native_cleanup_sendme_receive_artifacts_for_ticket,
@@ -29,6 +31,7 @@ use sendme_native::{
     SendOptions as NativeSendOptions,
     StorageCheck as NativeStorageCheck, StoragePreflightError as NativeStoragePreflightError,
 };
+pub(crate) use sendme_native::CollectionDiff as NativeCollectionDiff;
 pub(crate) use sendme_native::RelayModeOption as NativeRelayModeOption;
 pub use sendme_native::is_direct_lan_ticket as native_is_direct_lan_ticket;
 pub use sendme_native::is_local_relay_host as is_local_sendme_relay_host;
@@ -327,6 +330,7 @@ pub use self::sendme::{
     cleanup_sendme_receive_artifacts_for_ticket, format_size_unit,
     get_sendme_blob_directory_size, sendme_check_local, sendme_receive,
 };
+pub(crate) use self::sendme::{preview_sendme_diff, rekey_sendme_store};
 pub use self::tools::{
     croc_update_apply, croc_update_check, croc_version_string, detect_all_tools,
     detect_tool_paths, init_bundled_binaries_fast, install_managed_binary,

@@ -2132,6 +2132,48 @@ impl DataBeamApp {
                                             };
                                             if let EasyReceiveAttempt::RefreshingTicket(expected) = &self.easy_receive_attempt {
                                                 if native_ticket_to_hex_hash(&normalized_ticket).as_ref() != Some(expected) {
+                                                    let code_key = self.easy_receive_code().to_owned();
+                                                    let old_ticket = self
+                                                        .native_receive_draft
+                                                        .as_ref()
+                                                        .and_then(|d| d.ticket.clone())
+                                                        .filter(|t| native_ticket_to_hex_hash(t).as_ref() == Some(expected))
+                                                        .or_else(|| self.eazysendme_ticket.clone().filter(|t| native_ticket_to_hex_hash(t).as_ref() == Some(expected)))
+                                                        .or_else(|| self.eazysendme_code_ticket_map.get(&code_key).map(|e| e.ticket.clone()).filter(|t| native_ticket_to_hex_hash(t).as_ref() == Some(expected)));
+                                                    if let Some(old_ticket) = old_ticket {
+                                                        let blob_dir = self.native_receive_draft.as_ref().and_then(|d| d.blob_root.clone())
+                                                            .or_else(|| {
+                                                                let name = format!(".sendme-recv-{expected}");
+                                                                self.sendme_blob_scan_roots().into_iter().find(|r| r.join(&name).is_dir())
+                                                            })
+                                                            .unwrap_or_else(|| blob_cleanup::absolute(&self.effective_sendme_blob_dir().unwrap_or_else(std::env::temp_dir)));
+                                                        if blob_dir.join(format!(".sendme-recv-{expected}")).is_dir() {
+                                                            if let Ok(relay_mode) = self.sendme_relay_mode(false) {
+                                                                let deadline = Some(Instant::now() + self.connection_wait_duration());
+                                                                let (rx, cancel) = backend::preview_sendme_diff(
+                                                                    old_ticket.clone(),
+                                                                    normalized_ticket.clone(),
+                                                                    blob_dir.clone(),
+                                                                    relay_mode,
+                                                                    deadline,
+                                                                );
+                                                                self.sendme_diff_job = Some(SendmeDiffPreviewJob {
+                                                                    tool: SelectedTool::EazySendme,
+                                                                    old_ticket,
+                                                                    new_ticket: normalized_ticket,
+                                                                    code: Some(code_key),
+                                                                    blob_dir,
+                                                                    local_only: false,
+                                                                    attempt: EasyReceiveAttempt::SavedTicket,
+                                                                    cancel,
+                                                                    rx,
+                                                                });
+                                                                self.transfer_log.push("Checking file changes against saved partial download...".to_string());
+                                                                self.ticket_verification_status = "Checking updated files";
+                                                                return;
+                                                            }
+                                                        }
+                                                    }
                                                     self.require_fresh_easy_ticket(
                                                         expected.clone(),
                                                         "This code didn’t provide a ticket for the saved files. Ask the sender to share the original files again, then enter their current EasySendMe code.",
@@ -3348,7 +3390,52 @@ impl DataBeamApp {
                         return;
                     }
                 };
-                let opts = self.native_receive_options(self.receive_code.trim().to_string());
+                let new_ticket = self.receive_code.trim().to_string();
+                let new_hash = native_ticket_to_hex_hash(&new_ticket);
+                let changed_draft = self.native_receive_draft.as_ref().and_then(|draft| {
+                    if draft.mode != croc_history::ReceiveMode::Sendme {
+                        return None;
+                    }
+                    let old_ticket = draft.ticket.as_deref()?;
+                    let old_hash = native_ticket_to_hex_hash(old_ticket)?;
+                    if new_hash.as_deref() == Some(old_hash.as_str()) {
+                        return None;
+                    }
+                    let root = draft.blob_root.clone().or_else(|| {
+                        let name = format!(".sendme-recv-{old_hash}");
+                        self.sendme_blob_scan_roots().into_iter().find(|r| r.join(&name).is_dir())
+                    })?;
+                    root.join(format!(".sendme-recv-{old_hash}"))
+                        .is_dir()
+                        .then(|| (old_ticket.to_owned(), root))
+                });
+                if let Some((old_ticket, blob_dir)) = changed_draft {
+                    let deadline = Some(Instant::now() + wait_duration);
+                    let (rx, cancel) = backend::preview_sendme_diff(
+                        old_ticket.clone(),
+                        new_ticket.clone(),
+                        blob_dir.clone(),
+                        relay_mode,
+                        deadline,
+                    );
+                    self.sendme_diff_job = Some(SendmeDiffPreviewJob {
+                        tool: SelectedTool::Sendme,
+                        old_ticket,
+                        new_ticket,
+                        code: None,
+                        blob_dir,
+                        local_only,
+                        attempt: EasyReceiveAttempt::New,
+                        cancel,
+                        rx,
+                    });
+                    self.transfer_state = TransferState::Running;
+                    self.transfer_phase = TransferPhase::Preparing;
+                    self.ticket_verification_status = "Checking updated files";
+                    self.transfer_log.push("Checking file changes against saved partial download...".to_string());
+                    return;
+                }
+                let opts = self.native_receive_options(new_ticket);
                 let (rx, handle) = backend::sendme_receive_with_relay_mode(opts, relay_mode);
                 self.attach_transfer_stream(rx, handle);
             }
@@ -3608,6 +3695,47 @@ impl DataBeamApp {
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.custom_iroh_relay_verify_job = Some((_url, rx));
+                }
+            }
+        }
+        if let Some(job) = self.sendme_diff_job.take() {
+            match job.rx.try_recv() {
+                Ok(Ok(Some(diff))) if diff.has_changes() => {
+                    self.ticket_verification_deadline = None;
+                    self.pending_sendme_review = Some(PendingSendmeReview {
+                        tool: job.tool,
+                        old_ticket: job.old_ticket,
+                        new_ticket: job.new_ticket,
+                        code: job.code,
+                        blob_dir: job.blob_dir,
+                        local_only: job.local_only,
+                        diff,
+                        attempt: job.attempt,
+                    });
+                    self.ticket_verification_status = "Review updated files";
+                }
+                Ok(Ok(_)) | Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    // Fall back safely: EasySendMe keeps its old saved ticket; Sendme continues with a fresh deadline.
+                    if job.tool == SelectedTool::EazySendme {
+                        let expected = native_ticket_to_hex_hash(&job.old_ticket).unwrap_or_default();
+                        self.require_fresh_easy_ticket(
+                            expected,
+                            "This code didn’t provide a ticket for the saved files. Ask the sender to share the original files again, then enter their current EasySendMe code.",
+                        );
+                    } else {
+                        self.ticket_verification_deadline = Some(Instant::now() + self.connection_wait_duration());
+                        match self.sendme_relay_mode(job.local_only) {
+                            Ok(relay_mode) => {
+                                let opts = self.native_receive_options(job.new_ticket);
+                                let (rx, handle) = backend::sendme_receive_with_relay_mode(opts, relay_mode);
+                                self.attach_transfer_stream(rx, handle);
+                            }
+                            Err(err) => self.fail_transfer(err),
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.sendme_diff_job = Some(job);
                 }
             }
         }

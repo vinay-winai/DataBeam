@@ -4,6 +4,7 @@ pub use core::diagnostics::{check_custom_relay, check_public_relay, is_local_rel
 pub use core::network::notify_network_change;
 
 pub use core::{
+    cache::{compute_collection_diff, preview_collection_diff, rekey_recv_store, CollectionDiff},
     receive::{
         check_and_export_local, check_and_export_local_in, check_and_export_local_in_with_check,
         download, local_ticket_size_on_disk, local_ticket_size_on_disk_in,
