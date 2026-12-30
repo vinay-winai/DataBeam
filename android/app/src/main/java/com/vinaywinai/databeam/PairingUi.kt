@@ -1395,7 +1395,7 @@ internal fun MainActivity.refreshPairingSendBar() {
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return
     }
-    if ((selectedMode() == "Croc" || (isBasic && selectedMode() == "EasySendMe")) && !browserSend) {
+    if (!browserSend && !(selectedMode() == "Sendme" && broadcastChoice.isChecked)) {
         syncSendBarHotspotCard(isBasic)
     } else {
         sendBarHotspotCard?.visibility = View.GONE
@@ -1904,7 +1904,7 @@ internal data class HotspotCardControls(
     val staApConcurrent: Boolean,
     var updating: Boolean = false,
 ) {
-    fun applyUi(isBasic: Boolean, checked: Boolean, starting: Boolean) {
+    fun applyUi(isBasic: Boolean, checked: Boolean, starting: Boolean, viaCrocNote: Boolean = false) {
         updating = true
         toggle.isChecked = checked
         toggle.isEnabled = !starting
@@ -1913,10 +1913,10 @@ internal data class HotspotCardControls(
         toggle.contentDescription = title.text
         title.setTextColor(if (checked && !starting) ThemeTokens.successText else ThemeTokens.textPrimary)
         subtitle.text = when {
-            starting -> if (isBasic) "Starting direct Wi-Fi…" else "Starting hotspot…"
-            checked -> if (isBasic) "Ready — pick a nearby device below to send" else "Ready — pick a proximate device below to send"
-            !staApConcurrent -> if (isBasic) "May briefly pause Wi-Fi for nearby devices" else "May drop Wi-Fi before sending to unpaired devices"
-            else -> if (isBasic) "Optional faster link for nearby devices" else "Optional faster link for proximate devices"
+            starting -> if (isBasic) "Starting direct Wi-Fi…" else if (viaCrocNote) "Starting hotspot (via Croc)…" else "Starting hotspot…"
+            checked -> if (isBasic) "Ready — pick a nearby device below to send" else if (viaCrocNote) "Ready (via Croc) — pick a proximate device below to send" else "Ready — pick a proximate device below to send"
+            !staApConcurrent -> if (isBasic) "May briefly pause Wi-Fi for nearby devices" else if (viaCrocNote) "Via Croc · may drop Wi-Fi before sending to unpaired devices" else "May drop Wi-Fi before sending to unpaired devices"
+            else -> if (isBasic) "Optional faster link for nearby devices" else if (viaCrocNote) "Via Croc · optional faster link for proximate devices" else "Optional faster link for proximate devices"
         }
         updating = false
     }
@@ -1926,6 +1926,7 @@ private fun MainActivity.buildDirectWifiHotspotControls(
     parent: LinearLayout,
     isBasic: Boolean,
     isActive: () -> Boolean,
+    viaCrocNote: () -> Boolean = { false },
     onReady: () -> Unit = {},
 ): HotspotCardControls {
     val (thumbTint, trackTint) = successSwitchTints()
@@ -1965,37 +1966,44 @@ private fun MainActivity.buildDirectWifiHotspotControls(
         toggle = toggle,
         staApConcurrent = LocalWifiHandoff.supportsConcurrentStaAp(this),
     )
-    controls.applyUi(isBasic, checked = LocalWifiHandoff.isHosting(), starting = false)
+    controls.applyUi(isBasic, checked = LocalWifiHandoff.isHosting(), starting = false, viaCrocNote = viaCrocNote())
+    val syncUi = { checked: Boolean, starting: Boolean ->
+        val curBasic = AppSettings.isBasicProfile(this)
+        if (isActive()) controls.applyUi(curBasic, checked = checked, starting = starting, viaCrocNote = viaCrocNote())
+        sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(
+            curBasic,
+            checked = checked,
+            starting = starting,
+            viaCrocNote = !curBasic && selectedMode() != "Croc",
+        )
+    }
     toggle.setOnCheckedChangeListener { _, checked ->
         if (controls.updating) return@setOnCheckedChangeListener
         val curBasic = AppSettings.isBasicProfile(this)
         if (!checked) {
             LocalWifiHandoff.stopHost()
             sendBarHotspotStarting = false
-            controls.applyUi(curBasic, checked = false, starting = false)
-            sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(curBasic, checked = false, starting = false)
+            syncUi(false, false)
             showTopToast(if (curBasic) "Direct Wi-Fi stopped." else "Direct Wi-Fi hotspot stopped.", 2_200L)
             return@setOnCheckedChangeListener
         }
         val startHotspot = {
             sendBarHotspotStarting = true
-            if (isActive()) controls.applyUi(curBasic, checked = true, starting = true)
+            syncUi(true, true)
             showTopToast(if (curBasic) "Starting direct Wi-Fi…" else "Starting direct Wi-Fi hotspot…", 2_400L)
             LocalWifiHandoff.startHost(
                 this,
                 onReady = {
                     sendBarHotspotStarting = false
                     if (isActive()) {
-                        controls.applyUi(curBasic, checked = true, starting = false)
                         onReady()
                     }
-                    sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(curBasic, checked = true, starting = false)
+                    syncUi(true, false)
                     showTopToast(if (curBasic) "Direct Wi-Fi ready. Pick a nearby device." else "Direct Wi-Fi ready. Pick a proximate device.", 2_800L)
                 },
                 onError = { err ->
                     sendBarHotspotStarting = false
-                    if (isActive()) controls.applyUi(curBasic, checked = false, starting = false)
-                    sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(curBasic, checked = false, starting = false)
+                    syncUi(false, false)
                     showTopToast(err, 3_500L)
                 },
             )
@@ -2004,12 +2012,11 @@ private fun MainActivity.buildDirectWifiHotspotControls(
             startHotspot()
         } else {
             sendBarHotspotStarting = true
-            controls.applyUi(curBasic, checked = true, starting = true)
+            syncUi(true, true)
             onLocalWifiPermissionGranted = startHotspot
             onLocalWifiPermissionDenied = {
                 sendBarHotspotStarting = false
-                if (isActive()) controls.applyUi(curBasic, checked = false, starting = false)
-                sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(curBasic, checked = false, starting = false)
+                syncUi(false, false)
             }
             localWifiPermission.launch(LocalWifiHandoff.requiredHostPermissions())
         }
@@ -2023,6 +2030,7 @@ internal fun MainActivity.syncSendBarHotspotCard(isBasic: Boolean) {
         parent = pairingSendBar,
         isBasic = isBasic,
         isActive = { hasPairingSendBar() && pairingSendBar.visibility == View.VISIBLE },
+        viaCrocNote = { !AppSettings.isBasicProfile(this) && selectedMode() != "Croc" },
     ).also {
         // Insert between header and pairingSendList so targets appear below the toggle.
         pairingSendBar.removeView(it.card)
@@ -2036,6 +2044,7 @@ internal fun MainActivity.syncSendBarHotspotCard(isBasic: Boolean) {
         isBasic = isBasic,
         checked = sendBarHotspotStarting || LocalWifiHandoff.isHosting(),
         starting = sendBarHotspotStarting,
+        viaCrocNote = !isBasic && selectedMode() != "Croc",
     )
 }
 

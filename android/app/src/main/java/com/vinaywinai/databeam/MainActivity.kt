@@ -1191,7 +1191,12 @@ class MainActivity:ComponentActivity() {
             text="Broadcast · keep sharing for multiple receivers";setTextColor(ink)
             buttonTintList=tintOf()
             isChecked=savedInstanceState?.getBoolean("broadcast") ?: if(current.optString("mode")=="Sendme" && current.optString("action")=="send" && current.optString("status") in listOf("running","stopping"))current.optBoolean("broadcast") else AppSettings.broadcast(this@MainActivity)
-            setOnCheckedChangeListener{_,checked->if(!updatingBroadcastUi && !configurationLocked() && !AppSettings.isBasicProfile(this@MainActivity))AppSettings.setBroadcast(this@MainActivity,checked)}
+            setOnCheckedChangeListener{_,checked->
+                if(!updatingBroadcastUi && !configurationLocked() && !AppSettings.isBasicProfile(this@MainActivity)){
+                    AppSettings.setBroadcast(this@MainActivity,checked)
+                    refreshPairingSendBar()
+                }
+            }
             sendPanel.addView(this)
         }
         verifySasSendChoice=sasCheckBox(sendPanel,isSend=true)
@@ -2205,17 +2210,19 @@ class MainActivity:ComponentActivity() {
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
         if(action=="receive")normalizeInput()
         val isBasic=AppSettings.isBasicProfile(this)
-        val basicHotspotSwitch=overrideMode==null && action=="send" && isBasic && !browserSend && LocalWifiHandoff.isHosting() && selectedMode()=="EasySendMe"
-        val effectiveMode=overrideMode ?: if(basicHotspotSwitch)"Croc" else selectedMode()
+        val isBroadcastSend=selectedMode()=="Sendme" && broadcastChoice.isChecked
+        val hotspotCrocSwitch=overrideMode==null && action=="send" && !browserSend && !isBroadcastSend &&
+            LocalWifiHandoff.isHosting() && selectedMode()!="Croc"
+        val effectiveMode=overrideMode ?: if(hotspotCrocSwitch)"Croc" else selectedMode()
         val browserPublicRelay=if(action=="receive" && effectiveMode=="Croc")activeBrowserPublicRelay() else null
         val directHotspotJoin=action=="receive" && effectiveMode=="Croc" && LocalWifiHandoff.isJoined()
         val hasDirectLanIp=action=="receive" && effectiveMode=="Croc" && !directLanIp.isNullOrBlank()
         val directHotspotRelayPass=if(directHotspotJoin)LocalWifiHandoff.joinedRelayPass() else null
         val directHotspotUsesCustomRelay=directHotspotJoin && directHotspotRelayPass==null && LocalWifiHandoff.joinedUsesCustomRelay()
-        val sendingText=action=="send" && effectiveMode=="Croc" && sendKind=="text" && (overrideMode==null || selectedMode()=="Croc")
+        val sendingText=action=="send" && effectiveMode=="Croc" && sendKind=="text" && selectedMode()=="Croc"
         val rawOutgoing=when{
             effectiveMode=="Croc" && browserSend && !localOnly -> ""
-            action=="send" && (localOnly || basicHotspotSwitch) && effectiveMode=="Croc" && selectedMode()=="EasySendMe" -> ""
+            action=="send" && (localOnly || hotspotCrocSwitch) && effectiveMode=="Croc" && selectedMode()!="Croc" -> ""
             action=="send" && overrideCode!=null -> overrideCode.trim()
             isBasic && !basicCustomCodeExpanded -> ""
             else -> sendCode.text.toString().trim()
