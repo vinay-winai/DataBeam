@@ -1564,7 +1564,9 @@ pub fn start(
                                 if let Some(cap) = overall_connect_deadline {
                                     let refreshed = (Instant::now() + connection_wait).min(cap);
                                     if refreshed > Instant::now() {
-                                        connect_deadline = Some(refreshed);
+                                        if let Some(deadline) = &mut connect_deadline {
+                                            *deadline = (*deadline).max(refreshed);
+                                        }
                                     }
                                 }
                             }
