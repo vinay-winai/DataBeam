@@ -4,14 +4,6 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '0 4 * * 0'
-  push:
-    branches:
-      - main
-    paths:
-      - 'android/**'
-      - 'patches/**'
-      - 'third_party/sendme/**'
-      - '.github/workflows/android-emulator.yml'
   pull_request:
     paths:
       - 'android/**'

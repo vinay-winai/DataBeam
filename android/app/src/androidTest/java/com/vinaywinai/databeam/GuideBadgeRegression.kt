@@ -43,14 +43,18 @@ object GuideBadgeRegression {
             var dismissedCleanup=false
             runner.runOnMainSync{(field("cleanupDialog") as? android.app.AlertDialog)?.let{it.dismiss();dismissedCleanup=true}}
             if(dismissedCleanup){runner.waitForIdleSync();Thread.sleep(350)}
-            runner.runOnMainSync{(field("screenScroll") as android.widget.ScrollView).fullScroll(View.FOCUS_DOWN)}
+            // The troubleshooting help button and badge sit in the top header; scroll UP so
+            // shorter screens (e.g. API 34 emulator) never scroll the badge off the viewport.
+            runner.runOnMainSync{(field("screenScroll") as android.widget.ScrollView).fullScroll(View.FOCUS_UP)}
             runner.waitForIdleSync();Thread.sleep(500)
             val location=IntArray(2);var radius=0
             runner.runOnMainSync{val badge=field("troubleshootBadge") as View;badge.getLocationOnScreen(location);radius=badge.width/2}
             runner.withScreenshot("Badge screenshot unavailable"){screenshot->
                 java.io.File(c.cacheDir,"guide-unread-badge-test.png").outputStream().use{screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)}
-                val pixel=screenshot.getPixel(location[0]+radius,location[1]+radius)
-                check(android.graphics.Color.red(pixel)>200 && android.graphics.Color.green(pixel) in 40..130 && android.graphics.Color.blue(pixel)<70){"Badge pixels are obscured despite VISIBLE state"}
+                val px=location[0]+radius;val py=location[1]+radius
+                val pixel=screenshot.getPixel(px,py)
+                val r=android.graphics.Color.red(pixel);val g=android.graphics.Color.green(pixel);val b=android.graphics.Color.blue(pixel)
+                check(r>200 && g in 40..130 && b<70){"Badge pixels are obscured despite VISIBLE state at ($px,$py) rgb=($r,$g,$b)"}
             }
             runner.runOnMainSync{
                 (field("troubleshootButton") as Button).performClick()

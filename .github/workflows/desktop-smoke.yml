@@ -4,9 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '0 3 * * 0'
-  push:
-    branches:
-      - main
+  pull_request:
     paths:
       - 'src/**'
       - 'patches/**'
@@ -94,6 +92,7 @@ jobs:
             libxrandr-dev \
             mesa-common-dev \
             libgl1-mesa-dri \
+            libxkbcommon-x11-0 \
             xvfb
 
       - name: Run loopback Croc end-to-end transfer test

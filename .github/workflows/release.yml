@@ -202,7 +202,7 @@ jobs:
       - name: Verify non-Windows policy and macOS architecture checks
         if: matrix.arch == 'aarch64'
         run: |
-          cargo test --locked --features release-single-instance --bin databeam -- \
+          cargo test --locked --release --features release-single-instance --bin databeam -- \
             non_windows_ \
             macos_lipo_
 
@@ -406,7 +406,7 @@ jobs:
 
       - name: Verify Linux release policy and updater tests
         run: |
-          cargo test --locked --features release-single-instance --bin databeam -- \
+          cargo test --locked --release --features release-single-instance --bin databeam -- \
             non_windows_ \
             app_update::install::tests \
             correct_assets_are_selected_on_all_shipping_platforms
@@ -471,7 +471,7 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: "android/native -> android/native/target"
+          workspaces: "android/native -> target"
 
       - name: Cache Android SDK packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
