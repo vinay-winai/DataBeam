@@ -73,13 +73,13 @@ def mobile_vpn_active() -> bool:
 
 
 def make_code(prefix: str) -> str:
-    """Pick a code whose big-endian SHA-256 mod 840 == 0 so pools of size 4..8 all pick index 0."""
+    """Pick a code whose big-endian SHA-256 mod 2520 == 0 so pools of size 4..9 all pick index 0."""
     base = f"{prefix}-{uuid.uuid4().hex[:8]}"
     counter = 0
     while True:
         candidate = f"{base}-{counter}" if counter else base
         digest = hashlib.sha256(candidate.encode("utf-8")).digest()
-        if int.from_bytes(digest, "big") % 840 == 0:
+        if int.from_bytes(digest, "big") % 2520 == 0:
             return candidate
         counter += 1
 

@@ -161,8 +161,11 @@ object LocalWifiHandoff {
         val isLoopbackBridgedPort = trimmed.isNotEmpty() &&
             RelayDns.isLoopbackEndpoint(trimmed) &&
             port in 9009..9013
-        val isCustomPrivateRelay = trimmed.isNotEmpty() && !RelayRecovery.isKnownPublicCrocRelay(trimmed)
-        return !isLoopbackBridgedPort && (isHosting || isCustomPrivateRelay)
+        return !isLoopbackBridgedPort && isHosting
+    }
+
+    fun hasLocalRelayPassForSend(sessionId: String): Boolean = synchronized(lock) {
+        sessionId.isNotEmpty() && sendLocalRelaySessionId == sessionId && sendLocalRelayPass != null
     }
 
     fun prepareLocalRelayPassForSend(sessionId: String, needsEphemeralPass: Boolean): String? = synchronized(lock) {

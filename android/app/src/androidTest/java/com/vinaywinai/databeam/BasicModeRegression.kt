@@ -314,7 +314,8 @@ object BasicModeRegression {
                 val list = field("historyList") as LinearLayout
                 val recvHistoryTexts = mutableListOf<String>()
                 collectVisibleText(list, recvHistoryTexts)
-                assertNoJargon("History (incoming)", recvHistoryTexts)
+                // Route labels intentionally match Advanced mode (including "DERP relay").
+                assertNoJargon("History (incoming)", recvHistoryTexts, allowWords = setOf("derp"))
                 check(find(list) { it is Button && it.text.toString() == "Unwrap" } == null) {
                     "Basic History should hide Unwrap button"
                 }
@@ -335,7 +336,7 @@ object BasicModeRegression {
                 pausedCard.performClick()
             }
             val recvDialogTexts = waitWindowText("Continue")
-            assertNoJargon("History receive dialog", recvDialogTexts)
+            assertNoJargon("History receive dialog", recvDialogTexts, allowWords = setOf("derp"))
             check(recvDialogTexts.any { it.equals("Remove", ignoreCase = true) }) { "Receive dialog should say Remove: $recvDialogTexts" }
             check(recvDialogTexts.none { it.equals("Resume", ignoreCase = true) || it.contains("Discard partial") }) {
                 "Receive dialog leaked Advanced actions: $recvDialogTexts"
@@ -348,7 +349,7 @@ object BasicModeRegression {
                 val list = field("historyList") as LinearLayout
                 val sendHistoryTexts = mutableListOf<String>()
                 collectVisibleText(list, sendHistoryTexts)
-                assertNoJargon("History (outgoing)", sendHistoryTexts)
+                assertNoJargon("History (outgoing)", sendHistoryTexts, allowWords = setOf("derp"))
                 check(sendHistoryTexts.any { it.contains("Sharing stopped") }) {
                     "Expected plain Basic error on outgoing card: $sendHistoryTexts"
                 }
@@ -359,7 +360,7 @@ object BasicModeRegression {
                 textCard.performClick()
             }
             val sendDialogTexts = waitWindowText("Basic test note $nonce")
-            assertNoJargon("History send dialog", sendDialogTexts)
+            assertNoJargon("History send dialog", sendDialogTexts, allowWords = setOf("derp"))
             check(sendDialogTexts.none { it.equals("Resend", ignoreCase = true) || it.equals("Clear", ignoreCase = true) }) {
                 "Send dialog leaked Advanced labels: $sendDialogTexts"
             }

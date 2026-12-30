@@ -1950,7 +1950,13 @@ internal data class HotspotCardControls(
     val staApConcurrent: Boolean,
     var updating: Boolean = false,
 ) {
-    fun applyUi(isBasic: Boolean, checked: Boolean, starting: Boolean, viaCrocNote: Boolean = false) {
+    fun applyUi(
+        isBasic: Boolean,
+        checked: Boolean,
+        starting: Boolean,
+        viaCrocNote: Boolean = false,
+        customRelayNote: Boolean = false,
+    ) {
         updating = true
         toggle.isChecked = checked
         toggle.isEnabled = !starting
@@ -1958,11 +1964,16 @@ internal data class HotspotCardControls(
         title.text = if (isBasic) "Fast direct Wi-Fi" else "Direct Wi-Fi hotspot"
         toggle.contentDescription = title.text
         title.setTextColor(if (checked && !starting) ThemeTokens.successText else ThemeTokens.textPrimary)
-        subtitle.text = when {
+        val base = when {
             starting -> if (isBasic) "Starting direct Wi-Fi…" else if (viaCrocNote) "Starting hotspot (via Croc)…" else "Starting hotspot…"
             checked -> if (isBasic) "Ready — pick a nearby device below to send" else if (viaCrocNote) "Ready (via Croc) — pick a proximate device below to send" else "Ready — pick a proximate device below to send"
             !staApConcurrent -> if (isBasic) "May briefly pause Wi-Fi for nearby devices" else if (viaCrocNote) "Via Croc · may drop Wi-Fi before sending to unpaired devices" else "May drop Wi-Fi before sending to unpaired devices"
             else -> if (isBasic) "Optional faster link for nearby devices" else if (viaCrocNote) "Via Croc · optional faster link for proximate devices" else "Optional faster link for proximate devices"
+        }
+        subtitle.text = if (!isBasic && customRelayNote) {
+            "$base\nReceiver must match your custom relay. To share with any device, turn hotspot on before sending."
+        } else {
+            base
         }
         updating = false
     }
@@ -1973,6 +1984,7 @@ private fun MainActivity.buildDirectWifiHotspotControls(
     isBasic: Boolean,
     isActive: () -> Boolean,
     viaCrocNote: () -> Boolean = { false },
+    customRelayNote: () -> Boolean = { false },
     onReady: () -> Unit = {},
 ): HotspotCardControls {
     val (thumbTint, trackTint) = successSwitchTints()
@@ -2012,10 +2024,22 @@ private fun MainActivity.buildDirectWifiHotspotControls(
         toggle = toggle,
         staApConcurrent = LocalWifiHandoff.supportsConcurrentStaAp(this),
     )
-    controls.applyUi(isBasic, checked = LocalWifiHandoff.isHosting(), starting = false, viaCrocNote = viaCrocNote())
+    controls.applyUi(
+        isBasic,
+        checked = LocalWifiHandoff.isHosting(),
+        starting = false,
+        viaCrocNote = viaCrocNote(),
+        customRelayNote = customRelayNote(),
+    )
     val syncUi = { checked: Boolean, starting: Boolean ->
         val curBasic = AppSettings.isBasicProfile(this)
-        if (isActive()) controls.applyUi(curBasic, checked = checked, starting = starting, viaCrocNote = viaCrocNote())
+        if (isActive()) controls.applyUi(
+            curBasic,
+            checked = checked,
+            starting = starting,
+            viaCrocNote = viaCrocNote(),
+            customRelayNote = customRelayNote(),
+        )
         sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(
             curBasic,
             checked = checked,
@@ -2145,6 +2169,14 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
                 parent = sheet,
                 isBasic = isBasic,
                 isActive = { d.isShowing },
+                customRelayNote = {
+                    val activeRelay = activeOfferState.optString("relay").trim()
+                    !AppSettings.isBasicProfile(this) &&
+                        activeRelay.isNotEmpty() &&
+                        !RelayRecovery.isKnownPublicCrocRelay(activeRelay) &&
+                        !RelayDns.isLoopbackEndpoint(activeRelay) &&
+                        !LocalWifiHandoff.hasLocalRelayPassForSend(activeOfferState.optString("id"))
+                },
                 onReady = { rebuildTargets() },
             )
         }
