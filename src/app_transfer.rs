@@ -3620,7 +3620,7 @@ impl DataBeamApp {
         if self.history_view_text.is_some() {
             self.render_history_text_popup(ctx);
         }
-        if self.cleanup_prompt_open && !self.is_basic_mode() {
+        if self.cleanup_prompt_open {
             self.render_cleanup_popup(ctx);
         }
         if self.croc_relay_help_open && !self.is_basic_mode() {

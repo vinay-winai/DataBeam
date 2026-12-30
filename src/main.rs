@@ -763,6 +763,9 @@ struct DataBeamApp {
     active_transfer_direct_kind: Option<&'static str>,
     cleanup_targets: Vec<PathBuf>,
     cleanup_bytes: u64,
+    cleanup_protected_bytes: u64,
+    cleanup_manual_pending: bool,
+    cleanup_prompt_is_manual: bool,
     cleanup_prompt_open: bool,
 
     // System tray (close hides to tray when enabled).
@@ -1343,6 +1346,9 @@ impl Default for DataBeamApp {
             active_transfer_direct_kind: None,
             cleanup_targets: Vec::new(),
             cleanup_bytes: 0,
+            cleanup_protected_bytes: 0,
+            cleanup_manual_pending: false,
+            cleanup_prompt_is_manual: false,
             cleanup_prompt_open: false,
             minimize_to_tray: cfg!(target_os = "windows"),
             window_in_tray: false,

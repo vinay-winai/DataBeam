@@ -102,6 +102,20 @@ impl DataBeamApp {
                             }
                         });
                     });
+                    egui::CollapsingHeader::new("Storage").show(ui, |ui| {
+                        ui.label(RichText::new("Clear unused unfinished download data. Saved files and your paused downloads stay safe.").size(11.5).color(p.text_muted));
+                        ui.add_space(4.0);
+                        if ui
+                            .add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                                tone_button(ui, "Free up space", Some(UiIcon::Trash), SemanticTone::Secondary, ButtonSize::Small)
+                            })
+                            .inner
+                            .on_disabled_hover_text("Finish or cancel the active transfer first.")
+                            .clicked()
+                        {
+                            self.start_manual_storage_cleanup(ctx);
+                        }
+                    });
                     if tray::supported() {
                         egui::CollapsingHeader::new("Keep running in background").show(ui, |ui| {
                             let mut tray_toggle = self.minimize_to_tray;
@@ -198,6 +212,17 @@ impl DataBeamApp {
                             }
                         }
                     });
+                    ui.add_space(6.0);
+                    if ui
+                        .add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                            tone_button(ui, "Review and clean storage", Some(UiIcon::Trash), SemanticTone::Warning, ButtonSize::Small)
+                        })
+                        .inner
+                        .on_disabled_hover_text("Finish or cancel the active transfer first.")
+                        .clicked()
+                    {
+                        self.start_manual_storage_cleanup(ctx);
+                    }
                     ui.add_space(6.0);
                     self.show_sendme_blob_dir_setup(
                         ui,
@@ -717,8 +742,17 @@ impl DataBeamApp {
         let mut resume_code = None;
         let mut enter_ticket = false;
         
+        let is_basic = self.is_basic_mode();
+        let is_manual = self.cleanup_prompt_is_manual;
         let max_modal_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 460.0);
-        egui::Window::new("Incomplete Downloads Detected")
+        let title = if is_basic {
+            "Free up space"
+        } else if is_manual {
+            "Transfer storage"
+        } else {
+            "Incomplete Downloads Detected"
+        };
+        egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -726,6 +760,71 @@ impl DataBeamApp {
             .max_width(max_modal_w)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                let p = Palette::for_ui(ui);
+                if is_basic || is_manual {
+                    if self.cleanup_targets.is_empty() {
+                        ui.label(if is_basic {
+                            "No extra unused data to clear right now."
+                        } else {
+                            "No orphaned incomplete downloads found."
+                        });
+                    } else {
+                        ui.label(RichText::new(format!(
+                            "{}: {}",
+                            if is_basic { "Unused transfer data" } else { "Orphaned incomplete data" },
+                            backend::format_size_unit(self.cleanup_bytes)
+                        )).strong());
+                    }
+                    if !is_basic && self.cleanup_protected_bytes > 0 {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!(
+                            "Kept for resume: {}",
+                            backend::format_size_unit(self.cleanup_protected_bytes)
+                        )).color(p.text_muted));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(if is_basic {
+                        "Saved files and paused downloads stay safe. To free more space, remove old unfinished items in History."
+                    } else {
+                        "Saved files and paused History entries stay safe. To remove protected resume data, discard its entry in History first."
+                    }).color(p.text_muted));
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if !self.cleanup_targets.is_empty()
+                            && ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                                if is_basic {
+                                    tone_button(ui, "Free up space", Some(UiIcon::Trash), SemanticTone::Warning, ButtonSize::Small)
+                                } else {
+                                    destructive_button(ui, "Delete incomplete data", false)
+                                }
+                            }).inner.clicked()
+                        {
+                            let targets = self.cleanup_targets.clone();
+                            let roots = self.sendme_blob_scan_roots();
+                            let freed = self.cleanup_bytes;
+                            let ctx = ctx.clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.cleanup_scan_rx = Some(rx);
+                            backend::spawn_worker(move || {
+                                for path in targets {
+                                    let _ = std::fs::remove_dir_all(&path);
+                                }
+                                let _ = tx.send(blob_cleanup::scan(roots, false));
+                                ctx.request_repaint();
+                            });
+                            self.show_toast(
+                                format!("Freed {}. Saved files and paused downloads were kept.", backend::format_size_unit(freed)),
+                                SUCCESS,
+                            );
+                            close_modal = true;
+                        }
+                        let dismiss = if self.cleanup_targets.is_empty() { "Close" } else { "Keep" };
+                        if ui.add_sized([80.0, 32.0], egui::Button::new(dismiss)).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                    return;
+                }
                 ui.label("DataBeam found incomplete temporary Sendme/EasySendMe downloads.");
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!(
@@ -735,7 +834,6 @@ impl DataBeamApp {
                 )).strong());
                 
                 ui.add_space(8.0);
-                let p = Palette::for_ui(ui);
                 ui.label(RichText::new("Would you like to delete these incomplete temporary files to reclaim disk space?").color(p.text_muted));
                 
                 ui.add_space(12.0);
@@ -819,6 +917,8 @@ impl DataBeamApp {
         }
         if !open || close_modal {
             self.cleanup_prompt_open = false;
+            self.cleanup_prompt_is_manual = false;
+            self.cleanup_protected_bytes = 0;
             self.cleanup_targets.clear();
             self.cleanup_bytes = 0;
         }

@@ -832,6 +832,7 @@ impl DataBeamApp {
             }
             self.engine_info_open = false;
             self.cleanup_prompt_open = false;
+            self.cleanup_prompt_is_manual = false;
             self.croc_relay_help_open = false;
             self.pairing.reset_confirm_open = false;
             self.close_custom_croc_relay_editor();
@@ -1205,14 +1206,63 @@ impl DataBeamApp {
         }
     }
 
+    pub(crate) fn is_low_storage_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("not enough free space")
+            || lower.contains("not enough storage space")
+            || lower.contains("no space left")
+            || lower.contains("insufficient free disk space")
+            || lower.contains("not enough disk space")
+    }
+
+    pub(crate) fn start_manual_storage_cleanup(&mut self, ctx: &egui::Context) {
+        if self.transfer_state == TransferState::Running {
+            return;
+        }
+        self.cleanup_manual_pending = true;
+        if self.cleanup_scan_rx.is_some() {
+            return;
+        }
+        self.spawn_blob_cleanup_scan(ctx, true, 0, true);
+    }
+
     pub(crate) fn start_blob_cleanup_scan(&mut self, ctx: &egui::Context, show_prompt: bool) {
         if self.cleanup_scan_rx.is_some() { return; }
+        let protect_history = show_prompt && self.is_basic_mode();
+        let min_bytes = if protect_history { 0 } else { 1024 * 1024 };
+        self.spawn_blob_cleanup_scan(ctx, show_prompt, min_bytes, protect_history);
+    }
+
+    fn spawn_blob_cleanup_scan(
+        &mut self,
+        ctx: &egui::Context,
+        show_prompt: bool,
+        min_bytes: u64,
+        protect_history: bool,
+    ) {
         let roots = self.sendme_blob_scan_roots();
+        let mut seed_protected = std::collections::HashSet::new();
+        if protect_history {
+            if let Some(path) = self.native_receive_draft.as_ref().and_then(|d| d.native_cache()) {
+                seed_protected.insert(blob_cleanup::absolute(&path));
+            }
+        }
+        let history_dir = protect_history.then(Self::croc_history_path).flatten();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.cleanup_scan_rx = Some(rx);
         backend::spawn_worker(move || {
-            let _ = tx.send(blob_cleanup::scan(roots, show_prompt));
+            let mut protected = seed_protected;
+            if let Some(dir) = history_dir {
+                for entry in croc_history::entries(&dir) {
+                    if !entry.complete {
+                        if let Some(path) = entry.native_cache() {
+                            protected.insert(blob_cleanup::absolute(&path));
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(blob_cleanup::scan_with_options(roots, show_prompt, min_bytes, protected));
             ctx.request_repaint();
         });
     }
@@ -1477,16 +1527,26 @@ impl DataBeamApp {
         }
         self.sendme_blob_cleanup_dirs.retain(|root| !scan.empty.contains(root) || active.as_ref() == Some(root));
         if before != self.sendme_blob_cleanup_dirs { self.mark_settings_dirty(); }
-        if scan.show_prompt && !self.is_basic_mode() {
+        let manual = std::mem::take(&mut self.cleanup_manual_pending);
+        if manual || scan.show_prompt {
             self.cleanup_targets.clear();
             self.cleanup_bytes = 0;
+            self.cleanup_protected_bytes = scan.protected_bytes;
             for (path, size) in scan.targets {
-                if active.as_deref() != path.parent() {
+                let abs_path = blob_cleanup::absolute(&path);
+                if active.as_deref() != path.parent() && !scan.protected_paths.contains(&abs_path) {
                     self.cleanup_targets.push(path);
-                    self.cleanup_bytes += size;
+                    self.cleanup_bytes = self.cleanup_bytes.saturating_add(size);
                 }
             }
-            self.cleanup_prompt_open = !self.cleanup_targets.is_empty();
+            self.cleanup_prompt_is_manual = manual;
+            self.cleanup_prompt_open = if manual {
+                true
+            } else if self.is_basic_mode() {
+                self.cleanup_bytes >= 1024 * 1024 * 1024
+            } else {
+                !self.cleanup_targets.is_empty()
+            };
         }
     }
 

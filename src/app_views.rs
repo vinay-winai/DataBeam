@@ -1820,6 +1820,11 @@ impl DataBeamApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let accent = self.engine_color();
+                    if matches!(&self.transfer_state, TransferState::Failed(msg) if Self::is_low_storage_error(msg)) {
+                        if tone_button(ui, "Free up space", Some(UiIcon::Trash), SemanticTone::Warning, ButtonSize::Small).clicked() {
+                            self.start_manual_storage_cleanup(ui.ctx());
+                        }
+                    }
                     if accent_button_sized(
                         ui,
                         if is_basic { "Send again" } else { "Retry" },
@@ -2279,6 +2284,11 @@ impl DataBeamApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
+                    if matches!(&self.transfer_state, TransferState::Failed(msg) if Self::is_low_storage_error(msg)) {
+                        if tone_button(ui, "Free up space", Some(UiIcon::Trash), SemanticTone::Warning, ButtonSize::Small).clicked() {
+                            self.start_manual_storage_cleanup(ui.ctx());
+                        }
+                    }
                     if accent_button_sized(
                         ui,
                         if is_basic { "New transfer" } else { "New" },

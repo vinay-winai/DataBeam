@@ -11,6 +11,8 @@ pub struct Scan {
     pub occupied: Vec<PathBuf>,
     pub empty: Vec<PathBuf>,
     pub show_prompt: bool,
+    pub protected_paths: HashSet<PathBuf>,
+    pub protected_bytes: u64,
 }
 
 pub fn absolute(path: &Path) -> PathBuf {
@@ -31,8 +33,18 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 pub fn scan(roots: Vec<PathBuf>, show_prompt: bool) -> Scan {
+    scan_with_options(roots, show_prompt, 1024 * 1024, HashSet::new())
+}
+
+pub fn scan_with_options(
+    roots: Vec<PathBuf>,
+    show_prompt: bool,
+    min_bytes: u64,
+    protected: HashSet<PathBuf>,
+) -> Scan {
     let mut result = Scan {
         show_prompt,
+        protected_paths: protected,
         ..Default::default()
     };
     for root in roots {
@@ -64,8 +76,11 @@ pub fn scan(roots: Vec<PathBuf>, show_prompt: bool) -> Scan {
                 continue;
             }
             let path = entry.path();
+            let abs_path = absolute(&path);
             let size = dir_size(&path);
-            if size > 1024 * 1024 {
+            if result.protected_paths.contains(&abs_path) {
+                result.protected_bytes = result.protected_bytes.saturating_add(size);
+            } else if size > min_bytes {
                 result.targets.push((path, size));
             }
         }

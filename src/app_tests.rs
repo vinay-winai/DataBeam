@@ -6560,3 +6560,54 @@ fn pending_pairing_offer_target_survives_offline_lan_modal() {
     app.maybe_dispatch_pending_pairing_offer();
     assert!(app.pairing.pending_offer_target.is_none());
 }
+
+#[test]
+fn basic_cleanup_uses_total_one_gib_threshold_and_protects_history_entries() {
+    let mut app = DataBeamApp::default();
+    app.ui_mode = super::UiMode::Basic;
+    let protected_path = std::path::PathBuf::from("H:/protected/.sendme-recv-aaa");
+    let orphan_a = std::path::PathBuf::from("H:/orphan/.sendme-recv-bbb");
+    let orphan_b = std::path::PathBuf::from("H:/orphan/.sendme-recv-ccc");
+    let mut protected = std::collections::HashSet::new();
+    protected.insert(protected_path.clone());
+
+    // Two 600 MiB orphans total 1.2 GiB -> should open Basic launch prompt.
+    app.apply_blob_cleanup_scan(crate::blob_cleanup::Scan {
+        targets: vec![(orphan_a.clone(), 600 * 1024 * 1024), (orphan_b.clone(), 600 * 1024 * 1024)],
+        protected_paths: protected.clone(),
+        protected_bytes: 2 * 1024 * 1024 * 1024,
+        show_prompt: true,
+        ..Default::default()
+    });
+    assert!(app.cleanup_prompt_open);
+    assert_eq!(app.cleanup_bytes, 1200 * 1024 * 1024);
+    assert_eq!(app.cleanup_protected_bytes, 2 * 1024 * 1024 * 1024);
+    assert!(!app.cleanup_targets.contains(&protected_path));
+
+    // Under 1 GiB total -> stays closed on Basic launch.
+    app.cleanup_prompt_open = false;
+    app.apply_blob_cleanup_scan(crate::blob_cleanup::Scan {
+        targets: vec![(orphan_a.clone(), 400 * 1024 * 1024), (orphan_b.clone(), 400 * 1024 * 1024)],
+        protected_paths: protected.clone(),
+        show_prompt: true,
+        ..Default::default()
+    });
+    assert!(!app.cleanup_prompt_open);
+
+    // Manual Settings trigger opens even when 0 bytes are cleanable.
+    app.cleanup_manual_pending = true;
+    app.apply_blob_cleanup_scan(crate::blob_cleanup::Scan {
+        targets: vec![],
+        protected_paths: protected,
+        protected_bytes: 200 * 1024 * 1024,
+        show_prompt: true,
+        ..Default::default()
+    });
+    assert!(app.cleanup_prompt_open);
+    assert!(app.cleanup_prompt_is_manual);
+    assert!(app.cleanup_targets.is_empty());
+
+    assert!(DataBeamApp::is_low_storage_error("Not enough free space to receive (needs 2 GB; 1 GB available)."));
+    assert!(DataBeamApp::is_low_storage_error("Not enough storage space on this device."));
+    assert!(!DataBeamApp::is_low_storage_error("Connection timed out."));
+}

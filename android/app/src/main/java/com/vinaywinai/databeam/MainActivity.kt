@@ -164,6 +164,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var relayNotice:TextView
     private lateinit var sendmeFallback:Button
     private lateinit var crocFallback:Button
+    private lateinit var freeSpaceButton:Button
     private lateinit var notificationGate:LinearLayout
     private var lastReplacement=""
     private lateinit var receivedText:TextView
@@ -374,7 +375,7 @@ class MainActivity:ComponentActivity() {
     private var showedRetainedSelection=false
     private val notificationPermission=registerForActivityResult(ActivityResultContracts.RequestPermission()){
         updateBackgroundStatus()
-        if(notificationsAllowed() && !cleanupScanned && AppSettings.isProProfile(this))showStorageCleanup(false)
+        if(notificationsAllowed() && !cleanupScanned)showStorageCleanup(false)
     }
     internal fun promptNotificationsIfNeeded(){
         val permissions=getSharedPreferences("permissions",0)
@@ -1403,6 +1404,7 @@ class MainActivity:ComponentActivity() {
         }
         sendmeFallback=actionButton(transfer,"Use Sendme instead",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_globe){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and tap Share files.")}
         crocFallback=actionButton(transfer,"Use Croc instead",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_send){selectMode("Croc");code.setText("");alert("Croc selected. Ask the sender for a Croc code and enter it to receive.")}
+        freeSpaceButton=actionButton(transfer,"Free up space",ButtonTone.WARNING,ButtonSize.SMALL,iconRes=R.drawable.ic_trash){showStorageCleanup(true)}.apply{visibility=View.GONE}
         slowRelayCard=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
             setPadding(dp(12),dp(10),dp(12),dp(10))
@@ -3019,6 +3021,8 @@ class MainActivity:ComponentActivity() {
         relayNotice.text=if(isBasic)"" else s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(!isBasic && s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
         crocFallback.visibility=if(!isBasic && s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
+        val showLowSpace=!running && !stopping && isLowStorageError(s.optString("message"))
+        freeSpaceButton.visibility=if(showLowSpace)View.VISIBLE else View.GONE;freeSpaceButton.isEnabled=!locked
         val showBasicSlow=isBasic && running && !s.optBoolean("broadcast") && s.optBoolean("slowRelayCrocHint") && !SlowRelayAdvisor.isHighProgress(s)
         val showBasicBackup=isBasic && !running && !receiving && !s.optBoolean("broadcast") && s.optBoolean("suggestCroc") && TransferLabels.hasSendPayload(s)
         if(!showBasicSlow){
@@ -3266,7 +3270,7 @@ class MainActivity:ComponentActivity() {
         RelayRecovery.refreshRelaysAsync(applicationContext)
         // The first scan also clears inactive senders and expired transfer data.
         if(AppSettings.hasChosenProfile(this) && notificationsAllowed()){
-            if(!cleanupScanned && AppSettings.isProProfile(this))showStorageCleanup(false)
+            if(!cleanupScanned)showStorageCleanup(false)
             else {
                 cleanupScanned=true
                 Thread{runCatching{TransferCleanup.clearInactiveSenders(applicationContext);TransferCleanup.clearAgedTransfers(applicationContext)}}.start()

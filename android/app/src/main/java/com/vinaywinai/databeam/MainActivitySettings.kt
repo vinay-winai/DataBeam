@@ -193,6 +193,9 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     settingsFolderWarning=label(storage,"").apply{textSize=12f;visibility=View.GONE}
     updateSaveLocation()
     if(isBasic){
+        val cleanupSection=section("basic-storage","Storage")
+        label(cleanupSection,"Clear unused unfinished download data. Saved files and your paused downloads stay safe.").textSize=12f
+        settingsConfiguration.add(actionButton(cleanupSection,"Free up space",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_trash){showStorageCleanup(true)})
         val helpAbout=section("help","Help & About")
         actionButton(helpAbout,"How to use DataBeam",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.STANDARD,iconRes=R.drawable.ic_globe,singleLine=false){
             openExternalUrl(MainActivity.HOW_TO_USE_URL,"Could not open how-to guide")
@@ -861,6 +864,13 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     lockConfiguration(configurationLocked(),force=true)
     if(hasExpandedLowerSection)scrollToBottom()
 }
+internal fun isLowStorageError(message:String):Boolean {
+    val lower=message.lowercase()
+    return lower.contains("not enough free space") ||
+        lower.contains("not enough free device space") ||
+        lower.contains("not enough storage space") ||
+        lower.contains("no space left")
+}
 internal fun MainActivity.showStorageCleanup(manual:Boolean){
     if(configurationLocked() || TransferService.isBusy()){
         if(manual)alert("End the active or paused connection before cleaning transfer storage.");return
@@ -875,21 +885,36 @@ internal fun MainActivity.showStorageCleanup(manual:Boolean){
             cleanupScanning=false;if(isDestroyed || isFinishing || configurationLocked() || TransferService.isBusy())return@runOnUiThread
             result.onFailure{if(manual)alert(it.message ?: "Could not check transfer storage")}.onSuccess{report->
                 if(!manual)cleanupScanned=true
-                val candidates=if(manual)report.candidates else report.candidates.filter{it.bytes>1024*1024}
-                val available=report.receives.filter{it.mode in AppSettings.modes(this)}
+                val isBasic=AppSettings.isBasicProfile(this)
+                val basicLaunchThreshold=1024L*1024L*1024L
+                val candidates=when{
+                    manual -> report.candidates
+                    isBasic -> if(report.candidates.sumOf{it.bytes}>=basicLaunchThreshold) report.candidates else emptyList()
+                    else -> report.candidates.filter{it.bytes>1024*1024}
+                }
+                val available=if(!manual && isBasic) emptyList() else report.receives.filter{it.mode in AppSettings.modes(this)}
                 val bytes=candidates.sumOf{it.bytes}
                 if(!manual && candidates.isEmpty() && available.isEmpty()){
-                    if(report.reclaimed>0)showTopToast("Freed ${ProgressEvents.size(report.reclaimed)} of saved working copies",3_500L)
+                    if(!isBasic && report.reclaimed>0)showTopToast("Freed ${ProgressEvents.size(report.reclaimed)} of saved working copies",3_500L)
                     return@onSuccess
                 }
-                val message="Freed ${ProgressEvents.size(report.reclaimed)} automatically.\nIncomplete transfer data: ${ProgressEvents.size(bytes)}.\nKept for resume/restart: ${ProgressEvents.size(report.protectedBytes)}.\n\nDeleting removes older caches and temporary copies; saved files stay intact.\n\nTo remove protected resume data, delete its entry in History → Incoming first."
-                val dialog=AlertDialog.Builder(this).setTitle("Transfer storage").setMessage(message).setNegativeButton("Keep",null)
+                val message=if(isBasic){
+                    val head=if(candidates.isEmpty())"No extra unused data to clear right now."
+                        else "Unused transfer data: ${ProgressEvents.size(bytes)}."
+                    "$head\n\nSaved files and paused downloads stay safe. To free more space, remove old unfinished items in History."
+                } else {
+                    "Freed ${ProgressEvents.size(report.reclaimed)} automatically.\nIncomplete transfer data: ${ProgressEvents.size(bytes)}.\nKept for resume/restart: ${ProgressEvents.size(report.protectedBytes)}.\n\nDeleting removes older caches and temporary copies; saved files stay intact.\n\nTo remove protected resume data, delete its entry in History → Incoming first."
+                }
+                val title=if(isBasic)"Free up space" else "Transfer storage"
+                val dismissLabel=if(candidates.isEmpty())"Close" else "Keep"
+                val deleteLabel=if(isBasic)"Free up space" else "Delete incomplete data"
+                val dialog=AlertDialog.Builder(this).setTitle(title).setMessage(message).setNegativeButton(dismissLabel,null)
                 if(available.isNotEmpty())dialog.setNeutralButton("Continue transfer"){_,_->continueSavedReceive(available)}
-                if(candidates.isNotEmpty())dialog.setPositiveButton("Delete incomplete data"){_,_->
+                if(candidates.isNotEmpty())dialog.setPositiveButton(deleteLabel){_,_->
                     cleanupBusy=true;lockConfiguration(true)
                     Thread{
                         val removed=runCatching{TransferCleanup.deleteUnused(this,candidates,extra)}
-                        runOnUiThread{cleanupBusy=false;if(!isFinishing && !isDestroyed){lockConfiguration(configurationLocked());removed.onSuccess{alert("Freed ${ProgressEvents.size(it)}. Saved files and current resume/restart data were kept.")}.onFailure{alert(it.message ?: "Cleanup could not finish")}}}
+                        runOnUiThread{cleanupBusy=false;if(!isFinishing && !isDestroyed){lockConfiguration(configurationLocked());removed.onSuccess{alert("Freed ${ProgressEvents.size(it)}. Saved files and paused downloads were kept.")}.onFailure{alert(it.message ?: "Cleanup could not finish")}}}
                     }.start()
                 }
                 cleanupDialog=dialog.create().apply{setOnDismissListener{cleanupDialog=null};show()}
