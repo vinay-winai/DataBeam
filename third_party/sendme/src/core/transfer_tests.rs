@@ -282,6 +282,115 @@ async fn public_relay_only_download_preserves_payload() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires live custom Iroh relay via DATABEAM_TEST_CUSTOM_IROH_RELAY"]
+async fn custom_relay_end_to_end_check_transfer_and_pin() -> anyhow::Result<()> {
+    let raw_url = std::env::var("DATABEAM_TEST_CUSTOM_IROH_RELAY")
+        .map_err(|_| anyhow::anyhow!("set DATABEAM_TEST_CUSTOM_IROH_RELAY"))?;
+    let relay_url = super::diagnostics::parse_custom_relay_url(&raw_url)?;
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        // 1. Live Check succeeds on the configured relay and fails cleanly on an unreachable one.
+        let checked = super::diagnostics::check_custom_relay(&raw_url).await?;
+        assert_eq!(checked, relay_url.to_string());
+        assert!(super::diagnostics::check_custom_relay("https://127.0.0.1:1/").await.is_err());
+
+        // 2. ID-only tickets are rejected when pinned to a custom relay.
+        let dir = tempfile::tempdir()?;
+        let src_file = dir.path().join("custom-relay-payload.bin");
+        let bytes: Vec<u8> = (0..262_144).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&src_file, &bytes)?;
+        let id_err = crate::start_share(
+            vec![src_file.clone()],
+            "custom-relay-payload.bin".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Custom(relay_url.clone()),
+                ticket_type: AddrInfoOptions::Id,
+                blob_dir: Some(dir.path().join("id-reject")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .err()
+        .expect("ID-only ticket must be rejected with custom relay");
+        assert!(id_err.to_string().contains("ID-only tickets are not supported"));
+
+        // 3. Real start_share + download strictly via the custom relay (Relay-only ticket, no direct IPs).
+        let share = crate::start_share(
+            vec![src_file],
+            "custom-relay-payload.bin".into(),
+            SendOptions {
+                relay_mode: RelayModeOption::Custom(relay_url.clone()),
+                ticket_type: AddrInfoOptions::Relay,
+                blob_dir: Some(dir.path().join("sender")),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        let parsed_ticket: BlobTicket = share.ticket.parse()?;
+        assert_eq!(parsed_ticket.addr().ip_addrs().count(), 0);
+        let relays: Vec<_> = parsed_ticket.addr().relay_urls().collect();
+        assert_eq!(relays.len(), 1);
+        assert_eq!(relays[0].signature_canonical(), relay_url.signature_canonical());
+
+        let events = Arc::new(Events::default());
+        let received = download(
+            share.ticket.clone(),
+            ReceiveOptions {
+                output_dir: Some(dir.path().join("received")),
+                blob_dir: Some(dir.path().join("receiver")),
+                relay_mode: RelayModeOption::Custom(relay_url.clone()),
+                ..Default::default()
+            },
+            Some(events.clone()),
+        )
+        .await?;
+        let saved_file = if received.file_path.is_dir() {
+            received.file_path.join("custom-relay-payload.bin")
+        } else {
+            received.file_path
+        };
+        assert_eq!(std::fs::read(&saved_file)?, bytes);
+        assert!(events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, value)| name == "receive-route" && value == "relay"));
+        share.router.shutdown().await?;
+
+        // 4. Privacy pin rejects a ticket advertising a different (public) relay.
+        let other_id = iroh::SecretKey::generate().public();
+        let other_relay: iroh::RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse()?;
+        let mismatched = BlobTicket::new(
+            iroh::EndpointAddr::new(other_id).with_relay_url(other_relay),
+            parsed_ticket.hash(),
+            BlobFormat::HashSeq,
+        );
+        let pin_err = download(
+            mismatched.to_string(),
+            ReceiveOptions {
+                output_dir: Some(dir.path().join("mismatch-out")),
+                blob_dir: Some(dir.path().join("mismatch-recv")),
+                relay_mode: RelayModeOption::Custom(relay_url),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("custom relay receiver must reject mismatched public-relay ticket");
+        assert!(pin_err.to_string().contains("does not match your custom Iroh relay"));
+
+        eprintln!(
+            "Verified custom Iroh relay E2E ({checked}): check ok, unreachable rejected, ID-only rejected, 262144 bytes transferred over relay, mismatched public ticket rejected."
+        );
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn restarted_sender_reports_cached_files_and_partial_file_progress() -> anyhow::Result<()> {
     use iroh_blobs::{
         api::remote::GetProgressItem,

@@ -17,6 +17,7 @@ class SmokeInstrumentation:Instrumentation(){
    if(args.getString("guide_badge_test")=="true"){GuideBadgeRegression.run(this);return}
    if(args.getString("easy_resume_test")=="true"){EasyResumeRegression.run(this,args);return}
    if(args.getString("settings_flow_test")=="true"){SettingsFlowRegression.run(this,args);return}
+   if(args.getString("custom_iroh_relay_url")!=null){CustomIrohRelayRegression.run(this,args);return}
    if(args.getString("sender_state_test")=="true"){SenderClosureRegression.run(this);return}
    if(args.getString("source_access_test")=="true"){SourceAccessRegression.run(this);return}
    if(args.getString("cleanup_test")=="true"){CleanupRegression.run(this);return}

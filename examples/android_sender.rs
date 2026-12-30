@@ -24,9 +24,15 @@ use std::{path::PathBuf, time::Duration};
 
 fn main() {
     let args:Vec<_>=std::env::args().collect();
+    let relay_mode = match std::env::var("DATABEAM_TEST_CUSTOM_IROH_RELAY") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            backend::resolve_sendme_relay_mode(false, Some(&raw)).expect("valid custom Iroh relay")
+        }
+        _ => NativeRelayModeOption::Default,
+    };
     let (events,handle)=spawn_sendme_sender(SendmeSendOptions{
         paths:vec![PathBuf::from(&args[2])],one_shot:true,blob_dir:Some(PathBuf::from(&args[3])),..Default::default()
-    },false,NativeRelayModeOption::Default);
+    },false,relay_mode);
     let result=loop {
         match events.recv_timeout(Duration::from_secs(150)) {
             Ok(TransferMsg::Code(ticket))=>println!("TICKET={ticket}"),
