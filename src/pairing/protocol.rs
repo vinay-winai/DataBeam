@@ -127,6 +127,8 @@ pub struct LocalWifiInfo {
     pub ssid: String,
     pub password: String,
     pub host_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_pass: Option<String>,
 }
 
 impl std::fmt::Debug for LocalWifiInfo {
@@ -135,6 +137,7 @@ impl std::fmt::Debug for LocalWifiInfo {
             .field("ssid", &self.ssid)
             .field("password", &"<redacted>")
             .field("host_ip", &self.host_ip)
+            .field("relay_pass", &self.relay_pass.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -152,6 +155,14 @@ pub fn validate_local_wifi_info(info: &mut LocalWifiInfo) -> Result<(), String> 
         || info.password.chars().any(|c| c.is_control())
     {
         return Err("Invalid direct Wi-Fi password length.".into());
+    }
+    if let Some(rp) = info.relay_pass.as_deref() {
+        if rp.len() < 8
+            || rp.len() > 128
+            || rp.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("Invalid direct Wi-Fi relay password.".into());
+        }
     }
     info.host_ip = info.host_ip.trim().to_string();
     let ip: IpAddr = info
@@ -893,20 +904,23 @@ mod tests {
             ssid: "AndroidShare_4242".into(),
             password: "super-secret-password".into(),
             host_ip: " 192.168.49.1 ".into(),
+            relay_pass: Some("ephemeral-relay-pass".into()),
         };
         assert!(validate_local_wifi_info(&mut ok).is_ok());
         assert_eq!(ok.host_ip, "192.168.49.1");
         let dbg = format!("{ok:?}");
-        assert!(dbg.contains("<redacted>") && !dbg.contains("super-secret-password"));
+        assert!(dbg.contains("<redacted>") && !dbg.contains("super-secret-password") && !dbg.contains("ephemeral-relay-pass"));
 
         for bad in [
-            LocalWifiInfo { ssid: "".into(), password: "password123".into(), host_ip: "192.168.49.1".into() },
-            LocalWifiInfo { ssid: "-leading-dash".into(), password: "password123".into(), host_ip: "192.168.49.1".into() },
-            LocalWifiInfo { ssid: "bad\nssid".into(), password: "password123".into(), host_ip: "192.168.49.1".into() },
-            LocalWifiInfo { ssid: "ok".into(), password: "short".into(), host_ip: "192.168.49.1".into() },
-            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "127.0.0.1".into() },
-            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "8.8.8.8".into() },
-            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "0.0.0.0".into() },
+            LocalWifiInfo { ssid: "".into(), password: "password123".into(), host_ip: "192.168.49.1".into(), relay_pass: None },
+            LocalWifiInfo { ssid: "-leading-dash".into(), password: "password123".into(), host_ip: "192.168.49.1".into(), relay_pass: None },
+            LocalWifiInfo { ssid: "bad\nssid".into(), password: "password123".into(), host_ip: "192.168.49.1".into(), relay_pass: None },
+            LocalWifiInfo { ssid: "ok".into(), password: "short".into(), host_ip: "192.168.49.1".into(), relay_pass: None },
+            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "127.0.0.1".into(), relay_pass: None },
+            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "8.8.8.8".into(), relay_pass: None },
+            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "0.0.0.0".into(), relay_pass: None },
+            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "192.168.49.1".into(), relay_pass: Some("short".into()) },
+            LocalWifiInfo { ssid: "ok".into(), password: "password123".into(), host_ip: "192.168.49.1".into(), relay_pass: Some("has space pass".into()) },
         ] {
             let mut bad = bad;
             assert!(validate_local_wifi_info(&mut bad).is_err(), "should reject {bad:?}");

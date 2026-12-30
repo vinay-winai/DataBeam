@@ -62,4 +62,40 @@ class LocalWifiHandoffTest {
         assertEquals("[fe80::1]:9009", LocalWifiHandoff.formatHostPort("fe80::1"))
         assertEquals("[fe80::1]:9009", LocalWifiHandoff.formatHostPort("[fe80::1]"))
     }
+
+    @Test
+    fun validatesAndRedactsOptionalRelayPassAndGeneratesPerSendToken() {
+        val info = LocalWifiHandoff.Info("AndroidShare_1234", "secret-pass-99", "192.168.49.1", "ephemeral-relay-123")
+        assertTrue(LocalWifiHandoff.isValidOfferInfo(info.ssid, info.password, info.hostIp, info.relayPass))
+        assertFalse(info.toString().contains("ephemeral-relay-123"))
+        assertTrue(info.toString().contains("<redacted>"))
+
+        val json = LocalWifiHandoff.toOfferJson(info)
+        val parsed = LocalWifiHandoff.fromOfferJson(json)
+        assertEquals("ephemeral-relay-123", parsed?.relayPass)
+        assertFalse(LocalWifiHandoff.isValidOfferInfo(info.ssid, info.password, info.hostIp, "short"))
+        assertFalse(LocalWifiHandoff.isValidOfferInfo(info.ssid, info.password, info.hostIp, "bad space pass"))
+        assertNull(LocalWifiHandoff.fromOfferJson(json.put("relay_pass", "short")))
+
+        val first = LocalWifiHandoff.prepareLocalRelayPassForSend("sess-1", needsEphemeralPass = true)
+        assertNotNull(first)
+        assertEquals(32, first!!.length)
+        assertEquals(first, LocalWifiHandoff.prepareLocalRelayPassForSend("sess-1", needsEphemeralPass = true))
+        val second = LocalWifiHandoff.prepareLocalRelayPassForSend("sess-2", needsEphemeralPass = true)
+        assertNotNull(second)
+        assertFalse(first == second)
+        assertNull(LocalWifiHandoff.prepareLocalRelayPassForSend("sess-2", needsEphemeralPass = false))
+    }
+
+    @Test
+    fun explainsDirectHotspotBadPasswordSeparatelyFromCustomRelay() {
+        val adv = RelayRecovery.failureMessage("bad password", 1, directHotspot = true, basicProfile = false)
+        assertTrue(adv.contains("direct Wi-Fi"))
+        assertTrue(adv.contains("Settings -> Relays"))
+        val basic = RelayRecovery.failureMessage("bad password", 1, directHotspot = true, basicProfile = true)
+        assertTrue(basic.contains("direct Wi-Fi"))
+        assertTrue(basic.contains("Advanced"))
+        val normal = RelayRecovery.failureMessage("bad password", 1, directHotspot = false, basicProfile = false)
+        assertTrue(normal.contains("Custom relay rejected"))
+    }
 }

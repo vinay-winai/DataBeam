@@ -2039,12 +2039,19 @@ class MainActivity:ComponentActivity() {
         if(!::receiveRelayBadge.isInitialized)return
         val isBasic=AppSettings.isBasicProfile(this)
         val activeCustomRelay=AppSettings.relay(this)
-        val showDirectWifi=!isBasic && selectedMode()=="Croc" && activeCustomRelay.isNotEmpty() && LocalWifiHandoff.isJoined()
+        val directWifiJoined=LocalWifiHandoff.isJoined()
+        val directNeedsMatchingCustom=directWifiJoined && LocalWifiHandoff.joinedUsesCustomRelay() && LocalWifiHandoff.joinedRelayPass()==null
+        val showDirectWifi=!isBasic && selectedMode()=="Croc" && directWifiJoined && (directNeedsMatchingCustom || activeCustomRelay.isNotEmpty() || LocalWifiHandoff.joinedRelayPass()!=null)
         val showBrowserOverride=!isBasic && !showDirectWifi && activeCustomRelay.isNotEmpty() && activeBrowserPublicRelay(allowRawLink=true)!=null
         if(showDirectWifi){
             receiveRelayBadge.visibility=View.VISIBLE
-            receiveRelayBadge.setTextColor(ThemeTokens.textSecondary)
-            receiveRelayBadge.text="Connects directly to the sender over Wi-Fi — no relay server used."
+            if(directNeedsMatchingCustom){
+                receiveRelayBadge.setTextColor(ThemeTokens.warningText)
+                receiveRelayBadge.text="Sender uses a custom Croc relay. Select the matching relay (same password) in Settings → Relays — even for direct Wi-Fi."
+            } else {
+                receiveRelayBadge.setTextColor(ThemeTokens.textSecondary)
+                receiveRelayBadge.text="Connects directly to the sender over Wi-Fi — no relay server used."
+            }
             if(::receiveRelayOff.isInitialized)receiveRelayOff.visibility=View.GONE
         } else if(showBrowserOverride){
             receiveRelayBadge.visibility=View.VISIBLE
@@ -2148,6 +2155,8 @@ class MainActivity:ComponentActivity() {
         val effectiveMode=selectedMode()
         val browserPublicRelay=if(action=="receive" && effectiveMode=="Croc")activeBrowserPublicRelay() else null
         val directHotspotJoin=action=="receive" && effectiveMode=="Croc" && LocalWifiHandoff.isJoined()
+        val directHotspotRelayPass=if(directHotspotJoin)LocalWifiHandoff.joinedRelayPass() else null
+        val directHotspotUsesCustomRelay=directHotspotJoin && directHotspotRelayPass==null && LocalWifiHandoff.joinedUsesCustomRelay()
         val customRelayForOffline=if(browserPublicRelay!=null || directHotspotJoin)"" else AppSettings.relay(this)
         val allowOfflineHotspot=directHotspotJoin
         if(!allowOfflineHotspot && !ensureOnlineForMode(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,customRelayForOffline))return
@@ -2184,8 +2193,14 @@ class MainActivity:ComponentActivity() {
                             if(state.optBoolean("connectionRetained") && state.optString("relay").isNotEmpty()){
                                 error(if(isBasic)"Tap Stop to close the paused connection, then tap Continue." else "Tap End transfer to close the paused connection, then tap Receive again.")
                             }
+                            val directRelayPassword=when{
+                                directHotspotRelayPass!=null -> directHotspotRelayPass
+                                directHotspotUsesCustomRelay -> AppSettings.activeCustomRelayConfig(this).getOrThrow()?.second.orEmpty()
+                                else -> ""
+                            }
                             resumed.put("relay","")
-                            resumed.put("relayPassword","")
+                            resumed.put("relayPassword",directRelayPassword)
+                            resumed.put("directWifiUsesCustomRelay",directHotspotUsesCustomRelay)
                         } else if(browserPublicRelay==null){
                             val savedNorm=RelayRecovery.normalizeRelayForMatch(resumed.optString("relay"))
                             val activeNorm=RelayRecovery.normalizeRelayForMatch(activeRelay)
@@ -2239,7 +2254,7 @@ class MainActivity:ComponentActivity() {
             sendChecked=verifySasSendChoice.isChecked,
             receiveChecked=verifySasReceiveChoice.isChecked,
         )
-        val customRelayConfig=if(effectiveMode=="Croc" && !(action=="send" && browserSend) && browserPublicRelay==null && !directHotspotJoin){
+        val customRelayConfig=if(effectiveMode=="Croc" && !(action=="send" && browserSend) && browserPublicRelay==null && (!directHotspotJoin || directHotspotUsesCustomRelay)){
             AppSettings.activeCustomRelayConfig(this).getOrThrow()
         } else null
         val effectiveRelay=when{
@@ -2248,10 +2263,13 @@ class MainActivity:ComponentActivity() {
             effectiveMode=="EasySendMe" -> AppSettings.easySendMeCrocRelay(this)
             else -> customRelayConfig?.first.orEmpty()
         }
-        val effectiveRelayPassword=if(effectiveMode=="Croc" && !(action=="send" && browserSend) && browserPublicRelay==null && !directHotspotJoin){
-            customRelayConfig?.second.orEmpty()
-        } else ""
-        val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",selectedMode()).put("action",action).put("code",if(selectedMode()=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(selectedMode()=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(action=="send" && !sendingText)sources.map{it.toString()} else emptyList<String>())).put("payloadNames",JSONArray(if(action!="send")emptyList<String>() else if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("relayPassword",effectiveRelayPassword).put("broadcast",action=="send" && selectedMode()=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
+        val effectiveRelayPassword=when{
+            effectiveMode!="Croc" || (action=="send" && browserSend) || browserPublicRelay!=null -> ""
+            directHotspotRelayPass!=null -> directHotspotRelayPass
+            directHotspotJoin && !directHotspotUsesCustomRelay -> ""
+            else -> customRelayConfig?.second.orEmpty()
+        }
+        val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",selectedMode()).put("action",action).put("code",if(selectedMode()=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(selectedMode()=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(action=="send" && !sendingText)sources.map{it.toString()} else emptyList<String>())).put("payloadNames",JSONArray(if(action!="send")emptyList<String>() else if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("relayPassword",effectiveRelayPassword).put("directWifiUsesCustomRelay",directHotspotUsesCustomRelay).put("broadcast",action=="send" && selectedMode()=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
         if(action=="send" && selectedMode()=="Croc" && !browserSend && confirmSas && activeSendSasToken.isNotEmpty()){
             c.put("crocSasResumeToken",activeSendSasToken)
         }

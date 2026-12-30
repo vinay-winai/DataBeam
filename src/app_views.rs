@@ -1991,8 +1991,20 @@ impl DataBeamApp {
 
                 if self.selected_tool == SelectedTool::Croc {
                     if !is_basic
-                        && self.custom_croc_relay().is_some()
                         && self.pairing.active_local_wifi.is_some()
+                        && self.pairing.active_local_wifi_uses_custom_relay
+                        && self.pairing.active_local_wifi_relay_pass.is_none()
+                    {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Sender uses a custom Croc relay. Select the matching relay (same password) in Settings -> Relays — even for direct Wi-Fi.")
+                                .size(11.5)
+                                .color(p.warning_text),
+                        );
+                        ui.add_space(4.0);
+                    } else if !is_basic
+                        && self.pairing.active_local_wifi.is_some()
+                        && (self.custom_croc_relay().is_some() || self.pairing.active_local_wifi_relay_pass.is_some())
                     {
                         ui.add_space(6.0);
                         ui.label(

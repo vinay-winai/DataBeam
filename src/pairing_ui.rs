@@ -206,6 +206,8 @@ pub(crate) struct PairingUiState {
     pub(crate) status_note: Option<String>,
     pub(crate) status_note_is_error: bool,
     pub(crate) active_local_wifi: Option<crate::local_wifi::LocalWifiSession>,
+    pub(crate) active_local_wifi_uses_custom_relay: bool,
+    pub(crate) active_local_wifi_relay_pass: Option<String>,
     pub(crate) local_wifi_connecting: bool,
     pub(crate) local_wifi_req_id: u64,
     pub(crate) local_wifi_rx: Option<std::sync::mpsc::Receiver<(u64, IncomingOfferPrompt, Result<crate::local_wifi::LocalWifiSession, String>)>>,
@@ -256,6 +258,8 @@ impl PairingUiState {
     }
 
     pub(crate) fn restore_local_wifi(&mut self) {
+        self.active_local_wifi_uses_custom_relay = false;
+        self.active_local_wifi_relay_pass = None;
         if let Some(session) = self.active_local_wifi.take() {
             std::thread::spawn(move || {
                 crate::local_wifi::restore_previous(&session);
@@ -265,6 +269,8 @@ impl PairingUiState {
 
     pub(crate) fn shutdown(&mut self) {
         self.cancel_pending_local_wifi();
+        self.active_local_wifi_uses_custom_relay = false;
+        self.active_local_wifi_relay_pass = None;
         if let Some(session) = self.active_local_wifi.take() {
             // Join bounded on exit so the OS restores the previous Wi-Fi profile
             // before the process terminates.
@@ -527,6 +533,10 @@ impl DataBeamApp {
                                 }
                             } else {
                                 self.pairing.active_local_wifi = Some(session);
+                                self.pairing.active_local_wifi_uses_custom_relay =
+                                    item.engine == OfferEngine::Croc && item.uses_custom_relay;
+                                self.pairing.active_local_wifi_relay_pass =
+                                    item.local_wifi.as_ref().and_then(|w| w.relay_pass.clone());
                                 let outcome = self.accept_incoming_offer(item.clone(), false, false, None);
                                 if outcome != OfferAcceptOutcome::Rejected {
                                     self.record_accepted_offer(&item);
@@ -1691,6 +1701,7 @@ impl DataBeamApp {
                                 }
                             });
                     });
+                let has_direct_relay_pass = wifi_opt.as_ref().is_some_and(|w| w.relay_pass.is_some());
                 if prompt.engine == OfferEngine::Croc && prompt.uses_custom_relay {
                     ui.add_space(8.0);
                     egui::Frame::new()
@@ -1708,7 +1719,13 @@ impl DataBeamApp {
                         .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_min_width(full_w - 22.0);
-                            let relay_msg = if self.is_basic_mode() {
+                            let relay_msg = if needs_hotspot_join && has_direct_relay_pass && self.is_basic_mode() {
+                                "Direct Wi-Fi works automatically. For regular internet, ask the sender to turn off their custom relay."
+                            } else if needs_hotspot_join && has_direct_relay_pass {
+                                "Sender uses a custom Croc relay. For regular internet, select the matching relay in Settings -> Relays first — direct Wi-Fi works with any relay."
+                            } else if needs_hotspot_join && !self.is_basic_mode() {
+                                "Sender uses a custom Croc relay. Select the matching relay (same password) in Settings -> Relays — even for direct Wi-Fi."
+                            } else if self.is_basic_mode() {
                                 "The sender is using a custom relay. Ask them to turn it off and send again, or switch to Advanced in Settings."
                             } else {
                                 "Sender uses a custom Croc relay. Select the matching relay in Settings -> Relays before accepting."
@@ -1758,10 +1775,12 @@ impl DataBeamApp {
                         } else {
                             format!("Unpaired device's direct Wi-Fi ({}). Joining pauses regular Wi-Fi during the transfer.", wifi.ssid)
                         };
-                        if !self.is_basic_mode()
+                        let show_no_relay_note = !self.is_basic_mode()
                             && prompt.engine == OfferEngine::Croc
-                            && self.custom_croc_relay().is_some()
-                        {
+                            && (has_direct_relay_pass || !prompt.uses_custom_relay)
+                            && (self.custom_croc_relay().is_some()
+                                || (prompt.uses_custom_relay && has_direct_relay_pass));
+                        if show_no_relay_note {
                             msg.push_str(" Connects directly to the sender over Wi-Fi — no relay server used.");
                         }
                         egui::Frame::new()

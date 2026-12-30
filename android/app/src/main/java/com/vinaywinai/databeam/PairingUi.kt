@@ -1008,12 +1008,21 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         }
         pairingState.incomingExpiresView = expiresView
         body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn || browserPublicOverride || localWifi != null) 10 else 16) })
+        val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
+        val hasDirectRelayPass = localWifi?.relayPass != null
         if (customRelayWarn) {
             body.addView(TextView(this).apply {
-                text = if (isBasic) {
-                    "The sender is using a custom relay. Ask them to turn it off and send again, or switch to Advanced in Settings."
-                } else {
-                    "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings → Relays before accepting."
+                text = when {
+                    needsHotspotJoin && hasDirectRelayPass && isBasic ->
+                        "Direct Wi-Fi works automatically. For regular internet, ask the sender to turn off their custom relay."
+                    needsHotspotJoin && hasDirectRelayPass ->
+                        "Warning: Sender uses a custom Croc relay. For regular internet, select the matching relay in Settings → Relays first — direct Wi-Fi works with any relay."
+                    needsHotspotJoin && !isBasic ->
+                        "Warning: Sender uses a custom Croc relay. Select the matching relay (same password) in Settings → Relays — even for direct Wi-Fi."
+                    isBasic ->
+                        "The sender is using a custom relay. Ask them to turn it off and send again, or switch to Advanced in Settings."
+                    else ->
+                        "Warning: Sender is using a custom Croc relay. Select the matching relay in Settings → Relays before accepting."
                 }
                 textSize = 12.5f
                 setTextColor(ThemeTokens.warningText)
@@ -1021,7 +1030,6 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 background = cardSurface(ThemeTokens.warningFill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (localWifi != null) 10 else 16) })
         }
-        val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
         if (browserPublicOverride && !needsHotspotJoin) {
             body.addView(TextView(this).apply {
                 text = "This browser link uses public relays only. Your custom relay will be skipped for this transfer."
@@ -1043,7 +1051,11 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 } else {
                     "Unpaired device's direct Wi-Fi (${localWifi.ssid}). Joining pauses regular Wi-Fi during this transfer."
                 }
-                text = if (!isBasic && ev.optString("engine") == "croc" && AppSettings.relay(this@renderNextIncomingOfferIfIdle).isNotEmpty()) {
+                val showNoRelayNote = !isBasic &&
+                    ev.optString("engine") == "croc" &&
+                    (hasDirectRelayPass || !customRelayWarn) &&
+                    (AppSettings.relay(this@renderNextIncomingOfferIfIdle).isNotEmpty() || (customRelayWarn && hasDirectRelayPass))
+                text = if (showNoRelayNote) {
                     "$base Connects directly to the sender over Wi-Fi — no relay server used."
                 } else {
                     base
@@ -1070,6 +1082,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                     LocalWifiHandoff.joinHotspot(
                         this,
                         localWifi,
+                        usesCustomRelay = customRelayWarn,
                         onConnected = {
                             if (pairingState.incomingDialog !== d || pairingState.incomingQueue.none { it === ev }) {
                                 LocalWifiHandoff.leaveHotspot()
@@ -1210,7 +1223,7 @@ private fun MainActivity.currentOfferDraft(saved: JSONObject): JSONObject? {
         .put("uses_custom_relay", modeName == "Croc" && saved.optString("relay").isNotEmpty())
         .apply {
             if (contentHash != null) put("content_hash", contentHash)
-            LocalWifiHandoff.currentInfoJson()?.let { put("local_wifi", it) }
+            LocalWifiHandoff.currentInfoJson(saved.optString("id").takeIf { it.isNotEmpty() })?.let { put("local_wifi", it) }
         }
 }
 

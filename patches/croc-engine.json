@@ -8,5 +8,6 @@
   "go_version": "1.27.4",
   "downloads_patch": "croc-v11.6.8-databeam-downloads.patch",
   "revision_patch": "croc-v11.6.8-databeam-revisions.patch",
-  "tailcat_patch": "croc-v11.6.8-android-tailcat.patch"
+  "tailcat_patch": "croc-v11.6.8-android-tailcat.patch",
+  "local_relay_patch": "croc-v11.7.5-local-relay-pass.patch"
 }

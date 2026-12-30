@@ -461,7 +461,21 @@ impl DataBeamApp {
                                 .color(p.warning_text)
                                 .size(11.0),
                         );
-                    } else if !is_basic && self.custom_croc_relay().is_some() && self.pairing.active_local_wifi.is_some() {
+                    } else if !is_basic
+                        && self.pairing.active_local_wifi.is_some()
+                        && self.pairing.active_local_wifi_uses_custom_relay
+                        && self.pairing.active_local_wifi_relay_pass.is_none()
+                    {
+                        let p = Palette::for_ui(ui);
+                        ui.label(
+                            RichText::new("Sender uses a custom Croc relay. Select the matching relay (same password) in Settings -> Relays — even for direct Wi-Fi.")
+                                .color(p.warning_text)
+                                .size(11.0),
+                        );
+                    } else if !is_basic
+                        && self.pairing.active_local_wifi.is_some()
+                        && (self.custom_croc_relay().is_some() || self.pairing.active_local_wifi_relay_pass.is_some())
+                    {
                         let p = Palette::for_ui(ui);
                         ui.label(
                             RichText::new("Connects directly to the sender over Wi-Fi — no relay server used.")
@@ -555,7 +569,20 @@ impl DataBeamApp {
                                 .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
                             let (resume_relay, resume_relay_password, no_local) =
                                 if let Some(hs) = hotspot_relay {
-                                    (Some(hs), None, true)
+                                    let hs_pass = if let Some(ephemeral) = self.pairing.active_local_wifi_relay_pass.clone() {
+                                        Some(ephemeral)
+                                    } else if self.pairing.active_local_wifi_uses_custom_relay {
+                                        match self.active_custom_croc_relay_and_password() {
+                                            Ok(cfg) => cfg.and_then(|(_, pass)| pass),
+                                            Err(error) => {
+                                                self.show_toast(error, ERROR);
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    (Some(hs), hs_pass, true)
                                 } else if let Some(public_relay) = browser_public_relay.clone() {
                                     (Some(public_relay), None, false)
                                 } else {

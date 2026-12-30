@@ -85,6 +85,7 @@ def main():
             'downloads_patch',
             'revision_patch',
             'tailcat_patch',
+            'local_relay_patch',
         )
         for key in patch_keys:
             run('git', '-c', 'safe.directory=' + ROOT.as_posix(), 'apply',

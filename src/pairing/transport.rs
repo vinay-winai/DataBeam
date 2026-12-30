@@ -2222,6 +2222,7 @@ mod tests {
                 ssid: "AndroidShare_9001".into(),
                 password: "passphrase-test-99".into(),
                 host_ip: "192.168.49.1".into(),
+                relay_pass: Some("ephemeral-local-123".into()),
             });
             let u = send_unpaired_offer_lan(None, rx_addr.id, &addrs, &offer).await;
             assert!(u.is_err() || !u.unwrap().accepted);
@@ -2318,6 +2319,7 @@ mod tests {
                 ssid: "DIRECT-DB-1234".into(),
                 password: "passphrase-test-99".into(),
                 host_ip: "192.168.49.1".into(),
+                relay_pass: None,
             });
             let ack = send_unpaired_offer_lan(None, rx_addr.id, &addrs, &valid).await.unwrap();
             assert!(ack.accepted && ack.reason == "queued");

@@ -102,6 +102,7 @@ def main():
         ('revision_patch', '.databeam-revision-patch', 'Croc batch revision patch changed; rebuild from fresh pinned Croc source'),
         ('source_fd_patch', '.databeam-source-fd-patch', 'Croc descriptor adapter changed; rebuild from fresh pinned Croc source'),
         ('tailcat_patch', '.databeam-android-tailcat-patch', 'Android Tailcat patch changed; rebuild from fresh pinned Croc source'),
+        ('local_relay_patch', '.databeam-local-relay-patch', 'Croc local relay patch changed; rebuild from fresh pinned Croc source'),
     )
     for key, stamp_name, stale_message in patch_specs:
         apply_croc_patch(source, stamp_name, recipe[key], stale_message)

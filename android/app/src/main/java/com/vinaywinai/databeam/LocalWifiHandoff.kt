@@ -30,8 +30,14 @@ import java.util.concurrent.Executors
  * Passphrases are never logged or persisted to disk.
  */
 object LocalWifiHandoff {
-    data class Info(val ssid: String, val password: String, val hostIp: String) {
-        override fun toString(): String = "Info(ssid=$ssid, password=<redacted>, hostIp=$hostIp)"
+    data class Info(
+        val ssid: String,
+        val password: String,
+        val hostIp: String,
+        val relayPass: String? = null,
+    ) {
+        override fun toString(): String =
+            "Info(ssid=$ssid, password=<redacted>, hostIp=$hostIp, relayPass=${if (relayPass != null) "<redacted>" else "null"})"
     }
 
     private val lock = Any()
@@ -40,10 +46,14 @@ object LocalWifiHandoff {
     private var activeHostInfo: Info? = null
     private var hostGeneration = 0L
     private var hostStartupSettled = false
+    private var sendLocalRelaySessionId: String? = null
+    private var sendLocalRelayPass: String? = null
     private var clientCallback: ConnectivityManager.NetworkCallback? = null
     private var clientConnectivityManager: ConnectivityManager? = null
     private var joined = false
     private var joinedInfo: Info? = null
+    private var joinedUsesCustomRelay = false
+    private var joinedRelayPass: String? = null
     private var joinGeneration = 0L
     private var proxyServers: List<ServerSocket> = emptyList()
     private val activeBridgeSockets = mutableSetOf<Socket>()
@@ -87,11 +97,12 @@ object LocalWifiHandoff {
         }
     }
 
-    fun isValidOfferInfo(ssid: String, password: String, hostIp: String): Boolean {
+    fun isValidOfferInfo(ssid: String, password: String, hostIp: String, relayPass: String? = null): Boolean {
         val ssidBytes = ssid.toByteArray(Charsets.UTF_8)
         val passBytes = password.toByteArray(Charsets.UTF_8)
         if (ssidBytes.isEmpty() || ssidBytes.size > 32 || ssid.any { it.isISOControl() }) return false
         if (passBytes.size < 8 || passBytes.size > 63 || password.any { it.isISOControl() }) return false
+        if (relayPass != null && (relayPass.length !in 8..128 || relayPass.any { it.isISOControl() || it.isWhitespace() })) return false
         return isPrivateLocalIp(hostIp)
     }
 
@@ -100,18 +111,45 @@ object LocalWifiHandoff {
             .put("ssid", info.ssid)
             .put("password", info.password)
             .put("host_ip", info.hostIp.trim())
+            .apply {
+                if (!info.relayPass.isNullOrEmpty()) put("relay_pass", info.relayPass)
+            }
 
     fun fromOfferJson(obj: JSONObject?): Info? {
         if (obj == null) return null
         val ssid = obj.optString("ssid")
         val password = obj.optString("password")
         val hostIp = obj.optString("host_ip").trim()
-        return if (isValidOfferInfo(ssid, password, hostIp)) Info(ssid, password, hostIp) else null
+        val relayPass = if (obj.has("relay_pass") && !obj.isNull("relay_pass")) {
+            obj.optString("relay_pass").takeIf { it.isNotEmpty() }
+        } else null
+        return if (isValidOfferInfo(ssid, password, hostIp, relayPass)) Info(ssid, password, hostIp, relayPass) else null
     }
 
     fun isHosting(): Boolean = synchronized(lock) { activeHostInfo != null }
 
     fun isJoined(): Boolean = synchronized(lock) { joined }
+
+    fun joinedUsesCustomRelay(): Boolean = synchronized(lock) { joined && joinedUsesCustomRelay }
+
+    fun joinedRelayPass(): String? = synchronized(lock) { if (joined) joinedRelayPass else null }
+
+    fun prepareLocalRelayPassForSend(sessionId: String, needsEphemeralPass: Boolean): String? = synchronized(lock) {
+        if (!needsEphemeralPass || sessionId.isEmpty()) {
+            sendLocalRelaySessionId = null
+            sendLocalRelayPass = null
+            return null
+        }
+        if (sendLocalRelaySessionId == sessionId && sendLocalRelayPass != null) {
+            return sendLocalRelayPass
+        }
+        val bytes = ByteArray(16)
+        java.security.SecureRandom().nextBytes(bytes)
+        val generated = bytes.joinToString("") { "%02x".format(it) }
+        sendLocalRelaySessionId = sessionId
+        sendLocalRelayPass = generated
+        generated
+    }
 
     fun isJoinedTo(info: Info): Boolean =
         synchronized(lock) { joined && joinedInfo?.ssid == info.ssid && joinedInfo?.hostIp == info.hostIp }
@@ -127,7 +165,12 @@ object LocalWifiHandoff {
         return if (trimmed.contains(':')) "[$trimmed]:$port" else "$trimmed:$port"
     }
 
-    fun currentInfoJson(): JSONObject? = synchronized(lock) { activeHostInfo?.let(::toOfferJson) }
+    fun currentInfoJson(sessionId: String? = null): JSONObject? = synchronized(lock) {
+        activeHostInfo?.let { info ->
+            val pass = if (sessionId != null && sendLocalRelaySessionId == sessionId) sendLocalRelayPass else null
+            toOfferJson(info.copy(relayPass = pass))
+        }
+    }
 
     @Suppress("DEPRECATION")
     private fun extractCredentials(res: WifiManager.LocalOnlyHotspotReservation): Pair<String, String>? {
@@ -357,6 +400,7 @@ object LocalWifiHandoff {
     fun joinHotspot(
         ctx: Context,
         info: Info,
+        usesCustomRelay: Boolean = false,
         onConnected: () -> Unit,
         onError: (String) -> Unit,
     ) {
@@ -368,7 +412,7 @@ object LocalWifiHandoff {
             onError("Nearby Wi-Fi permission is required to join direct Wi-Fi.")
             return
         }
-        if (!isValidOfferInfo(info.ssid, info.password, info.hostIp)) {
+        if (!isValidOfferInfo(info.ssid, info.password, info.hostIp, info.relayPass)) {
             onError("Direct Wi-Fi offer contains invalid settings.")
             return
         }
@@ -426,6 +470,8 @@ object LocalWifiHandoff {
                 } else {
                     joined = true
                     joinedInfo = info
+                    joinedUsesCustomRelay = usesCustomRelay
+                    joinedRelayPass = info.relayPass
                     true
                 }
             }
@@ -620,6 +666,8 @@ object LocalWifiHandoff {
         joinGeneration++
         joined = false
         joinedInfo = null
+        joinedUsesCustomRelay = false
+        joinedRelayPass = null
         pendingFallbackRunnable?.let(mainHandler::removeCallbacks)
         pendingFallbackRunnable = null
         val prevServers = proxyServers

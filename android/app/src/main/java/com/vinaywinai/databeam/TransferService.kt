@@ -1166,15 +1166,33 @@ class TransferService : Service() {
         val directHotspotRelay=if(action=="receive" && c.optString("mode")=="Croc") {
             LocalWifiHandoff.joinedRelayEndpoint()
         } else null
+        val directHotspotRelayPass=if(directHotspotRelay!=null) LocalWifiHandoff.joinedRelayPass() else null
+        val directHotspotUsesCustomRelay=directHotspotRelay!=null &&
+            directHotspotRelayPass==null &&
+            (c.optBoolean("directWifiUsesCustomRelay") || LocalWifiHandoff.joinedUsesCustomRelay())
         val rawCustomRelay=c.optString("relay").trim()
         val customRelayInput=when {
             isBrowserCrocSend || directHotspotRelay!=null -> ""
             isEasyMode && rawCustomRelay.isNotEmpty() && !RelayDns.isLoopbackEndpoint(rawCustomRelay) -> ""
             else -> rawCustomRelay
         }
-        val relayPassword=if(c.optString("mode")=="Croc" && !isBrowserCrocSend && customRelayInput.isNotEmpty()) {
-            c.optString("relayPassword").ifBlank{AppSettings.activeCustomRelayPassword(this,customRelayInput)}.trim()
+        val relayPassword=if(c.optString("mode")=="Croc" && !isBrowserCrocSend) {
+            when {
+                customRelayInput.isNotEmpty() ->
+                    c.optString("relayPassword").ifBlank{AppSettings.activeCustomRelayPassword(this,customRelayInput)}.trim()
+                directHotspotRelayPass!=null ->
+                    directHotspotRelayPass
+                directHotspotUsesCustomRelay ->
+                    c.optString("relayPassword").trim()
+                else -> ""
+            }
         } else ""
+        val localRelayPass=if(action=="send" && c.optString("mode")=="Croc" && !isBrowserCrocSend) {
+            LocalWifiHandoff.prepareLocalRelayPassForSend(
+                c.optString("id"),
+                LocalWifiHandoff.isHosting() || customRelayInput.isNotEmpty(),
+            )
+        } else null
         if(c.optString("mode")=="Croc" && !isBrowserCrocSend && customRelayInput.isNotEmpty() &&
             AppSettings.customRelayRequiresPassword(customRelayInput) && relayPassword.isEmpty()
         ) {
@@ -1318,6 +1336,7 @@ class TransferService : Service() {
             builder=ProcessBuilder(command).directory(output)
             CrocCommand.applyBaseEnvironment(builder.environment(),code,relayPassword,filesDir,cacheDir)
             builder.environment().putAll(mapOf("DATABEAM_CROC_SAS_GATE" to "1","DATABEAM_CROC_RECONNECT_TIMEOUT_MS" to connectionWaitMs.toString(),"DATABEAM_LOCAL_VPN" to localVpnEnv,"DATABEAM_ALLOW_PEER_VPN_WAIT" to allowPeerVpnEnv))
+            localRelayPass?.let{builder.environment()["DATABEAM_CROC_LOCAL_RELAY_PASS"]=it}
             textFile?.let{builder.environment()["DATABEAM_CROC_TEXT_FILE"]=it.absolutePath}
             if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend") && c.optBoolean("confirmSas")){
                 c.optString("crocSasResumeToken").takeIf{it.matches(SAS_TOKEN_HEX_REGEX)}?.let{
@@ -1852,7 +1871,7 @@ class TransferService : Service() {
         readFailure.get()?.let{throw IllegalStateException("Could not read Croc transfer status: ${it.message}",it)}
         if(exit!=0){
             val rawErrors=errors.toString()
-            val failure=RelayRecovery.failureMessage(rawErrors,exit)
+            val failure=RelayRecovery.failureMessage(rawErrors,exit,directHotspot=directHotspotRelay!=null,basicProfile=AppSettings.isBasicProfile(this))
             synchronized(this){state.put("crocExit",exit).put("crocFailure",failure).put("crocStdoutLength",result.length)}
             log("Croc failure: $failure")
             val sasFailure=sasRejected.get() || RelayRecovery.isSasFailure(rawErrors)
@@ -1941,7 +1960,7 @@ class TransferService : Service() {
             }
             error(failure)
         }
-        require(exit==0){RelayRecovery.failureMessage(errors.toString(),exit)}
+        require(exit==0){RelayRecovery.failureMessage(errors.toString(),exit,directHotspot=directHotspotRelay!=null,basicProfile=AppSettings.isBasicProfile(this))}
         synchronized(this){state.put("output",output.absolutePath)}
         return result.toString()
     }

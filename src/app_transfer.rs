@@ -333,7 +333,17 @@ impl DataBeamApp {
             }
             "Couldn't reach the relay: DNS lookup failed. Check your DNS or VPN connection and retry (details in the log below).".to_string()
         } else if matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme) {
-            if let Some(explained) = Self::explain_croc_failure(&e) {
+            let direct_wifi = !self.active_transfer_is_send() && self.pairing.active_local_wifi.is_some();
+            let explained = if direct_wifi && e.to_ascii_lowercase().contains("bad password") {
+                Some(if self.is_basic_mode() {
+                    "Sender's direct Wi-Fi rejected the relay password. Ask them to turn off their custom relay and send again, or switch to Advanced in Settings."
+                } else {
+                    "Sender's direct Wi-Fi rejected the relay password. Select the sender's matching custom relay in Settings -> Relays and retry."
+                }.to_string())
+            } else {
+                Self::explain_croc_failure(&e)
+            };
+            if let Some(explained) = explained {
                 if !self.transfer_log.iter().any(|line| line == &e) {
                     self.transfer_log.push(e);
                 }
@@ -3050,9 +3060,13 @@ impl DataBeamApp {
                 self.show_toast(msg, WARNING);
                 return;
             }
+            let direct_wifi = self.pairing.active_local_wifi.is_some();
+            let direct_wifi_uses_custom = direct_wifi
+                && self.pairing.active_local_wifi_relay_pass.is_none()
+                && self.pairing.active_local_wifi_uses_custom_relay;
             if is_basic
                 || browser_public_relay.is_some()
-                || self.pairing.active_local_wifi.is_some()
+                || (direct_wifi && !direct_wifi_uses_custom)
             {
                 None
             } else {
@@ -3148,7 +3162,14 @@ impl DataBeamApp {
                     )
                 };
                 let (relay, relay_password, no_local) = if let Some(hs) = hotspot_relay {
-                    (Some(hs), None, true)
+                    let hs_pass = if let Some(ephemeral) = self.pairing.active_local_wifi_relay_pass.clone() {
+                        Some(ephemeral)
+                    } else if self.pairing.active_local_wifi_uses_custom_relay {
+                        croc_relay_config.and_then(|(_, pass)| pass)
+                    } else {
+                        None
+                    };
+                    (Some(hs), hs_pass, true)
                 } else {
                     match croc_relay_config {
                         Some((ep, pass)) => (Some(ep), pass, false),

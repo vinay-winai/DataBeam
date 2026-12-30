@@ -1269,7 +1269,7 @@ object RelayRecovery {
             p.size==4 && p.all{it in 0..255} && (p[0]==10 || p[0]==127 || (p[0]==192 && p[1]==168) || (p[0]==172 && p[1] in 16..31) || (p[0]==169 && p[1]==254) || (p[0]==100 && p[1] in 64..127))
         } || Regex("dial tcp \\[(?:fe[89ab]|f[cd]|::1)[^]]*]",RegexOption.IGNORE_CASE).containsMatchIn(error)
     }
-    fun explainFailure(line:String):String {
+    fun explainFailure(line:String,directHotspot:Boolean=false,basicProfile:Boolean=false):String {
         val clean=line.trim()
         val lower=clean.lowercase()
         if(isDnsFailure(lower)){
@@ -1297,7 +1297,12 @@ object RelayRecovery {
             return "Another receiver is already using this Croc code."
         }
         if(lower.contains("bad password")){
-            return "Custom relay rejected the relay password. Check Settings -> Relays on both devices and retry."
+            return if(directHotspot){
+                if(basicProfile)"Sender's direct Wi-Fi rejected the relay password. Ask them to turn off their custom relay and send again, or switch to Advanced in Settings."
+                else "Sender's direct Wi-Fi rejected the relay password. Select the sender's matching custom relay in Settings -> Relays and retry."
+            } else {
+                "Custom relay rejected the relay password. Check Settings -> Relays on both devices and retry."
+            }
         }
         if(lower.contains("sas verification refused") || lower.contains("peer refused sas verification") || lower.contains("sas commitment mismatch")){
             return "2FA code-word verification did not match or was declined."
@@ -1338,7 +1343,7 @@ object RelayRecovery {
         }
         return clean.take(600)
     }
-    fun failureMessage(output:String,exit:Int):String {
+    fun failureMessage(output:String,exit:Int,directHotspot:Boolean=false,basicProfile:Boolean=false):String {
         val ansi=Regex("\u001B\\[[0-?]*[ -/]*[@-~]")
         val error=output.lineSequence().map{it.replace(ansi,"").trim()}.filter{it.isNotEmpty()}.toList().asReversed().firstOrNull{line->
             val lower=line.lowercase()
@@ -1355,7 +1360,7 @@ object RelayRecovery {
                 ).any{lower.contains(it)}
             )
         }
-        return error?.let(::explainFailure)
+        return error?.let{explainFailure(it,directHotspot,basicProfile)}
             ?: "Croc exited with error (code $exit) without a specific reason. Check the code, network connection, and that the sender is still sharing."
     }
     fun healthy(
