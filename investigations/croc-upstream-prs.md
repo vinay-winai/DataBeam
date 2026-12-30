@@ -122,14 +122,10 @@ General fixes added after `2026-12-28` that are not DataBeam-specific. All verif
 
 ## Confirmed DataBeam Copy for `schollz/croc` README
 
-Confirmed wording (from Dec 29):
-
-> **DataBeam** (`Windows, macOS, Linux, Android`): Native open-source Rust & Kotlin client combining `croc` and Iroh `sendme` for durable, resumable transfers across changing networks, file-diff partial resume, conflict-safe saves, paired devices, and cross-OS direct Wi-Fi hotspot sharing ([Website & Downloads](https://wisesloth.pages.dev/DataBeam/) · [Releases](https://github.com/vinay-winai/DataBeam/releases/latest)).
-
-Original table row drafted for `#1590`:
+Confirmed final bullet (from Dec 29, updated after `n0-computer/awesome-iroh` PR `#117` with "and more"):
 
 ```markdown
-| [DataBeam](https://github.com/vinay-winai/DataBeam) | **Windows, macOS, Linux, Android** | Native open-source Rust & Kotlin client combining `croc` and Iroh `sendme` for durable, resumable transfers across changing networks, file-diff partial resume, conflict-safe saves, paired devices, and cross-OS direct Wi-Fi hotspot sharing ([Website & Downloads](https://wisesloth.pages.dev/DataBeam/) · [Releases](https://github.com/vinay-winai/DataBeam/releases/latest)). |
+- [DataBeam](https://github.com/vinay-winai/DataBeam) (**Windows, macOS, Linux, Android**) — native GUI app combining `croc` and Iroh `sendme` for durable transfers that survive network switches and device restarts, plus paired devices, direct Wi-Fi hotspot sharing, and more ([Website & Downloads](https://wisesloth.pages.dev/DataBeam/)).
 ```
 
 Notes from `#1590` (closed `2026-12-30` by `schollz`):
