@@ -19,6 +19,7 @@ Minor low-impact observations from the 2026-12-20 `patches/` audit that were int
 ## Intentional Invariants (Do Not Remove)
 - `os.Lstat` in `src/receivefs/root.go` (`managedPath`): required by `os.SameFile(lstatInfo, fstatInfo)` in `openPhysicalRegularNoFollow`.
 - SHA-256 verification on bundle members in `src/croc/databeam_managed_receive.go` (`verifyManagedReceive`): `verifyAndCommitBundle` only verifies `xxhash`.
+- Desktop stderr text-receive heuristic fallback: do not remove or change until verified across every patched Croc version that stdout `ReceivedText` is emitted in all cases.
 
 ## Deferred Audit Items (Remaining Areas, 2026-12-20)
 Low-severity items intentionally deferred after fixing all High, Medium, and dead/slop findings (`359cdfd`, `66a8a8f`, `b1a9d57`, `197e76a`, `a7c4675`, `7981864`).
