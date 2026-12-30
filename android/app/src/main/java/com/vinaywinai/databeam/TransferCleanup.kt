@@ -244,7 +244,7 @@ object TransferCleanup {
         val jsonText=value.toString()
         val file=File(catalog(c),"$id.json")
         if(writeEncryptedRecordAtomic(c,file,id,jsonText,expectedSequence)==null)return false
-        if(allowCap && status !in listOf("running","stopping") && !AppSettings.settingsLoadBlocked(c) && AppSettings.rawHistoryCapEnabled(c) && (catalog(c).list{_,name->name.endsWith(".json")}?.size ?: 0)>HISTORY_CAP_PER_DIRECTION){
+        if(allowCap && status !in listOf("running","stopping") && !AppSettings.settingsLoadBlocked(c) && AppSettings.historyCapEnabled(c) && (catalog(c).list{_,name->name.endsWith(".json")}?.size ?: 0)>HISTORY_CAP_PER_DIRECTION){
             capHistory(c)
         }
         return true
@@ -312,7 +312,7 @@ object TransferCleanup {
     }
 
     fun capHistory(c:Context,limit:Int=HISTORY_CAP_PER_DIRECTION):Long {
-        if(AppSettings.settingsLoadBlocked(c) || !AppSettings.rawHistoryCapEnabled(c) || !lock.tryLock())return 0L
+        if(AppSettings.settingsLoadBlocked(c) || !AppSettings.historyCapEnabled(c) || !lock.tryLock())return 0L
         try {
             val loaded=readRecordsWithUnreadable(c)
             val saved=loaded.first
@@ -331,7 +331,7 @@ object TransferCleanup {
     fun clearAgedTransfers(c:Context):Long {
         if(AppSettings.settingsLoadBlocked(c))return 0L
         var reclaimed=0L
-        val days=AppSettings.rawCleanupDays(c)
+        val days=AppSettings.cleanupDays(c)
         if(days!=0 && !TransferService.isBusy() && lock.tryLock()){
             try {
                 if(!TransferService.isBusy()){
