@@ -119,3 +119,20 @@ General fixes added after `2026-12-28` that are not DataBeam-specific. All verif
 - `croc-v11.6.8-android-sources.patch` & `croc-v11.6.8-android-source-fds.patch` (`databeam-fd:` broker)
 - `croc-v11.6.8-databeam-receive.patch`, `croc-v11.6.8-databeam-downloads.patch`, `croc-v11.6.8-databeam-revisions.patch`
 - `iroh-blobs-v0.105.0-*.patch` (Sendme / `iroh-blobs`, separate upstream repo)
+
+## Confirmed DataBeam Copy for `schollz/croc` README
+
+Confirmed wording (from Dec 29):
+
+> **DataBeam** (`Windows, macOS, Linux, Android`): Native open-source Rust & Kotlin client combining `croc` and Iroh `sendme` for durable, resumable transfers across changing networks, file-diff partial resume, conflict-safe saves, paired devices, and cross-OS direct Wi-Fi hotspot sharing ([Website & Downloads](https://wisesloth.pages.dev/DataBeam/) · [Releases](https://github.com/vinay-winai/DataBeam/releases/latest)).
+
+Original table row drafted for `#1590`:
+
+```markdown
+| [DataBeam](https://github.com/vinay-winai/DataBeam) | **Windows, macOS, Linux, Android** | Native open-source Rust & Kotlin client combining `croc` and Iroh `sendme` for durable, resumable transfers across changing networks, file-diff partial resume, conflict-safe saves, paired devices, and cross-OS direct Wi-Fi hotspot sharing ([Website & Downloads](https://wisesloth.pages.dev/DataBeam/) · [Releases](https://github.com/vinay-winai/DataBeam/releases/latest)). |
+```
+
+Notes from `#1590` (closed `2026-12-30` by `schollz`):
+- Use a concise **bullet list** under the existing **Android** and **Desktop** sections (matching `CrocApp`) instead of a 3-column table for mobile readability.
+- Clarify briefly that `EasySendMe` is the `Basic` default while **`Advanced` → `Croc`** (and QR / `getcroc.com` links) speaks pure `croc`.
+- Keep the embedded `croc` engine closely tracking upstream releases (`schollz` removed `croc-app` when it fell 9 releases / ~2 months behind).
