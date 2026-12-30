@@ -11,9 +11,19 @@ import java.io.File
  */
 internal object CrocCommand {
 
-    internal fun baseArgs(binaryPath: String, relay: String, relayPassword: String): MutableList<String> {
-        val args = mutableListOf(binaryPath, "--yes", "--ignore-stdin", "--relay", relay)
-        if (relayPassword.isNotEmpty()) args.add("--disable-clipboard")
+    internal fun baseArgs(
+        binaryPath: String,
+        relay: String,
+        relayPassword: String,
+        localOnly: Boolean = false,
+    ): MutableList<String> {
+        val args = mutableListOf(binaryPath, "--yes", "--ignore-stdin")
+        if (localOnly) {
+            args.add("--local")
+        } else {
+            args.addAll(listOf("--relay", relay))
+            if (relayPassword.isNotEmpty()) args.add("--disable-clipboard")
+        }
         return args
     }
 

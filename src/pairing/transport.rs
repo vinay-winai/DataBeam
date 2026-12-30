@@ -22,7 +22,7 @@ use crate::pairing::protocol::{
     MAX_NAME_CHARS, OFFER_ALPN, PAIRING_TTL_SECS, PAIR_ALPN, PROTOCOL_VERSION,
 };
 use crate::pairing::protocol::{
-    LocalWifiInfo, OfferAck, OfferEngine, OfferPayload, PairingChallenge, PairingDecision,
+    LocalLanInfo, LocalWifiInfo, OfferAck, OfferEngine, OfferPayload, PairingChallenge, PairingDecision,
     PairingRequest, ReplayGuard, UnpairedRateLimiter, WireControlEnvelope,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
@@ -89,6 +89,8 @@ pub struct OfferDraft {
     pub uses_custom_relay: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_wifi: Option<LocalWifiInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_lan: Option<LocalLanInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +114,8 @@ pub enum PairingEvent {
         uses_custom_relay: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         local_wifi: Option<LocalWifiInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_lan: Option<LocalLanInfo>,
     },
     PairingHostCodeReady {
         session_id: String,
@@ -382,6 +386,7 @@ fn make_incoming_offer(
         peer_vpn: offer.peer_vpn,
         uses_custom_relay: offer.uses_custom_relay,
         local_wifi: offer.local_wifi,
+        local_lan: offer.local_lan,
     }
 }
 
@@ -402,6 +407,7 @@ fn draft_to_offer(draft: OfferDraft, sender_name: &str, counter: u64) -> Result<
         counter,
     );
     offer.local_wifi = draft.local_wifi;
+    offer.local_lan = draft.local_lan;
     validate_offer_payload(&mut offer)?;
     Ok(offer)
 }
@@ -1416,7 +1422,9 @@ impl PairingManager {
                 }
             }
             if wan_enabled {
-                match send_paired_offer_wan(&peer, &offer).await {
+                let mut wan_offer = offer.clone();
+                wan_offer.local_lan = None;
+                match send_paired_offer_wan(&peer, &wan_offer).await {
                     Ok(ack) => {
                         let wake = if ack.accepted {
                             let now_secs = unix_now_secs();

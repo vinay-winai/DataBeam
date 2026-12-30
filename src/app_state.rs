@@ -1957,6 +1957,7 @@ impl DataBeamApp {
         self.native_receive_entry = None;
         self.recorded_send_active = false;
         self.transfer_is_send = None;
+        self.active_transfer_local_only = false;
         self.peer_vpn_detected = false;
         self.active_transfer_wait_secs = NORMAL_CONNECTION_TIMEOUT_SECS;
         self.active_transfer_extended_timeout = false;
@@ -2909,6 +2910,118 @@ impl DataBeamApp {
             OFFLINE_TRANSFER_TOAST_BASIC
         } else {
             OFFLINE_TRANSFER_TOAST
+        }
+    }
+
+    pub(crate) fn can_offer_offline_lan_send(tool: SelectedTool, browser_send: bool) -> bool {
+        !browser_send
+            && matches!(
+                tool,
+                SelectedTool::Croc | SelectedTool::Sendme | SelectedTool::EazySendme
+            )
+    }
+
+    pub(crate) fn offline_lan_receive_kind(
+        &self,
+        effective_tool: SelectedTool,
+        raw_code: &str,
+        browser_public_relay: bool,
+    ) -> Option<SelectedTool> {
+        let trimmed = raw_code.trim();
+        if trimmed.is_empty() || browser_public_relay {
+            return None;
+        }
+        match effective_tool {
+            SelectedTool::Croc => Some(SelectedTool::Croc),
+            SelectedTool::Sendme => {
+                backend::native_is_direct_lan_ticket(trimmed).then_some(SelectedTool::Sendme)
+            }
+            SelectedTool::EazySendme => {
+                if has_easy_sendme_wire_suffix(trimmed) {
+                    None
+                } else if backend::native_is_direct_lan_ticket(trimmed) {
+                    Some(SelectedTool::Sendme)
+                } else if trimmed.chars().count() >= 7 {
+                    Some(SelectedTool::Croc)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn render_offline_lan_modal(&mut self, ctx: &egui::Context) {
+        if self.pending_offline_lan.is_none() {
+            return;
+        }
+        let is_basic = self.is_basic_mode();
+        let mut cancel = false;
+        let mut confirm = false;
+        let title = if is_basic { "You're offline" } else { "Device is offline" };
+        let body = if is_basic {
+            "If the other device is on the same Wi-Fi network, you can transfer directly without internet."
+        } else {
+            "If the other device is on the same Wi-Fi/LAN network, you can continue directly over LAN."
+        };
+        let max_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 390.0);
+        egui::Window::new(title)
+            .id(egui::Id::new("offline_lan_modal"))
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(max_w)
+            .max_width(max_w)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(body).size(12.5).color(Palette::for_ui(ui).text_secondary));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if widgets::ghost_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if widgets::accent_button_sized(
+                        ui,
+                        "Continue on LAN",
+                        SENDME_COLOR,
+                        egui::vec2(148.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+                });
+            });
+        if cancel {
+            self.pending_offline_lan = None;
+            self.pairing.pending_offer_target = None;
+        } else if confirm {
+            if let Some(action) = self.pending_offline_lan.take() {
+                self.offline_lan_once = true;
+                match action {
+                    PendingOfflineLanAction::StartSend => {
+                        self.start_send_inner(false, true);
+                    }
+                    PendingOfflineLanAction::StartReceive { peer_vpn, expected_hash } => {
+                        self.start_receive_inner(false, expected_hash, true, peer_vpn);
+                    }
+                    PendingOfflineLanAction::ResendDraft(draft) => {
+                        if self.restore_send_draft(draft) {
+                            self.start_send_inner(false, true);
+                        } else {
+                            self.offline_lan_once = false;
+                        }
+                    }
+                    PendingOfflineLanAction::ResumeCrocHistory(req) => {
+                        self.offline_lan_once = false;
+                        let mut req = *req;
+                        req.local_only = true;
+                        req.resume_relay = None;
+                        req.resume_relay_password = None;
+                        req.no_local = false;
+                        self.finish_croc_history_resume(req);
+                    }
+                }
+            }
         }
     }
 

@@ -142,6 +142,33 @@ impl std::fmt::Debug for LocalWifiInfo {
     }
 }
 
+/// Optional sender LAN IP shared in offline-LAN Croc offers so receivers can
+/// connect directly to `:9009` even on routers that drop multicast discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalLanInfo {
+    pub host_ip: String,
+}
+
+fn validate_private_local_ip(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_string();
+    let ip: IpAddr = trimmed
+        .parse()
+        .map_err(|_| format!("Invalid {label} host IP."))?;
+    let allowed = match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unique_local(),
+    };
+    if !allowed {
+        return Err(format!("{label} host IP must be a private local address."));
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_local_lan_info(info: &mut LocalLanInfo) -> Result<(), String> {
+    info.host_ip = validate_private_local_ip(&info.host_ip, "Direct LAN")?;
+    Ok(())
+}
+
 pub fn validate_local_wifi_info(info: &mut LocalWifiInfo) -> Result<(), String> {
     if info.ssid.is_empty()
         || info.ssid.starts_with('-')
@@ -164,18 +191,7 @@ pub fn validate_local_wifi_info(info: &mut LocalWifiInfo) -> Result<(), String> 
             return Err("Invalid direct Wi-Fi relay password.".into());
         }
     }
-    info.host_ip = info.host_ip.trim().to_string();
-    let ip: IpAddr = info
-        .host_ip
-        .parse()
-        .map_err(|_| "Invalid direct Wi-Fi host IP.".to_string())?;
-    let allowed = match ip {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unique_local(),
-    };
-    if !allowed {
-        return Err("Direct Wi-Fi host IP must be a private local address.".into());
-    }
+    info.host_ip = validate_private_local_ip(&info.host_ip, "Direct Wi-Fi")?;
     Ok(())
 }
 
@@ -204,6 +220,8 @@ pub struct OfferPayload {
     pub uses_custom_relay: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_wifi: Option<LocalWifiInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_lan: Option<LocalLanInfo>,
     pub timestamp_secs: u64,
     #[serde(default)]
     pub counter: u64,
@@ -279,6 +297,9 @@ pub fn validate_offer_payload(offer: &mut OfferPayload) -> Result<(), String> {
     }
     if let Some(wifi) = &mut offer.local_wifi {
         validate_local_wifi_info(wifi)?;
+    }
+    if let Some(lan) = &mut offer.local_lan {
+        validate_local_lan_info(lan)?;
     }
     Ok(())
 }
@@ -725,6 +746,7 @@ pub fn build_offer_payload(
         peer_vpn,
         uses_custom_relay,
         local_wifi: None,
+        local_lan: None,
         timestamp_secs: unix_now_secs(),
         counter,
         nonce: B64URL.encode(rand::random::<[u8; 16]>()),
@@ -924,6 +946,14 @@ mod tests {
         ] {
             let mut bad = bad;
             assert!(validate_local_wifi_info(&mut bad).is_err(), "should reject {bad:?}");
+        }
+
+        let mut lan_ok = LocalLanInfo { host_ip: " 192.168.1.50 ".into() };
+        assert!(validate_local_lan_info(&mut lan_ok).is_ok());
+        assert_eq!(lan_ok.host_ip, "192.168.1.50");
+        for bad_ip in ["", "127.0.0.1", "8.8.8.8", "0.0.0.0", "example.com"] {
+            let mut bad = LocalLanInfo { host_ip: bad_ip.into() };
+            assert!(validate_local_lan_info(&mut bad).is_err(), "should reject {bad_ip}");
         }
     }
 }

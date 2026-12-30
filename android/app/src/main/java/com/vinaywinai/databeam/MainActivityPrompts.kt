@@ -312,9 +312,17 @@ internal fun MainActivity.showResume(){
     val saved=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
     if(saved.optBoolean("nativeReadyToSave")){start(saved);return}
     val savedRelay=saved.optString("relay").ifBlank{AppSettings.relay(this)}
-    val allowOfflineCroc=NetworkStatus.allowsOfflineLanCroc(saved.optString("mode"),false,savedRelay) ||
-        (saved.optString("mode")=="Croc" && LocalWifiHandoff.isJoined())
-    if(!ensureOnlineForTransfer(allowOfflineCroc))return
+    val savedMode=saved.optString("mode")
+    val allowOfflineCroc=NetworkStatus.allowsOfflineLanCroc(savedMode,false,savedRelay) ||
+        (savedMode=="Croc" && LocalWifiHandoff.isJoined())
+    if(!allowOfflineCroc && !NetworkStatus.isDeviceOnline(this)){
+        val canLan=savedMode=="Croc" || (savedMode=="Sendme" && NativeBridge.isDirectLanTicket(saved.optString("ticket")))
+        if(!canLan){
+            ensureOnlineForTransfer(false)
+            return
+        }
+        // Let Croc resume / Sendme direct-LAN resume continue via their dialogs.
+    }
     if(saved.optString("mode")=="Croc"){
         if(!saved.optBoolean("connectionRetained")){showCrocResume(saved);return}
         val dialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Continue download" else "Resume Croc")

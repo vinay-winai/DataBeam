@@ -30,6 +30,7 @@ use sendme_native::{
     StorageCheck as NativeStorageCheck, StoragePreflightError as NativeStoragePreflightError,
 };
 pub(crate) use sendme_native::RelayModeOption as NativeRelayModeOption;
+pub use sendme_native::is_direct_lan_ticket as native_is_direct_lan_ticket;
 pub use sendme_native::ticket_to_hex_hash as native_ticket_to_hex_hash;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -303,6 +304,7 @@ pub(crate) use self::croc::{
 };
 #[cfg(test)]
 pub(crate) use self::croc::next_distinct_relay_candidate;
+pub use self::sendme::sendme_receive_with_relay_mode;
 pub(crate) use self::relays::{
     fastest_browser_croc_code, has_easy_sendme_wire_suffix, is_generated_random_code,
     random_croc_code,
@@ -526,6 +528,7 @@ pub struct CrocSendOptions {
     pub skip_duplicates: bool,
     pub relay: Option<String>,
     pub browser_send: bool,
+    pub local_only: bool,
     pub reconnect_timeout: Option<Duration>,
     pub network_watch: Option<CrocNetworkWatch>,
 }
@@ -542,6 +545,7 @@ pub struct CrocReceiveOptions {
     pub easy_sendme: bool,
     pub relay: Option<String>,
     pub no_local: bool,
+    pub local_only: bool,
     pub pake_mode: Option<String>,
     pub alternate_relay_wait: Option<Duration>,
     pub reconnect_timeout: Option<Duration>,

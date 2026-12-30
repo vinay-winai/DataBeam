@@ -11,7 +11,8 @@ use crate::pairing::identity::{
     unix_now_secs, DiscoveryMode, PairedDevicesStore, PeerPolicy, MAX_WAN_LISTENER_SLOTS,
 };
 use crate::pairing::protocol::{
-    sanitize_display_text, LocalWifiInfo, OfferEngine, EVERYONE_ON_LAN_TTL_SECS, MAX_NAME_CHARS,
+    sanitize_display_text, LocalLanInfo, LocalWifiInfo, OfferEngine, EVERYONE_ON_LAN_TTL_SECS,
+    MAX_NAME_CHARS,
 };
 use crate::pairing::transport::{OfferDraft, PairingEvent, PairingManager, PairingSnapshot};
 use crate::*;
@@ -139,6 +140,7 @@ pub(crate) struct IncomingOfferPrompt {
     pub(crate) peer_vpn: bool,
     pub(crate) uses_custom_relay: bool,
     pub(crate) local_wifi: Option<LocalWifiInfo>,
+    pub(crate) local_lan: Option<LocalLanInfo>,
     pub(crate) received_at: Instant,
 }
 
@@ -737,7 +739,7 @@ impl DataBeamApp {
             }
             PairingEvent::IncomingOffer {
                 offer_id, peer_id, peer_name, paired, auto_accept, engine, secret_value,
-                summary, total_bytes, content_hash, replaces_offer_id, peer_vpn, uses_custom_relay, local_wifi, ..
+                summary, total_bytes, content_hash, replaces_offer_id, peer_vpn, uses_custom_relay, local_wifi, local_lan, ..
             } => {
                 let mut prompt = IncomingOfferPrompt {
                     offer_id: offer_id.clone(),
@@ -746,6 +748,7 @@ impl DataBeamApp {
                     peer_id, peer_name, paired, engine, secret_value, summary,
                     total_bytes, content_hash, peer_vpn, uses_custom_relay,
                     local_wifi,
+                    local_lan,
                     received_at: Instant::now(),
                 };
                 let needs_hotspot_join = prompt.local_wifi.as_ref().is_some_and(|w| {
@@ -881,8 +884,23 @@ impl DataBeamApp {
             content_hash,
             replaces_offer_id: None,
             peer_vpn: self.vpn_detected,
-            uses_custom_relay: self.selected_tool == SelectedTool::Croc && !self.croc_browser_send && self.custom_croc_relay().is_some(),
+            uses_custom_relay: self.selected_tool == SelectedTool::Croc
+                && !self.active_transfer_local_only
+                && !self.croc_browser_send
+                && self.custom_croc_relay().is_some(),
             local_wifi: None,
+            local_lan: (self.selected_tool == SelectedTool::Croc
+                && self.active_transfer_local_only
+                && !self.croc_browser_send)
+                .then(|| {
+                    crate::pairing::transport::local_lan_ips()
+                        .into_iter()
+                        .find(|ip| ip.is_ipv4())
+                        .map(|ip| crate::pairing::protocol::LocalLanInfo {
+                            host_ip: ip.to_string(),
+                        })
+                })
+                .flatten(),
         })
     }
 
@@ -1007,7 +1025,10 @@ impl DataBeamApp {
         let is_replacement = replacing || prompt.replaces_offer_id.is_some();
         if replacing {
             let allow_lan_croc = self.allows_offline_lan_croc(target_tool, false)
-                || self.allows_offline_hotspot_croc(target_tool, false);
+                || self.allows_offline_hotspot_croc(target_tool, false)
+                || (prompt.engine == OfferEngine::Croc && prompt.local_lan.is_some())
+                || (prompt.engine == OfferEngine::Sendme
+                    && crate::backend::native_is_direct_lan_ticket(&prompt.secret_value));
             let needs_croc = matches!(prompt.engine, OfferEngine::Croc | OfferEngine::EasySendMe);
             if !self.check_not_updating_and_online(false, allow_lan_croc, target_tool, true)
                 || !self.ensure_croc_not_updating(needs_croc, true)
@@ -1045,6 +1066,8 @@ impl DataBeamApp {
         self.view = AppView::Receive;
         self.receive_code = prompt.secret_value;
         self.peer_vpn_detected = prompt.peer_vpn;
+        self.offline_lan_receive_ip = None;
+        self.offline_lan_once = false;
         if prompt.engine == OfferEngine::Croc {
             if let Some(wifi) = prompt.local_wifi.as_ref() {
                 if self
@@ -1056,7 +1079,13 @@ impl DataBeamApp {
                     self.pairing.active_local_wifi_uses_custom_relay = prompt.uses_custom_relay;
                     self.pairing.active_local_wifi_relay_pass = wifi.relay_pass.clone();
                 }
+            } else if let Some(lan) = prompt.local_lan.as_ref() {
+                self.offline_lan_receive_ip = Some(lan.host_ip.clone());
             }
+        } else if prompt.engine == OfferEngine::Sendme
+            && crate::backend::native_is_direct_lan_ticket(&self.receive_code)
+        {
+            self.offline_lan_once = true;
         }
         self.pairing.pending_active_paired_offer = tracked.clone();
         self.start_receive_inner(false, None, false, prompt.peer_vpn);
@@ -1415,7 +1444,7 @@ impl DataBeamApp {
             self.pairing.pending_offer_target = Some(target);
             self.pairing.dispatched_offer_for_code = None;
             self.start_send(false);
-            if self.transfer_state != TransferState::Running {
+            if self.transfer_state != TransferState::Running && self.pending_offline_lan.is_none() {
                 self.pairing.pending_offer_target = None;
             }
         }
@@ -1715,6 +1744,30 @@ impl DataBeamApp {
                             });
                     });
                 let has_direct_relay_pass = wifi_opt.as_ref().is_some_and(|w| w.relay_pass.is_some());
+                if prompt.engine == OfferEngine::Croc && prompt.local_lan.is_some() && !needs_hotspot_join && !self.is_basic_mode() {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            SENDME_COLOR.r(),
+                            SENDME_COLOR.g(),
+                            SENDME_COLOR.b(),
+                            if p.dark { 24 } else { 18 },
+                        ))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(SENDME_COLOR.r(), SENDME_COLOR.g(), SENDME_COLOR.b(), 72),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(full_w - 22.0);
+                            ui.label(
+                                RichText::new("Direct LAN offer - connects locally without internet.")
+                                    .size(11.0)
+                                    .color(p.text_secondary),
+                            );
+                        });
+                }
                 if prompt.engine == OfferEngine::Croc && prompt.uses_custom_relay {
                     ui.add_space(8.0);
                     egui::Frame::new()
@@ -1975,6 +2028,7 @@ mod tests {
             peer_vpn: false,
             uses_custom_relay: custom_relay,
             local_wifi: None,
+            local_lan: None,
             received_at: Instant::now(),
         };
 

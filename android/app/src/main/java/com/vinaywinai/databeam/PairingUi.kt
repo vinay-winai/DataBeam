@@ -664,6 +664,10 @@ internal fun MainActivity.acceptIncomingOffer(
     val engine = ev.optString("engine")
     val secret = ev.optString("secret_value")
     val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
+    val directLanIp = if (engine == "croc" && localWifi == null) {
+        LocalWifiHandoff.fromLocalLanJson(ev.optJSONObject("local_lan"))
+    } else null
+    val sendmeLocalOnly = engine == "sendme" && NativeBridge.isDirectLanTicket(secret)
     if (engine == "croc" && localWifi != null && LocalWifiHandoff.isJoinedTo(localWifi)) {
         LocalWifiHandoff.updateJoinedRelayMeta(localWifi, ev.optBoolean("uses_custom_relay"))
     }
@@ -674,8 +678,15 @@ internal fun MainActivity.acceptIncomingOffer(
     selectMode(engineLabel(engine))
     selectTab("receive")
     code.setText(secret)
-    val ok = runCatching { launch("receive", keepPairedReplacements = replacing, bypassEasyCache = bypassEasyCache) }
-        .onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
+    val ok = runCatching {
+        launch(
+            "receive",
+            keepPairedReplacements = replacing,
+            bypassEasyCache = bypassEasyCache,
+            localOnly = sendmeLocalOnly,
+            directLanIp = directLanIp,
+        )
+    }.onFailure { alert(it.message ?: "Could not start receive") }.isSuccess
     val started = ok && configurationLocked()
     if (started && ev.optBoolean("paired")) {
         val peerId = ev.optString("peer_id")
@@ -1224,10 +1235,15 @@ private fun MainActivity.currentOfferDraft(saved: JSONObject): JSONObject? {
         .put("total_bytes", saved.optLong("total"))
         .put("item_count", if (isText) 1 else (names?.length() ?: 1))
         .put("peer_vpn", saved.optBoolean("vpnDetected"))
-        .put("uses_custom_relay", modeName == "Croc" && saved.optString("relay").isNotEmpty())
+        .put("uses_custom_relay", modeName == "Croc" && !saved.optBoolean("localOnly") && saved.optString("relay").isNotEmpty())
         .apply {
             if (contentHash != null) put("content_hash", contentHash)
-            LocalWifiHandoff.currentInfoJson(saved.optString("id").takeIf { it.isNotEmpty() })?.let { put("local_wifi", it) }
+            val hotspot = LocalWifiHandoff.currentInfoJson(saved.optString("id").takeIf { it.isNotEmpty() })
+            if (hotspot != null) {
+                put("local_wifi", hotspot)
+            } else if (modeName == "Croc" && saved.optBoolean("localOnly") && !saved.optBoolean("browserSend")) {
+                LocalWifiHandoff.localLanInfoJson()?.let { put("local_lan", it) }
+            }
         }
 }
 
@@ -1368,6 +1384,7 @@ internal fun MainActivity.refreshPairingSendBar() {
         pairingSendPairButton.visibility = if (isBasic) View.GONE else View.VISIBLE
     }
     if (everyoneListening) {
+        sendBarHotspotCard?.visibility = View.GONE
         pairingSendList.addView(TextView(this).apply {
             text = if (isBasic) "Looking for nearby devices…" else "Listening for nearby devices on LAN..."
             textSize = 12f
@@ -1375,6 +1392,7 @@ internal fun MainActivity.refreshPairingSendBar() {
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return
     }
+    syncSendBarHotspotCard(isBasic)
     for ((kind, id, label) in items) {
         val (displayName, badgeText, badgeTone) = when {
             label.endsWith(" (LAN)") -> Triple(label.removeSuffix(" (LAN)"), "LAN", MainActivity.ButtonTone.SUCCESS)
@@ -1437,7 +1455,7 @@ private fun MainActivity.queueSendToDevice(kind: String, id: String, name: Strin
     pairingState.pendingTargetPrevSessionId = TransferService.state(this).optString("id")
     pairingState.dispatchedOfferForValue = ""
     val ok = runCatching { launch("send") }.onFailure { alert(it.message ?: "Could not start transfer") }.isSuccess
-    if (!ok || !configurationLocked()) {
+    if ((!ok || !configurationLocked()) && offlineLanDialog?.isShowing != true) {
         pairingState.clearPendingTarget()
     }
 }
@@ -1871,6 +1889,149 @@ internal fun successSwitchTints(): Pair<android.content.res.ColorStateList, andr
         intArrayOf(ThemeTokens.tone(MainActivity.ButtonTone.SUCCESS).stroke ?: ThemeTokens.successText, ThemeTokens.borderSubtle),
     )
 
+internal data class HotspotCardControls(
+    val card: LinearLayout,
+    val title: TextView,
+    val subtitle: TextView,
+    val toggle: Switch,
+    val staApConcurrent: Boolean,
+    var updating: Boolean = false,
+) {
+    fun applyUi(isBasic: Boolean, checked: Boolean, starting: Boolean) {
+        updating = true
+        toggle.isChecked = checked
+        toggle.isEnabled = !starting
+        card.alpha = if (starting) 0.72f else 1f
+        title.text = if (isBasic) "Fast direct Wi-Fi" else "Direct Wi-Fi hotspot"
+        toggle.contentDescription = title.text
+        title.setTextColor(if (checked && !starting) ThemeTokens.successText else ThemeTokens.textPrimary)
+        subtitle.text = when {
+            starting -> if (isBasic) "Starting direct Wi-Fi…" else "Starting hotspot…"
+            checked -> if (isBasic) "Ready — pick a nearby device below to send" else "Ready — pick a proximate device below to send"
+            !staApConcurrent -> if (isBasic) "May briefly pause Wi-Fi for nearby devices" else "May drop Wi-Fi before sending to unpaired devices"
+            else -> if (isBasic) "Optional faster link for nearby devices" else "Optional faster link for proximate devices"
+        }
+        updating = false
+    }
+}
+
+private fun MainActivity.buildDirectWifiHotspotControls(
+    parent: LinearLayout,
+    isBasic: Boolean,
+    isActive: () -> Boolean,
+    onReady: () -> Unit = {},
+): HotspotCardControls {
+    val (thumbTint, trackTint) = successSwitchTints()
+    val card = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        background = cardSurface(ThemeTokens.bgCard, radiusDp = 12)
+        parent.addView(this, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(6)
+            bottomMargin = dp(6)
+        })
+    }
+    val textCol = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        card.addView(this, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(10) })
+    }
+    val title = TextView(this).apply {
+        textSize = 14f
+        setTypeface(typeface, Typeface.BOLD)
+        textCol.addView(this, LinearLayout.LayoutParams(-1, -2))
+    }
+    val subtitle = TextView(this).apply {
+        textSize = 12f
+        setTextColor(ThemeTokens.textMuted)
+        textCol.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+    }
+    val toggle = Switch(this).apply {
+        thumbTintList = thumbTint
+        trackTintList = trackTint
+        card.addView(this, LinearLayout.LayoutParams(-2, -2))
+    }
+    val controls = HotspotCardControls(
+        card = card,
+        title = title,
+        subtitle = subtitle,
+        toggle = toggle,
+        staApConcurrent = LocalWifiHandoff.supportsConcurrentStaAp(this),
+    )
+    controls.applyUi(isBasic, checked = LocalWifiHandoff.isHosting(), starting = false)
+    toggle.setOnCheckedChangeListener { _, checked ->
+        if (controls.updating) return@setOnCheckedChangeListener
+        val curBasic = AppSettings.isBasicProfile(this)
+        if (!checked) {
+            LocalWifiHandoff.stopHost()
+            sendBarHotspotStarting = false
+            controls.applyUi(curBasic, checked = false, starting = false)
+            sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(curBasic, checked = false, starting = false)
+            showTopToast(if (curBasic) "Direct Wi-Fi stopped." else "Direct Wi-Fi hotspot stopped.", 2_200L)
+            return@setOnCheckedChangeListener
+        }
+        val startHotspot = {
+            sendBarHotspotStarting = true
+            if (isActive()) controls.applyUi(curBasic, checked = true, starting = true)
+            showTopToast(if (curBasic) "Starting direct Wi-Fi…" else "Starting direct Wi-Fi hotspot…", 2_400L)
+            LocalWifiHandoff.startHost(
+                this,
+                onReady = {
+                    sendBarHotspotStarting = false
+                    if (isActive()) {
+                        controls.applyUi(curBasic, checked = true, starting = false)
+                        onReady()
+                    }
+                    sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(curBasic, checked = true, starting = false)
+                    showTopToast(if (curBasic) "Direct Wi-Fi ready. Pick a nearby device." else "Direct Wi-Fi ready. Pick a proximate device.", 2_800L)
+                },
+                onError = { err ->
+                    sendBarHotspotStarting = false
+                    if (isActive()) controls.applyUi(curBasic, checked = false, starting = false)
+                    sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(curBasic, checked = false, starting = false)
+                    showTopToast(err, 3_500L)
+                },
+            )
+        }
+        if (LocalWifiHandoff.hasHostPermission(this)) {
+            startHotspot()
+        } else {
+            sendBarHotspotStarting = true
+            controls.applyUi(curBasic, checked = true, starting = true)
+            onLocalWifiPermissionGranted = startHotspot
+            onLocalWifiPermissionDenied = {
+                sendBarHotspotStarting = false
+                if (isActive()) controls.applyUi(curBasic, checked = false, starting = false)
+                sendBarHotspotControls?.takeIf { it !== controls }?.applyUi(curBasic, checked = false, starting = false)
+            }
+            localWifiPermission.launch(LocalWifiHandoff.requiredHostPermissions())
+        }
+    }
+    return controls
+}
+
+internal fun MainActivity.syncSendBarHotspotCard(isBasic: Boolean) {
+    if (!hasPairingSendBar()) return
+    val controls = sendBarHotspotControls ?: buildDirectWifiHotspotControls(
+        parent = pairingSendBar,
+        isBasic = isBasic,
+        isActive = { hasPairingSendBar() && pairingSendBar.visibility == View.VISIBLE },
+    ).also {
+        // Insert between header and pairingSendList so targets appear below the toggle.
+        pairingSendBar.removeView(it.card)
+        val insertAt = pairingSendBar.indexOfChild(pairingSendList).coerceAtLeast(1)
+        pairingSendBar.addView(it.card, insertAt)
+        sendBarHotspotControls = it
+        sendBarHotspotCard = it.card
+    }
+    controls.card.visibility = View.VISIBLE
+    controls.applyUi(
+        isBasic = isBasic,
+        checked = sendBarHotspotStarting || LocalWifiHandoff.isHosting(),
+        starting = sendBarHotspotStarting,
+    )
+}
+
 internal fun MainActivity.openActiveOfferPeerPicker() {
     initPairing()
     val isBasic = AppSettings.isBasicProfile(this)
@@ -1916,89 +2077,12 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
                 }
             }
         }
-        val (thumbTint, trackTint) = successSwitchTints()
-        var updatingSwitch = false
-        val hotspotCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = cardSurface(ThemeTokens.bgCard, radiusDp = 12)
-            sheet.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
-        }
-        val hotspotText = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            hotspotCard.addView(this, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(10) })
-        }
-        val hotspotTitle = TextView(this).apply {
-            text = if (isBasic) "Fast direct Wi-Fi" else "Direct Wi-Fi hotspot"
-            textSize = 14f
-            setTypeface(typeface, Typeface.BOLD)
-            hotspotText.addView(this, LinearLayout.LayoutParams(-1, -2))
-        }
-        val hotspotSubtitle = TextView(this).apply {
-            textSize = 12f
-            setTextColor(ThemeTokens.textMuted)
-            hotspotText.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
-        }
-        val hotspotSwitch = Switch(this).apply {
-            thumbTintList = thumbTint
-            trackTintList = trackTint
-            contentDescription = if (isBasic) "Fast direct Wi-Fi" else "Direct Wi-Fi hotspot"
-            hotspotCard.addView(this, LinearLayout.LayoutParams(-2, -2))
-        }
-        val staApConcurrent = LocalWifiHandoff.supportsConcurrentStaAp(this)
-        fun applyHotspotUi(checked: Boolean, starting: Boolean) {
-            updatingSwitch = true
-            hotspotSwitch.isChecked = checked
-            hotspotSwitch.isEnabled = !starting
-            hotspotCard.alpha = if (starting) 0.72f else 1f
-            hotspotTitle.setTextColor(if (checked && !starting) ThemeTokens.successText else ink)
-            hotspotSubtitle.text = when {
-                starting -> if (isBasic) "Starting direct Wi-Fi…" else "Starting hotspot…"
-                checked -> if (isBasic) "Ready — pick a nearby device below to send" else "Ready — pick a proximate device below to send"
-                !staApConcurrent -> if (isBasic) "May briefly pause Wi-Fi for nearby devices" else "May drop Wi-Fi before sending to unpaired devices"
-                else -> if (isBasic) "Optional faster link for nearby devices" else "Optional faster link for proximate devices"
-            }
-            updatingSwitch = false
-        }
-        applyHotspotUi(checked = LocalWifiHandoff.isHosting(), starting = false)
-        hotspotSwitch.setOnCheckedChangeListener { _, checked ->
-            if (updatingSwitch) return@setOnCheckedChangeListener
-            if (!checked) {
-                LocalWifiHandoff.stopHost()
-                applyHotspotUi(checked = false, starting = false)
-                showTopToast(if (isBasic) "Direct Wi-Fi stopped." else "Direct Wi-Fi hotspot stopped.", 2_200L)
-                return@setOnCheckedChangeListener
-            }
-            val startHotspot = {
-                if (d.isShowing) applyHotspotUi(checked = true, starting = true)
-                showTopToast(if (isBasic) "Starting direct Wi-Fi…" else "Starting direct Wi-Fi hotspot…", 2_400L)
-                LocalWifiHandoff.startHost(
-                    this,
-                    onReady = {
-                        if (d.isShowing) {
-                            applyHotspotUi(checked = true, starting = false)
-                            rebuildTargets()
-                        }
-                        showTopToast(if (isBasic) "Direct Wi-Fi ready. Pick a nearby device." else "Direct Wi-Fi ready. Pick a proximate device.", 2_800L)
-                    },
-                    onError = { err ->
-                        if (d.isShowing) applyHotspotUi(checked = false, starting = false)
-                        showTopToast(err, 3_500L)
-                    },
-                )
-            }
-            if (LocalWifiHandoff.hasHostPermission(this)) {
-                startHotspot()
-            } else {
-                applyHotspotUi(checked = true, starting = true)
-                onLocalWifiPermissionGranted = startHotspot
-                onLocalWifiPermissionDenied = {
-                    if (d.isShowing) applyHotspotUi(checked = false, starting = false)
-                }
-                localWifiPermission.launch(LocalWifiHandoff.requiredHostPermissions())
-            }
-        }
+        buildDirectWifiHotspotControls(
+            parent = sheet,
+            isBasic = isBasic,
+            isActive = { d.isShowing },
+            onReady = { rebuildTargets() },
+        )
         sheet.addView(TextView(this).apply {
             text = "Choose a device"
             textSize = 12f

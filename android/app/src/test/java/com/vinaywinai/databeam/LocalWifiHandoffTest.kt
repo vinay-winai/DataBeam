@@ -106,4 +106,21 @@ class LocalWifiHandoffTest {
         val normal = RelayRecovery.failureMessage("bad password", 1, directHotspot = false, basicProfile = false)
         assertTrue(normal.contains("Custom relay rejected"))
     }
+
+    @Test
+    fun localOnlyCrocArgsAndDirectLanJson() {
+        val localArgs = CrocCommand.baseArgs("/bin/libcroc.so", "", "secret-pass", localOnly = true)
+        assertTrue(localArgs.contains("--local"))
+        assertFalse(localArgs.contains("--relay"))
+        assertFalse(localArgs.contains("--disable-clipboard"))
+
+        val relayArgs = CrocCommand.baseArgs("/bin/libcroc.so", "relay.example.com:9009", "secret-pass", localOnly = false)
+        assertFalse(relayArgs.contains("--local"))
+        assertTrue(relayArgs.contains("--relay"))
+        assertTrue(relayArgs.contains("--disable-clipboard"))
+
+        assertEquals("192.168.1.42", LocalWifiHandoff.fromLocalLanJson(org.json.JSONObject().put("host_ip", " 192.168.1.42 ")))
+        assertNull(LocalWifiHandoff.fromLocalLanJson(org.json.JSONObject().put("host_ip", "8.8.8.8")))
+        assertNull(LocalWifiHandoff.fromLocalLanJson(org.json.JSONObject().put("host_ip", "127.0.0.1")))
+    }
 }

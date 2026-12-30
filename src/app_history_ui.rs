@@ -325,9 +325,14 @@ impl DataBeamApp {
                 broadcast: entry.broadcast,
                 sas_resume_token: (!entry.complete).then_some(entry.sas_resume_token).flatten(),
             };
-            if self.ensure_online_for_transfer(self.allows_offline_lan_croc(draft.tool, draft.browser))
-                && self.restore_send_draft(draft)
-            {
+            let allow_lan = self.allows_offline_lan_croc(draft.tool, draft.browser);
+            if !allow_lan && !(self.online_check)() {
+                if Self::can_offer_offline_lan_send(draft.tool, draft.browser) {
+                    self.pending_offline_lan = Some(PendingOfflineLanAction::ResendDraft(draft));
+                } else {
+                    self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
+                }
+            } else if self.restore_send_draft(draft) {
                 self.start_send_inner(false, true);
             }
         }
@@ -520,6 +525,7 @@ impl DataBeamApp {
                         let browser_public_relay = (!entry.ready_to_save)
                             .then(|| browser_public_relay_override(&normalized_input))
                             .flatten();
+                        let mut defer_offline_lan = false;
                         if !entry.ready_to_save {
                             let allow_offline = if browser_public_relay.is_some() {
                                 self.allows_offline_hotspot_croc(SelectedTool::Croc, true)
@@ -527,8 +533,13 @@ impl DataBeamApp {
                                 self.allows_offline_lan_croc(SelectedTool::Croc, false)
                                     || self.allows_offline_hotspot_croc(SelectedTool::Croc, false)
                             };
-                            if !self.ensure_online_for_transfer(allow_offline) {
-                                return;
+                            if !allow_offline && !(self.online_check)() {
+                                if browser_public_relay.is_none() {
+                                    defer_offline_lan = true;
+                                } else {
+                                    self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
+                                    return;
+                                }
                             }
                         }
                         if let Some(msg) = &relay_mismatch_msg {
@@ -625,11 +636,14 @@ impl DataBeamApp {
                             resume_relay,
                             resume_relay_password,
                             no_local,
+                            local_only: false,
                             pake_mode: parsed.pake_mode.clone(),
                             alternate_relay_wait: alternate_wait,
                             wait_duration,
                         };
-                        if self.aged_cleanup.is_some() {
+                        if defer_offline_lan {
+                            self.pending_offline_lan = Some(PendingOfflineLanAction::ResumeCrocHistory(Box::new(req)));
+                        } else if self.aged_cleanup.is_some() {
                             self.defer_for_aged_cleanup(PendingAfterAgedCleanup::ResumeCrocHistory(Box::new(req)));
                         } else {
                             self.finish_croc_history_resume(req);
@@ -777,10 +791,11 @@ impl DataBeamApp {
                 relay: req.resume_relay,
                 relay_password: req.resume_relay_password,
                 no_local: req.no_local,
+                local_only: req.local_only,
                 pake_mode: req.pake_mode,
                 alternate_relay_wait: Some(req.alternate_relay_wait),
                 reconnect_timeout: Some(req.wait_duration),
-                network_watch: Some(self.croc_network_watch(!req.no_local)),
+                network_watch: (!req.local_only).then(|| self.croc_network_watch(!req.no_local)),
                 ..Default::default()
             },
             None,

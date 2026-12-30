@@ -38,6 +38,10 @@ class MainActivity:ComponentActivity() {
     internal val pairingState=PairingSessionState()
     internal lateinit var pairingSendBar:LinearLayout
     internal lateinit var pairingSendList:LinearLayout
+    internal var sendBarHotspotCard:LinearLayout?=null
+    internal var sendBarHotspotControls:HotspotCardControls?=null
+    internal var sendBarHotspotStarting=false
+    internal var offlineLanDialog:AlertDialog?=null
     internal var qrDialog:AlertDialog?=null
     internal var reconnectDialog:AlertDialog?=null
     internal var resumeDialog:AlertDialog?=null
@@ -188,6 +192,38 @@ class MainActivity:ComponentActivity() {
             else NetworkStatus.OFFLINE_TRANSFER_MESSAGE
         )
         return false
+    }
+    internal fun confirmOfflineLan(onContinue:()->Unit){
+        if(offlineLanDialog?.isShowing==true)return
+        val isBasic=AppSettings.isBasicProfile(this)
+        offlineLanDialog=AlertDialog.Builder(this)
+            .setTitle(if(isBasic)"You're offline" else "Device is offline")
+            .setMessage(
+                if(isBasic)"If the other device is on the same Wi-Fi network, you can transfer directly without internet."
+                else "If the other device is on the same Wi-Fi/LAN network, you can continue directly over LAN."
+            )
+            .setNegativeButton("Cancel"){_,_->pairingState.clearPendingTarget()}
+            .setPositiveButton("Continue on LAN"){_,_->onContinue()}
+            .create().also{d->
+                d.setOnDismissListener{if(offlineLanDialog===d)offlineLanDialog=null}
+                d.setOnCancelListener{pairingState.clearPendingTarget()}
+                d.show()
+            }
+    }
+    internal fun offlineLanReceiveMode(mode:String,rawCode:String):String?{
+        val trimmed=rawCode.trim()
+        if(trimmed.isEmpty())return null
+        return when(mode){
+            "Croc"->"Croc"
+            "Sendme"->if(NativeBridge.isDirectLanTicket(trimmed))"Sendme" else null
+            "EasySendMe"->when{
+                trimmed.endsWith("-esm",ignoreCase=true)->null
+                NativeBridge.isDirectLanTicket(trimmed)->"Sendme"
+                trimmed.codePointCount(0,trimmed.length)>=7->"Croc"
+                else->null
+            }
+            else->null
+        }
     }
     internal fun ensureOnlineForAction():Boolean{
         if(NetworkStatus.isDeviceOnline(this))return true
@@ -2148,38 +2184,76 @@ class MainActivity:ComponentActivity() {
             .also{cachedBrowserUrlKey=key;cachedBrowserUrl=it}
     }
     override fun onSaveInstanceState(out:Bundle){out.putString("autoCrocFallbackSession",autoCrocFallbackSession);out.putString("quickActionTargetTab",quickActionTargetTab);out.putString("historyDirection",historyDirection);out.putString("historyStatusFilter",historyStatusFilter.name);out.putString("historyEngineFilter",historyEngineFilter.name);out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putBoolean("browserSend",browserSend);out.putBoolean("basicCustomCodeExpanded",basicCustomCodeExpanded);out.putString("inlineTransferDismissedSession",inlineTransferDismissedSession);pendingBasicCrocSwitch?.let{out.putString("pendingBasicCrocSwitch",it.toString());out.putString("pendingBasicCrocSwitchToast",pendingBasicCrocSwitchToast)};pairingState.saveReplacementState(out);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimeKeys",ArrayList(shareAttachmentMimes.keys));out.putStringArrayList("shareAttachmentMimeValues",ArrayList(shareAttachmentMimes.values.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("scannedPakeCode",scannedPakeCode);out.putString("scannedPakeMode",scannedPakeMode);out.putString("scannedRelayCode",scannedRelayCode);out.putString("scannedRelay",scannedRelay);out.putBoolean("scannedRelayFromBrowser",scannedRelayFromBrowser);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
-    internal fun launch(action:String,overrideCode:String?=null,persistCode:Boolean=true,preserveRandom:Boolean=false,keepPairedReplacements:Boolean=false,replaceFromSessionId:String?=null,bypassEasyCache:Boolean=false) {
+    internal fun launch(
+        action:String,
+        overrideCode:String?=null,
+        persistCode:Boolean=true,
+        preserveRandom:Boolean=false,
+        keepPairedReplacements:Boolean=false,
+        replaceFromSessionId:String?=null,
+        bypassEasyCache:Boolean=false,
+        overrideMode:String?=null,
+        localOnly:Boolean=false,
+        directLanIp:String?=null,
+    ) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
         if(action=="receive")normalizeInput()
-        val effectiveMode=selectedMode()
+        val effectiveMode=overrideMode ?: selectedMode()
+        val isBasic=AppSettings.isBasicProfile(this)
         val browserPublicRelay=if(action=="receive" && effectiveMode=="Croc")activeBrowserPublicRelay() else null
         val directHotspotJoin=action=="receive" && effectiveMode=="Croc" && LocalWifiHandoff.isJoined()
+        val hasDirectLanIp=action=="receive" && effectiveMode=="Croc" && !directLanIp.isNullOrBlank()
         val directHotspotRelayPass=if(directHotspotJoin)LocalWifiHandoff.joinedRelayPass() else null
         val directHotspotUsesCustomRelay=directHotspotJoin && directHotspotRelayPass==null && LocalWifiHandoff.joinedUsesCustomRelay()
-        val customRelayForOffline=if(browserPublicRelay!=null || directHotspotJoin)"" else AppSettings.relay(this)
-        val allowOfflineHotspot=directHotspotJoin
-        if(!allowOfflineHotspot && !ensureOnlineForMode(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,customRelayForOffline))return
+        val customRelayForOffline=if(browserPublicRelay!=null || directHotspotJoin || hasDirectLanIp || localOnly)"" else AppSettings.relay(this)
+        val allowOfflineHotspot=directHotspotJoin || hasDirectLanIp || localOnly
+        if(!allowOfflineHotspot && !NetworkStatus.allowsOfflineLanCroc(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,customRelayForOffline) && !NetworkStatus.isDeviceOnline(this)){
+            if(action=="send" && effectiveMode=="Croc" && !browserSend && LocalWifiHandoff.isHosting()){
+                return launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode="Croc",localOnly=true)
+            }
+            if(action=="send" && !(effectiveMode=="Croc" && browserSend)){
+                val targetMode=if(effectiveMode=="EasySendMe")"Croc" else effectiveMode
+                confirmOfflineLan{
+                    runCatching{
+                        launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode=targetMode,localOnly=true)
+                    }.onFailure{alert(it.message ?: "Could not start transfer")}
+                }
+                return
+            }
+            if(action=="receive" && browserPublicRelay==null){
+                val lanMode=offlineLanReceiveMode(effectiveMode,code.text.toString())
+                if(lanMode!=null){
+                    confirmOfflineLan{
+                        runCatching{
+                            launch(action,overrideCode,persistCode,preserveRandom,keepPairedReplacements,replaceFromSessionId,bypassEasyCache,overrideMode=lanMode,localOnly=true)
+                        }.onFailure{alert(it.message ?: "Could not start receive")}
+                    }
+                    return
+                }
+            }
+            ensureOnlineForTransfer(false)
+            return
+        }
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
         var entered=""
-        val isBasic=AppSettings.isBasicProfile(this)
         if(action=="receive") {
             if(Build.VERSION.SDK_INT<=28 && AppSettings.folder(this).isEmpty() && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)!=android.content.pm.PackageManager.PERMISSION_GRANTED){legacyStoragePermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);return}
             entered=code.text.toString().trim()
-            if(selectedMode()=="EasySendMe"){
+            if(effectiveMode=="EasySendMe"){
                 entered=QrSharing.newEasySendMeCode(entered)
                 require(QrSharing.easySendMeCode(entered)!=null){if(isBasic)"Enter a valid code." else "Enter the sender’s EasySendMe code."}
-            } else if(selectedMode()=="Croc") {
+            } else if(effectiveMode=="Croc") {
                 require(entered.codePointCount(0,entered.length)>=7){if(isBasic)"Enter a valid code." else "Croc code must be at least 7 characters."}
             }
-            if(!bypassEasyCache && !(keepPairedReplacements && selectedMode()=="EasySendMe") && state.optString("action")=="receive" && state.optString("mode")==selectedMode() && state.optString("status") in listOf("paused","interrupted")) {
-                val old=if(selectedMode()=="Sendme")state.optString("ticket") else state.optString("code")
-                val same=entered==old || (selectedMode()=="Sendme" && NativeBridge.hash(entered).isNotEmpty() && NativeBridge.hash(entered)==NativeBridge.hash(old))
+            if(!bypassEasyCache && !localOnly && !hasDirectLanIp && !(keepPairedReplacements && effectiveMode=="EasySendMe") && state.optString("action")=="receive" && state.optString("mode")==effectiveMode && state.optString("status") in listOf("paused","interrupted")) {
+                val old=if(effectiveMode=="Sendme")state.optString("ticket") else state.optString("code")
+                val same=entered==old || (effectiveMode=="Sendme" && NativeBridge.hash(entered).isNotEmpty() && NativeBridge.hash(entered)==NativeBridge.hash(old))
                 if(same){
                     val resumed=TransferCleanup.recoverEasyReceive(this,state)
-                    if(selectedMode()=="Sendme")resumed.put("ticket",entered)
-                    if(selectedMode()=="EasySendMe")EasyReceive.reuseSavedTicket(resumed,NativeBridge::hash)
-                    if(selectedMode()=="Croc"){
+                    if(effectiveMode=="Sendme")resumed.put("ticket",entered)
+                    if(effectiveMode=="EasySendMe")EasyReceive.reuseSavedTicket(resumed,NativeBridge::hash)
+                    if(effectiveMode=="Croc"){
                         val activeRelay=AppSettings.relay(this)
                         val requestedPublicRelay=browserPublicRelay ?: scannedRelay.takeIf{it.isNotEmpty() && scannedRelayCode==entered}
                         if(state.optBoolean("connectionRetained") && requestedPublicRelay!=null){
@@ -2229,18 +2303,19 @@ class MainActivity:ComponentActivity() {
                 }
             }
         }
-        val sendingText=action=="send" && selectedMode()=="Croc" && sendKind=="text"
+        val sendingText=action=="send" && effectiveMode=="Croc" && sendKind=="text" && overrideMode==null
         val rawOutgoing=when{
-            selectedMode()=="Croc" && browserSend -> ""
+            effectiveMode=="Croc" && browserSend && !localOnly -> ""
+            action=="send" && localOnly && effectiveMode=="Croc" && selectedMode()=="EasySendMe" -> ""
             action=="send" && overrideCode!=null -> overrideCode.trim()
             isBasic && !basicCustomCodeExpanded -> ""
             else -> sendCode.text.toString().trim()
         }
-        if(action=="send" && selectedMode()=="Croc"){
+        if(action=="send" && effectiveMode=="Croc"){
             require(!rawOutgoing.endsWith("esm",true)){if(isBasic)"Choose a code that doesn't end with esm." else "Choose a Croc code that ends with something other than esm."}
             if(rawOutgoing.isNotEmpty())require(rawOutgoing.codePointCount(0,rawOutgoing.length)>=7){if(isBasic)"Use at least 7 characters." else "Custom Croc code must be at least 7 characters."}
         }
-        val outgoingCode=if(selectedMode()=="EasySendMe" && rawOutgoing.isNotEmpty()){
+        val outgoingCode=if(effectiveMode=="EasySendMe" && rawOutgoing.isNotEmpty()){
             QrSharing.newEasySendMeCode(rawOutgoing).also{
                 require(QrSharing.easySendMeCode(it)!=null){if(isBasic)"Use at least 7 characters with no spaces." else "Enter an EasySendMe code with at least 7 characters and no spaces."}
             }
@@ -2250,52 +2325,53 @@ class MainActivity:ComponentActivity() {
         val confirmSas=!AppSettings.isBasicProfile(this) && shouldConfirmSas(
             action=action,
             effectiveMode=effectiveMode,
-            browserSend=browserSend,
+            browserSend=browserSend && !localOnly,
             sendChecked=verifySasSendChoice.isChecked,
             receiveChecked=verifySasReceiveChoice.isChecked,
         )
-        val customRelayConfig=if(effectiveMode=="Croc" && !(action=="send" && browserSend) && browserPublicRelay==null && (!directHotspotJoin || directHotspotUsesCustomRelay)){
+        val customRelayConfig=if(effectiveMode=="Croc" && !localOnly && !hasDirectLanIp && !(action=="send" && browserSend) && browserPublicRelay==null && (!directHotspotJoin || directHotspotUsesCustomRelay)){
             AppSettings.activeCustomRelayConfig(this).getOrThrow()
         } else null
         val effectiveRelay=when{
             action=="send" && effectiveMode=="Croc" && browserSend -> ""
-            browserPublicRelay!=null || directHotspotJoin -> ""
+            localOnly || hasDirectLanIp || browserPublicRelay!=null || directHotspotJoin -> ""
             effectiveMode=="EasySendMe" -> AppSettings.easySendMeCrocRelay(this)
             else -> customRelayConfig?.first.orEmpty()
         }
         val effectiveRelayPassword=when{
-            effectiveMode!="Croc" || (action=="send" && browserSend) || browserPublicRelay!=null -> ""
+            effectiveMode!="Croc" || localOnly || hasDirectLanIp || (action=="send" && browserSend) || browserPublicRelay!=null -> ""
             directHotspotRelayPass!=null -> directHotspotRelayPass
             directHotspotJoin && !directHotspotUsesCustomRelay -> ""
             else -> customRelayConfig?.second.orEmpty()
         }
-        val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",selectedMode()).put("action",action).put("code",if(selectedMode()=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(selectedMode()=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(action=="send" && !sendingText)sources.map{it.toString()} else emptyList<String>())).put("payloadNames",JSONArray(if(action!="send")emptyList<String>() else if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("relayPassword",effectiveRelayPassword).put("directWifiUsesCustomRelay",directHotspotUsesCustomRelay).put("broadcast",action=="send" && selectedMode()=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
-        if(action=="send" && selectedMode()=="Croc" && !browserSend && confirmSas && activeSendSasToken.isNotEmpty()){
+        val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",effectiveMode).put("action",action).put("code",if(effectiveMode=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(effectiveMode=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(action=="send" && !sendingText)sources.map{it.toString()} else emptyList<String>())).put("payloadNames",JSONArray(if(action!="send")emptyList<String>() else if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("relayPassword",effectiveRelayPassword).put("directWifiUsesCustomRelay",directHotspotUsesCustomRelay).put("localOnly",localOnly && !hasDirectLanIp).put("broadcast",action=="send" && effectiveMode=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
+        if(hasDirectLanIp)c.put("directLanIp",directLanIp)
+        if(action=="send" && effectiveMode=="Croc" && !browserSend && !localOnly && confirmSas && activeSendSasToken.isNotEmpty()){
             c.put("crocSasResumeToken",activeSendSasToken)
         }
-        if(action=="receive" && selectedMode()=="Croc" && scannedPeerVpnCode.isNotEmpty() && scannedPeerVpnCode==entered){
+        if(action=="receive" && effectiveMode=="Croc" && scannedPeerVpnCode.isNotEmpty() && scannedPeerVpnCode==entered){
             c.put("peerVpnDetected",true)
             scannedPeerVpnCode=""
         }
-        if(action=="receive" && selectedMode()=="Croc" && scannedPakeMode.isNotEmpty() && scannedPakeCode==entered){
+        if(action=="receive" && effectiveMode=="Croc" && scannedPakeMode.isNotEmpty() && scannedPakeCode==entered){
             c.put("pakeMode",scannedPakeMode)
             scannedPakeCode="";scannedPakeMode=""
         }
-        if(action=="receive" && selectedMode()=="Croc" && scannedRelay.isNotEmpty() && scannedRelayCode==entered){
-            c.put("preferredPublicRelay",scannedRelay)
+        if(action=="receive" && effectiveMode=="Croc" && scannedRelay.isNotEmpty() && scannedRelayCode==entered){
+            if(!localOnly && !hasDirectLanIp)c.put("preferredPublicRelay",scannedRelay)
             scannedRelayCode="";scannedRelay="";scannedRelayFromBrowser=false
         }
         if(action=="receive") require(code.text.isNotBlank()){if(isBasic)"Enter a code" else "Enter a code or ticket"}
         if(action=="receive")c.remove("payloadNames")
-        if(action=="send" && preserveRandom) c.put("randomCode",true)
+        if(action=="send" && (preserveRandom || (localOnly && outgoingCode.isEmpty()))) c.put("randomCode",true)
         if(action=="send" && !sendingText)c.put("sourceNames",c.getJSONArray("payloadNames"))
         if(action=="send")c.put("skipDuplicateFiles",AppSettings.skipDuplicateFiles(this))
         if(action=="send") require(if(sendingText)message.text.isNotBlank() else sources.isNotEmpty()){if(sendingText)"Enter text to send" else "Select files or a folder"}
-        if(selectedMode()!="Croc") c.put("text","")
-        if(action=="send" && selectedMode()!="Sendme" && !(selectedMode()=="Croc" && browserSend) && persistCode && outgoingCode.isNotEmpty()){
-            val remembered=if(selectedMode()=="EasySendMe")QrSharing.newEasySendMeCode(outgoingCode) else outgoingCode
-            AppSettings.remember(this,selectedMode(),"send",remembered)
-            AppSettings.setCode(this,selectedMode(),outgoingCode)
+        if(effectiveMode!="Croc") c.put("text","")
+        if(action=="send" && !localOnly && effectiveMode!="Sendme" && !(effectiveMode=="Croc" && browserSend) && persistCode && outgoingCode.isNotEmpty()){
+            val remembered=if(effectiveMode=="EasySendMe")QrSharing.newEasySendMeCode(outgoingCode) else outgoingCode
+            AppSettings.remember(this,effectiveMode,"send",remembered)
+            AppSettings.setCode(this,effectiveMode,outgoingCode)
         }
         val replacementBackup=if(action=="send" && keepPairedReplacements && !replaceFromSessionId.isNullOrBlank()){
             promotePairedOffersForReplacement(replaceFromSessionId)
@@ -2328,14 +2404,24 @@ class MainActivity:ComponentActivity() {
         }
     }.getOrDefault(false)
 
-    internal fun restoreSendPayload(saved:JSONObject=TransferService.state(this),allowCompleted:Boolean=false){
+    internal fun restoreSendPayload(saved:JSONObject=TransferService.state(this),allowCompleted:Boolean=false,localOnly:Boolean=false){
         val isBasic=AppSettings.isBasicProfile(this)
         if(isBasic && saved.optString("relay").isNotEmpty()){
             alert("This send used a custom relay. Switch to Advanced in Settings to resend it.")
             return
         }
         val effectiveRelay=if(isBasic)"" else saved.optString("relay").ifBlank{AppSettings.relay(this)}
-        if(!ensureOnlineForMode(saved.optString("mode"),saved.optBoolean("browserSend"),effectiveRelay))return
+        val savedMode=saved.optString("mode")
+        val savedBrowser=saved.optBoolean("browserSend")
+        val allowLanResend=NetworkStatus.allowsOfflineLanCroc(savedMode,savedBrowser,effectiveRelay)
+        if(!allowLanResend && !NetworkStatus.isDeviceOnline(this)){
+            if(!(savedMode=="Croc" && savedBrowser)){
+                confirmOfflineLan{restoreSendPayload(saved,allowCompleted,localOnly=true)}
+            } else {
+                ensureOnlineForTransfer(false)
+            }
+            return
+        }
         require(!configurationLocked()){"Stop the active transfer first"}
         if(allowCompleted)require(saved.optString("action")=="send" && TransferLabels.hasSendPayload(saved)){"There is no send payload to restore."}
         else require(TransferLabels.canResend(saved)){"There is no interrupted send to restore."}
@@ -2368,25 +2454,39 @@ class MainActivity:ComponentActivity() {
         refreshSelection()
         activeSendSasToken=if(!isBasic && saved.optString("status")!="complete" && selected=="Croc" && !browserSend && unavailable.isEmpty() && verifySasSendChoice.isChecked) saved.optString("crocSasResumeToken") else ""
         if(unavailable.isEmpty()){
+            val overrideMode=if(localOnly && selected=="EasySendMe")"Croc" else null
             launch(
                 "send",
-                overrideCode=restoredCode.takeIf{it.isNotEmpty() && selected in listOf("Croc","EasySendMe") && !browserSend},
-                persistCode=!restoredIsRandom,
-                preserveRandom=restoredIsRandom,
+                overrideCode=restoredCode.takeIf{overrideMode==null && it.isNotEmpty() && selected in listOf("Croc","EasySendMe") && !browserSend},
+                persistCode=!restoredIsRandom && overrideMode==null,
+                preserveRandom=restoredIsRandom || overrideMode!=null,
                 keepPairedReplacements=!allowCompleted,
                 replaceFromSessionId=saved.optString("id").takeIf{!allowCompleted},
+                overrideMode=overrideMode,
+                localOnly=localOnly,
             )
         } else {
             screenScroll.post{screenScroll.smoothScrollTo(0,0)}
             alert("Available items were restored. Select these items again before sending:\n${unavailable.joinToString("\n")}")
         }
     }
-    internal fun resume(replace:Boolean,draftText:String?=null) {
+    internal fun resume(replace:Boolean,draftText:String?=null,localOnly:Boolean=false) {
         val c=TransferCleanup.recoverEasyReceive(this,TransferService.state(this))
         val resumeRelay=c.optString("relay").ifBlank{AppSettings.relay(this)}
-        val allowLanCroc=NetworkStatus.allowsOfflineLanCroc(c.optString("mode"),false,resumeRelay) ||
-            (c.optString("mode")=="Croc" && LocalWifiHandoff.isJoined())
-        if(!ensureOnlineForTransfer(allowLanCroc))return
+        val resumeMode=c.optString("mode")
+        val allowLanCroc=localOnly ||
+            NetworkStatus.allowsOfflineLanCroc(resumeMode,false,resumeRelay) ||
+            (resumeMode=="Croc" && LocalWifiHandoff.isJoined())
+        if(!allowLanCroc && !NetworkStatus.isDeviceOnline(this)){
+            val canLan=resumeMode=="Croc" || (resumeMode=="Sendme" && NativeBridge.isDirectLanTicket(c.optString("ticket")))
+            if(canLan){
+                confirmOfflineLan{resume(replace,draftText,localOnly=true)}
+            } else {
+                ensureOnlineForTransfer(false)
+            }
+            return
+        }
+        if(localOnly)c.put("localOnly",true).put("relay","").put("relayPassword","")
         require(c.has("id")){"No interrupted transfer"}
         require(c.optString("status") !in listOf("running","stopping")){"Transfer is still running"}
         val isBasic=AppSettings.isBasicProfile(this)

@@ -1247,7 +1247,13 @@ impl DataBeamApp {
             });
             if let Some(draft) = restore.then(|| draft.clone()) {
                 let allow_lan_croc = self.allows_offline_lan_croc(draft.tool, draft.browser);
-                if self.ensure_online_for_transfer(allow_lan_croc) && self.restore_send_draft(draft) {
+                if !allow_lan_croc && !(self.online_check)() {
+                    if Self::can_offer_offline_lan_send(draft.tool, draft.browser) {
+                        self.pending_offline_lan = Some(PendingOfflineLanAction::ResendDraft(draft));
+                    } else {
+                        self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
+                    }
+                } else if self.restore_send_draft(draft) {
                     self.start_send_inner(false, true);
                 }
             }

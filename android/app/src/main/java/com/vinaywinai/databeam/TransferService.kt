@@ -570,7 +570,7 @@ class TransferService : Service() {
             if(state.optString("action")=="send" && state.optString("mode")=="Croc" && !state.optBoolean("browserSend")){
                 LocalWifiHandoff.prepareLocalRelayPassForSend(
                     state.optString("id"),
-                    LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(
+                    !state.optBoolean("localOnly") && LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(
                         LocalWifiHandoff.isHosting(),
                         state.optString("relay"),
                     ),
@@ -964,6 +964,7 @@ class TransferService : Service() {
         val nativeConfig=JSONObject(c.toString()).apply {
             remove("log")
             put("localVpn",synchronized(this@TransferService){state.optBoolean("vpnDetected")})
+            put("localOnly",c.optBoolean("localOnly"))
         }
         if(c.optString("action")=="receive"){
             StorageSpace.internalFreeBytes(this)?.let{nativeConfig.put("internalFreeBytes",it)}
@@ -1175,17 +1176,22 @@ class TransferService : Service() {
         val directHotspotRelay=if(action=="receive" && c.optString("mode")=="Croc") {
             LocalWifiHandoff.joinedRelayEndpoint()
         } else null
+        val directLanEndpoint=if(action=="receive" && c.optString("mode")=="Croc" && directHotspotRelay==null) {
+            c.optString("directLanIp").trim().takeIf{LocalWifiHandoff.isPrivateLocalIp(it)}?.let{LocalWifiHandoff.formatHostPort(it)}
+        } else null
+        val isLocalOnly=c.optString("mode")=="Croc" && !isBrowserCrocSend && c.optBoolean("localOnly") && directHotspotRelay==null && directLanEndpoint==null
+        val directPeerRelay=directHotspotRelay ?: directLanEndpoint
         val directHotspotRelayPass=if(directHotspotRelay!=null) LocalWifiHandoff.joinedRelayPass() else null
         val directHotspotUsesCustomRelay=directHotspotRelay!=null &&
             directHotspotRelayPass==null &&
             (c.optBoolean("directWifiUsesCustomRelay") || LocalWifiHandoff.joinedUsesCustomRelay())
         val rawCustomRelay=c.optString("relay").trim()
         val customRelayInput=when {
-            isBrowserCrocSend || directHotspotRelay!=null -> ""
+            isBrowserCrocSend || directPeerRelay!=null || isLocalOnly -> ""
             isEasyMode && rawCustomRelay.isNotEmpty() && !RelayDns.isLoopbackEndpoint(rawCustomRelay) -> ""
             else -> rawCustomRelay
         }
-        val relayPassword=if(c.optString("mode")=="Croc" && !isBrowserCrocSend) {
+        val relayPassword=if(c.optString("mode")=="Croc" && !isBrowserCrocSend && !isLocalOnly) {
             when {
                 customRelayInput.isNotEmpty() ->
                     c.optString("relayPassword").ifBlank{AppSettings.activeCustomRelayPassword(this,customRelayInput)}.trim()
@@ -1199,7 +1205,7 @@ class TransferService : Service() {
         val localRelayPass=if(action=="send" && c.optString("mode")=="Croc" && !isBrowserCrocSend) {
             LocalWifiHandoff.prepareLocalRelayPassForSend(
                 c.optString("id"),
-                LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(
+                !isLocalOnly && LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(
                     LocalWifiHandoff.isHosting(),
                     customRelayInput,
                 ),
@@ -1221,7 +1227,7 @@ class TransferService : Service() {
             synchronized(this){state.put("randomCode",true)}
         }
         val code=when {
-            RelayRecovery.shouldPickFastestCrocRelay(action, c.optString("mode"), customRelayInput, oldCode) -> {
+            !isLocalOnly && RelayRecovery.shouldPickFastestCrocRelay(action, c.optString("mode"), customRelayInput, oldCode) -> {
                 synchronized(this){state.put("message","Selecting fastest Croc relay…")};persist()
                 RelayRecovery.newFastestCode(stopped={stopping.get()})
             }
@@ -1236,8 +1242,8 @@ class TransferService : Service() {
         if(action=="send" && !c.optBoolean("randomCode")){
             AppSettings.remember(this,c.getString("mode"),"send",code)
         }
-        val esmSendCandidates=if(action=="send" && isEasyMode && customRelayInput.isEmpty()) RelayRecovery.easySendMeSendCandidates(code) else emptyList()
-        val receiveCandidates=if(action=="receive" && customRelayInput.isEmpty() && directHotspotRelay==null) {
+        val esmSendCandidates=if(!isLocalOnly && action=="send" && isEasyMode && customRelayInput.isEmpty()) RelayRecovery.easySendMeSendCandidates(code) else emptyList()
+        val receiveCandidates=if(!isLocalOnly && action=="receive" && customRelayInput.isEmpty() && directPeerRelay==null) {
             val baseCandidates=if(isEasyMode) RelayRecovery.easySendMeReceiveCandidates(code) else RelayRecovery.receiveCandidates(code)
             val publicHint=if(!isEasyMode) {
                 c.optString("preferredPublicRelay").trim().takeIf { hint ->
@@ -1248,8 +1254,8 @@ class TransferService : Service() {
                 listOf(publicHint)+baseCandidates.filterNot{it.equals(publicHint,ignoreCase=true)}
             } else baseCandidates
         } else emptyList()
-        val relay=customRelayInput.ifEmpty {
-            directHotspotRelay ?: when {
+        val relay=if(isLocalOnly) "" else customRelayInput.ifEmpty {
+            directPeerRelay ?: when {
                 action=="receive" -> receiveCandidates.getOrElse(candidateIndex){ RelayRecovery.relay(code) }
                 esmSendCandidates.isNotEmpty() -> esmSendCandidates.getOrElse(esmSendIndex){ RelayRecovery.relay(code) }
                 else -> RelayRecovery.relay(code)
@@ -1267,7 +1273,7 @@ class TransferService : Service() {
         val relayHost=RelayDns.parseEndpoint(relay)?.first ?: relay
         synchronized(this){
             state.put("relayHost",relayHost)
-            if(directHotspotRelay!=null){
+            if(directPeerRelay!=null || isLocalOnly){
                 state.remove("customRelay");state.remove("customRelayJoined")
                 state.remove("publicRelay");state.remove("publicRelayJoined")
                 state.put("route","direct")
@@ -1282,7 +1288,7 @@ class TransferService : Service() {
             }
         }
         val allowDohForRelay=customRelayInput.isEmpty() || !RelayDns.isLikelyLocalHostname(relayHost)
-        val resolvedRelay=preResolvedRelay ?: if(RelayDns.needsDnsLookup(relayHost)){
+        val resolvedRelay=if(isLocalOnly) "" else preResolvedRelay ?: if(RelayDns.needsDnsLookup(relayHost)){
             synchronized(this){state.put("phase","Resolving relay DNS").put("message","Looking up Croc relay $relayHost…")};persist()
             RelayDns.resolveEndpoint(relay,stopped={stopping.get()},allowDoh=allowDohForRelay){
                 synchronized(this){
@@ -1300,15 +1306,15 @@ class TransferService : Service() {
             RelayDns.resolveEndpoint(relay,stopped={stopping.get()},allowDoh=allowDohForRelay)
         }
         check(!stopping.get()){"Stopped"}
-        if(!triedResolved.add(resolvedRelay)){
+        if(resolvedRelay.isNotEmpty() && !triedResolved.add(resolvedRelay)){
             triedResolved.clear()
             triedResolved.add(resolvedRelay)
         }
-        val args=CrocCommand.baseArgs(File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,resolvedRelay,relayPassword)
+        val args=CrocCommand.baseArgs(File(applicationInfo.nativeLibraryDir,"libcroc.so").absolutePath,resolvedRelay,relayPassword,localOnly=isLocalOnly)
         if(c.optBoolean("confirmSas") && !(action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")))args.add("--confirm")
         if(action=="send") {
             args.add("send")
-            if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend")) {
+            if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend") && !isLocalOnly) {
                 args.addAll(CrocRoutePreference.fromStored(c.optString("crocRoutePreference")).fileArguments)
             }
             // Croc reads piped text from DATABEAM_CROC_TEXT_FILE so stdin remains
@@ -1318,7 +1324,7 @@ class TransferService : Service() {
                 for(i in 0 until paths.length())args.add(paths.getString(i))
             }
         } else {
-            if(directHotspotRelay!=null) args.add("--no-local")
+            if(directPeerRelay!=null) args.add("--no-local")
             args.addAll(listOf("--out",output.absolutePath))
             if(c.optString("mode")=="Croc") {
                 val pakeMode=c.optString("pakeMode")
@@ -1490,16 +1496,16 @@ class TransferService : Service() {
             }
         }
         fun applyCrocRoute(routeValue:String,explicit:Boolean){
-            val effective=if(directHotspotRelay!=null) "direct" else routeValue
+            val effective=if(directPeerRelay!=null || isLocalOnly) "direct" else routeValue
             synchronized(this){
                 state.put("route",effective)
                 if(effective=="direct"){state.put("customRelayJoined",false);state.put("publicRelayJoined",false)}
             }
-            if(explicit || directHotspotRelay!=null)explicitRoute.set(true)
+            if(explicit || directPeerRelay!=null || isLocalOnly)explicitRoute.set(true)
             persistObserveThrottled()
         }
         fun retryWithRefreshedPublicRelays():String? {
-            if(!allowRecovery || action=="send" || customRelayInput.isNotEmpty() || directHotspotRelay!=null || peerJoined.get() || payloadStarted.get() || stopping.get()) return null
+            if(!allowRecovery || action=="send" || customRelayInput.isNotEmpty() || directPeerRelay!=null || isLocalOnly || peerJoined.get() || payloadStarted.get() || stopping.get()) return null
             val (newIdx,nextRelay,newResolved)=tryRefreshPublicRelaysAndPickNewCandidate(code,receiveCandidates,triedResolved,resolvedRelay,isEasyMode) ?: return null
             log("Updated public relay directory; checking compatible relay $nextRelay…")
             return crocAttempt(
@@ -1935,7 +1941,7 @@ class TransferService : Service() {
                     esmSendIndex=nextIdx,
                 )
             }
-            if(allowRecovery && !resumeTimedOut.get() && !retainedCrocResumeTimedOut && customRelayInput.isEmpty() && directHotspotRelay==null && !payloadStarted.get() && !stopping.get() && !sendNativeFailed && RelayRecovery.transportError(rawErrors)) {
+            if(allowRecovery && !resumeTimedOut.get() && !retainedCrocResumeTimedOut && customRelayInput.isEmpty() && directPeerRelay==null && !isLocalOnly && !payloadStarted.get() && !stopping.get() && !sendNativeFailed && RelayRecovery.transportError(rawErrors)) {
                 synchronized(this){state.put("relayNotice","Auto troubleshooting Croc public relays…").put("troubleshooting",true)}
                 update("running","Auto troubleshooting Croc public relays…")
                 val healthy=RelayRecovery.healthy(stopped={stopping.get()})

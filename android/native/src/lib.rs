@@ -306,6 +306,8 @@ struct Config {
     downloads_direct_croc: bool,
     #[serde(default, rename = "localVpn")]
     local_vpn: bool,
+    #[serde(default, rename = "localOnly")]
+    local_only: bool,
     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
     #[serde(default, rename = "sourceRoot")]
     source_root: PathBuf,
@@ -502,6 +504,11 @@ fn run(c: Config) -> anyhow::Result<Value> {
                     blob_dir: Some(c.cache),
                     cancel: Some(cancel.clone()),
                     ticket_type: sendme::AddrInfoOptions::RelayAndAddresses,
+                    relay_mode: if c.local_only {
+                        sendme::RelayModeOption::Disabled
+                    } else {
+                        sendme::RelayModeOption::Default
+                    },
                     local_vpn: c.local_vpn,
                     local_vpn_flag: Some(local_vpn_state),
                     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
@@ -563,6 +570,11 @@ fn run(c: Config) -> anyhow::Result<Value> {
                     verification_deadline: c.ticket_timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
                     cancel: Some(cancel),
                     storage_check,
+                    relay_mode: if c.local_only {
+                        sendme::RelayModeOption::Disabled
+                    } else {
+                        sendme::RelayModeOption::Default
+                    },
                     local_vpn: c.local_vpn,
                     ..Default::default()
                 },
@@ -623,6 +635,23 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_cancel(_: JNIEn
     } else {
         STOP_REQUESTED.store(true, Ordering::SeqCst);
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_isDirectLanTicket(
+    mut env: JNIEnv,
+    _: JClass,
+    ticket: JString,
+) -> jni::sys::jboolean {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let text = env
+            .get_string(&ticket)
+            .map(String::from)
+            .unwrap_or_default();
+        sendme::is_direct_lan_ticket(&text)
+    }))
+    .unwrap_or(false);
+    u8::from(ok)
 }
 
 #[no_mangle]

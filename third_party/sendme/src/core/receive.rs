@@ -1787,6 +1787,23 @@ fn show_get_error(e: GetError) -> GetError {
     e
 }
 
+/// Returns true when `ticket_str` parses as a valid Sendme ticket that contains
+/// at least one private/link-local direct IP address and no relay URLs.
+pub fn is_direct_lan_ticket(ticket_str: &str) -> bool {
+    let Ok(ticket) = BlobTicket::from_str(ticket_str.trim()) else {
+        return false;
+    };
+    let addr = ticket.addr();
+    if addr.relay_urls().count() != 0 {
+        return false;
+    }
+    let has_private_ip = addr.ip_addrs().any(|sock| match sock.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+    });
+    has_private_ip
+}
+
 /// Returns the direct IP socket addresses embedded in a Sendme ticket.
 pub fn ticket_ip_addrs(ticket_str: &str) -> anyhow::Result<Vec<std::net::SocketAddr>> {
     let ticket = BlobTicket::from_str(ticket_str)?;
@@ -1798,4 +1815,45 @@ pub fn rewrite_ticket_direct_addr(ticket_str: &str, addr: std::net::SocketAddr) 
     let ticket = BlobTicket::from_str(ticket_str)?;
     let endpoint = iroh::EndpointAddr::from_parts(ticket.addr().id, [iroh::TransportAddr::Ip(addr)]);
     Ok(BlobTicket::new(endpoint, ticket.hash(), ticket.hash_and_format().format).to_string())
+}
+
+#[cfg(test)]
+mod direct_lan_ticket_tests {
+    use super::*;
+
+    #[test]
+    fn direct_lan_ticket_requires_private_ip_and_no_relay() {
+        let key = SecretKey::from_bytes(&[7u8; 32]).public();
+        let hash = iroh_blobs::Hash::from_bytes([1u8; 32]);
+        let lan_ticket = BlobTicket::new(
+            EndpointAddr::from_parts(key, [iroh::TransportAddr::Ip("192.168.1.50:12345".parse().unwrap())]),
+            hash,
+            iroh_blobs::BlobFormat::HashSeq,
+        )
+        .to_string();
+        assert!(is_direct_lan_ticket(&lan_ticket));
+
+        let relay_ticket = BlobTicket::new(
+            EndpointAddr::from_parts(
+                key,
+                [
+                    iroh::TransportAddr::Ip("192.168.1.50:12345".parse().unwrap()),
+                    iroh::TransportAddr::Relay("https://relay.example.com".parse().unwrap()),
+                ],
+            ),
+            hash,
+            iroh_blobs::BlobFormat::HashSeq,
+        )
+        .to_string();
+        assert!(!is_direct_lan_ticket(&relay_ticket));
+
+        let public_ip_ticket = BlobTicket::new(
+            EndpointAddr::from_parts(key, [iroh::TransportAddr::Ip("8.8.8.8:12345".parse().unwrap())]),
+            hash,
+            iroh_blobs::BlobFormat::HashSeq,
+        )
+        .to_string();
+        assert!(!is_direct_lan_ticket(&public_ip_ticket));
+        assert!(!is_direct_lan_ticket("not-a-ticket"));
+    }
 }

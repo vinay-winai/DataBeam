@@ -403,6 +403,7 @@ pub(super) struct CrocCommandConfig<'a> {
     pub(super) reconnect_timeout: Option<Duration>,
     pub(super) local_vpn: bool,
     pub(super) allow_peer_vpn_wait: bool,
+    pub(super) local_only: bool,
 }
 
 #[cfg(test)]
@@ -415,6 +416,9 @@ pub(super) fn croc_transfer_command(binary: &str, cfg: CrocCommandConfig<'_>) ->
     // A GUI must not let croc treat an inherited pipe as the payload instead
     // of the selected files or --text. All these flags are global.
     cmd.args(["--yes", "--ignore-stdin"]);
+    if cfg.local_only {
+        cmd.arg("--local");
+    }
     if cfg.confirm_sas {
         cmd.arg("--confirm");
     }
@@ -448,7 +452,7 @@ pub(super) fn croc_transfer_command(binary: &str, cfg: CrocCommandConfig<'_>) ->
     let custom_relay = ["CROC_RELAY", "CROC_RELAY6"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    let default_relay = if cfg.relay.is_none() && !custom_relay {
+    let default_relay = if !cfg.local_only && cfg.relay.is_none() && !custom_relay {
         cfg.code.map(|code| {
             let endpoint = croc_relay_for_code(code);
             resolve_croc_relay(&endpoint).unwrap_or(endpoint)
@@ -456,13 +460,15 @@ pub(super) fn croc_transfer_command(binary: &str, cfg: CrocCommandConfig<'_>) ->
     } else {
         None
     };
-    if let Some(target_relay) = cfg.relay.or(default_relay.as_deref()) {
-        cmd.arg("--relay").arg(target_relay);
+    if !cfg.local_only {
+        if let Some(target_relay) = cfg.relay.or(default_relay.as_deref()) {
+            cmd.arg("--relay").arg(target_relay);
+        }
     }
     if let Some(password) = cfg
         .relay_password
         .map(str::trim)
-        .filter(|password| !password.is_empty() && cfg.relay.is_some())
+        .filter(|password| !password.is_empty() && !cfg.local_only && cfg.relay.is_some())
     {
         cmd.env("CROC_PASS", password);
     } else {
@@ -580,6 +586,7 @@ pub(super) struct CrocSpawnConfig {
     pub(super) alternate_relay_wait: Duration,
     pub(super) network_watch: Option<CrocNetworkWatch>,
     pub(super) easy_sendme: bool,
+    pub(super) local_only: bool,
 }
 
 impl Default for CrocSpawnConfig {
@@ -593,6 +600,7 @@ impl Default for CrocSpawnConfig {
             alternate_relay_wait: Duration::from_secs(6),
             network_watch: None,
             easy_sendme: false,
+            local_only: false,
         }
     }
 }
@@ -616,6 +624,7 @@ where
         alternate_relay_wait,
         network_watch,
         easy_sendme,
+        local_only,
     } = cfg;
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -632,18 +641,19 @@ where
         let mut early_refresh_attempted = false;
         let env_custom_relay = ["CROC_RELAY", "CROC_RELAY6"]
             .iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
-        let custom_relay = relay_override.is_some() || env_custom_relay;
-        let initial_custom_relay = env_custom_relay
-            || relay_override
-                .as_deref()
-                .is_some_and(|ep| !crate::croc_relays::is_known_public_croc_relay(ep));
+        let custom_relay = local_only || relay_override.is_some() || env_custom_relay;
+        let initial_custom_relay = !local_only
+            && (env_custom_relay
+                || relay_override
+                    .as_deref()
+                    .is_some_and(|ep| !crate::croc_relays::is_known_public_croc_relay(ep)));
         let resolve_or_raw = |ep: &String| {
             resolve_relay(ep)
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| ep.clone())
         };
         let pool_snapshot = crate::croc_relays::current_pool();
-        let mut receive_candidates = if !announce_code && !custom_relay {
+        let mut receive_candidates = if !local_only && !announce_code && !custom_relay {
             code.as_deref()
                 .map(|c| {
                     if easy_sendme {
@@ -656,7 +666,7 @@ where
         } else {
             Vec::new()
         };
-        let esm_send_candidates = if announce_code && easy_sendme && !custom_relay {
+        let esm_send_candidates = if !local_only && announce_code && easy_sendme && !custom_relay {
             code.as_deref()
                 .map(|c| pool_snapshot.easy_sendme_send_candidates(c))
                 .unwrap_or_default()
@@ -727,7 +737,8 @@ where
                 }
             }
             let effective_relay = relay_override.as_deref().or(rotation_relay.as_deref());
-            // Endpoint reported once the relay room is joined. ESM attempts
+            // Only report a relay notice for non-local-only transfers.
+            let _ = local_only;
             // keep the old silent behavior (their relay choice is internal).
             // Use `custom_relay` (immutable initial classification) rather than
             // `relay_override.is_some()`, because DNS retry can store a resolved
@@ -1419,7 +1430,8 @@ pub(super) fn croc_send_command(
     relay: Option<&str>,
     text_file: Option<&Path>,
 ) -> Command {
-    let has_relay_password = relay.is_some()
+    let has_relay_password = !opts.local_only
+        && relay.is_some()
         && opts
             .relay_password
             .as_deref()
@@ -1428,20 +1440,21 @@ pub(super) fn croc_send_command(
         binary,
         CrocCommandConfig {
             code,
-            relay,
-            relay_password: opts.relay_password.as_deref(),
+            relay: if opts.local_only { None } else { relay },
+            relay_password: if opts.local_only { None } else { opts.relay_password.as_deref() },
             confirm_sas: opts.confirm_sas,
             sas_resume_token: opts.sas_resume_token.as_deref(),
             reconnect_timeout: opts.reconnect_timeout,
             local_vpn: opts.local_vpn,
             allow_peer_vpn_wait: opts.allow_peer_vpn_wait,
+            local_only: opts.local_only,
         },
     );
     if opts.disable_clipboard || has_relay_password {
         cmd.arg("--disable-clipboard");
     }
     cmd.arg("send");
-    if !opts.easy_sendme && !opts.browser_send {
+    if !opts.easy_sendme && !opts.browser_send && !opts.local_only {
         cmd.args(opts.route_preference.file_arguments());
     }
     if opts.text_mode {
@@ -1492,7 +1505,16 @@ pub fn croc_send(
         })
     };
     let (initial_code, pick_code, configured_relay): (Option<String>, Option<CodePicker>, Option<String>) =
-        if browser_send {
+        if opts.local_only {
+            opts.browser_send = false;
+            opts.easy_sendme = false;
+            opts.relay_password = None;
+            (
+                Some(opts.custom_code.clone().unwrap_or_else(random_croc_code)),
+                None,
+                None,
+            )
+        } else if browser_send {
             opts.easy_sendme = false;
             opts.relay_password = None;
             (None, Some(make_fastest_picker()), None)
@@ -1521,15 +1543,17 @@ pub fn croc_send(
                 )
             }
         };
-    let easy_sendme = opts.easy_sendme && !browser_send;
+    let easy_sendme = opts.easy_sendme && !browser_send && !opts.local_only;
+    let local_only = opts.local_only;
     spawn_prepared_croc_transfer(
         CrocSpawnConfig {
             initial_code,
             announce_code: true,
             configured_relay,
             pick_code,
-            network_watch,
+            network_watch: if local_only { None } else { network_watch },
             easy_sendme,
+            local_only,
             ..Default::default()
         },
         move |tx, cancel| {
@@ -1731,14 +1755,15 @@ pub(super) fn spawn_croc_receive(
         None => (None, None),
     };
     let has_gate = offer_gate.is_some();
-    let easy_sendme = opts.easy_sendme;
-    let configured_relay = opts.relay.take();
+    let local_only = opts.local_only;
+    let easy_sendme = opts.easy_sendme && !local_only;
+    let configured_relay = if local_only { None } else { opts.relay.take() };
     let effective_relay = if easy_sendme {
         configured_relay.filter(|ep| crate::croc_relays::is_loopback_relay_endpoint(ep))
     } else {
         configured_relay
     };
-    let relay_password = if easy_sendme {
+    let relay_password = if easy_sendme || local_only {
         None
     } else {
         opts.relay_password.clone()
@@ -1746,7 +1771,7 @@ pub(super) fn spawn_croc_receive(
     let alternate_relay_wait = opts
         .alternate_relay_wait
         .unwrap_or_else(|| Duration::from_secs(6));
-    let network_watch = opts.network_watch.take();
+    let network_watch = if local_only { None } else { opts.network_watch.take() };
     let reconnect_timeout = opts.reconnect_timeout;
     spawn_prepared_croc_transfer(
         CrocSpawnConfig {
@@ -1758,6 +1783,7 @@ pub(super) fn spawn_croc_receive(
             alternate_relay_wait,
             network_watch,
             easy_sendme,
+            local_only,
         },
         move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
             let mut cmd = croc_transfer_command(
@@ -1771,9 +1797,10 @@ pub(super) fn spawn_croc_receive(
                     reconnect_timeout,
                     local_vpn: opts.local_vpn,
                     allow_peer_vpn_wait: opts.allow_peer_vpn_wait,
+                    local_only,
                 },
             );
-            if opts.no_local {
+            if opts.no_local && !local_only {
                 cmd.arg("--no-local");
             }
             if let Some(mode) = opts.pake_mode.as_deref() {
@@ -2194,4 +2221,25 @@ pub(crate) fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 // ── Process Handle ─────────────────────────────────────────────────
+
+#[cfg(test)]
+mod offline_lan_tests {
+    use super::*;
+
+    #[test]
+    fn local_only_croc_send_command_omits_relay_transport_and_password() {
+        let opts = CrocSendOptions {
+            local_only: true,
+            relay_password: Some("secret-pass".into()),
+            route_preference: CrocRoutePreference::AlwaysRelay,
+            ..Default::default()
+        };
+        let cmd = croc_send_command("croc", &opts, &[PathBuf::from("a.bin")], Some("alpha-beta-gamma"), Some("relay.example.com:9009"), None);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == "--local"));
+        assert!(!args.iter().any(|a| a == "--relay" || a == "--transport" || a == "--no-local" || a == "--disable-clipboard"));
+        let has_pass = cmd.get_envs().any(|(k, v)| k == "CROC_PASS" && v.is_some());
+        assert!(!has_pass);
+    }
+}
 

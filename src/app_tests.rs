@@ -2993,18 +2993,35 @@ fn offline_prechecks_block_online_actions_with_expected_messages() {
     let mut app = DataBeamApp::default();
     app.online_check = || false;
 
-    // Public-relay Send and Receive are blocked with the offline transfer toast before mutating state.
+    // LAN-capable Send and Receive prompt to continue on LAN instead of hard-blocking.
     app.start_send(false);
     assert_eq!(app.transfer_state, TransferState::Idle);
+    assert!(matches!(app.pending_offline_lan, Some(super::PendingOfflineLanAction::StartSend)));
+
+    app.pending_offline_lan = None;
+    app.receive_code = "7-delta-alpha".to_string();
+    app.start_receive(false);
+    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert!(matches!(app.pending_offline_lan, Some(super::PendingOfflineLanAction::StartReceive { .. })));
+
+    // Online-only browser send and non-LAN Sendme ticket still hard-block with the offline transfer toast.
+    app.pending_offline_lan = None;
+    app.toast_msg = None;
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_browser_send = true;
+    app.start_send(false);
+    assert!(app.pending_offline_lan.is_none());
     assert_eq!(
         app.toast_msg.as_ref().map(|(msg, _, _)| msg.as_str()),
         Some(super::OFFLINE_TRANSFER_TOAST),
     );
+    app.croc_browser_send = false;
 
     app.toast_msg = None;
-    app.receive_code = "7-delta-alpha".to_string();
+    app.selected_tool = SelectedTool::Sendme;
+    app.receive_code = "blob-not-lan".to_string();
     app.start_receive(false);
-    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert!(app.pending_offline_lan.is_none());
     assert_eq!(
         app.toast_msg.as_ref().map(|(msg, _, _)| msg.as_str()),
         Some(super::OFFLINE_TRANSFER_TOAST),
@@ -6407,4 +6424,36 @@ fn common_path_hardening_checks() {
     });
     app.cancel_transfer();
     assert!(app.pending_after_aged_cleanup.is_none());
+}
+
+#[test]
+fn offline_lan_classification_matches_supported_modes() {
+    let _env = TestSettingsEnv::new();
+    let app = DataBeamApp::default();
+
+    assert!(DataBeamApp::can_offer_offline_lan_send(SelectedTool::Croc, false));
+    assert!(DataBeamApp::can_offer_offline_lan_send(SelectedTool::Sendme, false));
+    assert!(DataBeamApp::can_offer_offline_lan_send(SelectedTool::EazySendme, false));
+    assert!(!DataBeamApp::can_offer_offline_lan_send(SelectedTool::Croc, true));
+
+    assert_eq!(
+        app.offline_lan_receive_kind(SelectedTool::Croc, "alpha-beta-gamma", false),
+        Some(SelectedTool::Croc)
+    );
+    assert_eq!(
+        app.offline_lan_receive_kind(SelectedTool::Croc, "alpha-beta-gamma", true),
+        None
+    );
+    assert_eq!(
+        app.offline_lan_receive_kind(SelectedTool::EazySendme, "alpha-beta-gamma", false),
+        Some(SelectedTool::Croc)
+    );
+    assert_eq!(
+        app.offline_lan_receive_kind(SelectedTool::EazySendme, "alpha-beta-gamma-esm", false),
+        None
+    );
+    assert_eq!(
+        app.offline_lan_receive_kind(SelectedTool::Sendme, "not-a-ticket", false),
+        None
+    );
 }

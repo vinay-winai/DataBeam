@@ -1088,6 +1088,13 @@ pub fn sendme_receive(
     spawn_sendme_receiver(opts, NativeRelayModeOption::Default)
 }
 
+pub fn sendme_receive_with_relay_mode(
+    opts: SendmeReceiveOptions,
+    relay_mode: NativeRelayModeOption,
+) -> (mpsc::Receiver<TransferMsg>, ProcessHandle) {
+    spawn_sendme_receiver(opts, relay_mode)
+}
+
 pub(super) struct SendmeReceiveEnv {
     pub(super) _cache: std::sync::MutexGuard<'static, ()>,
     pub(super) lock_waited: Duration,

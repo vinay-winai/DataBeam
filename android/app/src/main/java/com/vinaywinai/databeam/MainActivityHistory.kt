@@ -359,8 +359,8 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
     val directHotspotJoin=LocalWifiHandoff.isJoined()
     val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entryRelay) || directHotspotJoin
     val initialDraft=draft ?: entry.optString("code")
-    if(!directHotspotJoin && browserPublicRelayForLink(initialDraft)==null){
-        if(!ensureOnlineForTransfer(allowLanCroc))return
+    if(!directHotspotJoin && !allowLanCroc && browserPublicRelayForLink(initialDraft)!=null && !NetworkStatus.isDeviceOnline(this)){
+        ensureOnlineForTransfer(false);return
     }
     val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
     val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
@@ -440,35 +440,49 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
             val isJoinedNow=LocalWifiHandoff.isJoined()
             val browserPublic=browserPublicRelayForLink(normalizedRaw)
             val allowNow=if(isJoinedNow)true else if(browserPublic!=null)false else allowLanCroc
-            if(!ensureOnlineForTransfer(allowNow))return@setPositiveButton
-            runCatching{
-                val nextConfig=JSONObject(entry.toString())
-                if(isJoinedNow){
-                    val directPass=LocalWifiHandoff.joinedRelayPass()
-                    val directUsesCustom=directPass==null && LocalWifiHandoff.joinedUsesCustomRelay()
-                    val directRelayPassword=when{
-                        directPass!=null -> directPass
-                        directUsesCustom -> AppSettings.activeCustomRelayConfig(this).getOrThrow()?.second.orEmpty()
-                        else -> ""
+            val startResume={useLocalOnly:Boolean->
+                runCatching{
+                    val nextConfig=JSONObject(entry.toString())
+                    if(isJoinedNow){
+                        val directPass=LocalWifiHandoff.joinedRelayPass()
+                        val directUsesCustom=directPass==null && LocalWifiHandoff.joinedUsesCustomRelay()
+                        val directRelayPassword=when{
+                            directPass!=null -> directPass
+                            directUsesCustom -> AppSettings.activeCustomRelayConfig(this).getOrThrow()?.second.orEmpty()
+                            else -> ""
+                        }
+                        nextConfig.put("relay","").put("relayPassword",directRelayPassword).put("directWifiUsesCustomRelay",directUsesCustom).put("localOnly",false).remove("preferredPublicRelay")
+                    } else if(browserPublic!=null){
+                        nextConfig.put("relay","").put("relayPassword","").put("preferredPublicRelay",browserPublic).put("localOnly",false).remove("directWifiUsesCustomRelay")
+                    } else if(useLocalOnly){
+                        nextConfig.put("relay","").put("relayPassword","").put("localOnly",true)
+                        nextConfig.remove("preferredPublicRelay")
+                        nextConfig.remove("directWifiUsesCustomRelay")
+                    } else {
+                        val activeRelay=AppSettings.relay(this)
+                        val savedNorm=RelayRecovery.normalizeRelayForMatch(entryRelay)
+                        val activeNorm=RelayRecovery.normalizeRelayForMatch(activeRelay)
+                        if(savedNorm!=activeNorm){
+                            val savedLabel=entryRelay.ifBlank{"public relays"}
+                            val activeLabel=activeRelay.ifBlank{"public relays"}
+                            error(if(isBasic)"This download needs a different connection setting. Ask the sender to send again." else "This partial transfer used $savedLabel, which does not match your current relay ($activeLabel). Switch your relay in Settings → Relays to resume it.")
+                        }
+                        val customConfig=AppSettings.activeCustomRelayConfig(this).getOrThrow()
+                        nextConfig.put("relay",customConfig?.first.orEmpty()).put("relayPassword",customConfig?.second.orEmpty()).put("localOnly",false).remove("directWifiUsesCustomRelay")
                     }
-                    nextConfig.put("relay","").put("relayPassword",directRelayPassword).put("directWifiUsesCustomRelay",directUsesCustom).remove("preferredPublicRelay")
-                } else if(browserPublic!=null){
-                    nextConfig.put("relay","").put("relayPassword","").put("preferredPublicRelay",browserPublic).remove("directWifiUsesCustomRelay")
+                    val entered=crocResumeCode(normalizedRaw)
+                    start(nextConfig.put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",!isBasic && sasCheckbox.isChecked))
+                }.onFailure{alert(it.message ?: "Could not resume")}
+            }
+            if(!allowNow && !NetworkStatus.isDeviceOnline(this)){
+                if(browserPublic==null){
+                    confirmOfflineLan{startResume(true)}
                 } else {
-                    val activeRelay=AppSettings.relay(this)
-                    val savedNorm=RelayRecovery.normalizeRelayForMatch(entryRelay)
-                    val activeNorm=RelayRecovery.normalizeRelayForMatch(activeRelay)
-                    if(savedNorm!=activeNorm){
-                        val savedLabel=entryRelay.ifBlank{"public relays"}
-                        val activeLabel=activeRelay.ifBlank{"public relays"}
-                        error(if(isBasic)"This download needs a different connection setting. Ask the sender to send again." else "This partial transfer used $savedLabel, which does not match your current relay ($activeLabel). Switch your relay in Settings → Relays to resume it.")
-                    }
-                    val customConfig=AppSettings.activeCustomRelayConfig(this).getOrThrow()
-                    nextConfig.put("relay",customConfig?.first.orEmpty()).put("relayPassword",customConfig?.second.orEmpty()).remove("directWifiUsesCustomRelay")
+                    ensureOnlineForTransfer(false)
                 }
-                val entered=crocResumeCode(normalizedRaw)
-                start(nextConfig.put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",!isBasic && sasCheckbox.isChecked))
-            }.onFailure{alert(it.message ?: "Could not resume")}
+                return@setPositiveButton
+            }
+            startResume(false)
         }.create().also{dialog->
             dialog.setCanceledOnTouchOutside(false)
             dialog.setOnDismissListener{if(crocHistoryDialog===dialog){crocHistoryDialog=null;crocHistoryId=null;crocHistoryInput=null}}

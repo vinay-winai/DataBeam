@@ -189,6 +189,33 @@ object LocalWifiHandoff {
         }
     }
 
+    fun fromLocalLanJson(obj: JSONObject?): String? {
+        val ip = obj?.optString("host_ip")?.trim().orEmpty()
+        return ip.takeIf { isPrivateLocalIp(it) }
+    }
+
+    fun localLanInfoJson(): JSONObject? {
+        val ifaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
+        val fallback = mutableListOf<String>()
+        while (ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement()
+            if (!nif.isUp || nif.isLoopback) continue
+            val name = nif.name.lowercase()
+            if (isExcludedHotspotInterface(name) || isHotspotInterfaceName(name)) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr !is Inet4Address || addr.isLoopbackAddress || !addr.isSiteLocalAddress) continue
+                val ip = addr.hostAddress ?: continue
+                if (name.startsWith("wlan") || name.startsWith("eth")) {
+                    return JSONObject().put("host_ip", ip)
+                }
+                fallback.add(ip)
+            }
+        }
+        return fallback.firstOrNull()?.let { JSONObject().put("host_ip", it) }
+    }
+
     @Suppress("DEPRECATION")
     private fun extractCredentials(res: WifiManager.LocalOnlyHotspotReservation): Pair<String, String>? {
         return if (Build.VERSION.SDK_INT >= 30) {

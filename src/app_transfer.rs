@@ -441,7 +441,12 @@ impl DataBeamApp {
             return;
         }
         let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
-        if !is_auto && !self.ensure_online_for_transfer(allow_lan_croc) {
+        if !is_auto && !allow_lan_croc && !(self.online_check)() {
+            if Self::can_offer_offline_lan_send(self.selected_tool, self.croc_browser_send) {
+                self.pending_offline_lan = Some(PendingOfflineLanAction::StartSend);
+            } else {
+                self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
+            }
             return;
         }
         if !self.check_not_updating_and_online(!is_auto, allow_lan_croc, self.selected_tool, is_auto)
@@ -487,7 +492,15 @@ impl DataBeamApp {
         let allow_offline = (!browser_public_relay
             && self.allows_offline_lan_croc(effective_tool, false))
             || self.allows_offline_hotspot_croc(effective_tool, browser_public_relay);
-        if !is_auto && !self.ensure_online_for_transfer(allow_offline) {
+        if !is_auto && !allow_offline && !(self.online_check)() {
+            if self.offline_lan_receive_kind(effective_tool, &self.receive_code, browser_public_relay).is_some() {
+                self.pending_offline_lan = Some(PendingOfflineLanAction::StartReceive {
+                    peer_vpn: self.peer_vpn_detected,
+                    expected_hash: None,
+                });
+            } else {
+                self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
+            }
             return;
         }
         if let Some(handle) = &self.transfer_handle {
@@ -2676,18 +2689,35 @@ impl DataBeamApp {
     }
 
     pub(crate) fn start_send_inner(&mut self, is_auto: bool, online_verified: bool) {
+        let local_only = std::mem::take(&mut self.offline_lan_once);
         if self.app_updater.installing {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
         }
         self.refresh_vpn_status();
-        let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
-        if !self.check_not_updating_and_online(online_verified, allow_lan_croc, self.selected_tool, is_auto)
-            || !self.ensure_croc_not_updating(
-                matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme),
-                is_auto,
-            )
-        {
+        let allow_lan_croc = local_only || self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
+        if !online_verified && !allow_lan_croc && !(self.online_check)() {
+            if !is_auto && Self::can_offer_offline_lan_send(self.selected_tool, self.croc_browser_send) {
+                self.pending_offline_lan = Some(PendingOfflineLanAction::StartSend);
+            } else if is_auto && self.selected_tool == SelectedTool::EazySendme {
+                self.eazy_next_retry_time = Some(self.animation_time + 5.0);
+            } else if !is_auto {
+                self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
+            }
+            return;
+        }
+        if local_only && self.selected_tool == SelectedTool::EazySendme {
+            let saved_items = std::mem::take(&mut self.send_items);
+            self.switch_tool(SelectedTool::Croc);
+            self.send_items = saved_items;
+            self.croc_text_mode = false;
+            self.croc_browser_send = false;
+            self.basic_restored_tool = Some(SelectedTool::Croc);
+        }
+        if !self.ensure_croc_not_updating(
+            matches!(self.selected_tool, SelectedTool::Croc | SelectedTool::EazySendme),
+            is_auto,
+        ) {
             return;
         }
         if !is_auto {
@@ -2732,7 +2762,7 @@ impl DataBeamApp {
         let is_basic = self.is_basic_mode();
         match self.selected_tool {
             SelectedTool::Croc => {
-                if !self.croc_browser_send && !is_basic {
+                if !local_only && !self.croc_browser_send && !is_basic {
                     match self.active_custom_croc_relay_and_password() {
                         Ok(cfg) => croc_relay_config = cfg,
                         Err(error) => {
@@ -2823,6 +2853,7 @@ impl DataBeamApp {
 
         let (wait_duration, verify_sas, allow_peer_vpn_wait) =
             self.init_transfer_session(true, is_auto, !is_basic && self.croc_verify_sas_send, false);
+        self.active_transfer_local_only = local_only;
         let croc_confirm_sas = !self.croc_browser_send && verify_sas;
         let known_total = self.known_total_size().filter(|_| !self.effective_skip_duplicate_files());
 
@@ -2833,7 +2864,7 @@ impl DataBeamApp {
                         self.mark_settings_dirty();
                     }
                 }
-                let (relay, relay_password) = if self.croc_browser_send {
+                let (relay, relay_password) = if local_only || self.croc_browser_send {
                     (None, None)
                 } else {
                     match croc_relay_config {
@@ -2845,7 +2876,7 @@ impl DataBeamApp {
                     paths: self.send_paths(),
                     custom_code: croc_custom_code_validated,
                     text_mode: self.croc_text_mode,
-                    route_preference: if self.croc_browser_send {
+                    route_preference: if local_only || self.croc_browser_send {
                         CrocRoutePreference::Auto
                     } else {
                         self.effective_croc_route_preference()
@@ -2862,9 +2893,10 @@ impl DataBeamApp {
                     easy_sendme: false,
                     skip_duplicates: self.effective_skip_duplicate_files(),
                     relay,
-                    browser_send: self.croc_browser_send,
+                    browser_send: !local_only && self.croc_browser_send,
+                    local_only,
                     reconnect_timeout: Some(wait_duration),
-                    network_watch: Some(self.croc_network_watch(true)),
+                    network_watch: (!local_only).then(|| self.croc_network_watch(true)),
                 };
                 self.record_send_draft(opts.text_value.clone(), opts.custom_code.clone());
                 self.begin_send_history(
@@ -2891,7 +2923,11 @@ impl DataBeamApp {
                 let (rx, handle) = backend::spawn_sendme_sender(
                     opts,
                     self.effective_skip_duplicate_files(),
-                    backend::NativeRelayModeOption::Default,
+                    if local_only {
+                        backend::NativeRelayModeOption::Disabled
+                    } else {
+                        backend::NativeRelayModeOption::Default
+                    },
                 );
                 self.attach_transfer_stream(rx, handle);
             }
@@ -2941,6 +2977,8 @@ impl DataBeamApp {
     }
 
     pub(crate) fn start_receive_inner(&mut self, is_auto: bool, expected_hash: Option<String>, online_verified: bool, peer_vpn_override: bool) {
+        let local_only = std::mem::take(&mut self.offline_lan_once);
+        let direct_lan_ip = self.offline_lan_receive_ip.take();
         if self.app_updater.installing {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
@@ -2980,12 +3018,34 @@ impl DataBeamApp {
         let allow_lan_croc = if browser_public_relay.is_some() {
             self.allows_offline_hotspot_croc(effective_tool, true)
         } else {
-            self.allows_offline_lan_croc(effective_tool, false)
+            local_only
+                || (effective_tool == SelectedTool::Croc && direct_lan_ip.is_some())
+                || self.allows_offline_lan_croc(effective_tool, false)
                 || self.allows_offline_hotspot_croc(effective_tool, false)
         };
-        if !self.check_not_updating_and_online(online_verified, allow_lan_croc, effective_tool, is_auto) {
+        if !online_verified && !allow_lan_croc && !(self.online_check)() {
+            if !is_auto
+                && self
+                    .offline_lan_receive_kind(effective_tool, &self.receive_code, browser_public_relay.is_some())
+                    .is_some()
+            {
+                self.pending_offline_lan = Some(PendingOfflineLanAction::StartReceive {
+                    peer_vpn: peer_vpn_override,
+                    expected_hash,
+                });
+            } else if is_auto && effective_tool == SelectedTool::EazySendme {
+                self.eazy_next_retry_time = Some(self.animation_time + 5.0);
+            } else if !is_auto {
+                self.show_toast(self.offline_transfer_toast().to_owned(), WARNING);
+            }
             return;
         }
+        let effective_tool = if local_only {
+            self.offline_lan_receive_kind(effective_tool, &self.receive_code, browser_public_relay.is_some())
+                .unwrap_or(effective_tool)
+        } else {
+            effective_tool
+        };
         let accepted_paired_offer = self.pairing.pending_active_paired_offer.take().map(Box::new);
         if self.defer_for_aged_cleanup(PendingAfterAgedCleanup::StartReceive {
             is_auto,
@@ -3065,6 +3125,8 @@ impl DataBeamApp {
                 && self.pairing.active_local_wifi_relay_pass.is_none()
                 && self.pairing.active_local_wifi_uses_custom_relay;
             if is_basic
+                || local_only
+                || direct_lan_ip.is_some()
                 || browser_public_relay.is_some()
                 || (direct_wifi && !direct_wifi_uses_custom)
             {
@@ -3170,6 +3232,10 @@ impl DataBeamApp {
                         None
                     };
                     (Some(hs), hs_pass, true)
+                } else if let Some(lan_ip) = direct_lan_ip.as_deref() {
+                    (Some(crate::local_wifi::format_host_port(lan_ip, 9009)), None, true)
+                } else if local_only {
+                    (None, None, false)
                 } else {
                     match croc_relay_config {
                         Some((ep, pass)) => (Some(ep), pass, false),
@@ -3201,14 +3267,20 @@ impl DataBeamApp {
                                 relay,
                                 relay_password,
                                 no_local,
+                                local_only: local_only && direct_lan_ip.is_none(),
                                 pake_mode: parsed.pake_mode,
                                 alternate_relay_wait: Some(alternate_wait),
                                 reconnect_timeout: Some(wait_duration),
                                 // Avoid fast-failing when the OS promotes the hotspot default route after DHCP.
-                                network_watch: Some(self.croc_network_watch(!no_local)),
+                                network_watch: (!local_only && direct_lan_ip.is_none())
+                                    .then(|| self.croc_network_watch(!no_local)),
                                 ..Default::default()
                             },
-                            recorded_relay,
+                            if local_only || direct_lan_ip.is_some() {
+                                None
+                            } else {
+                                recorded_relay
+                            },
                         )
                     });
                 match result {
@@ -3221,7 +3293,12 @@ impl DataBeamApp {
             }
             SelectedTool::Sendme => {
                 let opts = self.native_receive_options(self.receive_code.trim().to_string());
-                let (rx, handle) = sendme_receive(opts, &binary);
+                let relay_mode = if local_only {
+                    backend::NativeRelayModeOption::Disabled
+                } else {
+                    backend::NativeRelayModeOption::Default
+                };
+                let (rx, handle) = backend::sendme_receive_with_relay_mode(opts, relay_mode);
                 self.attach_transfer_stream(rx, handle);
             }
             SelectedTool::EazySendme => {
@@ -3414,6 +3491,7 @@ impl DataBeamApp {
                 });
         }
         self.render_pairing_modals(ctx);
+        self.render_offline_lan_modal(ctx);
     }
 
     pub(crate) fn poll_relay_checks(&mut self) {

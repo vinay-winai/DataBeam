@@ -477,9 +477,20 @@ struct PendingCrocResume {
     resume_relay: Option<String>,
     resume_relay_password: Option<String>,
     no_local: bool,
+    local_only: bool,
     pake_mode: Option<String>,
     alternate_relay_wait: std::time::Duration,
     wait_duration: std::time::Duration,
+}
+
+pub(crate) enum PendingOfflineLanAction {
+    StartSend,
+    StartReceive {
+        peer_vpn: bool,
+        expected_hash: Option<String>,
+    },
+    ResendDraft(SendDraft),
+    ResumeCrocHistory(Box<PendingCrocResume>),
 }
 
 enum PendingAfterAgedCleanup {
@@ -706,6 +717,10 @@ struct DataBeamApp {
     cleanup_scan_rx: Option<mpsc::Receiver<blob_cleanup::Scan>>,
     aged_cleanup: Option<(mpsc::Receiver<bool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     pending_after_aged_cleanup: Option<PendingAfterAgedCleanup>,
+    pending_offline_lan: Option<PendingOfflineLanAction>,
+    offline_lan_once: bool,
+    offline_lan_receive_ip: Option<String>,
+    active_transfer_local_only: bool,
     cleanup_targets: Vec<PathBuf>,
     cleanup_bytes: u64,
     cleanup_prompt_open: bool,
@@ -1272,6 +1287,10 @@ impl Default for DataBeamApp {
             cleanup_scan_rx: None,
             aged_cleanup: None,
             pending_after_aged_cleanup: None,
+            pending_offline_lan: None,
+            offline_lan_once: false,
+            offline_lan_receive_ip: None,
+            active_transfer_local_only: false,
             cleanup_targets: Vec::new(),
             cleanup_bytes: 0,
             cleanup_prompt_open: false,
