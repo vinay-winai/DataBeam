@@ -77,6 +77,15 @@ object CrocSasE2eRegression {
             } else {
                 val entry = TransferCleanup.crocReceiveHistory(c).firstOrNull { it.optString("id") == targetId }
                     ?: error("Missing history entry $targetId")
+                val entryRelay = entry.optString("relay").trim()
+                val entryRelayNorm = RelayRecovery.normalizeRelayForMatch(entryRelay)
+                if (entryRelay.isNotEmpty() && RelayRecovery.normalizeRelayForMatch(AppSettings.relay(c)) != entryRelayNorm) {
+                    val existing = AppSettings.savedCustomRelays(c).firstOrNull {
+                        RelayRecovery.normalizeRelayForMatch(it.endpoint) == entryRelayNorm
+                    }
+                    val target = existing ?: AppSettings.upsertCustomRelay(c, null, entryRelay, "").getOrThrow()
+                    AppSettings.selectCustomRelay(c, target.id)
+                }
                 if (config.optBoolean("requireSavedToken")) {
                     check(entry.optString("crocSasResumeToken").isNotBlank()) {
                         "Expected saved crocSasResumeToken before history resume"

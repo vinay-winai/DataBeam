@@ -25,6 +25,7 @@ class SmokeInstrumentation:Instrumentation(){
    args.getString("dashbeam_probe")?.let{DashBeamStorageProbe.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    args.getString("restart_e2e")?.let{RestartE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    args.getString("croc_sas_e2e")?.let{CrocSasE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
+   args.getString("pairing_e2e")?.let{PairingE2eRegression.run(this,JSONObject(String(Base64.decode(it,Base64.DEFAULT))));return}
    if(args.getString("ui_controls_test")=="true"){UiControlsRegression.run(this);return}
    if(args.getString("basic_mode_test")=="true"){BasicModeRegression.run(this);return}
    if(args.getString("ui_gauntlet_test")=="true"){UiGauntletRegression.run(this);return}
