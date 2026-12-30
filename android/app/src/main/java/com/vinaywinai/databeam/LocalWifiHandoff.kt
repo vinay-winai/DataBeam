@@ -55,6 +55,7 @@ object LocalWifiHandoff {
     private var joinedUsesCustomRelay = false
     private var joinedRelayPass: String? = null
     private var joinGeneration = 0L
+    private var lastProxyError: String? = null
     private var proxyServers: List<ServerSocket> = emptyList()
     private val activeBridgeSockets = mutableSetOf<Socket>()
     private var pendingFallbackRunnable: Runnable? = null
@@ -128,6 +129,26 @@ object LocalWifiHandoff {
 
     fun isHosting(): Boolean = synchronized(lock) { activeHostInfo != null }
 
+    fun isHostHotspotPeerLine(line: String): Boolean {
+        val hostIp = synchronized(lock) { activeHostInfo?.hostIp } ?: return false
+        val hostOctets = hostIp.trim().split('.')
+        if (hostOctets.size != 4) return false
+        val clean = line.replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"), "").trim().lowercase()
+        if (!clean.startsWith("sending (")) return false
+        val peer = clean.removePrefix("sending (").substringBefore(')').substringAfter("->", "").trim()
+        val peerOctets = peer.split('.')
+        return peerOctets.size == 4 &&
+            peerOctets[0] == hostOctets[0] &&
+            peerOctets[1] == hostOctets[1] &&
+            peerOctets[2] == hostOctets[2]
+    }
+
+    fun consumeLastProxyError(): String? = synchronized(lock) {
+        val err = lastProxyError
+        lastProxyError = null
+        err
+    }
+
     fun isJoined(): Boolean = synchronized(lock) { joined }
 
     fun joinedUsesCustomRelay(): Boolean = synchronized(lock) { joined && joinedUsesCustomRelay }
@@ -194,8 +215,9 @@ object LocalWifiHandoff {
         return ip.takeIf { isPrivateLocalIp(it) }
     }
 
-    fun localLanInfoJson(): JSONObject? {
-        val ifaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
+    fun localLanIps(): List<String> {
+        val ifaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return emptyList()
+        val preferred = mutableListOf<String>()
         val fallback = mutableListOf<String>()
         while (ifaces.hasMoreElements()) {
             val nif = ifaces.nextElement()
@@ -208,13 +230,17 @@ object LocalWifiHandoff {
                 if (addr !is Inet4Address || addr.isLoopbackAddress || !addr.isSiteLocalAddress) continue
                 val ip = addr.hostAddress ?: continue
                 if (name.startsWith("wlan") || name.startsWith("eth")) {
-                    return JSONObject().put("host_ip", ip)
+                    if (ip !in preferred) preferred.add(ip)
+                } else if (ip !in fallback) {
+                    fallback.add(ip)
                 }
-                fallback.add(ip)
             }
         }
-        return fallback.firstOrNull()?.let { JSONObject().put("host_ip", it) }
+        return preferred + fallback
     }
+
+    fun localLanInfoJson(): JSONObject? =
+        localLanIps().firstOrNull()?.let { JSONObject().put("host_ip", it) }
 
     @Suppress("DEPRECATION")
     private fun extractCredentials(res: WifiManager.LocalOnlyHotspotReservation): Pair<String, String>? {
@@ -466,7 +492,10 @@ object LocalWifiHandoff {
             onError("Network service unavailable.")
             return
         }
-        val gen = synchronized(lock) { ++joinGeneration }
+        val gen = synchronized(lock) {
+            lastProxyError = null
+            ++joinGeneration
+        }
         val spec = WifiNetworkSpecifier.Builder()
             .setSsid(info.ssid)
             .setWpa2Passphrase(info.password)
@@ -679,7 +708,15 @@ object LocalWifiHandoff {
             runCatching { connected.shutdownOutput() }
             runCatching { copyDown.get() }
         } catch (e: Exception) {
-            Log.w("LocalWifiHandoff", "proxy dial $hostIp:$port failed: ${e.javaClass.simpleName}: ${e.message}")
+            val msg = e.message.orEmpty()
+            if (e is java.net.SocketException && (msg.contains("EPERM", ignoreCase = true) || msg.contains("Operation not permitted", ignoreCase = true))) {
+                synchronized(lock) {
+                    if (gen == joinGeneration) {
+                        lastProxyError = "A VPN is blocking direct Wi-Fi hotspot connections. Pause your VPN or exclude DataBeam (split tunneling), or choose Accept without hotspot."
+                    }
+                }
+            }
+            Log.w("LocalWifiHandoff", "proxy dial $hostIp:$port failed: ${e.javaClass.simpleName}: $msg")
         } finally {
             synchronized(lock) {
                 activeBridgeSockets.remove(client)

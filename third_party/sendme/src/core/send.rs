@@ -332,6 +332,39 @@ pub async fn start_share(
     let hash = temp_tag.hash();
 
     let mut addr = router.endpoint().addr();
+    if matches!(options.relay_mode, crate::core::types::RelayModeOption::Disabled) && !options.extra_direct_ips.is_empty() {
+        let bound = router.endpoint().bound_sockets();
+        let v4_port = bound.iter().find_map(|s| match s {
+            std::net::SocketAddr::V4(a) => Some(a.port()),
+            std::net::SocketAddr::V6(_) => None,
+        });
+        let v6_port = bound.iter().find_map(|s| match s {
+            std::net::SocketAddr::V6(a) => Some(a.port()),
+            std::net::SocketAddr::V4(_) => None,
+        });
+        let mut added = false;
+        for ip in &options.extra_direct_ips {
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                continue;
+            }
+            let (is_lan, port) = match ip {
+                std::net::IpAddr::V4(v4) => (v4.is_private() || v4.is_link_local(), v4_port),
+                std::net::IpAddr::V6(v6) => (v6.is_unique_local() || v6.is_unicast_link_local(), v6_port),
+            };
+            if is_lan {
+                if let Some(port) = port {
+                    addr.addrs.insert(iroh::TransportAddr::Ip(std::net::SocketAddr::new(*ip, port)));
+                    added = true;
+                }
+            }
+        }
+        if added && options.magic_ipv4_addr.is_none() && options.magic_ipv6_addr.is_none() {
+            addr.addrs.retain(|ta| match ta {
+                iroh::TransportAddr::Ip(s) => !s.ip().is_loopback(),
+                _ => true,
+            });
+        }
+    }
 
     apply_options(&mut addr, options.ticket_type);
 

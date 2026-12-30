@@ -664,6 +664,11 @@ pub(crate) fn spawn_sendme_sender(
 
         let (evt_tx, evt_rx) = mpsc::channel::<NativeSendmeEvent>();
         let app_handle: NativeSendmeAppHandle = Some(Arc::new(NativeSendmeEmitter::new(evt_tx)));
+        let extra_direct_ips = if matches!(relay_mode, NativeRelayModeOption::Disabled) {
+            crate::pairing::transport::local_lan_ips()
+        } else {
+            Vec::new()
+        };
         let preparation = runtime.spawn(native_sendme_start_share(
             paths,
             payload_root_name,
@@ -678,6 +683,7 @@ pub(crate) fn spawn_sendme_sender(
                 complete_on_first_receiver: opts.one_shot,
                 local_vpn: opts.local_vpn,
                 local_vpn_flag: opts.local_vpn_flag,
+                extra_direct_ips,
             },
             app_handle,
         ));

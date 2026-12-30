@@ -54,6 +54,9 @@ pub struct SendOptions {
     pub local_vpn: bool,
     /// Optional live-updated local VPN flag read on each incoming peer status query.
     pub local_vpn_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Extra private/link-local LAN IPs to advertise when `relay_mode` is `Disabled`
+    /// (needed on Android where SELinux blocks netlink interface enumeration).
+    pub extra_direct_ips: Vec<std::net::IpAddr>,
 }
 
 /// Error returned when available disk space is insufficient for a receive operation.

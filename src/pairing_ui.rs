@@ -1631,7 +1631,9 @@ impl DataBeamApp {
         } else {
             "Incoming LAN transfer"
         };
-        let wifi_opt = prompt.local_wifi.clone();
+        let wifi_opt = (prompt.engine == OfferEngine::Croc)
+            .then(|| prompt.local_wifi.clone())
+            .flatten();
         let needs_hotspot_join = wifi_opt.as_ref().is_some_and(|w| {
             self.pairing
                 .active_local_wifi
@@ -1931,17 +1933,19 @@ impl DataBeamApp {
             });
         if join_wifi {
             if let Some(item) = self.pairing.incoming_queue.front().cloned() {
-                if let Some(wifi) = item.local_wifi.clone() {
-                    self.pairing.local_wifi_req_id = self.pairing.local_wifi_req_id.wrapping_add(1);
-                    let req_id = self.pairing.local_wifi_req_id;
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    self.pairing.local_wifi_connecting = true;
-                    self.pairing.local_wifi_rx = Some(rx);
-                    self.show_toast(format!("Connecting to {}...", wifi.ssid), WARNING);
-                    std::thread::spawn(move || {
-                        let res = crate::local_wifi::connect_temporary(&wifi);
-                        let _ = tx.send((req_id, item, res));
-                    });
+                if item.engine == OfferEngine::Croc {
+                    if let Some(wifi) = item.local_wifi.clone() {
+                        self.pairing.local_wifi_req_id = self.pairing.local_wifi_req_id.wrapping_add(1);
+                        let req_id = self.pairing.local_wifi_req_id;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.pairing.local_wifi_connecting = true;
+                        self.pairing.local_wifi_rx = Some(rx);
+                        self.show_toast(format!("Connecting to {}...", wifi.ssid), WARNING);
+                        std::thread::spawn(move || {
+                            let res = crate::local_wifi::connect_temporary(&wifi);
+                            let _ = tx.send((req_id, item, res));
+                        });
+                    }
                 }
             }
         } else if accept {

@@ -966,6 +966,9 @@ class TransferService : Service() {
             remove("log")
             put("localVpn",synchronized(this@TransferService){state.optBoolean("vpnDetected")})
             put("localOnly",c.optBoolean("localOnly"))
+            if(c.optBoolean("localOnly") && c.optString("mode")=="Sendme"){
+                put("localLanIps",JSONArray(LocalWifiHandoff.localLanIps()))
+            }
         }
         if(c.optString("action")=="receive"){
             StorageSpace.internalFreeBytes(this)?.let{nativeConfig.put("internalFreeBytes",it)}
@@ -1824,6 +1827,9 @@ class TransferService : Service() {
                 persistObserveThrottled()
             }
             if(c.optString("mode")=="Croc"){
+                if(action=="send" && !isBrowserCrocSend && !isLocalOnly && LocalWifiHandoff.isHostHotspotPeerLine(line)){
+                    synchronized(this){state.put("directLinkKind","hotspot")}
+                }
                 TransferRoute.crocEvent(line)?.let{route->applyCrocRoute(route,explicit=true);return}
                 if(!explicitRoute.get())TransferRoute.croc(line)?.let{route->applyCrocRoute(route,explicit=false)}
             }
@@ -1896,6 +1902,12 @@ class TransferService : Service() {
         if(exit!=0)synchronized(errors){errors.append('\n').append(result.takeLast(16000))}
         readFailure.get()?.let{throw IllegalStateException("Could not read Croc transfer status: ${it.message}",it)}
         if(exit!=0){
+            val proxyError=if(directHotspotRelay!=null) LocalWifiHandoff.consumeLastProxyError() else null
+            if(proxyError!=null){
+                synchronized(this){state.put("crocExit",exit).put("crocFailure",proxyError).put("crocStdoutLength",result.length)}
+                log("Croc failure: $proxyError")
+                error(proxyError)
+            }
             val rawErrors=errors.toString()
             val failure=RelayRecovery.failureMessage(rawErrors,exit,directHotspot=directHotspotRelay!=null,basicProfile=AppSettings.isBasicProfile(this))
             synchronized(this){state.put("crocExit",exit).put("crocFailure",failure).put("crocStdoutLength",result.length)}

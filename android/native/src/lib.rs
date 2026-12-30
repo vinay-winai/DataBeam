@@ -308,6 +308,8 @@ struct Config {
     local_vpn: bool,
     #[serde(default, rename = "localOnly")]
     local_only: bool,
+    #[serde(default, rename = "localLanIps")]
+    local_lan_ips: Vec<String>,
     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
     #[serde(default, rename = "sourceRoot")]
     source_root: PathBuf,
@@ -508,6 +510,14 @@ fn run(c: Config) -> anyhow::Result<Value> {
                         sendme::RelayModeOption::Disabled
                     } else {
                         sendme::RelayModeOption::Default
+                    },
+                    extra_direct_ips: if c.local_only {
+                        c.local_lan_ips
+                            .iter()
+                            .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                            .collect()
+                    } else {
+                        Vec::new()
                     },
                     local_vpn: c.local_vpn,
                     local_vpn_flag: Some(local_vpn_state),

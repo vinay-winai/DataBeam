@@ -521,7 +521,7 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
         }
         "incoming_offer" -> {
             val nowMs = SystemClock.elapsedRealtime()
-            val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
+            val localWifi = if (ev.optString("engine") == "croc") LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi")) else null
             val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
             val cur = TransferService.state(this)
             val curMetrics = ProgressEvents.metrics(cur)
@@ -663,7 +663,7 @@ internal fun MainActivity.acceptIncomingOffer(
     }
     val engine = ev.optString("engine")
     val secret = ev.optString("secret_value")
-    val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
+    val localWifi = if (engine == "croc") LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi")) else null
     val directLanIp = if (engine == "croc" && localWifi == null) {
         LocalWifiHandoff.fromLocalLanJson(ev.optJSONObject("local_lan"))
     } else null
@@ -875,7 +875,7 @@ internal fun MainActivity.drainPendingReplacementOffer() {
         resolveDeferredAutoAccept(ev, false)
         return
     }
-    val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
+    val localWifi = if (ev.optString("engine") == "croc") LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi")) else null
     val needsHotspot = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
     val customRelay = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
     if (needsHotspot || customRelay) {
@@ -993,7 +993,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
             !AppSettings.isBasicProfile(this) &&
             AppSettings.relay(this).isNotEmpty() &&
             browserPublicRelayForLink(ev.optString("secret_value")) != null
-        val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
+        val localWifi = if (ev.optString("engine") == "croc") LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi")) else null
         val isBasic = AppSettings.isBasicProfile(this)
     val badge = if (paired) "Paired" else "Unpaired LAN"
     pairingState.displayedIncomingOffer = ev
@@ -1238,7 +1238,9 @@ private fun MainActivity.currentOfferDraft(saved: JSONObject): JSONObject? {
         .put("uses_custom_relay", modeName == "Croc" && !saved.optBoolean("localOnly") && saved.optString("relay").isNotEmpty())
         .apply {
             if (contentHash != null) put("content_hash", contentHash)
-            val hotspot = LocalWifiHandoff.currentInfoJson(saved.optString("id").takeIf { it.isNotEmpty() })
+            val hotspot = if (modeName == "Croc" && !saved.optBoolean("browserSend")) {
+                LocalWifiHandoff.currentInfoJson(saved.optString("id").takeIf { it.isNotEmpty() })
+            } else null
             if (hotspot != null) {
                 put("local_wifi", hotspot)
             } else if (modeName == "Croc" && saved.optBoolean("localOnly") && !saved.optBoolean("browserSend")) {
@@ -1393,7 +1395,11 @@ internal fun MainActivity.refreshPairingSendBar() {
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return
     }
-    syncSendBarHotspotCard(isBasic)
+    if (selectedMode() == "Croc" && !browserSend) {
+        syncSendBarHotspotCard(isBasic)
+    } else {
+        sendBarHotspotCard?.visibility = View.GONE
+    }
     for ((kind, id, label) in items) {
         val (displayName, badgeText, badgeTone) = when {
             label.endsWith(" (LAN)") -> Triple(label.removeSuffix(" (LAN)"), "LAN", MainActivity.ButtonTone.SUCCESS)
@@ -2078,12 +2084,15 @@ internal fun MainActivity.openActiveOfferPeerPicker() {
                 }
             }
         }
-        buildDirectWifiHotspotControls(
-            parent = sheet,
-            isBasic = isBasic,
-            isActive = { d.isShowing },
-            onReady = { rebuildTargets() },
-        )
+        val activeOfferState = TransferService.state(this)
+        if (activeOfferState.optString("mode") == "Croc" && !activeOfferState.optBoolean("browserSend")) {
+            buildDirectWifiHotspotControls(
+                parent = sheet,
+                isBasic = isBasic,
+                isActive = { d.isShowing },
+                onReady = { rebuildTargets() },
+            )
+        }
         sheet.addView(TextView(this).apply {
             text = "Choose a device"
             textSize = 12f
