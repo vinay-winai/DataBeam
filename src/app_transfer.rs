@@ -3593,6 +3593,24 @@ impl DataBeamApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some((_url, rx)) = self.custom_iroh_relay_verify_job.take() {
+            match rx.try_recv() {
+                Ok(Ok(verified_url)) => {
+                    self.apply_verified_custom_iroh_relay(verified_url);
+                }
+                Ok(Err(err)) => {
+                    self.custom_iroh_relay_error = Some(err);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.custom_iroh_relay_error = Some(
+                        "Custom Iroh relay verification could not complete. Try again.".into(),
+                    );
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.custom_iroh_relay_verify_job = Some((_url, rx));
+                }
+            }
+        }
         if let Some(rx) = &self.custom_iroh_relay_check_rx {
             match rx.try_recv() {
                 Ok(result) => {

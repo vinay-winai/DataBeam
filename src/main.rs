@@ -658,6 +658,7 @@ struct DataBeamApp {
     sendme_relay_check_rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
     sendme_relay_result: Option<Result<Vec<String>, String>>,
     custom_iroh_relay_check_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    custom_iroh_relay_verify_job: Option<(String, mpsc::Receiver<Result<String, String>>)>,
     custom_iroh_relay_result: Option<Result<String, String>>,
     /// Tray debug log to temp file (default off; see tray::set_debug_enabled).
     tray_debug_log: bool,
@@ -1292,6 +1293,7 @@ impl Default for DataBeamApp {
             sendme_relay_check_rx: None,
             sendme_relay_result: None,
             custom_iroh_relay_check_rx: None,
+            custom_iroh_relay_verify_job: None,
             custom_iroh_relay_result: None,
             croc_update_phase: CrocUpdatePhase::Idle,
             croc_update_check_rx: None,

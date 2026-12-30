@@ -12,6 +12,7 @@ impl DataBeamApp {
             || self.croc_relay_verify_job.is_some()
             || self.sendme_relay_check_rx.is_some()
             || self.custom_iroh_relay_check_rx.is_some()
+            || self.custom_iroh_relay_verify_job.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
@@ -485,14 +486,43 @@ impl DataBeamApp {
                             .hint_text("https://relay.example.com"),
                     );
                     let iroh_checking = self.custom_iroh_relay_check_rx.is_some();
+                    let iroh_verifying = self.custom_iroh_relay_verify_job.is_some();
+                    let is_local_iroh_url = |normalized: &str| {
+                        let host = normalized
+                            .split_once("://")
+                            .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+                            .unwrap_or("");
+                        let host_only = if let Some(rest) = host.strip_prefix('[') {
+                            rest.split(']').next().unwrap_or("")
+                        } else {
+                            host.split(':').next().unwrap_or(host)
+                        };
+                        backend::is_local_sendme_relay_host(host_only)
+                    };
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if tone_button(ui, "Save", Some(UiIcon::Check), SemanticTone::Primary, ButtonSize::Small).clicked() {
-                            if let Err(err) = self.save_custom_iroh_relay_draft() {
-                                self.custom_iroh_relay_error = Some(err);
+                        if ui.add_enabled_ui(!iroh_verifying && !iroh_checking, |ui| {
+                            tone_button(
+                                ui,
+                                if iroh_verifying { "Verifying…" } else { "Save" },
+                                Some(UiIcon::Check),
+                                SemanticTone::Primary,
+                                ButtonSize::Small,
+                            )
+                        }).inner.clicked() {
+                            match backend::parse_custom_iroh_relay_url(&self.custom_iroh_relay_draft) {
+                                Ok(normalized) => {
+                                    if is_local_iroh_url(&normalized) || self.ensure_online_for_action() {
+                                        self.start_custom_iroh_relay_verification(normalized);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                Err(err) => {
+                                    self.custom_iroh_relay_error = Some(err);
+                                }
                             }
                         }
-                        if ui.add_enabled_ui(!iroh_checking, |ui| {
+                        if ui.add_enabled_ui(!iroh_checking && !iroh_verifying, |ui| {
                             tone_button(
                                 ui,
                                 if iroh_checking { "Checking…" } else { "Check" },
@@ -508,17 +538,7 @@ impl DataBeamApp {
                             };
                             match backend::parse_custom_iroh_relay_url(&candidate) {
                                 Ok(normalized) => {
-                                    let host = normalized
-                                        .split_once("://")
-                                        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-                                        .unwrap_or("");
-                                    let host_only = if let Some(rest) = host.strip_prefix('[') {
-                                        rest.split(']').next().unwrap_or("")
-                                    } else {
-                                        host.split(':').next().unwrap_or(host)
-                                    };
-                                    let allow_offline = backend::is_local_sendme_relay_host(host_only);
-                                    if allow_offline || self.ensure_online_for_action() {
+                                    if is_local_iroh_url(&normalized) || self.ensure_online_for_action() {
                                         self.custom_iroh_relay_error = None;
                                         self.custom_iroh_relay_result = None;
                                         self.custom_iroh_relay_check_rx = Some(backend::check_custom_sendme_relay(normalized));
@@ -536,7 +556,9 @@ impl DataBeamApp {
                             self.delete_custom_iroh_relay();
                         }
                     });
-                    if iroh_checking {
+                    if iroh_verifying {
+                        ui.horizontal(|ui| { ui.spinner(); ui.label("Verifying custom Iroh relay…"); });
+                    } else if iroh_checking {
                         ui.horizontal(|ui| { ui.spinner(); ui.label("Connecting to custom Iroh relay…"); });
                     }
                     if let Some(error) = &self.custom_iroh_relay_error {

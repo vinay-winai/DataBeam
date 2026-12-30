@@ -86,8 +86,37 @@ object CustomIrohRelayRegression {
                     input.setText(rawUrl)
                     saveBtn.performClick()
                 }
+                val saveDeadline = System.currentTimeMillis() + 30_000L
+                while (System.currentTimeMillis() < saveDeadline) {
+                    var saveEnabled = false
+                    main { saveEnabled = saveBtn.isEnabled }
+                    if (AppSettings.activeCustomIrohRelay(c) == normalized && saveEnabled) break
+                    Thread.sleep(250)
+                }
                 r.waitForIdleSync()
-                check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Saved relay mismatch" }
+                check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Save did not verify and persist relay" }
+                // Unreachable relay must fail save-time verification without overwriting saved URL.
+                main {
+                    input.setText("https://127.0.0.1:1/")
+                    saveBtn.performClick()
+                }
+                val failSaveDeadline = System.currentTimeMillis() + 25_000L
+                var failSaveText = ""
+                while (System.currentTimeMillis() < failSaveDeadline) {
+                    Thread.sleep(250)
+                    var saveEnabled = false
+                    main {
+                        saveEnabled = saveBtn.isEnabled
+                        failSaveText = findTextView(container) {
+                            it.text?.toString().orEmpty().startsWith("Could not save")
+                        }?.text?.toString().orEmpty()
+                    }
+                    if (failSaveText.isNotEmpty() && saveEnabled) break
+                }
+                check(failSaveText.startsWith("Could not save")) { "Unreachable Save did not report error: '$failSaveText'" }
+                check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Failed Save overwrote existing relay" }
+                main { input.setText(normalized) }
+                r.waitForIdleSync()
                 val savedRadio = findTextView(container) { it.text?.toString() == normalized } as? android.widget.RadioButton
                     ?: error("Missing saved relay radio button")
                 check(savedRadio.isChecked) { "Saved relay radio should be checked" }
