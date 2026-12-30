@@ -158,7 +158,7 @@ object AppSettings {
     }
 
     private val transferDefaultKeys=listOf(
-        "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","customCrocRelays","activeCustomCrocRelayId","crocRoutePreference",
+        "disabledEngines","disabledEngine","easySendMeEnabled","defaultEngine","relay","customCrocRelays","activeCustomCrocRelayId","customIrohRelay","crocRoutePreference",
         "connectionDelayMode","autoThirtySecReceives","autoThirtySecSends",
         "sendmeBroadcast","skipDuplicateFiles","unwrapPayload","unwrapCroc","unwrapSendme",
         "transferCleanupDays","transferHistoryCap"
@@ -332,6 +332,82 @@ object AppSettings {
 
     fun easySendMeCrocRelay(c:Context):String =
         relay(c).takeIf{it.isNotEmpty() && RelayDns.isLoopbackEndpoint(it)}.orEmpty()
+
+    internal fun isLocalIrohRelayHost(host:String):Boolean {
+        val clean=host.trim().removePrefix("[").removeSuffix("]").trimEnd('.').lowercase()
+        if(clean.isEmpty()) return false
+        if(clean=="localhost" || clean.endsWith(".local") || clean.endsWith(".lan") ||
+            clean.endsWith(".internal") || clean.endsWith(".home.arpa")) return true
+        if(!RelayDns.isIpLiteral(clean)) return false
+        return runCatching {
+            val addr=java.net.InetAddress.getByName(clean)
+            if(addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) {
+                true
+            } else {
+                val bytes=addr.address
+                bytes.size==16 && (bytes[0].toInt() and 0xFE)==0xFC
+            }
+        }.getOrDefault(false)
+    }
+
+    internal fun validateCustomIrohRelayUrl(raw:String):Result<String> {
+        val trimmed=raw.trim()
+        if(trimmed.isEmpty()) return Result.failure(IllegalArgumentException("Enter a custom Iroh relay URL."))
+        if(trimmed.any{it.isWhitespace() || it.code<0x20 || it.code==0x7F}) {
+            return Result.failure(IllegalArgumentException("Custom Iroh relay URL cannot contain spaces or control characters."))
+        }
+        val uri=runCatching{java.net.URI(trimmed)}.getOrElse {
+            return Result.failure(IllegalArgumentException("Invalid custom Iroh relay URL."))
+        }
+        val scheme=uri.scheme?.lowercase().orEmpty()
+        val host=uri.host?.takeIf{it.isNotBlank()}
+            ?: return Result.failure(IllegalArgumentException("Custom Iroh relay URL is missing a host."))
+        when(scheme) {
+            "https" -> {}
+            "http" -> if(!isLocalIrohRelayHost(host)) {
+                return Result.failure(IllegalArgumentException("Custom Iroh relay URL must use https:// (http:// is only allowed for loopback or local LAN hosts)."))
+            }
+            else -> return Result.failure(IllegalArgumentException("Custom Iroh relay URL must start with https:// (or http:// for loopback/LAN hosts)."))
+        }
+        if(uri.rawUserInfo!=null) {
+            return Result.failure(IllegalArgumentException("Custom Iroh relay URL cannot include credentials."))
+        }
+        if(uri.rawQuery!=null || uri.rawFragment!=null) {
+            return Result.failure(IllegalArgumentException("Custom Iroh relay URL cannot include query parameters or fragments."))
+        }
+        if(uri.port!=-1 && uri.port !in 1..65535) {
+            return Result.failure(IllegalArgumentException("Custom Iroh relay URL has an invalid port."))
+        }
+        val rawPath=uri.rawPath.orEmpty()
+        val normalizedPath=if(rawPath.isEmpty()) "/" else if(rawPath.endsWith('/')) rawPath else "$rawPath/"
+        val hostPart=if(':' in host && !host.startsWith("[")) "[$host]" else host.lowercase()
+        val portPart=if(uri.port>0) ":${uri.port}" else ""
+        return Result.success("$scheme://$hostPart$portPart$normalizedPath")
+    }
+
+    fun savedCustomIrohRelay(c:Context):String = optString(readStore(c),"customIrohRelay","").trim()
+
+    fun activeCustomIrohRelay(c:Context):String {
+        val store=readStore(c)
+        if(isBasicProfile(store)) return ""
+        return optString(store,"customIrohRelay","").trim()
+    }
+
+    @Synchronized fun saveCustomIrohRelay(c:Context,raw:String):Result<String> {
+        val validated=validateCustomIrohRelayUrl(raw)
+        if(validated.isFailure) return validated
+        val normalized=validated.getOrThrow()
+        updateStore(c,sync=true,"Could not save custom Iroh relay") { store ->
+            store.put("customIrohRelay",normalized)
+        }
+        return Result.success(normalized)
+    }
+
+    @Synchronized fun clearCustomIrohRelay(c:Context) {
+        updateStore(c,sync=true,"Could not clear custom Iroh relay") { store ->
+            store.remove("customIrohRelay")
+        }
+    }
 
     private fun saveCustomRelays(store:JSONObject,list:List<SavedCustomCrocRelay>,activeId:String?,endpoint:String?) {
         store.put("customCrocRelays",serializeSavedCustomRelays(list))

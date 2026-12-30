@@ -742,6 +742,8 @@ impl DataBeamApp {
         });
         self.croc_saved_relays = settings.croc_saved_relays;
         self.croc_active_relay_id = settings.croc_active_relay_id;
+        self.custom_iroh_relay_url = settings.custom_iroh_relay_url.trim().to_owned();
+        self.custom_iroh_relay_draft = self.custom_iroh_relay_url.clone();
         let legacy_relay = settings.croc_custom_relay.trim();
         if self.croc_saved_relays.is_empty() && !legacy_relay.is_empty() {
             let migrated_id = "legacy-custom-relay".to_string();
@@ -831,6 +833,7 @@ impl DataBeamApp {
             self.croc_relay_help_open = false;
             self.pairing.reset_confirm_open = false;
             self.close_custom_croc_relay_editor();
+            self.custom_iroh_relay_check_rx = None;
             self.sync_custom_croc_relay_cache();
             if self.transfer_state != TransferState::Running {
                 self.croc_browser_send = false;
@@ -1053,6 +1056,7 @@ impl DataBeamApp {
             croc_custom_relay: legacy_compat_relay,
             croc_saved_relays: self.croc_saved_relays.clone(),
             croc_active_relay_id: self.croc_active_relay_id.clone(),
+            custom_iroh_relay_url: self.custom_iroh_relay_url.clone(),
             native_engines_always_expanded: self.native_engines_always_expanded,
             eazysendme_custom_code: self.eazysendme_custom_code.clone(),
             eazysendme_random_code: self.eazysendme_random_code,
@@ -2755,6 +2759,42 @@ impl DataBeamApp {
     pub(crate) fn easy_sendme_croc_relay(&self) -> Option<String> {
         self.custom_croc_relay()
             .filter(|endpoint| croc_relays::is_loopback_relay_endpoint(endpoint))
+    }
+
+    pub(crate) fn active_custom_iroh_relay(&self) -> Option<String> {
+        if self.is_basic_mode() {
+            return None;
+        }
+        let trimmed = self.custom_iroh_relay_url.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub(crate) fn sendme_relay_mode(
+        &self,
+        local_only: bool,
+    ) -> Result<backend::NativeRelayModeOption, String> {
+        let active = self.active_custom_iroh_relay();
+        backend::resolve_sendme_relay_mode(local_only, active.as_deref())
+    }
+
+    pub(crate) fn save_custom_iroh_relay_draft(&mut self) -> Result<String, String> {
+        let normalized = backend::parse_custom_iroh_relay_url(&self.custom_iroh_relay_draft)?;
+        self.custom_iroh_relay_url = normalized.clone();
+        self.custom_iroh_relay_draft = normalized.clone();
+        self.custom_iroh_relay_error = None;
+        self.custom_iroh_relay_result = None;
+        self.custom_iroh_relay_check_rx = None;
+        self.mark_settings_dirty();
+        Ok(normalized)
+    }
+
+    pub(crate) fn turn_off_custom_iroh_relay(&mut self) {
+        self.custom_iroh_relay_url.clear();
+        self.custom_iroh_relay_draft.clear();
+        self.custom_iroh_relay_error = None;
+        self.custom_iroh_relay_result = None;
+        self.custom_iroh_relay_check_rx = None;
+        self.mark_settings_dirty();
     }
 
     pub(crate) fn cancel_custom_croc_relay_verification(&mut self) {

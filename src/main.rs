@@ -382,6 +382,8 @@ struct UserSettings {
     #[serde(default)]
     croc_active_relay_id: Option<String>,
     #[serde(default)]
+    custom_iroh_relay_url: String,
+    #[serde(default)]
     native_engines_always_expanded: bool,
     #[serde(default)]
     eazysendme_custom_code: String,
@@ -572,6 +574,9 @@ struct DataBeamApp {
     croc_custom_relay: String,
     croc_saved_relays: Vec<SavedCustomCrocRelay>,
     croc_active_relay_id: Option<String>,
+    custom_iroh_relay_url: String,
+    custom_iroh_relay_draft: String,
+    custom_iroh_relay_error: Option<String>,
     croc_relay_editor_open: bool,
     croc_relay_edit_id: Option<String>,
     croc_relay_draft_endpoint: String,
@@ -649,6 +654,8 @@ struct DataBeamApp {
     croc_relay_check_error: Option<String>,
     sendme_relay_check_rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
     sendme_relay_result: Option<Result<Vec<String>, String>>,
+    custom_iroh_relay_check_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    custom_iroh_relay_result: Option<Result<String, String>>,
     /// Tray debug log to temp file (default off; see tray::set_debug_enabled).
     tray_debug_log: bool,
 
@@ -1168,6 +1175,9 @@ impl Default for DataBeamApp {
             croc_custom_relay: String::new(),
             croc_saved_relays: Vec::new(),
             croc_active_relay_id: None,
+            custom_iroh_relay_url: String::new(),
+            custom_iroh_relay_draft: String::new(),
+            custom_iroh_relay_error: None,
             croc_relay_editor_open: false,
             croc_relay_edit_id: None,
             croc_relay_draft_endpoint: String::new(),
@@ -1277,6 +1287,8 @@ impl Default for DataBeamApp {
             croc_relay_check_error: None,
             sendme_relay_check_rx: None,
             sendme_relay_result: None,
+            custom_iroh_relay_check_rx: None,
+            custom_iroh_relay_result: None,
             croc_update_phase: CrocUpdatePhase::Idle,
             croc_update_check_rx: None,
             croc_update_apply_rx: None,

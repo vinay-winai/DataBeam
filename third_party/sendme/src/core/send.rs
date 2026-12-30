@@ -145,15 +145,25 @@ pub async fn start_share(
     let secret_key = get_or_create_secret()?;
 
     let relay_mode: RelayMode = options.relay_mode.clone().into();
+    let is_custom_relay = matches!(options.relay_mode, crate::core::types::RelayModeOption::Custom(_));
+    anyhow::ensure!(
+        !(is_custom_relay && options.ticket_type == AddrInfoOptions::Id),
+        "ID-only tickets are not supported with a custom Iroh relay because public n0 DNS publishing is disabled; include relay addresses in the ticket."
+    );
 
-    let mut builder = Endpoint::builder(presets::N0)
-        .dns_resolver(super::network::build_resilient_dns_resolver())
-        .alpns(vec![iroh_blobs::protocol::ALPN.to_vec(), PEER_STATUS_ALPN.to_vec()])
-        .secret_key(secret_key)
-        .relay_mode(relay_mode.clone())
-        .transport_config(share_transport_config());
+    let mut builder = if is_custom_relay {
+        // Avoid n0 DNS/pkarr publishing and lookup when pinned to a custom relay.
+        Endpoint::builder(presets::Minimal)
+    } else {
+        Endpoint::builder(presets::N0)
+    }
+    .dns_resolver(super::network::build_resilient_dns_resolver())
+    .alpns(vec![iroh_blobs::protocol::ALPN.to_vec(), PEER_STATUS_ALPN.to_vec()])
+    .secret_key(secret_key)
+    .relay_mode(relay_mode.clone())
+    .transport_config(share_transport_config());
 
-    if options.ticket_type == AddrInfoOptions::Id {
+    if options.ticket_type == AddrInfoOptions::Id && !is_custom_relay {
         builder = builder.address_lookup(PkarrPublisher::n0_dns());
     }
     if let Some(addr) = options.magic_ipv4_addr {
@@ -332,6 +342,16 @@ pub async fn start_share(
     let hash = temp_tag.hash();
 
     let mut addr = router.endpoint().addr();
+    if let crate::core::types::RelayModeOption::Custom(ref pinned) = options.relay_mode {
+        if addr.relay_urls().count() == 0 {
+            let _ = router.shutdown().await;
+            drop(store);
+            super::storage::remove_dir_with_retries(&blobs_data_dir).await;
+            anyhow::bail!(
+                "Could not connect to custom Iroh relay ({pinned}). Check the URL and try again, or turn it off in Settings -> Relays."
+            );
+        }
+    }
     if matches!(options.relay_mode, crate::core::types::RelayModeOption::Disabled) && !options.extra_direct_ips.is_empty() {
         let bound = router.endpoint().bound_sockets();
         let v4_port = bound.iter().find_map(|s| match s {

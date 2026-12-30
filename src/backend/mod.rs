@@ -31,6 +31,7 @@ use sendme_native::{
 };
 pub(crate) use sendme_native::RelayModeOption as NativeRelayModeOption;
 pub use sendme_native::is_direct_lan_ticket as native_is_direct_lan_ticket;
+pub use sendme_native::is_local_relay_host as is_local_sendme_relay_host;
 pub use sendme_native::ticket_to_hex_hash as native_ticket_to_hex_hash;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -314,8 +315,10 @@ pub(crate) use self::sendme::{available_disk_space, spawn_sendme_sender};
 pub(crate) use self::sendme::evaluate_sendme_storage;
 pub use self::croc::parse_croc_direction;
 pub use self::croc::CrocRoute;
+pub(crate) use self::relays::resolve_sendme_relay_mode;
 pub use self::relays::{
-    check_custom_croc_relay, check_public_croc_relays, check_public_sendme_relay,
+    check_custom_croc_relay, check_custom_sendme_relay, check_public_croc_relays,
+    check_public_sendme_relay, parse_custom_iroh_relay_url,
     verify_custom_croc_relay_password, PublicRelayStatus,
 };
 #[cfg(test)]

@@ -5491,6 +5491,11 @@ fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
     app.croc_saved_relays.push(relay);
     app.croc_active_relay_id = Some("r1".to_string());
     app.sync_custom_croc_relay_cache();
+    app.custom_iroh_relay_draft = "https://relay.example.com:8443/iroh".to_string();
+    assert_eq!(
+        app.save_custom_iroh_relay_draft().unwrap(),
+        "https://relay.example.com:8443/iroh/"
+    );
     app.croc_route_preference = CrocRoutePreference::AlwaysRelay;
     app.skip_duplicate_files = true;
     app.always_unwrap = false;
@@ -5510,6 +5515,11 @@ fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
     // Effective values in Basic always use safe defaults.
     assert!(app.custom_croc_relay().is_none());
     assert!(app.active_custom_croc_relay_and_password().unwrap().is_none());
+    assert!(app.active_custom_iroh_relay().is_none());
+    assert!(matches!(
+        app.sendme_relay_mode(false).unwrap(),
+        crate::backend::NativeRelayModeOption::Default
+    ));
     assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::PreferRelayKeepLan);
     assert!(!app.effective_skip_duplicate_files());
     assert!(app.effective_always_unwrap());
@@ -5522,6 +5532,7 @@ fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
     assert_eq!(app.croc_active_relay_id.as_deref(), Some("r1"));
     assert_eq!(app.croc_saved_relays.len(), 1);
     assert_eq!(app.croc_saved_relays[0].id, "r1");
+    assert_eq!(app.custom_iroh_relay_url, "https://relay.example.com:8443/iroh/");
     assert!(app.croc_verify_sas_send);
     assert!(app.croc_verify_sas_receive);
     assert!(!app.basic_custom_code_expanded);
@@ -5530,6 +5541,26 @@ fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
     app.apply_ui_mode(UiMode::Advanced);
     app.selected_tool = SelectedTool::Sendme;
     assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.9:9109"));
+    assert_eq!(
+        app.active_custom_iroh_relay().as_deref(),
+        Some("https://relay.example.com:8443/iroh/")
+    );
+    assert!(matches!(
+        app.sendme_relay_mode(false).unwrap(),
+        crate::backend::NativeRelayModeOption::Custom(_)
+    ));
+    assert!(matches!(
+        app.sendme_relay_mode(true).unwrap(),
+        crate::backend::NativeRelayModeOption::Disabled
+    ));
+    app.custom_iroh_relay_url = "http://8.8.8.8:3340".to_string();
+    assert!(app.sendme_relay_mode(false).is_err());
+    app.turn_off_custom_iroh_relay();
+    assert!(app.active_custom_iroh_relay().is_none());
+    assert!(matches!(
+        app.sendme_relay_mode(false).unwrap(),
+        crate::backend::NativeRelayModeOption::Default
+    ));
     assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::AlwaysRelay);
     assert!(app.effective_skip_duplicate_files());
     assert!(!app.effective_always_unwrap());

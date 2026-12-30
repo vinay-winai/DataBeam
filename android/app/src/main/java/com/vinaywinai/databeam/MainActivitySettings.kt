@@ -573,10 +573,104 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         }
     }
     val customRelaysNote=label(relays,"Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).").apply{textSize=12f}
+    val customIrohHeader=label(relays,"Custom Iroh relay (Sendme)").apply{
+        textSize=14f;setTypeface(typeface,android.graphics.Typeface.BOLD)
+        setPadding(0,dp(12),0,dp(2))
+    }
+    val customIrohContainer=LinearLayout(this).apply{
+        orientation=LinearLayout.VERTICAL
+        relays.addView(this,LinearLayout.LayoutParams(-1,-2))
+    }
+    val customIrohActive=label(customIrohContainer,"").apply{textSize=12f}
+    fun updateCustomIrohActiveLabel(){
+        val saved=AppSettings.savedCustomIrohRelay(this@showSettings)
+        customIrohActive.text=if(saved.isEmpty())"Active: Off (using default public Iroh relays)" else "Active: $saved"
+    }
+    updateCustomIrohActiveLabel()
+    val customIrohInput=EditText(this).apply{
+        hint="https://relay.example.com"
+        setSingleLine()
+        setText(AppSettings.savedCustomIrohRelay(this@showSettings))
+        customIrohContainer.addView(this,LinearLayout.LayoutParams(-1,-2))
+    }
+    val customIrohStatus=label(customIrohContainer,"").apply{textSize=12f;visibility=View.GONE;setTextIsSelectable(true)}
+    val customIrohButtons=wrappingActionRow(customIrohContainer,topMarginDp=4,bottomMarginDp=4)
+    var customIrohCheckGen=0
+    val customIrohCheck=actionButton(customIrohButtons,"Check",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL){}
+    val customIrohSave=actionButton(customIrohButtons,"Save",MainActivity.ButtonTone.PRIMARY,MainActivity.ButtonSize.SMALL){
+        customIrohCheckGen++
+        runCatching{AppSettings.saveCustomIrohRelay(this@showSettings,customIrohInput.text.toString()).getOrThrow()}
+            .onSuccess{normalized->
+                customIrohInput.setText(normalized)
+                updateCustomIrohActiveLabel()
+                customIrohCheck.isEnabled=!configurationLocked()
+                customIrohStatus.visibility=View.VISIBLE
+                customIrohStatus.setTextColor(ThemeTokens.successText)
+                customIrohStatus.text="Saved custom Iroh relay."
+            }
+            .onFailure{err->
+                customIrohStatus.visibility=View.VISIBLE
+                customIrohStatus.setTextColor(ThemeTokens.warningText)
+                customIrohStatus.text=err.message ?: "Could not save custom Iroh relay."
+            }
+    }
+    val customIrohTurnOff=actionButton(customIrohButtons,"Turn off",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.SMALL){
+        customIrohCheckGen++
+        runCatching{AppSettings.clearCustomIrohRelay(this@showSettings)}
+            .onSuccess{
+                customIrohInput.setText("")
+                updateCustomIrohActiveLabel()
+                customIrohCheck.isEnabled=!configurationLocked()
+                customIrohStatus.visibility=View.GONE
+            }
+            .onFailure{err->
+                customIrohStatus.visibility=View.VISIBLE
+                customIrohStatus.setTextColor(ThemeTokens.warningText)
+                customIrohStatus.text=err.message ?: "Could not turn off custom Iroh relay."
+            }
+    }
+    customIrohButtons.removeView(customIrohCheck)
+    customIrohButtons.addView(customIrohCheck)
+    customIrohCheck.setOnClickListener{
+        val candidate=customIrohInput.text.toString().ifBlank{AppSettings.savedCustomIrohRelay(this@showSettings)}
+        val validated=AppSettings.validateCustomIrohRelayUrl(candidate)
+        if(validated.isFailure){
+            customIrohStatus.visibility=View.VISIBLE
+            customIrohStatus.setTextColor(ThemeTokens.warningText)
+            customIrohStatus.text=validated.exceptionOrNull()?.message ?: "Invalid custom Iroh relay URL."
+            return@setOnClickListener
+        }
+        val normalized=validated.getOrThrow()
+        val host=runCatching{java.net.URI(normalized).host.orEmpty()}.getOrDefault("")
+        if(!AppSettings.isLocalIrohRelayHost(host) && !ensureOnlineForAction())return@setOnClickListener
+        val gen=++customIrohCheckGen
+        customIrohCheck.isEnabled=false
+        customIrohStatus.visibility=View.VISIBLE
+        customIrohStatus.setTextColor(ThemeTokens.textSecondary)
+        customIrohStatus.text="Connecting to custom Iroh relay…"
+        Thread{
+            val outcome=runCatching{JSONObject(NativeBridge.checkCustomSendmeRelay(normalized))}
+            runOnUiThread{
+                if(isFinishing || isDestroyed || gen!=customIrohCheckGen)return@runOnUiThread
+                customIrohCheck.isEnabled=!configurationLocked()
+                val ok=outcome.getOrNull()?.optBoolean("reachable")==true
+                customIrohStatus.text=outcome.fold({result->
+                    if(ok)"Reachable · ${result.optString("url",normalized)}"
+                    else "Unreachable · ${result.optString("message","Could not connect to custom Iroh relay.")}"
+                },{"Check failed: ${it.message}"})
+                customIrohStatus.setTextColor(if(ok)ThemeTokens.successText else ThemeTokens.warningText)
+            }
+        }.start()
+    }
+    settingsConfiguration.addAll(listOf(customIrohInput,customIrohSave,customIrohTurnOff,customIrohCheck))
+    val customIrohNote=label(relays,"Applies to Sendme transfers (and EasySendMe payload only). Pairing and EasySendMe's Croc handoff are unaffected.").apply{textSize=12f}
     if(!isPro){
         customRelaysHeader.visibility=View.GONE
         customRelaysContainer.visibility=View.GONE
         customRelaysNote.visibility=View.GONE
+        customIrohHeader.visibility=View.GONE
+        customIrohContainer.visibility=View.GONE
+        customIrohNote.visibility=View.GONE
     }
     renderCustomRelaysList()
     val results=label(relays,"").apply{visibility=View.GONE;textSize=13f;setTextIsSelectable(true)}
@@ -632,7 +726,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     settingsConfiguration.add(actionButton(footerRow,"Reset to defaults",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_trash){
         require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}
         AlertDialog.Builder(this).setTitle("Reset settings?")
-            .setMessage("Restores default preferences, deletes saved custom Croc relays, and clears 2FA checkboxes. Transfer history, saved files, and partial downloads are kept.")
+            .setMessage("Restores default preferences, deletes saved custom relays, and clears 2FA checkboxes. Transfer history, saved files, and partial downloads are kept.")
             .setNegativeButton("Cancel",null).setPositiveButton("Reset"){_,_->
                 runCatching{
                     require(!configurationLocked() && !TransferService.isBusy()){"End the current transfer before resetting settings."}

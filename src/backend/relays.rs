@@ -998,11 +998,41 @@ pub(super) fn verify_custom_relay_password_with_dir(
     probe_result
 }
 
+pub fn parse_custom_iroh_relay_url(raw: &str) -> Result<String, String> {
+    sendme_native::parse_custom_relay_url(raw)
+        .map(|url| url.to_string())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn resolve_sendme_relay_mode(
+    local_only: bool,
+    custom_relay_url: Option<&str>,
+) -> Result<NativeRelayModeOption, String> {
+    if local_only {
+        return Ok(NativeRelayModeOption::Disabled);
+    }
+    let Some(raw) = custom_relay_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(NativeRelayModeOption::Default);
+    };
+    let parsed = sendme_native::parse_custom_relay_url(raw).map_err(|error| error.to_string())?;
+    Ok(NativeRelayModeOption::Custom(parsed))
+}
+
 pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>> {
     let (tx, rx) = mpsc::channel();
     spawn_worker(move || {
         let result = shared_tokio_runtime()
             .and_then(|runtime| runtime.block_on(sendme_native::check_public_relay()).map_err(|error| error.to_string()));
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+pub fn check_custom_sendme_relay(url: String) -> mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    spawn_worker(move || {
+        let result = shared_tokio_runtime()
+            .and_then(|runtime| runtime.block_on(sendme_native::check_custom_relay(&url)).map_err(|error| error.to_string()));
         let _ = tx.send(result);
     });
     rx

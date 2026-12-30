@@ -593,8 +593,15 @@ impl DataBeamApp {
         self.easy_receive_attempt = attempt;
         self.ticket_verification_deadline = Some(Instant::now() + self.connection_wait_duration());
         self.ticket_verification_status = "Starting receiver";
+        let relay_mode = match self.sendme_relay_mode(false) {
+            Ok(mode) => mode,
+            Err(err) => {
+                self.fail_transfer(err);
+                return;
+            }
+        };
         let opts = self.native_receive_options(ticket);
-        let (rx, handle) = sendme_receive(opts, "");
+        let (rx, handle) = backend::sendme_receive_with_relay_mode(opts, relay_mode);
         self.transfer_rx = Some(rx);
         self.transfer_handle = Some(handle);
         self.transfer_phase = TransferPhase::Preparing;
@@ -2926,6 +2933,13 @@ impl DataBeamApp {
                 self.attach_transfer_stream(rx, handle);
             }
             SelectedTool::Sendme => {
+                let relay_mode = match self.sendme_relay_mode(local_only) {
+                    Ok(mode) => mode,
+                    Err(err) => {
+                        self.fail_transfer(err);
+                        return;
+                    }
+                };
                 let one_shot = self.effective_send_one_shot();
                 self.active_send_one_shot = Some(one_shot);
                 let opts = SendmeSendOptions {
@@ -2940,15 +2954,18 @@ impl DataBeamApp {
                 let (rx, handle) = backend::spawn_sendme_sender(
                     opts,
                     self.effective_skip_duplicate_files(),
-                    if local_only {
-                        backend::NativeRelayModeOption::Disabled
-                    } else {
-                        backend::NativeRelayModeOption::Default
-                    },
+                    relay_mode,
                 );
                 self.attach_transfer_stream(rx, handle);
             }
             SelectedTool::EazySendme => {
+                let relay_mode = match self.sendme_relay_mode(false) {
+                    Ok(mode) => mode,
+                    Err(err) => {
+                        self.fail_transfer(err);
+                        return;
+                    }
+                };
                 // Always one-shot without overwriting the user's Sendme Broadcast preference.
                 self.eazysendme_confirm_sas = verify_sas;
                 self.transfer_phase = TransferPhase::Preparing;
@@ -2978,7 +2995,7 @@ impl DataBeamApp {
                 let (rx, handle) = backend::spawn_sendme_sender(
                     opts,
                     self.effective_skip_duplicate_files(),
-                    backend::NativeRelayModeOption::Default,
+                    relay_mode,
                 );
                 self.attach_transfer_stream(rx, handle);
             }
@@ -3324,12 +3341,14 @@ impl DataBeamApp {
                 }
             }
             SelectedTool::Sendme => {
-                let opts = self.native_receive_options(self.receive_code.trim().to_string());
-                let relay_mode = if local_only {
-                    backend::NativeRelayModeOption::Disabled
-                } else {
-                    backend::NativeRelayModeOption::Default
+                let relay_mode = match self.sendme_relay_mode(local_only) {
+                    Ok(mode) => mode,
+                    Err(err) => {
+                        self.fail_transfer(err);
+                        return;
+                    }
                 };
+                let opts = self.native_receive_options(self.receive_code.trim().to_string());
                 let (rx, handle) = backend::sendme_receive_with_relay_mode(opts, relay_mode);
                 self.attach_transfer_stream(rx, handle);
             }
@@ -3571,6 +3590,19 @@ impl DataBeamApp {
             match rx.try_recv() {
                 Ok(result) => { self.sendme_relay_result = Some(result); self.sendme_relay_check_rx = None; }
                 Err(mpsc::TryRecvError::Disconnected) => { self.sendme_relay_result = Some(Err("Sendme relay check could not complete. Try again.".into())); self.sendme_relay_check_rx = None; }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.custom_iroh_relay_check_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.custom_iroh_relay_result = Some(result);
+                    self.custom_iroh_relay_check_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.custom_iroh_relay_result = Some(Err("Custom Iroh relay check could not complete. Try again.".into()));
+                    self.custom_iroh_relay_check_rx = None;
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }

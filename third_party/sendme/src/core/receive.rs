@@ -255,18 +255,54 @@ async fn close_endpoint_bounded(endpoint: Endpoint, timeout: Duration) {
     let _ = tokio::time::timeout(timeout, endpoint.close()).await;
 }
 
+fn validate_receive_ticket_for_relay_mode(
+    addr: &EndpointAddr,
+    relay_mode: &RelayModeOption,
+) -> anyhow::Result<bool> {
+    match relay_mode {
+        RelayModeOption::Custom(pinned) => {
+            let pinned_key = pinned
+                .signature_canonical()
+                .ok_or_else(|| anyhow::anyhow!("Invalid custom Iroh relay URL."))?;
+            let ticket_relays: Vec<_> = addr.relay_urls().collect();
+            if ticket_relays.is_empty() && addr.ip_addrs().count() == 0 {
+                anyhow::bail!(
+                    "This Sendme ticket has no relay or direct address, and custom Iroh relay is enabled so public n0 DNS lookup is disabled. Ask the sender for a ticket that includes your relay or direct addresses, or turn off custom Iroh relay in Settings -> Relays."
+                );
+            }
+            for ticket_relay in ticket_relays {
+                if ticket_relay.signature_canonical().as_deref() != Some(pinned_key.as_str()) {
+                    anyhow::bail!(
+                        "This Sendme ticket uses relay ({ticket_relay}), which does not match your custom Iroh relay ({pinned}). Turn off custom Iroh relay in Settings -> Relays to receive it."
+                    );
+                }
+            }
+            Ok(false)
+        }
+        RelayModeOption::Default | RelayModeOption::Disabled => {
+            Ok(addr.relay_urls().count() == 0 && addr.ip_addrs().count() == 0)
+        }
+    }
+}
+
 async fn bind_receive_endpoint(
     cfg: &EndpointBindConfig,
     use_n0_dns: bool,
     secret_key: SecretKey,
     allow_explicit_ports: bool,
 ) -> anyhow::Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::N0)
-        .dns_resolver(super::network::build_resilient_dns_resolver())
-        .alpns(vec![])
-        .secret_key(secret_key)
-        .relay_mode(cfg.relay_mode.clone().into());
-    if use_n0_dns {
+    let is_custom_relay = matches!(cfg.relay_mode, RelayModeOption::Custom(_));
+    let mut builder = if is_custom_relay {
+        // Avoid n0 DNS/pkarr lookup when pinned to a custom relay.
+        Endpoint::builder(presets::Minimal)
+    } else {
+        Endpoint::builder(presets::N0)
+    }
+    .dns_resolver(super::network::build_resilient_dns_resolver())
+    .alpns(vec![])
+    .secret_key(secret_key)
+    .relay_mode(cfg.relay_mode.clone().into());
+    if use_n0_dns && !is_custom_relay {
         builder = builder.address_lookup(DnsAddressLookup::n0_dns());
     }
     if let Some(addr) = cfg.magic_ipv4_addr {
@@ -411,13 +447,14 @@ pub async fn download(
 
     let addr = ticket.addr().clone();
 
+    let use_n0_dns = validate_receive_ticket_for_relay_mode(&addr, &options.relay_mode)?;
+
     let secret_key = get_or_create_secret()?;
     let bind_cfg = EndpointBindConfig {
         relay_mode: options.relay_mode.clone(),
         magic_ipv4_addr: options.magic_ipv4_addr,
         magic_ipv6_addr: options.magic_ipv6_addr,
     };
-    let use_n0_dns = ticket.addr().relay_urls().count() == 0 && ticket.addr().ip_addrs().count() == 0;
 
     let verification_deadline = options.verification_deadline;
     let verification_idle =
@@ -1672,6 +1709,35 @@ mod tests {
         assert_eq!(grace_vpn, Duration::from_secs(2));
         let (_, grace_short) = super::relay_fallback_grace(&both, &super::RelayModeOption::Default, Some(Duration::from_secs(3))).unwrap();
         assert_eq!(grace_short, Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn custom_relay_pin_validates_ticket_and_disables_n0_dns() {
+        let id = iroh::SecretKey::generate().public();
+        let custom_url: iroh::RelayUrl = "https://relay.example.com".parse().unwrap();
+        let custom_url_slash: iroh::RelayUrl = "https://relay.example.com:443/".parse().unwrap();
+        let other_url: iroh::RelayUrl = "https://use1-1.relay.n0.iroh.link./".parse().unwrap();
+        let ip: std::net::SocketAddr = "192.168.1.64:55931".parse().unwrap();
+        let custom_mode = super::RelayModeOption::Custom(custom_url);
+
+        let matching = iroh::EndpointAddr::new(id).with_relay_url(custom_url_slash.clone());
+        assert!(!super::validate_receive_ticket_for_relay_mode(&matching, &custom_mode).unwrap());
+
+        let direct_only = iroh::EndpointAddr::new(id).with_ip_addr(ip);
+        assert!(!super::validate_receive_ticket_for_relay_mode(&direct_only, &custom_mode).unwrap());
+
+        let mismatched = iroh::EndpointAddr::new(id).with_relay_url(other_url.clone());
+        let err = super::validate_receive_ticket_for_relay_mode(&mismatched, &custom_mode).unwrap_err();
+        assert!(err.to_string().contains("does not match your custom Iroh relay"));
+
+        let mixed = iroh::EndpointAddr::new(id)
+            .with_relay_url(custom_url_slash)
+            .with_relay_url(other_url);
+        assert!(super::validate_receive_ticket_for_relay_mode(&mixed, &custom_mode).is_err());
+
+        let bare_id = iroh::EndpointAddr::new(id);
+        assert!(super::validate_receive_ticket_for_relay_mode(&bare_id, &custom_mode).is_err());
+        assert!(super::validate_receive_ticket_for_relay_mode(&bare_id, &super::RelayModeOption::Default).unwrap());
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ impl DataBeamApp {
             || self.croc_custom_relay_check_rx.is_some()
             || self.croc_relay_verify_job.is_some()
             || self.sendme_relay_check_rx.is_some()
+            || self.custom_iroh_relay_check_rx.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
@@ -459,6 +460,89 @@ impl DataBeamApp {
                     }
                     ui.label(
                         RichText::new("Applies strictly to non-browser Croc transfers (Send to browser uses public relays; EasySendMe uses public/ESM relays except loopback).")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label("Custom Iroh relay (Sendme)");
+                    let iroh_active_text = if self.custom_iroh_relay_url.trim().is_empty() {
+                        "Active: Off (using default public Iroh relays)".to_string()
+                    } else {
+                        format!("Active: {}", self.custom_iroh_relay_url)
+                    };
+                    ui.label(RichText::new(iroh_active_text).size(11.0).color(p.text_secondary));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_iroh_relay_draft)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("https://relay.example.com"),
+                    );
+                    let iroh_checking = self.custom_iroh_relay_check_rx.is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if tone_button(ui, "Save", Some(UiIcon::Check), SemanticTone::Primary, ButtonSize::Small).clicked() {
+                            if let Err(err) = self.save_custom_iroh_relay_draft() {
+                                self.custom_iroh_relay_error = Some(err);
+                            }
+                        }
+                        let can_turn_off = !self.custom_iroh_relay_url.trim().is_empty()
+                            || !self.custom_iroh_relay_draft.trim().is_empty();
+                        if tone_button_enabled(ui, can_turn_off, "Turn off", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
+                            self.turn_off_custom_iroh_relay();
+                        }
+                        if ui.add_enabled_ui(!iroh_checking, |ui| {
+                            tone_button(
+                                ui,
+                                if iroh_checking { "Checking…" } else { "Check" },
+                                Some(UiIcon::Globe),
+                                SemanticTone::Info,
+                                ButtonSize::Small,
+                            )
+                        }).inner.clicked() {
+                            let candidate = if self.custom_iroh_relay_draft.trim().is_empty() {
+                                self.custom_iroh_relay_url.clone()
+                            } else {
+                                self.custom_iroh_relay_draft.clone()
+                            };
+                            match backend::parse_custom_iroh_relay_url(&candidate) {
+                                Ok(normalized) => {
+                                    let host = normalized
+                                        .split_once("://")
+                                        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+                                        .unwrap_or("");
+                                    let host_only = if let Some(rest) = host.strip_prefix('[') {
+                                        rest.split(']').next().unwrap_or("")
+                                    } else {
+                                        host.split(':').next().unwrap_or(host)
+                                    };
+                                    let allow_offline = backend::is_local_sendme_relay_host(host_only);
+                                    if allow_offline || self.ensure_online_for_action() {
+                                        self.custom_iroh_relay_error = None;
+                                        self.custom_iroh_relay_result = None;
+                                        self.custom_iroh_relay_check_rx = Some(backend::check_custom_sendme_relay(normalized));
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                Err(err) => {
+                                    self.custom_iroh_relay_error = Some(err);
+                                }
+                            }
+                        }
+                    });
+                    if iroh_checking {
+                        ui.horizontal(|ui| { ui.spinner(); ui.label("Connecting to custom Iroh relay…"); });
+                    }
+                    if let Some(error) = &self.custom_iroh_relay_error {
+                        ui.label(RichText::new(error).size(11.0).color(p.warning_text));
+                    }
+                    if let Some(result) = &self.custom_iroh_relay_result {
+                        match result {
+                            Ok(url) => { ui.label(RichText::new(format!("Reachable · {url}")).size(11.0).color(p.success_text)); }
+                            Err(error) => { ui.label(RichText::new(error).size(11.0).color(p.warning_text)); }
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Applies to Sendme transfers (and EasySendMe payload only). Pairing and EasySendMe's Croc handoff are unaffected.")
                             .size(11.0)
                             .color(p.text_muted),
                     );

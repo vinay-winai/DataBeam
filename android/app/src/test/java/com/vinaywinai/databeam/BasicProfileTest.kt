@@ -47,6 +47,10 @@ class BasicProfileTest {
         val ctx = env.newContext(reuseSingleDir = true)
         AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
         val saved = AppSettings.upsertCustomRelay(ctx, null, "10.0.0.5:9109", "secret").getOrThrow()
+        assertEquals(
+            "https://relay.example.com:8443/iroh/",
+            AppSettings.saveCustomIrohRelay(ctx, "https://relay.example.com:8443/iroh").getOrThrow(),
+        )
         AppSettings.setCrocRoutePreference(ctx, CrocRoutePreference.ALWAYS_RELAY)
         AppSettings.setSkipDuplicateFiles(ctx, true)
         AppSettings.setBroadcast(ctx, true)
@@ -61,6 +65,8 @@ class BasicProfileTest {
         assertTrue(AppSettings.isBasicProfile(ctx))
         // Effective values in Basic always use safe defaults.
         assertEquals("", AppSettings.relay(ctx))
+        assertEquals("", AppSettings.activeCustomIrohRelay(ctx))
+        assertEquals("https://relay.example.com:8443/iroh/", AppSettings.savedCustomIrohRelay(ctx))
         assertEquals(CrocRoutePreference.PREFER_RELAY_KEEP_LAN, AppSettings.crocRoutePreference(ctx))
         assertFalse(AppSettings.skipDuplicateFiles(ctx))
         assertFalse(AppSettings.broadcast(ctx))
@@ -77,6 +83,7 @@ class BasicProfileTest {
         // Switching back to Advanced restores every saved preference verbatim.
         AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
         assertEquals("10.0.0.5:9109", AppSettings.relay(ctx))
+        assertEquals("https://relay.example.com:8443/iroh/", AppSettings.activeCustomIrohRelay(ctx))
         assertEquals(CrocRoutePreference.ALWAYS_RELAY, AppSettings.crocRoutePreference(ctx))
         assertTrue(AppSettings.skipDuplicateFiles(ctx))
         assertTrue(AppSettings.broadcast(ctx))
@@ -183,5 +190,37 @@ class BasicProfileTest {
         assertTrue(AppSettings.isProProfile(ctx))
         assertEquals("10.0.0.9:9009", AppSettings.relay(ctx))
         assertTrue(AppSettings.hasChosenProfile(ctx))
+    }
+
+    @Test fun customIrohRelayValidationAndReset() {
+        assertEquals("https://relay.example.com/", AppSettings.validateCustomIrohRelayUrl("https://relay.example.com").getOrThrow())
+        assertEquals("http://127.0.0.1:3340/", AppSettings.validateCustomIrohRelayUrl("http://127.0.0.1:3340").getOrThrow())
+        assertEquals("http://[::1]:3340/", AppSettings.validateCustomIrohRelayUrl("http://[::1]:3340").getOrThrow())
+        assertEquals("http://192.168.1.50:3340/", AppSettings.validateCustomIrohRelayUrl("http://192.168.1.50:3340").getOrThrow())
+        assertEquals("http://localhost:3340/", AppSettings.validateCustomIrohRelayUrl("http://localhost:3340").getOrThrow())
+        assertEquals("http://box.local:3340/", AppSettings.validateCustomIrohRelayUrl("http://box.local:3340").getOrThrow())
+
+        for (bad in listOf(
+            "",
+            "relay.example.com",
+            "wss://relay.example.com",
+            "http://relay.example.com",
+            "http://8.8.8.8:3340",
+            "https://user:pass@relay.example.com",
+            "https://relay.example.com?token=1",
+            "https://relay.example.com/#frag",
+            "https://relay.example.com/a b",
+            "https://relay.example.com:0",
+            "https://relay.example.com:65536",
+        )) {
+            assertTrue("expected failure for $bad", AppSettings.validateCustomIrohRelayUrl(bad).isFailure)
+        }
+
+        val ctx = env.newContext(reuseSingleDir = true)
+        AppSettings.applySettingsProfile(ctx, SettingsProfile.PRO)
+        AppSettings.saveCustomIrohRelay(ctx, "https://relay.example.com").getOrThrow()
+        assertEquals("https://relay.example.com/", AppSettings.activeCustomIrohRelay(ctx))
+        AppSettings.resetDefaults(ctx)
+        assertEquals("", AppSettings.savedCustomIrohRelay(ctx))
     }
 }

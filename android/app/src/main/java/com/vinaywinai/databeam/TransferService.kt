@@ -974,10 +974,16 @@ class TransferService : Service() {
         TransferCleanup.record(this,initRecord,expectedSequence=initRev)
         val nativeConfig=JSONObject(c.toString()).apply {
             remove("log")
+            remove("customIrohRelay")
             put("localVpn",synchronized(this@TransferService){state.optBoolean("vpnDetected")})
-            put("localOnly",c.optBoolean("localOnly"))
-            if(c.optBoolean("localOnly") && c.optString("mode")=="Sendme"){
+            val localOnly=c.optBoolean("localOnly")
+            put("localOnly",localOnly)
+            if(localOnly && c.optString("mode")=="Sendme"){
                 put("localLanIps",JSONArray(LocalWifiHandoff.localLanIps()))
+            }
+            val customIrohRelay=if(!localOnly) AppSettings.activeCustomIrohRelay(this@TransferService) else ""
+            if(customIrohRelay.isNotEmpty()){
+                put("customIrohRelay",customIrohRelay)
             }
         }
         if(c.optString("action")=="receive"){

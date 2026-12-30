@@ -258,6 +258,29 @@ fn check_sendme_relay() -> anyhow::Result<Value> {
     })
 }
 
+fn check_custom_sendme_relay(url: &str) -> anyhow::Result<Value> {
+    shared_runtime()?.block_on(async {
+        match sendme::check_custom_relay(url).await {
+            Ok(normalized) => Ok(json!({"reachable": true, "url": normalized})),
+            Err(error) => Ok(json!({"reachable": false, "message": format!("{error:#}")})),
+        }
+    })
+}
+
+fn resolve_relay_mode(
+    local_only: bool,
+    custom_relay_url: Option<&str>,
+) -> anyhow::Result<sendme::RelayModeOption> {
+    if local_only {
+        return Ok(sendme::RelayModeOption::Disabled);
+    }
+    let Some(raw) = custom_relay_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(sendme::RelayModeOption::Default);
+    };
+    let parsed = sendme::parse_custom_relay_url(raw)?;
+    Ok(sendme::RelayModeOption::Custom(parsed))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_checkSendmeRelay(
     env: JNIEnv,
@@ -268,6 +291,24 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_checkSendmeRela
         Ok(Ok(value)) => value,
         Ok(Err(error)) => json!({"reachable":false,"message":format!("{error:#}")}),
         Err(_) => json!({"reachable":false,"message":"Sendme relay check failed"}),
+    };
+    into_jstring(env, result.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_checkCustomSendmeRelay(
+    mut env: JNIEnv,
+    _: JClass,
+    url: JString,
+) -> jstring {
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Value> {
+        let raw: String = env.get_string(&url)?.into();
+        check_custom_sendme_relay(&raw)
+    }));
+    let result = match value {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => json!({"reachable":false,"message":format!("{error:#}")}),
+        Err(_) => json!({"reachable":false,"message":"Custom Iroh relay check failed"}),
     };
     into_jstring(env, result.to_string())
 }
@@ -310,6 +351,8 @@ struct Config {
     local_only: bool,
     #[serde(default, rename = "localLanIps")]
     local_lan_ips: Vec<String>,
+    #[serde(default, rename = "customIrohRelay")]
+    custom_iroh_relay: Option<String>,
     #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
     #[serde(default, rename = "sourceRoot")]
     source_root: PathBuf,
@@ -496,6 +539,7 @@ fn run(c: Config) -> anyhow::Result<Value> {
         let local_vpn_state = local_vpn_flag();
         local_vpn_state.store(c.local_vpn, Ordering::Relaxed);
         let app: sendme::AppHandle = Some(Arc::new(Emitter));
+        let relay_mode = resolve_relay_mode(c.local_only, c.custom_iroh_relay.as_deref())?;
         if c.action == "send" {
             #[cfg(all(target_os = "android", feature = "descriptor-sources"))]
             let source_files = source_files(&c)?;
@@ -506,11 +550,7 @@ fn run(c: Config) -> anyhow::Result<Value> {
                     blob_dir: Some(c.cache),
                     cancel: Some(cancel.clone()),
                     ticket_type: sendme::AddrInfoOptions::RelayAndAddresses,
-                    relay_mode: if c.local_only {
-                        sendme::RelayModeOption::Disabled
-                    } else {
-                        sendme::RelayModeOption::Default
-                    },
+                    relay_mode,
                     extra_direct_ips: if c.local_only {
                         c.local_lan_ips
                             .iter()
@@ -580,11 +620,7 @@ fn run(c: Config) -> anyhow::Result<Value> {
                     verification_deadline: c.ticket_timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms)),
                     cancel: Some(cancel),
                     storage_check,
-                    relay_mode: if c.local_only {
-                        sendme::RelayModeOption::Disabled
-                    } else {
-                        sendme::RelayModeOption::Default
-                    },
+                    relay_mode,
                     local_vpn: c.local_vpn,
                     ..Default::default()
                 },
