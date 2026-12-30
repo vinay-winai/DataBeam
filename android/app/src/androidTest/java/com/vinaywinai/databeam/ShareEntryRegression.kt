@@ -111,11 +111,24 @@ object ShareEntryRegression {
             val staged=java.io.File(context.cacheDir,"share-entry-stage-${UUID.randomUUID()}").apply{mkdirs()}
             try {
                 fun stageBatch(batch:List<Uri>):Map<String,String> {
-                    return OutgoingSources(context,staged,{false},{error("Accessible share attachment was copied")}).use{sources->
+                    return OutgoingSources(context,staged,{false},{error("Accessible share attachment was copied")},allowRestrictedDescriptors=true).use{sources->
                         val files=sources.addAll(batch)
                         check(sources.referenced==4 && sources.copied==0)
                         check(files.map{it.name.lowercase()}.toSet().size==4)
-                        files.associate{it.readText() to it.name}
+                        files.associate{file->
+                            val text=sources.descriptor(file)?.let{fd->
+                                val size=android.system.Os.fstat(fd).st_size.toInt()
+                                val buf=ByteArray(size)
+                                var offset=0
+                                while(offset<size){
+                                    val n=android.system.Os.pread(fd,buf,offset,size-offset,offset.toLong())
+                                    check(n>0){"Short read from source descriptor"}
+                                    offset+=n
+                                }
+                                String(buf,Charsets.UTF_8)
+                            } ?: file.readText()
+                            text to file.name
+                        }
                     }
                 }
                 val batch=listOf(first,second,third,fourth)
