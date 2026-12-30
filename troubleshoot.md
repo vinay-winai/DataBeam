@@ -62,10 +62,10 @@ Always prefer this order:
 
 - EasySendMe / Sendme recommended for sensitive data transfers.
 - If your device is low on storage space or you want fewer disk writes, use **Croc** on **Android 10+** with the default `Downloads/DataBeam` folder (direct ~1× peak space; Android 8–9, custom folders, or staged fallback use ~2× like Sendme/EasySendMe). On **Desktop**, Sendme and EasySendMe stage **receives** in your save folder by default (~1× peak space on supported drives; **sends** use OS temp unless a Custom Blob Cache folder is chosen, and cross-drive fallback uses ~2×).
-- **Android settings profiles:** **Casual** (default) shows only **EasySendMe** in the home view and sets Croc routing to **Prefer Relay (keep LAN)**. **Pro** makes all engines selectable in the home view and sets Croc routing to **Prefer Direct**. Switching **Pro → Casual** resets transfer defaults while keeping your saved custom Croc relays, saved files, and history.
+- **App modes (`Basic` vs `Advanced`):** **Basic** (default) shows **EasySendMe** for files (and switches automatically to **Croc** for text), uses plain labels, and sets Croc routing to **Prefer Relay (keep LAN)**. **Advanced** makes all engines selectable and unlocks routing, custom Croc relays, 2FA, Broadcast, Send to browser, filters, and diagnostics. Switching **Advanced → Basic** applies Basic defaults without wiping saved custom Croc relays, 2FA preferences, paired devices, saved files, or history. Full breakdown: [Basic vs Advanced guide](https://wisesloth.pages.dev/DataBeam/basic-vs-advanced.html).
 
 - **Croc**
-Defaults to **Prefer Relay (keep LAN)** (or **Prefer Direct** on Android **Pro** / when changed in Settings). If Croc selects a relay, it keeps that route for the rest of the transfer while the connection stays up. Supports resumable file transfers, text, and browser sharing.
+Defaults to **Prefer Relay (keep LAN)** (or **Prefer Direct** on Android **Advanced** / when changed in Settings). If Croc selects a relay, it keeps that route for the rest of the transfer while the connection stays up. Supports resumable file transfers, text, and browser sharing.
 
 - **Sendme**
 Always prefers a direct connection and can switch from relay to direct mid-transfer when a suitable route becomes available. Transfers can continue across network changes and resume from saved data. Broadcast keeps sharing available for multiple receivers.
