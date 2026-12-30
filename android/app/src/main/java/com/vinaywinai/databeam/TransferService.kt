@@ -256,6 +256,7 @@ class TransferService : Service() {
     @Volatile private var crocPid:Int?=null
     private val stopping = AtomicBoolean(false)
     private val sentSuccessfully=AtomicBoolean(false)
+    @Volatile private var sendNativeFailed=false
     @Volatile private var backgroundTimedOut=false
     private var wake: PowerManager.WakeLock? = null
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
@@ -483,7 +484,16 @@ class TransferService : Service() {
             update("stopping",if(actionSnapshot=="send")"Ending sharing…" else if(intent?.action=="stop")"Ending transfer · notifying sender…" else "Pausing · saving received data…")
             return START_NOT_STICKY
         }
-        if(!busy.compareAndSet(false,true)) return START_NOT_STICKY
+        if(!busy.compareAndSet(false,true)){
+            intent?.getStringExtra("configFile")?.takeIf{it.matches(Regex("[0-9a-f-]{36}\\.json"))}?.let{name->
+                runCatching{
+                    val root=File(cacheDir,"start-config").canonicalFile
+                    val cfg=File(root,name).canonicalFile
+                    if(cfg.parentFile==root)cfg.delete()
+                }
+            }
+            return START_NOT_STICKY
+        }
         // Foreground status precedes loading a large text configuration. Large
         // configs are private temporary files, never large Binder extras.
         synchronized(this){state=JSONObject()}
@@ -493,6 +503,7 @@ class TransferService : Service() {
         else startForeground(1,notification("Preparing transfer"))
         stopping.set(false)
         sentSuccessfully.set(false)
+        sendNativeFailed=false
         backgroundTimedOut=false
         lastPolledPhase=""
         NativeBridge.prepare()
@@ -613,9 +624,10 @@ class TransferService : Service() {
                         var advertised=false
                         // Share must run concurrently with the short-code ticket exchange.
                         var nativeError: Throwable? = null
+                        val nativeFailed = java.util.concurrent.atomic.AtomicBoolean(false)
                         val native=Thread {
                             try { runNative(config) }
-                            catch(e:Throwable){nativeError=e}
+                            catch(e:Throwable){nativeFailed.set(true);sendNativeFailed=true;nativeError=e}
                             finally {
                                 if(!sentSuccessfully.get()){
                                     runCatching{process?.destroy()}
@@ -623,12 +635,22 @@ class TransferService : Service() {
                             }
                         }
                         native.start()
+                        var crocError: Throwable? = null
                         try {
                             while(!advertised && native.isAlive && !stopping.get() && !sentSuccessfully.get()) {
                                 val ticket=synchronized(this){state.optString("ticket")}
                                 if(ticket.isNotEmpty()) {
                                     synchronized(this){state.put("ticketAdvertised",true)};persist()
-                                    croc(config,"send",ticket);advertised=true
+                                    try {
+                                        croc(config,"send",ticket)
+                                    } catch (e: Throwable) {
+                                        if (nativeFailed.get()) {
+                                            crocError = e
+                                            break
+                                        }
+                                        throw e
+                                    }
+                                    advertised=true
                                     val stillWaiting=synchronized(this){markWaitingForReceiverLocked()}
                                     if(!sentSuccessfully.get() && stillWaiting)update("running","Waiting for receiver")
                                 } else {
@@ -640,6 +662,7 @@ class TransferService : Service() {
                             runCatching { NativeBridge.cancel() };native.join()
                         }
                         nativeError?.let { throw it }
+                        crocError?.let { throw it }
                     } else {
                         // A Croc ticket handoff is one-shot. Resume the saved native
                         // ticket unless the user explicitly requests a new handoff.
@@ -1140,9 +1163,12 @@ class TransferService : Service() {
         val isEasyMode=c.optString("mode")=="EasySendMe"
         val isEasyCrocLookup=action=="receive" && isEasyMode
         val isBrowserCrocSend=action=="send" && c.optString("mode")=="Croc" && c.optBoolean("browserSend")
+        val directHotspotRelay=if(action=="receive" && c.optString("mode")=="Croc") {
+            LocalWifiHandoff.joinedRelayEndpoint()
+        } else null
         val rawCustomRelay=c.optString("relay").trim()
         val customRelayInput=when {
-            isBrowserCrocSend -> ""
+            isBrowserCrocSend || directHotspotRelay!=null -> ""
             isEasyMode && rawCustomRelay.isNotEmpty() && !RelayDns.isLoopbackEndpoint(rawCustomRelay) -> ""
             else -> rawCustomRelay
         }
@@ -1181,9 +1207,6 @@ class TransferService : Service() {
             AppSettings.remember(this,c.getString("mode"),"send",code)
         }
         val esmSendCandidates=if(action=="send" && isEasyMode && customRelayInput.isEmpty()) RelayRecovery.easySendMeSendCandidates(code) else emptyList()
-        val directHotspotRelay=if(action=="receive" && c.optString("mode")=="Croc" && customRelayInput.isEmpty()) {
-            LocalWifiHandoff.joinedRelayEndpoint()
-        } else null
         val receiveCandidates=if(action=="receive" && customRelayInput.isEmpty() && directHotspotRelay==null) {
             val baseCandidates=if(isEasyMode) RelayRecovery.easySendMeReceiveCandidates(code) else RelayRecovery.receiveCandidates(code)
             val publicHint=if(!isEasyMode) {
@@ -1870,6 +1893,7 @@ class TransferService : Service() {
                 esmSendIndex+1<esmSendCandidates.size &&
                 !peerJoined.get() &&
                 !stopping.get() &&
+                !sendNativeFailed &&
                 !resumeTimedOut.get() &&
                 (RelayRecovery.transportError(rawErrors) || RelayRecovery.isDnsFailure(rawErrors))
             ) {
@@ -1880,7 +1904,7 @@ class TransferService : Service() {
                     esmSendIndex=nextIdx,
                 )
             }
-            if(allowRecovery && !resumeTimedOut.get() && !retainedCrocResumeTimedOut && customRelayInput.isEmpty() && directHotspotRelay==null && !payloadStarted.get() && !stopping.get() && RelayRecovery.transportError(rawErrors)) {
+            if(allowRecovery && !resumeTimedOut.get() && !retainedCrocResumeTimedOut && customRelayInput.isEmpty() && directHotspotRelay==null && !payloadStarted.get() && !stopping.get() && !sendNativeFailed && RelayRecovery.transportError(rawErrors)) {
                 synchronized(this){state.put("relayNotice","Auto troubleshooting Croc public relays…").put("troubleshooting",true)}
                 update("running","Auto troubleshooting Croc public relays…")
                 val healthy=RelayRecovery.healthy(stopped={stopping.get()})
@@ -1927,14 +1951,14 @@ class TransferService : Service() {
         // that key. saveState also strips any legacy "log" key.
         android.util.Log.d("TransferService",line)
     }
-    private fun update(status:String,message:String) {
+    private fun update(status:String,message:String,sync:Boolean=true) {
         // Snapshot under the lock; encrypt, commit, record, and notify happen outside it (A6).
         val (snapshot,rev)=synchronized(this){
             state.put("status",status).put("message",message)
             state.toString() to stateRevision.incrementAndGet()
         }
         val parsed=JSONObject(snapshot)
-        saveState(this,parsed,true,rev)
+        saveState(this,parsed,sync,rev)
         runCatching{TransferCleanup.record(this,parsed,allowCap=false,expectedSequence=rev)}
         notifyTransfer(message)
     }
@@ -2031,7 +2055,7 @@ class TransferService : Service() {
         backgroundTimedOut=true
         abortProcessAndLatches()
         synchronized(this){state.put("connectionRetained",false)}
-        update("interrupted","Android reached its background transfer time limit.")
+        update("interrupted","Android reached its background transfer time limit.",sync=false)
         releaseLocks()
         stopSelf()
     }

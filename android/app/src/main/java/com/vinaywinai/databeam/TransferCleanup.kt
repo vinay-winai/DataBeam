@@ -669,7 +669,9 @@ object TransferCleanup {
             val currentId=TransferService.state(c).optString("id")
             var removed=0
             for(entry in records(c).values){
-                if(entry.optString("action")==action && entry.optString("status")=="complete"){
+                if(entry.optString("action")==action && entry.optString("status")=="complete" &&
+                    !(action=="receive" && isUnsavedReceiveExport(entry))
+                ){
                     val id=entry.optString("id")
                     val deleted=validId.matches(id) && deleteCatalogFiles(c,id)
                     if(deleted){

@@ -356,16 +356,52 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
     require(!TransferService.isBusy() && !configurationLocked()){"Finish or end the active transfer first"}
     if(entry.optBoolean("crocReadyToSave")){start(JSONObject(entry.toString()).put("resumingCroc",true));return}
     val entryRelay=entry.optString("relay")
-    val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entryRelay) ||
-        (LocalWifiHandoff.isJoined() && entryRelay.isEmpty())
-    if(!ensureOnlineForTransfer(allowLanCroc))return
+    val directHotspotJoin=LocalWifiHandoff.isJoined()
+    val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entryRelay) || directHotspotJoin
+    val initialDraft=draft ?: entry.optString("code")
+    if(!directHotspotJoin && browserPublicRelayForLink(initialDraft)==null){
+        if(!ensureOnlineForTransfer(allowLanCroc))return
+    }
     val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
     val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
     val (panel,input)=buildQrInputPanel(canChange,{launchQrScanner(crocHistoryScanner)}){
-        setText(draft ?: entry.optString("code"));isEnabled=canChange
+        setText(initialDraft);isEnabled=canChange
     }
     var updatingDialogSas=false
     val isBasic=AppSettings.isBasicProfile(this)
+    val relayNotice=TextView(this).apply{
+        textSize=12f
+        setPadding(0,dp(6),0,0)
+        visibility=View.GONE
+        panel.addView(this)
+    }
+    val updateResumeRelayNotice={raw:String->
+        val activeRelay=AppSettings.relay(this)
+        val normalizedRaw=QrSharing.crocCommandCode(raw.trim()) ?: raw.trim()
+        val browserPublic=browserPublicRelayForLink(normalizedRaw)
+        val savedNorm=RelayRecovery.normalizeRelayForMatch(entryRelay)
+        val activeNorm=RelayRecovery.normalizeRelayForMatch(activeRelay)
+        if(!isBasic && directHotspotJoin && activeRelay.isNotEmpty()){
+            relayNotice.text="Connects directly to the sender over Wi-Fi — no relay server used."
+            relayNotice.setTextColor(ThemeTokens.textSecondary)
+            relayNotice.visibility=View.VISIBLE
+        } else if(!isBasic && activeRelay.isNotEmpty() && browserPublic!=null){
+            relayNotice.text="This browser link uses public relays only. Your custom relay will be skipped for this transfer."
+            relayNotice.setTextColor(ThemeTokens.warningText)
+            relayNotice.visibility=View.VISIBLE
+        } else if(!directHotspotJoin && browserPublic==null && savedNorm!=activeNorm){
+            val savedLabel=entryRelay.ifBlank{"public relays"}
+            val activeLabel=activeRelay.ifBlank{"public relays"}
+            relayNotice.text=if(isBasic)"This download needs a different connection setting. Ask the sender to send again."
+                else "This partial transfer used $savedLabel, which does not match your current relay ($activeLabel). Switch your relay in Settings → Relays to resume it."
+            relayNotice.setTextColor(ThemeTokens.warningText)
+            relayNotice.visibility=View.VISIBLE
+        } else {
+            relayNotice.visibility=View.GONE
+        }
+    }
+    updateResumeRelayNotice(initialDraft)
+    input.watchText{s->updateResumeRelayNotice(s?.toString().orEmpty())}
     val sasCheckbox=CheckBox(this).apply{
         text="Verify 2 code words before transfer (2FA)"
         isEnabled=!TransferService.isBusy()
@@ -395,10 +431,32 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
     crocHistoryDialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Continue download" else "Resume Croc receive")
         .setMessage(if(!canChange)"Ask the sender to share the original files with the original code." else if(isBasic)"Enter the sender’s current code to continue." else "Enter the sender’s current code. You’ll review any changes to the file list.")
         .setView(panel).setNegativeButton("Cancel",null).setPositiveButton(if(isBasic)"Continue" else "Resume"){_,_->
-            if(!ensureOnlineForTransfer(allowLanCroc))return@setPositiveButton
+            val rawInput=input.text.toString().trim()
+            val normalizedRaw=QrSharing.crocCommandCode(rawInput) ?: rawInput
+            val isJoinedNow=LocalWifiHandoff.isJoined()
+            val browserPublic=browserPublicRelayForLink(normalizedRaw)
+            val allowNow=if(isJoinedNow)true else if(browserPublic!=null)false else allowLanCroc
+            if(!ensureOnlineForTransfer(allowNow))return@setPositiveButton
             runCatching{
-                val entered=crocResumeCode(input.text.toString())
-                start(JSONObject(entry.toString()).put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",!isBasic && sasCheckbox.isChecked))
+                val nextConfig=JSONObject(entry.toString())
+                if(isJoinedNow){
+                    nextConfig.put("relay","").put("relayPassword","").remove("preferredPublicRelay")
+                } else if(browserPublic!=null){
+                    nextConfig.put("relay","").put("relayPassword","").put("preferredPublicRelay",browserPublic)
+                } else {
+                    val activeRelay=AppSettings.relay(this)
+                    val savedNorm=RelayRecovery.normalizeRelayForMatch(entryRelay)
+                    val activeNorm=RelayRecovery.normalizeRelayForMatch(activeRelay)
+                    if(savedNorm!=activeNorm){
+                        val savedLabel=entryRelay.ifBlank{"public relays"}
+                        val activeLabel=activeRelay.ifBlank{"public relays"}
+                        error(if(isBasic)"This download needs a different connection setting. Ask the sender to send again." else "This partial transfer used $savedLabel, which does not match your current relay ($activeLabel). Switch your relay in Settings → Relays to resume it.")
+                    }
+                    val customConfig=AppSettings.activeCustomRelayConfig(this).getOrThrow()
+                    nextConfig.put("relay",customConfig?.first.orEmpty()).put("relayPassword",customConfig?.second.orEmpty())
+                }
+                val entered=crocResumeCode(normalizedRaw)
+                start(nextConfig.put("code",entered).put("reviewCrocChanges",canChange).put("resumingCroc",true).put("confirmSas",!isBasic && sasCheckbox.isChecked))
             }.onFailure{alert(it.message ?: "Could not resume")}
         }.create().also{dialog->
             dialog.setCanceledOnTouchOutside(false)

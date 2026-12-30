@@ -615,8 +615,11 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             val paired = ev.optBoolean("paired")
             val autoAccept = ev.optBoolean("auto_accept")
             val customRelay = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
+            val browserPublicOverride = ev.optString("engine") == "croc" &&
+                AppSettings.relay(this).isNotEmpty() &&
+                browserPublicRelayForLink(ev.optString("secret_value")) != null
             val totalBytes = ev.optLong("total_bytes")
-            val canAuto = !isReplacementPrompt && paired && autoAccept && !customRelay && !needsHotspotJoin && !TransferService.isBusy() &&
+            val canAuto = !isReplacementPrompt && paired && autoAccept && !customRelay && !browserPublicOverride && !needsHotspotJoin && !TransferService.isBusy() &&
                 !configurationLocked() && hasEnoughFreeSpace(totalBytes)
             val didAuto = canAuto && acceptIncomingOffer(ev, auto = true)
             if (autoAccept) {
@@ -971,6 +974,10 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
     val paired = ev.optBoolean("paired")
     val sizeText = ev.optLong("total_bytes").takeIf { it > 0 }?.let { "\nSize: ${ProgressEvents.size(it)}" }.orEmpty()
         val customRelayWarn = ev.optString("engine") == "croc" && ev.optBoolean("uses_custom_relay")
+        val browserPublicOverride = ev.optString("engine") == "croc" &&
+            !AppSettings.isBasicProfile(this) &&
+            AppSettings.relay(this).isNotEmpty() &&
+            browserPublicRelayForLink(ev.optString("secret_value")) != null
         val localWifi = LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi"))
         val isBasic = AppSettings.isBasicProfile(this)
     val badge = if (paired) "Paired" else "Unpaired LAN"
@@ -1000,7 +1007,7 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
             setTextColor(ThemeTokens.textMuted)
         }
         pairingState.incomingExpiresView = expiresView
-        body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn || localWifi != null) 10 else 16) })
+        body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn || browserPublicOverride || localWifi != null) 10 else 16) })
         if (customRelayWarn) {
             body.addView(TextView(this).apply {
                 text = if (isBasic) {
@@ -1014,18 +1021,32 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
                 background = cardSurface(ThemeTokens.warningFill, radiusDp = 10)
             }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (localWifi != null) 10 else 16) })
         }
+        val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
+        if (browserPublicOverride && !needsHotspotJoin) {
+            body.addView(TextView(this).apply {
+                text = "This browser link uses public relays only. Your custom relay will be skipped for this transfer."
+                textSize = 12.5f
+                setTextColor(ThemeTokens.warningText)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = cardSurface(ThemeTokens.warningFill, radiusDp = 10)
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+        }
         var joinBtnRef: Button? = null
         var acceptBtnRef: Button? = null
-        val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
         if (needsHotspotJoin) {
             val joinLabel = if (isBasic) "Use fast direct Wi-Fi" else "Join direct Wi-Fi"
             body.addView(TextView(this).apply {
-                text = if (isBasic) {
+                val base = if (isBasic) {
                     "Faster direct Wi-Fi is available. Temporarily switches Wi-Fi for this transfer."
                 } else if (paired) {
                     "Direct Wi-Fi available (${localWifi.ssid}). Joining pauses regular Wi-Fi during this transfer."
                 } else {
                     "Unpaired device's direct Wi-Fi (${localWifi.ssid}). Joining pauses regular Wi-Fi during this transfer."
+                }
+                text = if (!isBasic && ev.optString("engine") == "croc" && AppSettings.relay(this@renderNextIncomingOfferIfIdle).isNotEmpty()) {
+                    "$base Connects directly to the sender over Wi-Fi — no relay server used."
+                } else {
+                    base
                 }
                 textSize = 12.5f
                 setTextColor(ThemeTokens.tone(MainActivity.ButtonTone.INFO).ink)

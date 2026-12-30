@@ -73,7 +73,7 @@ internal fun MainActivity.showEngineInfo(){
         }
 }
 internal fun MainActivity.showQuickActions(){
-    if(configurationLocked())return
+    if(panelConfigurationLocked())return
     if(quickPanel?.isShowing==true){quickPanel?.dismiss();return}
     val dialog=Dialog(this)
     val panel=LinearLayout(this).apply{
@@ -214,7 +214,7 @@ internal fun MainActivity.showQuickActions(){
     }
 }
 internal fun MainActivity.quickAction(action:Int){
-    require(!configurationLocked()){"Finish or stop the active transfer first"}
+    require(!panelConfigurationLocked()){"Finish or stop the active transfer first"}
     if(quickActionReturn==null){
         quickActionReturn=JSONObject()
             .put("tab",tab)
@@ -240,7 +240,7 @@ internal fun MainActivity.quickAction(action:Int){
     selectTab(targetTab)
 }
 internal fun MainActivity.returnFromQuickAction(){
-    require(!configurationLocked()){"Finish or stop the active transfer first"}
+    require(!panelConfigurationLocked()){"Finish or stop the active transfer first"}
     val saved=quickActionReturn ?: return
     quickActionReturn=null
     quickActionTargetTab=""
@@ -313,7 +313,7 @@ internal fun MainActivity.showResume(){
     if(saved.optBoolean("nativeReadyToSave")){start(saved);return}
     val savedRelay=saved.optString("relay").ifBlank{AppSettings.relay(this)}
     val allowOfflineCroc=NetworkStatus.allowsOfflineLanCroc(saved.optString("mode"),false,savedRelay) ||
-        (saved.optString("mode")=="Croc" && LocalWifiHandoff.isJoined() && savedRelay.isEmpty())
+        (saved.optString("mode")=="Croc" && LocalWifiHandoff.isJoined())
     if(!ensureOnlineForTransfer(allowOfflineCroc))return
     if(saved.optString("mode")=="Croc"){
         if(!saved.optBoolean("connectionRetained")){showCrocResume(saved);return}

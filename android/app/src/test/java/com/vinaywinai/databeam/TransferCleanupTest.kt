@@ -214,4 +214,30 @@ class TransferCleanupTest {
             File(ctx.filesDir,"compat-epoch").readText().trim(),
         )
     }
+
+    @Test fun clearCompletedPreservesUnsavedReceiveExport(){
+        val ctx=installFakeContext()
+        val unsavedId="rec_unsaved_1"
+        val savedId="rec_saved_1"
+        File(ctx.filesDir,"received/$unsavedId").apply{mkdirs()}.let{File(it,"file.bin").writeText("keep")}
+        val unsaved=org.json.JSONObject()
+            .put("id",unsavedId)
+            .put("action","receive")
+            .put("mode","Croc")
+            .put("status","complete")
+            .put("workingCleaned",false)
+        val saved=org.json.JSONObject()
+            .put("id",savedId)
+            .put("action","receive")
+            .put("mode","Croc")
+            .put("status","complete")
+            .put("workingCleaned",true)
+        assertTrue(TransferCleanup.record(ctx,unsaved,"complete",allowCap=false))
+        assertTrue(TransferCleanup.record(ctx,saved,"complete",allowCap=false))
+
+        val removed=TransferCleanup.clearCompleted(ctx,"receive")
+        assertEquals(1,removed)
+        assertTrue(File(ctx.filesDir,"transfer-records/$unsavedId.json").isFile)
+        assertFalse(File(ctx.filesDir,"transfer-records/$savedId.json").isFile)
+    }
 }

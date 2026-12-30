@@ -403,8 +403,6 @@ object LocalWifiHandoff {
                 if (gen != joinGeneration) {
                     false
                 } else {
-                    joined = true
-                    joinedInfo = info
                     // Bind inside the lock so leaveHotspot() cannot clear and then be overwritten.
                     runCatching { cm.bindProcessToNetwork(network) }
                     true
@@ -422,6 +420,16 @@ object LocalWifiHandoff {
                 }
                 return
             }
+            val stillCurrent = synchronized(lock) {
+                if (gen != joinGeneration) {
+                    false
+                } else {
+                    joined = true
+                    joinedInfo = info
+                    true
+                }
+            }
+            if (!stillCurrent) return
             mainHandler.post {
                 if (synchronized(lock) { gen == joinGeneration }) {
                     connectedDelivered.set(true)

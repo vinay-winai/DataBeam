@@ -408,7 +408,11 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             .setPositiveButton("Save",null)
             .create()
         customRelayDialog=dlg
-        dlg.setOnDismissListener{if(customRelayDialog===dlg)customRelayDialog=null}
+        var verifyCancelled:java.util.concurrent.atomic.AtomicBoolean?=null
+        dlg.setOnDismissListener{
+            verifyCancelled?.set(true)
+            if(customRelayDialog===dlg)customRelayDialog=null
+        }
         dlg.show()
         dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
             // Save-time verification is mandatory: pre-validate locally, then
@@ -437,7 +441,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             endpointInput.isEnabled=false;passwordInput.isEnabled=false;showPass.isEnabled=false;howToUse.isEnabled=false
             errorLabel.visibility=View.GONE
             val cancelled=java.util.concurrent.atomic.AtomicBoolean(false)
-            dlg.setOnDismissListener{cancelled.set(true)}
+            verifyCancelled=cancelled
             Thread{
                 val verified=RelayRecovery.verifyCustomRelayPassword(
                     endpoint,password,

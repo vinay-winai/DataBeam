@@ -381,6 +381,8 @@ object AppSettings {
                     }
                     return@updateStore
                 }
+                dupError="This saved relay no longer exists."
+                return@updateStore
             }
             val newId="relay-${java.util.UUID.randomUUID().toString().replace("-","").take(12)}"
             val created=SavedCustomCrocRelay(id=newId,endpoint=endpoint,password=password)
