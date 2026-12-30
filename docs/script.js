@@ -5,6 +5,7 @@ const FALLBACK_LATEST_RELEASE = {
     html_url: "https://github.com/vinay-winai/DataBeam/releases/latest",
     assets: [
         { name: "DataBeam_android-arm64.apk", browser_download_url: `${LATEST_DOWNLOAD_BASE}/DataBeam_android-arm64.apk` },
+        { name: "DataBeam_windows-x64-setup.exe", browser_download_url: `${LATEST_DOWNLOAD_BASE}/DataBeam_windows-x64-setup.exe` },
         { name: "databeam_windows-x64.exe", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_windows-x64.exe` },
         { name: "databeam_macos-universal.dmg", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_macos-universal.dmg` },
         { name: "databeam_macos-aarch64.dmg", browser_download_url: `${LATEST_DOWNLOAD_BASE}/databeam_macos-aarch64.dmg` },
@@ -139,6 +140,7 @@ function updateDownloadLinks() {
     if (!gReleaseData || !Array.isArray(gReleaseData.assets)) return;
 
     let windowsAsset = null;
+    let windowsInstallerAsset = null;
     let macUnivAsset = null;
     let macAarchAsset = null;
     let checksumsAsset = null;
@@ -150,7 +152,11 @@ function updateDownloadLinks() {
         const safeUrl = safeGithubUrl(asset.browser_download_url);
         if (!safeUrl) return;
         if (name.endsWith(".exe")) {
-            if (!windowsAsset || name === "databeam_windows-x64.exe") windowsAsset = safeUrl;
+            if (name.includes("setup")) {
+                if (!windowsInstallerAsset || name === "databeam_windows-x64-setup.exe") windowsInstallerAsset = safeUrl;
+            } else if (!windowsAsset || name === "databeam_windows-x64.exe") {
+                windowsAsset = safeUrl;
+            }
         } else if (name.includes("macos-universal")) {
             if (!macUnivAsset || name === "databeam_macos-universal.dmg") macUnivAsset = safeUrl;
         } else if (name.includes("macos-aarch64")) {
@@ -178,6 +184,8 @@ function updateDownloadLinks() {
     const releaseUrl = safeGithubUrl(gReleaseData.html_url) || FALLBACK_LATEST_RELEASE.html_url;
 
     document.getElementById("link-windows").href = windowsAsset || releaseUrl;
+    const winSetupLink = document.getElementById("link-windows-setup");
+    if (winSetupLink) winSetupLink.href = windowsInstallerAsset || releaseUrl;
     document.getElementById("link-mac").href = macUnivAsset || macAarchAsset || releaseUrl;
     const macArmLink = document.getElementById("link-mac-arm64");
     if (macArmLink) macArmLink.href = macAarchAsset || releaseUrl;

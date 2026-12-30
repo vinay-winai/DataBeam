@@ -2,7 +2,7 @@
 set -euo pipefail
 
 adb wait-for-device
-adb install -r -t android/app/build/outputs/apk/debug/app-debug.apk
+adb install -r -t -g android/app/build/outputs/apk/debug/app-debug.apk
 adb install -r -t android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell input keyevent 82
 adb shell wm dismiss-keyguard
