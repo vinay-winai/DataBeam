@@ -378,6 +378,7 @@ impl DataBeamApp {
             completed_at: None,
             elapsed_ms: None,
             route: None,
+            direct_link_kind: self.active_transfer_direct_kind.map(str::to_owned),
             sas_resume_token: (!self.is_basic_mode()
                 && self.selected_tool == SelectedTool::Croc
                 && !self.croc_browser_send)
@@ -418,7 +419,10 @@ impl DataBeamApp {
         }) {
             entry.route = Some(route);
         }
-        if let Some(start) = self.transfer_payload_start_time.or(self.transfer_start_time) {
+        if self.active_transfer_direct_kind.is_some() {
+            entry.direct_link_kind = self.active_transfer_direct_kind.map(str::to_owned);
+        }
+        if let Some(start) = self.transfer_payload_start_time {
             entry.elapsed_ms = Some(((self.animation_time - start).max(0.0) * 1000.0) as u64);
         }
         if complete {
@@ -1774,7 +1778,7 @@ impl DataBeamApp {
     /// End-to-end average speed over the actual payload transfer window
     /// (excluding prep and waiting-for-receiver time), like getcroc's Rate.
     pub(crate) fn average_transfer_speed_bps(&self) -> Option<f64> {
-        let start = self.transfer_payload_start_time.or(self.transfer_start_time)?;
+        let start = self.transfer_payload_start_time?;
         let end = self.transfer_end_time?;
         let secs = end - start;
         if secs <= 0.0 {

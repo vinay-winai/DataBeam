@@ -752,6 +752,7 @@ where
                 }
             });
             let mut cmd = make_command(code.as_deref(), effective_relay);
+            configure_child_death_signal(&mut cmd);
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(error) => {
@@ -759,6 +760,7 @@ where
                     return;
                 }
             };
+            assign_child_to_kill_job(&child);
             if let Ok(mut pid) = pid_handle.lock() {
                 *pid = Some(child.id());
                 // Cover cancellation between the pre-spawn check and publishing

@@ -242,6 +242,29 @@ object LocalWifiHandoff {
     fun localLanInfoJson(): JSONObject? =
         localLanIps().firstOrNull()?.let { JSONObject().put("host_ip", it) }
 
+    /** Format active LAN IPv4 interfaces as `name:index:ip,...` so Go's multicast
+     *  discovery can skip `net.Interfaces()` (blocked by Android 11+ SELinux netlinkrib). */
+    fun localMulticastInterfaces(): String {
+        val ifaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return ""
+        val entries = mutableListOf<String>()
+        while (ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement()
+            if (!nif.isUp || nif.isLoopback || !nif.supportsMulticast()) continue
+            val name = nif.name.lowercase()
+            if (isExcludedHotspotInterface(name)) continue
+            val idx = nif.index
+            if (idx <= 0) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr !is Inet4Address || addr.isLoopbackAddress || !addr.isSiteLocalAddress) continue
+                val ip = addr.hostAddress ?: continue
+                entries.add("${nif.name}:$idx:$ip")
+            }
+        }
+        return entries.joinToString(",")
+    }
+
     @Suppress("DEPRECATION")
     private fun extractCredentials(res: WifiManager.LocalOnlyHotspotReservation): Pair<String, String>? {
         return if (Build.VERSION.SDK_INT >= 30) {

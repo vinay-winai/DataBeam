@@ -877,9 +877,11 @@ pub(super) fn verify_custom_relay_password_with_dir(
     // reject data ports (banner "ok") even when the password is correct.
     cmd.env("DATABEAM_CROC_PROBE_BANNER", "1");
     cmd.arg("--out").arg(out_dir).stdin(Stdio::null()).current_dir(out_dir);
+    super::configure_child_death_signal(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|error| format!("Could not verify the relay password: {error}"))?;
+    super::assign_child_to_kill_job(&child);
     let child_pid = child.id();
     super::track_child_pid(child_pid);
     struct TrackedProbePid(u32);

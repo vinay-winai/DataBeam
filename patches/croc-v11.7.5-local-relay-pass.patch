@@ -42,6 +42,15 @@ diff --git a/src/croc/local_relay.go b/src/croc/local_relay.go
 diff --git a/src/croc/croc.go b/src/croc/croc.go
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
+@@ -1696,7 +1696,7 @@
+ 		settings.MulticastAddress = c.Options.MulticastAddress
+ 	}
+ 
+-	discoveries, err := peerdiscovery.Discover(settings)
++	discoveries, err := peerDiscover(settings)
+ 	log.Debugf("discoveries: %+v", discoveries)
+ 
+ 	if err != nil {
 @@ -1721,7 +1721,7 @@
  	}
  	localControlAddress := "127.0.0.1:" + c.localRelayPort
@@ -66,11 +75,12 @@ diff --git a/src/croc/croc.go b/src/croc/croc.go
  var (
 -	receivePeerDiscoveryTimeout   = 500 * time.Millisecond
 -	receivePeerDiscoveryTimeLimit = 200 * time.Millisecond
+-	peerDiscover                  = peerdiscovery.Discover
 +	receivePeerDiscoveryTimeout        = 500 * time.Millisecond
 +	receivePeerDiscoveryTimeLimit      = 200 * time.Millisecond
 +	receiveLocalPeerDiscoveryTimeout   = 3500 * time.Millisecond
 +	receiveLocalPeerDiscoveryTimeLimit = 3 * time.Second
- 	peerDiscover                  = peerdiscovery.Discover
++	peerDiscover                       = dataBeamDiscoverPeers
  )
  
 @@ -2429,22 +2431,28 @@
@@ -195,7 +205,7 @@ diff --git a/src/croc/local_relay_test.go b/src/croc/local_relay_test.go
  	"github.com/schollz/croc/v11/src/tcp"
  )
  
-@@ -143,6 +144,87 @@
+@@ -143,6 +144,106 @@
  	}
  	c.stop.Cancel()
  	waitForLocalRelayPortsReleased(t, ports)
@@ -233,6 +243,25 @@ diff --git a/src/croc/local_relay_test.go b/src/croc/local_relay_test.go
 +	addrs := discoveredRelayAddresses(found)
 +	if len(addrs) != 1 || addrs[0] != "192.168.1.64:9009" {
 +		t.Fatalf("discoveredRelayAddresses() = %v; want [192.168.1.64:9009]", addrs)
++	}
++}
++
++func TestParseAndroidLocalIfaces(t *testing.T) {
++	ifaces, localIPs := parseAndroidLocalIfaces("wlan0:23:192.168.1.53, bad, eth0:0:10.0.0.2, :5:10.0.0.3, tun0:9:not-an-ip, rmnet0:7:192.168.1.54")
++	if len(ifaces) != 2 {
++		t.Fatalf("len(ifaces) = %d; want 2 (%+v)", len(ifaces), ifaces)
++	}
++	if ifaces[0].Name != "wlan0" || ifaces[0].Index != 23 {
++		t.Fatalf("unexpected iface[0]: %+v", ifaces[0])
++	}
++	if ifaces[1].Name != "rmnet0" || ifaces[1].Index != 7 {
++		t.Fatalf("unexpected iface[1]: %+v", ifaces[1])
++	}
++	if _, ok := localIPs["192.168.1.53"]; !ok {
++		t.Fatalf("missing 192.168.1.53 in localIPs: %+v", localIPs)
++	}
++	if _, ok := localIPs["192.168.1.54"]; !ok {
++		t.Fatalf("missing 192.168.1.54 in localIPs: %+v", localIPs)
 +	}
 +}
 +
@@ -283,3 +312,205 @@ diff --git a/src/croc/local_relay_test.go b/src/croc/local_relay_test.go
  }
  
  func TestLocalRelayStartupWorkerFailureClosesGroup(t *testing.T) {
+diff --git a/src/croc/databeam_android_discovery.go b/src/croc/databeam_android_discovery.go
+new file mode 100644
+--- /dev/null
++++ b/src/croc/databeam_android_discovery.go
+@@ -0,0 +1,197 @@
++package croc
++
++import (
++	"bytes"
++	"net"
++	"os"
++	"runtime"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/schollz/peerdiscovery"
++	"golang.org/x/net/ipv4"
++)
++
++func dataBeamDiscoverPeers(settings ...peerdiscovery.Settings) ([]peerdiscovery.Discovered, error) {
++	if runtime.GOOS == "android" {
++		if len(settings) == 0 {
++			return nil, nil
++		}
++		return dataBeamAndroidDiscover(settings[0])
++	}
++	return peerdiscovery.Discover(settings...)
++}
++
++// parseAndroidLocalIfaces parses `name:index:ip,...` exported by Kotlin's
++// NetworkInterface API so Android 11+ avoids Go's SELinux-blocked netlinkrib.
++func parseAndroidLocalIfaces(raw string) ([]net.Interface, map[string]struct{}) {
++	localIPs := map[string]struct{}{
++		"127.0.0.1": {},
++		"::1":       {},
++		"localhost": {},
++	}
++	var ifaces []net.Interface
++	seenIndex := make(map[int]struct{})
++	for _, part := range strings.Split(raw, ",") {
++		fields := strings.Split(strings.TrimSpace(part), ":")
++		if len(fields) != 3 {
++			continue
++		}
++		name := strings.TrimSpace(fields[0])
++		idx, err := strconv.Atoi(strings.TrimSpace(fields[1]))
++		ipStr := strings.TrimSpace(fields[2])
++		ip := net.ParseIP(ipStr)
++		if name == "" || err != nil || idx <= 0 || ip == nil || ip.To4() == nil {
++			continue
++		}
++		localIPs[ip.String()] = struct{}{}
++		if _, ok := seenIndex[idx]; !ok {
++			seenIndex[idx] = struct{}{}
++			ifaces = append(ifaces, net.Interface{
++				Index: idx,
++				Name:  name,
++				Flags: net.FlagUp | net.FlagMulticast,
++			})
++		}
++	}
++	return ifaces, localIPs
++}
++
++func dataBeamAndroidDiscover(s peerdiscovery.Settings) ([]peerdiscovery.Discovered, error) {
++	if s.IPVersion == peerdiscovery.IPv6 {
++		return peerdiscovery.Discover(s)
++	}
++	portStr := s.Port
++	if portStr == "" {
++		portStr = "9999"
++	}
++	portNum, err := strconv.Atoi(portStr)
++	if err != nil {
++		return nil, err
++	}
++	mcastAddr := s.MulticastAddress
++	if mcastAddr == "" {
++		mcastAddr = "239.255.255.250"
++	}
++	groupIP := net.ParseIP(mcastAddr).To4()
++	if groupIP == nil {
++		return nil, nil
++	}
++	delay := s.Delay
++	if delay <= 0 {
++		delay = 20 * time.Millisecond
++	}
++	timeLimit := s.TimeLimit
++	if timeLimit == 0 {
++		timeLimit = 10 * time.Second
++	}
++	payload := s.Payload
++	if len(payload) == 0 {
++		payload = []byte("ok")
++	}
++
++	ifaces, localIPs := parseAndroidLocalIfaces(os.Getenv("DATABEAM_ANDROID_LOCAL_IFACES"))
++	conn, err := net.ListenPacket("udp4", net.JoinHostPort(mcastAddr, portStr))
++	if err != nil {
++		return nil, err
++	}
++	defer conn.Close()
++
++	p4 := ipv4.NewPacketConn(conn)
++	dst := &net.UDPAddr{IP: groupIP, Port: portNum}
++	if len(ifaces) == 0 {
++		_ = p4.JoinGroup(nil, dst)
++	} else {
++		for i := range ifaces {
++			_ = p4.JoinGroup(&ifaces[i], dst)
++		}
++	}
++
++	var (
++		mu       sync.Mutex
++		received = make(map[string][]byte)
++	)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		buf := make([]byte, 2048)
++		for {
++			n, src, readErr := conn.ReadFrom(buf)
++			if readErr != nil {
++				return
++			}
++			host, _, splitErr := net.SplitHostPort(src.String())
++			if splitErr != nil {
++				continue
++			}
++			if !s.AllowSelf {
++				if _, isSelf := localIPs[host]; isSelf {
++					continue
++				}
++			}
++			// Ignore unrelated SSDP traffic (routers/TVs) on 239.255.255.250:9999
++			// so Limit=1 does not exit before the Croc peer responds.
++			if !bytes.HasPrefix(buf[:n], []byte("croc")) && !bytes.HasPrefix(buf[:n], []byte("ok")) {
++				continue
++			}
++			cp := make([]byte, n)
++			copy(cp, buf[:n])
++			mu.Lock()
++			received[host] = cp
++			count := len(received)
++			mu.Unlock()
++			if s.Limit > 0 && count >= s.Limit {
++				return
++			}
++		}
++	}()
++
++	send := func() {
++		if s.DisableBroadcast {
++			return
++		}
++		_ = p4.SetMulticastTTL(2)
++		if len(ifaces) == 0 {
++			_, _ = p4.WriteTo(payload, nil, dst)
++			return
++		}
++		for i := range ifaces {
++			if err := p4.SetMulticastInterface(&ifaces[i]); err == nil {
++				_, _ = p4.WriteTo(payload, nil, dst)
++			}
++		}
++	}
++
++	ticker := time.NewTicker(delay)
++	defer ticker.Stop()
++	start := time.Now()
++	for {
++		mu.Lock()
++		count := len(received)
++		mu.Unlock()
++		if s.Limit > 0 && count >= s.Limit {
++			break
++		}
++		send()
++		select {
++		case <-s.StopChan:
++			goto finish
++		case <-done:
++			goto finish
++		case <-ticker.C:
++		}
++		if timeLimit > 0 && time.Since(start) > timeLimit {
++			break
++		}
++	}
++finish:
++	mu.Lock()
++	out := make([]peerdiscovery.Discovered, 0, len(received))
++	for ip, data := range received {
++		out = append(out, peerdiscovery.Discovered{Address: ip, Payload: data})
++	}
++	mu.Unlock()
++	return out, nil
++}

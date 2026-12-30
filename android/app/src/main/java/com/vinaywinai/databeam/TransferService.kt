@@ -1375,6 +1375,9 @@ class TransferService : Service() {
             builder=ProcessBuilder(command).directory(output)
             CrocCommand.applyBaseEnvironment(builder.environment(),code,relayPassword,filesDir,cacheDir)
             builder.environment().putAll(mapOf("DATABEAM_CROC_SAS_GATE" to "1","DATABEAM_CROC_RECONNECT_TIMEOUT_MS" to connectionWaitMs.toString(),"DATABEAM_LOCAL_VPN" to localVpnEnv,"DATABEAM_ALLOW_PEER_VPN_WAIT" to allowPeerVpnEnv))
+            LocalWifiHandoff.localMulticastInterfaces().takeIf{it.isNotEmpty()}?.let{
+                builder.environment()["DATABEAM_ANDROID_LOCAL_IFACES"]=it
+            }
             localRelayPass?.let{builder.environment()["DATABEAM_CROC_LOCAL_RELAY_PASS"]=it}
             textFile?.let{builder.environment()["DATABEAM_CROC_TEXT_FILE"]=it.absolutePath}
             if(c.optString("mode")=="Croc" && !c.optBoolean("browserSend") && c.optBoolean("confirmSas")){

@@ -137,9 +137,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 "$mode · $state$progress"
             }
         }
-        val metaList=if(isBasic){
-            entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()
-        }else if(historyDirection=="send"){
+        val metaList=if(historyDirection=="send"){
             historyDetailsWithFallback(entry)
         } else if(complete) details else emptyList()
         val card=LinearLayout(this).apply{
@@ -224,7 +222,7 @@ internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObj
     val mode=entry.optString("mode")
     val isBasic=AppSettings.isBasicProfile(this)
     val active=entry.optString("status") in listOf("running","stopping")
-    val details=if(isBasic) entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList() else historyDetailsWithFallback(entry)
+    val details=historyDetailsWithFallback(entry)
     val summary=if(isBasic) listOf(TransferLabels.basicTitle(entry),TransferLabels.basicMessage(entry))+details else listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
     val isSendText=entry.optBoolean("isText") || entry.optString("text").isNotEmpty()
     if(isSendText){
@@ -278,7 +276,8 @@ internal fun MainActivity.showSendHistoryEntry(entry:JSONObject,titleOf:(JSONObj
 internal fun MainActivity.crocHistoryDetails(entry:JSONObject):List<String> = buildList {
     entry.optLong("completedAt").takeIf{it>0L}?.let{add(formatTimestamp(it))}
     TransferTiming.elapsedText(entry).takeIf(String::isNotBlank)?.let(::add)
-    entry.optString("route").takeIf(TransferRoute::isKnown)?.let{add(TransferRoute.label(listOf(it)))}
+    TransferTiming.averageText(entry).takeIf(String::isNotBlank)?.let(::add)
+    TransferRoute.historyRouteText(entry)?.let(::add)
 }
 
 internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->Unit)?=null){
@@ -288,7 +287,7 @@ internal fun MainActivity.showCrocHistoryEntry(entry:JSONObject,onChanged:(()->U
     val active=entry.optString("status") in listOf("running","stopping") || entry.optBoolean("connectionRetained")
     val wrapper=TransferCleanup.receiveWrapper(entry)
     val availableFolder=wrapper.takeUnless{entry.optBoolean("crocMoved") || entry.optBoolean("nativeMoved")}.orEmpty()
-    val details=if(isBasic) entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList() else crocHistoryDetails(entry)
+    val details=if(complete) crocHistoryDetails(entry).ifEmpty{entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()} else entry.optLong("updatedAt").takeIf{it>0L}?.let{listOf(formatTimestamp(it))} ?: emptyList()
     val summary=if(isBasic) listOf(TransferLabels.basicTitle(entry),TransferLabels.basicMessage(entry))+details else listOf(TransferLabels.title(entry),TransferLabels.message(entry))+details
     if(entry.optBoolean("isText")){
         val id=entry.optString("id")

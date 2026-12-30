@@ -1067,12 +1067,13 @@ fn average_speed_uses_payload_window() {
     let avg = app.average_transfer_speed_bps().expect("avg speed");
     assert!((avg - 600_700_000.0 / 120.0).abs() < 1.0);
 
-    // Falls back to the session start when no payload timestamp exists.
+    // Without an observed payload start, omit average speed instead of
+    // counting prep or waiting-for-receiver time.
     let mut app = DataBeamApp::default();
     app.transfer_start_time = Some(0.0);
     app.transfer_end_time = Some(10.0);
     app.transfer_done_bytes = Some(1000);
-    assert!((app.average_transfer_speed_bps().unwrap() - 100.0).abs() < 1e-6);
+    assert!(app.average_transfer_speed_bps().is_none());
 
     assert!(DataBeamApp::default().average_transfer_speed_bps().is_none());
 }
@@ -1675,8 +1676,12 @@ fn croc_route_events_override_the_initial_direction_and_follow_upgrades() {
         app.poll_transfer();
         assert_eq!(app.croc_route, route);
     }
-    assert!(DataBeamApp::format_history_metadata(None, None, Some(CrocRoute::Derp)).contains("DERP relay"));
-    assert!(DataBeamApp::format_history_metadata(None, None, Some(CrocRoute::Relay)).contains("Relay"));
+    assert!(DataBeamApp::format_history_metadata(None, None, None, Some(CrocRoute::Derp), None).contains("DERP relay"));
+    assert!(DataBeamApp::format_history_metadata(None, None, None, Some(CrocRoute::Relay), None).contains("Relay"));
+    let lan_meta = DataBeamApp::format_history_metadata(None, Some(2000), Some(4096), Some(CrocRoute::Direct), Some("Offline LAN"));
+    assert!(lan_meta.contains("Avg 2.0 KB/s"), "expected avg speed in {lan_meta}");
+    assert!(lan_meta.contains("Direct · Offline LAN"), "expected route + link kind in {lan_meta}");
+    assert_eq!(DataBeamApp::format_history_metadata(None, None, None, None, Some("Hotspot")), "Hotspot");
 }
 
 #[test]
@@ -5897,6 +5902,7 @@ fn basic_mode_reopened_send_history_and_backup_failover_e2e() {
         completed_at: None,
         elapsed_ms: None,
         route: None,
+        direct_link_kind: None,
         sas_resume_token: None,
         error: "Custom relay x:9009 requires a relay password".to_string(),
     };
@@ -6122,6 +6128,7 @@ fn basic_mode_live_transfer_e2e() {
             confirm_sas: recv_confirm_sas,
             ..Default::default()
         },
+        None,
         None,
     )
     .unwrap();

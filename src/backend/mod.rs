@@ -707,3 +707,67 @@ pub(crate) fn kill_all_tracked_children() {
     }
 }
 
+/// Bind a spawned child to a process-lifetime Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so Windows kills orphaned children even
+/// on crashes, Ctrl+C, or Task Manager termination.
+#[cfg(windows)]
+pub(super) fn assign_child_to_kill_job(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(handle);
+            return 0;
+        }
+        handle as usize
+    });
+    if job != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(job as HANDLE, child.as_raw_handle() as HANDLE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn assign_child_to_kill_job(_child: &std::process::Child) {}
+
+/// Ask Linux to deliver SIGTERM to a spawned child if its spawning parent
+/// process/thread dies abruptly (e.g. SIGKILL, crash, or terminal close).
+#[cfg(target_os = "linux")]
+pub(super) fn configure_child_death_signal(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn configure_child_death_signal(_cmd: &mut Command) {}
+

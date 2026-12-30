@@ -125,7 +125,9 @@ impl DataBeamApp {
                                     p,
                                     entry.completed_at,
                                     entry.elapsed_ms,
-                                    if is_basic { None } else { entry.route },
+                                    (entry.total > 0).then_some(entry.total),
+                                    entry.route,
+                                    entry.direct_link_kind.as_deref(),
                                 );
                             }
                             if !entry.complete && !entry.error.is_empty() {
@@ -202,7 +204,9 @@ impl DataBeamApp {
                                 p,
                                 entry.completed_at.or(Some(entry.updated)),
                                 entry.elapsed_ms,
-                                if is_basic { None } else { entry.route },
+                                (entry.complete && entry.total > 0).then_some(entry.total),
+                                entry.route,
+                                entry.direct_link_kind.as_deref(),
                             );
                             if !entry.complete && !entry.error.is_empty() {
                                 let err_text = if is_basic { Self::basic_error_text(&entry.error, false) } else { entry.error.as_str() };
@@ -746,9 +750,11 @@ impl DataBeamApp {
         p: Palette,
         at: Option<u64>,
         elapsed_ms: Option<u64>,
+        total_bytes: Option<u64>,
         route: Option<CrocRoute>,
+        direct_link_kind: Option<&str>,
     ) {
-        let meta = Self::format_history_metadata(at, elapsed_ms, route);
+        let meta = Self::format_history_metadata(at, elapsed_ms, total_bytes, route, direct_link_kind);
         if !meta.is_empty() {
             ui.label(RichText::new(meta).color(p.text_muted).size(11.5));
         }
@@ -803,6 +809,13 @@ impl DataBeamApp {
                 ..Default::default()
             },
             None,
+            if self.pairing.active_local_wifi.is_some() {
+                Some("Hotspot".to_owned())
+            } else if req.local_only {
+                Some("Offline LAN".to_owned())
+            } else {
+                None
+            },
         ) {
             Ok((rx, handle)) => {
                 self.switch_tool(SelectedTool::Croc);

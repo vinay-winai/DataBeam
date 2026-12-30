@@ -61,6 +61,20 @@ object TransferRoute {
         else -> ""
     }
 
+    fun historyRouteText(s:org.json.JSONObject):String? {
+        val suffix=directLinkSuffix(s)
+        val routeLabel=s.optString("route").takeIf(::isKnown)?.let{label(listOf(it))}
+            ?: s.optJSONObject("lastSenderRoutes")?.let{last->
+                val values=last.keys().asSequence().map{last.optString(it)}.filter(::isKnown).toList()
+                if(values.isNotEmpty()) label(values) else null
+            }
+        return when {
+            routeLabel!=null -> "$routeLabel$suffix"
+            suffix.isNotEmpty() -> suffix.removePrefix(" · ")
+            else -> null
+        }
+    }
+
     fun connectionSummary(s:org.json.JSONObject):String? {
         val receiving=s.optString("action")=="receive"
         val running=s.optString("status")=="running"

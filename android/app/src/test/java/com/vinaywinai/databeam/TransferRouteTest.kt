@@ -99,5 +99,9 @@ class TransferRouteTest {
         assertEquals("Connection · Connecting… · Offline LAN", TransferRoute.connectionSummary(org.json.JSONObject().put("action","receive").put("mode","Croc").put("status","running").put("directLinkKind","offline_lan")))
         assertEquals("Connection used · Hotspot", TransferRoute.connectionSummary(org.json.JSONObject().put("action","receive").put("mode","Croc").put("status","complete").put("directLinkKind","hotspot")))
         assertEquals("Connection used · Direct · Offline LAN", TransferRoute.connectionSummary(org.json.JSONObject().put("action","send").put("mode","Sendme").put("status","complete").put("localOnly",true).put("lastSenderRoutes",org.json.JSONObject().put("p1","direct"))))
+        assertEquals("Direct · Offline LAN", TransferRoute.historyRouteText(org.json.JSONObject().put("route","direct").put("directLinkKind","offline_lan")))
+        assertEquals("Hotspot", TransferRoute.historyRouteText(org.json.JSONObject().put("directLinkKind","hotspot")))
+        assertEquals("Direct · Offline LAN", TransferRoute.historyRouteText(org.json.JSONObject().put("localOnly",true).put("lastSenderRoutes",org.json.JSONObject().put("p1","direct"))))
+        assertNull(TransferRoute.historyRouteText(org.json.JSONObject()))
     }
 }

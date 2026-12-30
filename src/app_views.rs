@@ -457,7 +457,9 @@ impl DataBeamApp {
     pub(crate) fn format_history_metadata(
         timestamp: Option<u64>,
         elapsed_ms: Option<u64>,
+        total_bytes: Option<u64>,
         route: Option<CrocRoute>,
+        direct_link_kind: Option<&str>,
     ) -> String {
         let mut info = Vec::new();
         if let Some(date) = timestamp
@@ -474,16 +476,23 @@ impl DataBeamApp {
                 seconds / 60 % 60,
                 seconds % 60
             ));
-        }
-        if let Some(route) = route {
-            info.push(
-                match route {
-                    CrocRoute::Direct => "Direct",
-                    CrocRoute::Derp => "DERP relay",
-                    CrocRoute::Relay => "Relay",
+            if let Some(total) = total_bytes.filter(|&b| b > 0 && ms > 0) {
+                let bps = (total as f64 / (ms as f64 / 1000.0)).round() as u64;
+                if bps > 0 {
+                    info.push(format!("Avg {}/s", format_file_size(bps)));
                 }
-                .to_owned(),
-            );
+            }
+        }
+        let route_label = route.map(|r| match r {
+            CrocRoute::Direct => "Direct",
+            CrocRoute::Derp => "DERP relay",
+            CrocRoute::Relay => "Relay",
+        });
+        match (route_label, direct_link_kind) {
+            (Some(r), Some(kind)) => info.push(format!("{r} · {kind}")),
+            (Some(r), None) => info.push(r.to_owned()),
+            (None, Some(kind)) => info.push(kind.to_owned()),
+            (None, None) => {}
         }
         info.join(" · ")
     }
@@ -649,6 +658,8 @@ impl DataBeamApp {
                     let p = Palette::for_ui(ui);
                     let meta = Self::format_history_metadata(
                         Some(prompt.created_at_epoch_secs),
+                        None,
+                        None,
                         None,
                         None,
                     );

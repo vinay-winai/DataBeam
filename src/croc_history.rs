@@ -215,6 +215,8 @@ pub struct ReceiveEntry {
     pub elapsed_ms: Option<u64>,
     #[serde(default)]
     pub route: Option<CrocRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_link_kind: Option<String>,
     #[serde(default)]
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +277,8 @@ pub struct SendEntry {
     pub elapsed_ms: Option<u64>,
     #[serde(default)]
     pub route: Option<CrocRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_link_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sas_resume_token: Option<String>,
     #[serde(default)]
@@ -614,6 +618,7 @@ pub fn remember_native(
         completed_at: None,
         elapsed_ms: None,
         route: None,
+        direct_link_kind: None,
         name: String::new(),
         sas_resume_token: None,
         relay: None,
@@ -1253,6 +1258,7 @@ pub fn start(
     unwrap_on_save: bool,
     mut opts: CrocReceiveOptions,
     relay_pin: Option<String>,
+    direct_link_kind: Option<String>,
 ) -> io::Result<(mpsc::Receiver<TransferMsg>, ProcessHandle)> {
     let code = std::mem::take(&mut opts.code);
     let connection_wait = *opts
@@ -1267,6 +1273,9 @@ pub fn start(
         Some(mut entry) if valid_id(&entry.id) && !entry.complete => {
             if !entry.ready_to_save {
                 entry.unwrap_on_save = unwrap_on_save;
+                if direct_link_kind.is_some() {
+                    entry.direct_link_kind = direct_link_kind;
+                }
             }
             entry
         }
@@ -1292,6 +1301,7 @@ pub fn start(
                 completed_at: None,
                 elapsed_ms: None,
                 route: None,
+                direct_link_kind,
                 name: String::new(),
                 sas_resume_token: None,
                 relay: relay_pin,
@@ -1639,6 +1649,7 @@ mod tests {
             completed_at: None,
             elapsed_ms: None,
             route: None,
+            direct_link_kind: None,
             name: String::new(),
             sas_resume_token: None,
             relay: None,
@@ -1759,6 +1770,7 @@ mod tests {
             false,
             CrocReceiveOptions { code, ..Default::default() },
             None,
+            None,
         )
         .unwrap();
         let _receiver = CancelOnDrop(receiver);
@@ -1839,6 +1851,7 @@ mod tests {
             None,
             false,
             CrocReceiveOptions { code, ..Default::default() },
+            None,
             None,
         )
         .unwrap();
@@ -1928,6 +1941,7 @@ mod tests {
                 ..Default::default()
             },
             None,
+            None,
         )
         .unwrap();
         let r1_guard = CancelOnDrop(r1);
@@ -1994,6 +2008,7 @@ mod tests {
                 confirm_sas: true,
                 ..Default::default()
             },
+            None,
             None,
         )
         .unwrap();
@@ -2369,6 +2384,7 @@ mod tests {
             false,
             CrocReceiveOptions { code: "other-code".into(), ..Default::default() },
             None,
+            None,
         ) else {
             panic!("completed entry should not resume");
         };
@@ -2386,6 +2402,7 @@ mod tests {
             Some(invalid),
             false,
             CrocReceiveOptions { code: "c".into(), ..Default::default() },
+            None,
             None,
         ) else {
             panic!("invalid id should not resume");
@@ -2679,6 +2696,7 @@ mod tests {
             None,
             true,
             CrocReceiveOptions { code: "test-word-code".into(), ..Default::default() },
+            None,
             None,
         )
         .unwrap();

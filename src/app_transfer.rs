@@ -652,6 +652,9 @@ impl DataBeamApp {
             SendmeRoute::Direct => CrocRoute::Direct,
             SendmeRoute::Relay | SendmeRoute::DirectAndRelay => CrocRoute::Relay,
         });
+        if self.active_transfer_direct_kind.is_some() {
+            entry.direct_link_kind = self.active_transfer_direct_kind.map(str::to_owned);
+        }
         let finished = output.is_some();
         let result = match output {
             Some((path, wrapped)) => {
@@ -1471,7 +1474,11 @@ impl DataBeamApp {
     }
 
     pub(crate) fn transfer_elapsed_secs(&self) -> Option<f64> {
-        let start = self.transfer_payload_start_time.or(self.transfer_start_time)?;
+        let start = if matches!(self.transfer_state, TransferState::Completed) {
+            self.transfer_payload_start_time?
+        } else {
+            self.transfer_payload_start_time.or(self.transfer_start_time)?
+        };
         let end = self.transfer_end_time.unwrap_or(self.animation_time);
         Some((end - start).max(0.0))
     }
@@ -3305,6 +3312,7 @@ impl DataBeamApp {
                             } else {
                                 recorded_relay
                             },
+                            self.active_transfer_direct_kind.map(str::to_owned),
                         )
                     });
                 match result {
