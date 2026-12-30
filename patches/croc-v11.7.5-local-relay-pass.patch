@@ -145,7 +145,17 @@ diff --git a/src/croc/croc.go b/src/croc/croc.go
 diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
 --- a/src/croc/relay_dial.go
 +++ b/src/croc/relay_dial.go
-@@ -166,18 +166,36 @@
+@@ -19,5 +19,9 @@
+ const (
+ 	relayHappyEyeballsDelay = 50 * time.Millisecond
+ 	relayDiscoveryStagger   = 75 * time.Millisecond
+ )
++
++var (
++	relayControlHandshakeTimeout = 12 * time.Second
++)
+ 
+@@ -166,18 +170,36 @@
  		// Probe candidate data ports in a disposable room before dialing the
  		// real room so we don't hold an unused control socket open during probing.
  		var ok bool
@@ -194,6 +204,89 @@ diff --git a/src/croc/relay_dial.go b/src/croc/relay_dial.go
  		if !ok {
  			if ctxErr := ctx.Err(); ctxErr != nil {
  				return relayControlResult{}, ctxErr
+@@ -187,16 +209,30 @@
+ 	} else {
+ 		connection, address, err = raceRelayTCP(ctx, addresses, 12*time.Second, relayHappyEyeballsDelay)
+ 		if err != nil {
+ 			return relayControlResult{}, err
+ 		}
+ 	}
+-	stopClose := context.AfterFunc(ctx, connection.Close)
++	handshakeCtx := ctx
++	cancelHandshake := func() {}
++	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
++		handshakeCtx, cancelHandshake = context.WithTimeout(ctx, relayControlHandshakeTimeout)
++	}
++	stopClose := context.AfterFunc(handshakeCtx, connection.Close)
+ 	banner, externalIP, capability, err := tcp.HandshakeTCPServerCapability(connection, c.Options.RelayPassword, c.Options.RoomName)
+ 	closeStopped := stopClose()
++	handshakeErr := handshakeCtx.Err()
++	cancelHandshake()
+ 	if ctxErr := ctx.Err(); ctxErr != nil {
+ 		connection.Close()
+ 		return relayControlResult{}, ctxErr
+ 	}
++	if handshakeErr != nil {
++		connection.Close()
++		if errors.Is(handshakeErr, context.DeadlineExceeded) {
++			return relayControlResult{}, fmt.Errorf("relay handshake failed: i/o timeout: %w", handshakeErr)
++		}
++		return relayControlResult{}, handshakeErr
++	}
+ 	if err != nil {
+ 		connection.Close()
+ 		return relayControlResult{}, err
+diff --git a/src/croc/relay_dial_test.go b/src/croc/relay_dial_test.go
+--- a/src/croc/relay_dial_test.go
++++ b/src/croc/relay_dial_test.go
+@@ -203,6 +203,47 @@
+ 	case <-time.After(time.Second):
+ 		t.Fatal("canceled relay handshake remained blocked")
+ 	}
+ }
++
++func TestRelayControlTimesOutPendingHandshake(t *testing.T) {
++	prev := relayControlHandshakeTimeout
++	relayControlHandshakeTimeout = 80 * time.Millisecond
++	t.Cleanup(func() { relayControlHandshakeTimeout = prev })
++
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	accepted := make(chan net.Conn, 1)
++	go func() {
++		connection, acceptErr := listener.Accept()
++		if acceptErr == nil {
++			accepted <- connection
++		}
++	}()
++
++	client := &Client{Options: Options{RelayPassword: "pass", RoomName: "room"}}
++	result := make(chan error, 1)
++	go func() {
++		_, connectErr := client.connectRelayControlContext(context.Background(), listener.Addr().String())
++		result <- connectErr
++	}()
++	var serverConnection net.Conn
++	select {
++	case serverConnection = <-accepted:
++		defer serverConnection.Close()
++	case <-time.After(time.Second):
++		t.Fatal("relay handshake was not started")
++	}
++	select {
++	case err := <-result:
++		if !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("pending relay handshake did not time out")
++	}
++}
+ 
+ func TestNormalizeRelayAddress(t *testing.T) {
 diff --git a/src/croc/local_relay_test.go b/src/croc/local_relay_test.go
 --- a/src/croc/local_relay_test.go
 +++ b/src/croc/local_relay_test.go
