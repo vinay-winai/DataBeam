@@ -2431,8 +2431,12 @@ class MainActivity:ComponentActivity() {
                 if(same || changedSendme){
                     val resumed=TransferCleanup.recoverEasyReceive(this,state)
                     if(effectiveMode=="Sendme"){
-                        if(changedSendme)resumed.put("previousTicket",old)
-                        resumed.put("ticket",entered)
+                        if(changedSendme){
+                            resumed.put("ticket",old)
+                            resumed.put("candidateTicket",entered)
+                        } else {
+                            resumed.put("ticket",entered)
+                        }
                     }
                     if(effectiveMode=="EasySendMe")EasyReceive.reuseSavedTicket(resumed,NativeBridge::hash)
                     if(effectiveMode=="Croc"){

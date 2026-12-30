@@ -7,9 +7,17 @@ use std::time::Instant;
 use sendme_native::core::receive::TICKET_VERIFICATION_GUIDANCE;
 
 impl DataBeamApp {
+    fn cancel_sendme_diff_job(&mut self) {
+        if let Some(job) = self.sendme_diff_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.pending_sendme_review = None;
+    }
+
     pub(crate) fn cancel_transfer(&mut self) {
         self.sas_reject_deadline = None;
         self.history_review_entry = None;
+        self.cancel_sendme_diff_job();
         self.eazysendme_retry_confirm_sas = false;
         self.pairing.active_paired_offer = None;
         self.pairing.pending_active_paired_offer = None;
@@ -269,6 +277,7 @@ impl DataBeamApp {
         self.invalidate_history_cache();
         self.respond_croc_sas_prompt(false);
         self.croc_partial_prompt = None;
+        self.cancel_sendme_diff_job();
         self.eazysendme_confirm_sas = false;
         if let Some(handle) = &self.transfer_handle {
             handle.request_cancel();
@@ -2168,6 +2177,7 @@ impl DataBeamApp {
                                                                     cancel,
                                                                     rx,
                                                                 });
+                                                                self.ticket_verification_deadline = None;
                                                                 self.transfer_log.push("Checking file changes against saved partial download...".to_string());
                                                                 self.ticket_verification_status = "Checking updated files";
                                                                 return;
@@ -3429,6 +3439,7 @@ impl DataBeamApp {
                         cancel,
                         rx,
                     });
+                    self.ticket_verification_deadline = None;
                     self.transfer_state = TransferState::Running;
                     self.transfer_phase = TransferPhase::Preparing;
                     self.ticket_verification_status = "Checking updated files";
@@ -3700,7 +3711,7 @@ impl DataBeamApp {
         }
         if let Some(job) = self.sendme_diff_job.take() {
             match job.rx.try_recv() {
-                Ok(Ok(Some(diff))) if diff.has_changes() => {
+                Ok(Ok(Some(diff))) if diff.has_changes() && diff.has_overlap() => {
                     self.ticket_verification_deadline = None;
                     self.pending_sendme_review = Some(PendingSendmeReview {
                         tool: job.tool,

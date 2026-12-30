@@ -487,6 +487,9 @@ impl DataBeamApp {
                         let expected = native_ticket_to_hex_hash(&review.old_ticket).unwrap_or_default();
                         self.require_fresh_easy_ticket(expected, "Kept your existing partial files.");
                     } else {
+                        self.transfer_code = None;
+                        self.ticket_verification_deadline = None;
+                        self.transfer_phase = TransferPhase::Preparing;
                         self.transfer_state = TransferState::Idle;
                         self.show_toast("Kept your existing partial files.".to_string(), ACCENT_BLUE);
                     }

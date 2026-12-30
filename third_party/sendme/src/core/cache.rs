@@ -7,7 +7,7 @@ use iroh_blobs::{
     protocol::{ChunkRanges, ChunkRangesExt, ChunkRangesSeq, GetRequest},
     store::mem::MemStore,
     ticket::BlobTicket,
-    Hash, HashAndFormat,
+    BlobFormat, Hash, HashAndFormat,
 };
 
 const MAX_PREVIEW_METADATA_BYTES: u64 = 16 * 1024 * 1024;
@@ -46,6 +46,10 @@ pub struct CollectionDiff {
 impl CollectionDiff {
     pub fn has_changes(&self) -> bool {
         !self.replaced.is_empty() || !self.added.is_empty() || !self.removed.is_empty()
+    }
+
+    pub fn has_overlap(&self) -> bool {
+        self.unchanged_count > 0 || !self.replaced.is_empty()
     }
 }
 
@@ -102,7 +106,10 @@ pub async fn preview_collection_diff(
 ) -> anyhow::Result<Option<CollectionDiff>> {
     let old = BlobTicket::from_str(old_ticket)?;
     let new = BlobTicket::from_str(new_ticket)?;
-    if old.hash() == new.hash() {
+    if old.hash() == new.hash()
+        || old.format() != BlobFormat::HashSeq
+        || new.format() != BlobFormat::HashSeq
+    {
         return Ok(None);
     }
     let old_dir = blob_dir.join(format!(".sendme-recv-{}", old.hash().to_hex()));
@@ -237,7 +244,8 @@ pub async fn preview_collection_diff(
         _ = cancelled => Err(anyhow::anyhow!("Operation cancelled")),
         res = preview_result => res,
     };
-    if let Some(ep) = backup_endpoint.lock().unwrap().take() {
+    let backup = backup_endpoint.lock().unwrap().take();
+    if let Some(ep) = backup {
         super::receive::close_endpoint_bounded(ep, Duration::from_millis(450)).await;
     }
     super::receive::close_endpoint_bounded(endpoint, Duration::from_millis(450)).await;
@@ -428,11 +436,30 @@ mod tests {
             "new".into(),
         );
         assert!(diff.has_changes());
+        assert!(diff.has_overlap());
         assert_eq!(diff.unchanged_count, 1);
         assert_eq!(diff.unchanged_bytes, 4);
         assert_eq!(diff.replaced, vec!["edit.txt"]);
         assert_eq!(diff.added, vec!["new.txt"]);
         assert_eq!(diff.removed, vec!["gone.txt"]);
+
+        let disjoint = compute_collection_diff(
+            &[("movie.mkv".into(), removed, 100)],
+            &[("notes.pdf".into(), added)],
+            "old".into(),
+            "new".into(),
+        );
+        assert!(disjoint.has_changes());
+        assert!(!disjoint.has_overlap());
+
+        let single_replace = compute_collection_diff(
+            &[("a.txt".into(), old_edit, 8)],
+            &[("a.txt".into(), new_edit)],
+            "old".into(),
+            "new".into(),
+        );
+        assert!(single_replace.has_changes());
+        assert!(single_replace.has_overlap());
     }
 
     #[tokio::test]
@@ -483,19 +510,63 @@ mod tests {
         .into_iter()
         .collect();
         let new_root = new_collection.store(&server_store).await?;
+        let new_hash_seq = HashSeq::try_from(server_store.get_bytes(new_root.hash()).await?)?;
+        let new_meta_hash = new_hash_seq.iter().next().expect("collection metadata hash");
+        let (events, mut event_rx) = iroh_blobs::provider::events::EventSender::channel(
+            32,
+            iroh_blobs::provider::events::EventMask {
+                get: iroh_blobs::provider::events::RequestMode::Notify,
+                ..iroh_blobs::provider::events::EventMask::DEFAULT
+            },
+        );
+        let preview_requests = Arc::new(Mutex::new(Vec::<(Hash, bool, bool, bool)>::new()));
+        let preview_requests_task = Arc::clone(&preview_requests);
+        let recorder = tokio::spawn(async move {
+            while let Some(msg) = event_rx.recv().await {
+                if let iroh_blobs::provider::events::ProviderMessage::GetRequestReceivedNotify(req) =
+                    msg
+                {
+                    let r = &req.request;
+                    preview_requests_task.lock().unwrap().push((
+                        r.hash,
+                        r.ranges.is_infinite(),
+                        !r.ranges[0].is_empty(),
+                        r.ranges[1].is_empty(),
+                    ));
+                }
+            }
+        });
         let server_ep = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
             .alpns(vec![iroh_blobs::ALPN.to_vec()])
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await?;
-        let blobs = iroh_blobs::BlobsProtocol::new(&server_store, None);
+        let blobs = iroh_blobs::BlobsProtocol::new(&server_store, Some(events));
         let router = iroh::protocol::Router::builder(server_ep)
             .accept(iroh_blobs::ALPN, blobs)
             .spawn();
         let new_ticket = BlobTicket::new(router.endpoint().addr(), new_root.hash(), BlobFormat::HashSeq)
             .to_string();
 
-        // 1. Preview diff is strictly read-only: old_dir remains intact!
+        // 0. Raw-blob tickets return Ok(None) with zero provider requests.
+        let raw_ticket = BlobTicket::new(router.endpoint().addr(), s_added.hash, BlobFormat::Raw)
+            .to_string();
+        assert!(preview_collection_diff(
+            &old_ticket,
+            &raw_ticket,
+            &base,
+            RelayModeOption::Disabled,
+            Some(Instant::now() + Duration::from_secs(15)),
+            None,
+        )
+        .await?
+        .is_none());
+        assert!(
+            preview_requests.lock().unwrap().is_empty(),
+            "raw-blob ticket preview must not contact the provider"
+        );
+
+        // 1. Preview diff is strictly read-only and requests only root HashSeq + metadata child 0.
         let diff = preview_collection_diff(
             &old_ticket,
             &new_ticket,
@@ -506,12 +577,68 @@ mod tests {
         )
         .await?
         .expect("expected collection diff");
+        // Allow provider notification channel to deliver before checking recorded requests.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seen = preview_requests.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                (new_root.hash(), false, true, true),
+                (new_meta_hash, false, true, true),
+            ],
+            "preview must fetch only root HashSeq and metadata child 0, with zero payload requests"
+        );
+        for payload_hash in [s_keep.hash, s_edit.hash, s_added.hash] {
+            assert!(
+                seen.iter().all(|(h, ..)| *h != payload_hash),
+                "preview must never request payload blob {payload_hash}"
+            );
+        }
         assert!(old_dir.is_dir(), "preview must not rename or remove old partial store");
         assert_eq!(diff.unchanged_count, 1);
         assert_eq!(diff.unchanged_bytes, keep_bytes.len() as u64);
         assert_eq!(diff.replaced, vec!["batch/edit.bin"]);
         assert_eq!(diff.added, vec!["batch/added.bin"]);
         assert_eq!(diff.removed, vec!["batch/gone.bin"]);
+
+        // 1b. Oversized metadata child (> MAX_PREVIEW_METADATA_BYTES) is rejected cleanly.
+        let big_meta = server_store
+            .add_bytes(vec![0u8; MAX_PREVIEW_METADATA_BYTES as usize + 2048])
+            .await?;
+        let big_seq: HashSeq = [big_meta.hash, s_added.hash].into_iter().collect();
+        let big_root = server_store
+            .add_bytes_with_opts(iroh_blobs::api::blobs::AddBytesOptions {
+                data: big_seq.into_inner(),
+                format: BlobFormat::HashSeq,
+            })
+            .await?;
+        let big_ticket = BlobTicket::new(router.endpoint().addr(), big_root.hash, BlobFormat::HashSeq)
+            .to_string();
+        preview_requests.lock().unwrap().clear();
+        let big_err = preview_collection_diff(
+            &old_ticket,
+            &big_ticket,
+            &base,
+            RelayModeOption::Disabled,
+            Some(Instant::now() + Duration::from_secs(15)),
+            None,
+        )
+        .await
+        .expect_err("oversized metadata blob must be rejected");
+        assert!(
+            format!("{big_err:#}").contains("preview size limit"),
+            "unexpected error for oversized metadata: {big_err:#}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let big_seen = preview_requests.lock().unwrap().clone();
+        assert_eq!(
+            big_seen,
+            vec![
+                (big_root.hash, false, true, true),
+                (big_meta.hash, false, true, true),
+            ],
+            "oversized metadata check must not request child payload blobs"
+        );
 
         // 2. Re-keying fails if EXPORT_MOVED_MARKER exists.
         let marker = old_dir.join(crate::core::storage::EXPORT_MOVED_MARKER);
@@ -548,6 +675,7 @@ mod tests {
         );
         assert!(!new_dir.exists(), "caller cleanup removes staging store after export");
         router.shutdown().await?;
+        recorder.abort();
         Ok(())
     }
 }

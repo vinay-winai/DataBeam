@@ -26,7 +26,7 @@ class TransferService : Service() {
         private const val CROC_RESUME_GUIDANCE="Croc could not reconnect. Ask the sender to restart sharing the same files, then resume with their current code."
         private const val TRANSFER_STATE_AAD="databeam:transfer-state:v1"
         private val TRANSIENT_START_KEYS=listOf(
-            "reviewCrocChanges","resumingCroc","crocReview","crocPartialPrompt","crocSasPrompt",
+            "reviewCrocChanges","resumingCroc","crocReview","sendmeReview","crocPartialPrompt","crocSasPrompt",
             "route","senderRoutes","timingConcurrent","firstPayloadDone",
             "phase","relayNotice","suggestSendme","suggestCroc","slowRelayCrocHint","troubleshooting","codeRevision","randomCode","ticketAdvertised",
             "cacheInfo","awaitingCacheChoice","cachedReceiveBytes","crocExit",
@@ -285,6 +285,8 @@ class TransferService : Service() {
     @Volatile private var sasLatch:java.util.concurrent.CountDownLatch?=null
     @Volatile private var sendmeReviewDecision:Boolean?=null
     @Volatile private var sendmeReviewLatch:java.util.concurrent.CountDownLatch?=null
+    @Volatile private var activeSendmeReviewId:String?=null
+    @Volatile private var activeSendmeReviewToken:String?=null
     @Volatile private var cancelledPartialPrompt=false
     private val slowRelayAdvisor=SlowRelayAdvisor()
     private val poll = object : Runnable {
@@ -480,9 +482,17 @@ class TransferService : Service() {
         }
         if(intent?.action=="sendmeReviewDecision") {
             if(!busy.get()){stopSelf();return START_NOT_STICKY}
-            sendmeReviewLatch?.let{latch->
-                sendmeReviewDecision=intent.getBooleanExtra("apply",false)
-                latch.countDown()
+            val transferId=intent.getStringExtra("transferId").orEmpty()
+            val token=intent.getStringExtra("token").orEmpty()
+            val matches=synchronized(this){
+                transferId.isNotEmpty() && token.isNotEmpty() &&
+                    transferId==activeSendmeReviewId && token==activeSendmeReviewToken
+            }
+            if(matches){
+                sendmeReviewLatch?.let{latch->
+                    sendmeReviewDecision=intent.getBooleanExtra("apply",false)
+                    latch.countDown()
+                }
             }
             return START_NOT_STICKY
         }
@@ -549,6 +559,8 @@ class TransferService : Service() {
             sasLatch=null
             sendmeReviewDecision=null
             sendmeReviewLatch=null
+            activeSendmeReviewId=null
+            activeSendmeReviewToken=null
             cancelledPartialPrompt=false
             TRANSIENT_START_KEYS.forEach(state::remove)
             if(preserveRandomCode)state.put("randomCode",true)
@@ -705,16 +717,19 @@ class TransferService : Service() {
                         }
                         if(previousTicket.isNotEmpty() && NativeBridge.hash(previousTicket).isNotEmpty() &&
                             NativeBridge.hash(ticket).isNotEmpty() && NativeBridge.hash(previousTicket)!=NativeBridge.hash(ticket)) {
-                            val accepted=maybeReviewChangedSendmeTicket(config,previousTicket,ticket,isEasySendMe=true)
-                            if(!accepted){
-                                // Keep the old history entry intact (do not clear saved state).
-                                keptOldSendmePartial=true
-                            } else {
-                                synchronized(this){
-                                    state.put("code",config.getString("code")).put("ticket",ticket)
-                                        .put("ticketCode",config.getString("code"))
-                                };persist()
-                                runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
+                            when(maybeReviewChangedSendmeTicket(config,previousTicket,ticket,isEasySendMe=true)){
+                                SendmeReviewOutcome.KEEP_OLD -> {
+                                    // Keep the old history entry intact (do not clear saved state).
+                                    keptOldSendmePartial=true
+                                }
+                                SendmeReviewOutcome.APPLY -> {
+                                    synchronized(this){
+                                        state.put("code",config.getString("code")).put("ticket",ticket)
+                                            .put("ticketCode",config.getString("code"))
+                                    };persist()
+                                    runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
+                                }
+                                SendmeReviewOutcome.START_FRESH -> error("This code didn’t provide a ticket for the saved files. Ask the sender to share the original files again, then enter their current EasySendMe code.")
                             }
                         } else {
                             EasyReceive.accept(config,ticket,NativeBridge::hash)
@@ -726,17 +741,49 @@ class TransferService : Service() {
                         }
                     }
                 } else {
-                    val prevTicket=config.optString("previousTicket")
-                    val curTicket=config.optString("ticket")
+                    val prevTicket=config.optString("ticket")
+                    val candidateTicket=config.optString("candidateTicket")
                     val shouldRun=if(config.optString("action")=="receive" && mode=="Sendme" &&
                         prevTicket.isNotEmpty() && NativeBridge.hash(prevTicket).isNotEmpty() &&
-                        NativeBridge.hash(curTicket).isNotEmpty() && NativeBridge.hash(prevTicket)!=NativeBridge.hash(curTicket)) {
-                        val ok=maybeReviewChangedSendmeTicket(config,prevTicket,curTicket,isEasySendMe=false)
-                        if(!ok){
-                            // Keep the old history entry intact (do not clear saved state).
-                            keptOldSendmePartial=true
+                        NativeBridge.hash(candidateTicket).isNotEmpty() && NativeBridge.hash(prevTicket)!=NativeBridge.hash(candidateTicket)) {
+                        when(maybeReviewChangedSendmeTicket(config,prevTicket,candidateTicket,isEasySendMe=false)){
+                            SendmeReviewOutcome.KEEP_OLD -> {
+                                // Keep the old history entry intact (do not clear saved state).
+                                keptOldSendmePartial=true
+                                false
+                            }
+                            SendmeReviewOutcome.APPLY -> {
+                                synchronized(this){
+                                    state.put("ticket",candidateTicket).remove("candidateTicket")
+                                };persist()
+                                true
+                            }
+                            SendmeReviewOutcome.START_FRESH -> {
+                                // Unrelated or non-collection ticket: preserve the old paused record
+                                // and receive the new ticket under a fresh transfer id/cache directory.
+                                val (oldSnap,oldRev)=recordStateSnapshot{
+                                    state.put("ticket",prevTicket).put("connectionRetained",false)
+                                    state.remove("candidateTicket")
+                                }
+                                TransferCleanup.record(this,oldSnap,"paused",expectedSequence=oldRev)
+                                val freshId=java.util.UUID.randomUUID().toString()
+                                config.put("id",freshId).put("ticket",candidateTicket)
+                                    .remove("candidateTicket")
+                                config.remove("cacheBase")
+                                synchronized(this){
+                                    state.put("id",freshId).put("ticket",candidateTicket)
+                                        .remove("candidateTicket")
+                                    state.remove("cacheBase")
+                                    state.remove("cachedReceiveBytes")
+                                    state.remove("done")
+                                    state.remove("total")
+                                    state.remove("nativeReadyToSave")
+                                    state.remove("nativeWrapper")
+                                    timing=TransferTiming().apply{resume(SystemClock.elapsedRealtime());save(state)}
+                                };persist()
+                                true
+                            }
                         }
-                        ok
                     } else true
                     if(shouldRun){
                         val nativeDeadline=if(config.optString("action")=="receive")
@@ -996,12 +1043,13 @@ class TransferService : Service() {
                 .put("skippedDuplicateFiles",selected.size-files.size)
         };persist()
     }
+    private enum class SendmeReviewOutcome { APPLY, KEEP_OLD, START_FRESH }
     private fun maybeReviewChangedSendmeTicket(
         config:JSONObject,
         previousTicket:String,
         newTicket:String,
         isEasySendMe:Boolean,
-    ):Boolean {
+    ):SendmeReviewOutcome {
         val baseDir=config.optString("cacheBase").takeIf{it.isNotEmpty()}
             ?: ReceiveCache.inspect(File(filesDir,"blobs"),previousTicket)?.optString("base")
             ?: File(filesDir,"blobs/${config.getString("id")}").absolutePath
@@ -1011,12 +1059,13 @@ class TransferService : Service() {
         val diffJson=runCatching{
             JSONObject(NativeBridge.previewSendmeDiff(previousTicket,newTicket,baseDir,customIrohRelay,localOnly,connectionTimeoutMs()))
         }.getOrElse{JSONObject().put("hasDiff",false).put("error",it.message ?: "Could not preview changes")}
+        check(!stopping.get()){ "Paused" }
         if(!diffJson.optBoolean("hasDiff")){
             if(isEasySendMe){
                 error("This code didn’t provide a ticket for the saved files. Ask the sender to share the original files again, then enter their current EasySendMe code.")
             }
-            config.remove("previousTicket")
-            return true
+            config.remove("candidateTicket")
+            return SendmeReviewOutcome.START_FRESH
         }
         val token=java.util.UUID.randomUUID().toString()
         val review=JSONObject(diffJson.toString()).put("token",token).put("mode",if(isEasySendMe)"EasySendMe" else "Sendme")
@@ -1024,6 +1073,8 @@ class TransferService : Service() {
         sendmeReviewDecision=null
         sendmeReviewLatch=latch
         synchronized(this){
+            activeSendmeReviewId=state.optString("id")
+            activeSendmeReviewToken=token
             state.put("sendmeReview",review).put("phase","Review updated files").put("message","Waiting for review decision")
         };persist()
         try {
@@ -1032,26 +1083,35 @@ class TransferService : Service() {
             }
         } finally {
             sendmeReviewLatch=null
-            synchronized(this){state.remove("sendmeReview")};persist()
+            synchronized(this){
+                activeSendmeReviewId=null
+                activeSendmeReviewToken=null
+                state.remove("sendmeReview")
+            };persist()
         }
         val apply=!stopping.get() && sendmeReviewDecision==true
         if(!apply){
             synchronized(this){
                 state.put("ticket",previousTicket)
-                state.remove("previousTicket")
+                state.remove("candidateTicket")
                 if(isEasySendMe){
                     val savedCode=config.optString("ticketCode")
                     if(savedCode.isNotEmpty())state.put("code",savedCode).put("ticketCode",savedCode)
                 }
             };persist()
-            return false
+            return SendmeReviewOutcome.KEEP_OLD
         }
-        runCatching{NativeBridge.rekeySendmeStore(previousTicket,newTicket,baseDir)}
-        config.put("ticket",newTicket).put("cacheBase",baseDir).remove("previousTicket")
+        val rekeyRes=runCatching{
+            JSONObject(NativeBridge.rekeySendmeStore(previousTicket,newTicket,baseDir))
+        }.getOrNull()
+        if(rekeyRes==null || !rekeyRes.optBoolean("rekeyed")){
+            log("sendme-rekey-failed err=${rekeyRes?.optString("error").orEmpty()}")
+        }
+        config.put("ticket",newTicket).put("cacheBase",baseDir).remove("candidateTicket")
         if(isEasySendMe){
             config.put("ticketCode",config.getString("code")).remove("refresh")
         }
-        return true
+        return SendmeReviewOutcome.APPLY
     }
     private fun runNative(c:JSONObject,deadline:Long?=null) {
         check(!stopping.get()){ "Stopped" }

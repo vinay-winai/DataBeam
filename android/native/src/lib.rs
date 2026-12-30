@@ -291,7 +291,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_previewSendmeDi
             Some(cancel),
         ))?;
         match diff {
-            Some(d) if d.has_changes() => {
+            Some(d) if d.has_changes() && d.has_overlap() => {
                 let mut value = serde_json::to_value(&d)?;
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("hasDiff".into(), json!(true));

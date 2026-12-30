@@ -510,10 +510,17 @@ internal fun MainActivity.renderSendmeReview(state:JSONObject){
             }
         }
     }
+    val transferId=state.optString("id")
     fun answer(apply:Boolean){
         answeredCrocReview=key
         runCatching{
-            startService(Intent(this,TransferService::class.java).setAction("sendmeReviewDecision").putExtra("apply",apply))
+            startService(
+                Intent(this,TransferService::class.java)
+                    .setAction("sendmeReviewDecision")
+                    .putExtra("transferId",transferId)
+                    .putExtra("token",token)
+                    .putExtra("apply",apply)
+            )
         }.onFailure{alert(it.message ?: "Could not send the review decision")}
     }
     val isBasic=AppSettings.isBasicProfile(this)
