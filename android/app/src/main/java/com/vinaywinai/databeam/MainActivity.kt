@@ -2072,7 +2072,7 @@ class MainActivity:ComponentActivity() {
     }.getOrDefault("")
     private fun updateAppUpdateBadge(){
         val update=AppUpdateChecker.availableUpdate(this,installedVersionName())
-        if(update==null || AppSettings.isBasicProfile(this)){
+        if(update==null){
             headerUpdateBadge.text=""
             headerUpdateBadge.contentDescription="No app updates available"
             headerUpdateBadge.setOnClickListener(null)
