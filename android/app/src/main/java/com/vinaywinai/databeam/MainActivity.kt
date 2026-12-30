@@ -219,7 +219,7 @@ class MainActivity:ComponentActivity() {
         val trimmed=rawCode.trim()
         if(trimmed.isEmpty())return null
         return when(mode){
-            "Croc"->"Croc"
+            "Croc"->if(!trimmed.endsWith("-esm",ignoreCase=true) && trimmed.codePointCount(0,trimmed.length)>=7)"Croc" else null
             "Sendme"->if(NativeBridge.isDirectLanTicket(trimmed))"Sendme" else null
             "EasySendMe"->when{
                 trimmed.endsWith("-esm",ignoreCase=true)->null
@@ -2211,6 +2211,39 @@ class MainActivity:ComponentActivity() {
         val hasDirectLanIp=action=="receive" && effectiveMode=="Croc" && !directLanIp.isNullOrBlank()
         val directHotspotRelayPass=if(directHotspotJoin)LocalWifiHandoff.joinedRelayPass() else null
         val directHotspotUsesCustomRelay=directHotspotJoin && directHotspotRelayPass==null && LocalWifiHandoff.joinedUsesCustomRelay()
+        val sendingText=action=="send" && effectiveMode=="Croc" && sendKind=="text" && (overrideMode==null || selectedMode()=="Croc")
+        val rawOutgoing=when{
+            effectiveMode=="Croc" && browserSend && !localOnly -> ""
+            action=="send" && localOnly && effectiveMode=="Croc" && selectedMode()=="EasySendMe" -> ""
+            action=="send" && overrideCode!=null -> overrideCode.trim()
+            isBasic && !basicCustomCodeExpanded -> ""
+            else -> sendCode.text.toString().trim()
+        }
+        var entered=""
+        val willOfferEasyLan=action=="receive" && effectiveMode=="EasySendMe" && !localOnly &&
+            browserPublicRelay==null && !NetworkStatus.isDeviceOnline(this) &&
+            offlineLanReceiveMode("EasySendMe",code.text.toString())!=null
+        if(action=="send"){
+            require(if(sendingText)message.text.isNotBlank() else sources.isNotEmpty()){if(sendingText)"Enter text to send" else "Select files or a folder"}
+            if(effectiveMode=="Croc"){
+                require(!rawOutgoing.endsWith("esm",true)){if(isBasic)"Choose a code that doesn't end with esm." else "Choose a Croc code that ends with something other than esm."}
+                if(rawOutgoing.isNotEmpty())require(rawOutgoing.codePointCount(0,rawOutgoing.length)>=7){if(isBasic)"Use at least 7 characters." else "Custom Croc code must be at least 7 characters."}
+            }
+            if(effectiveMode=="EasySendMe" && rawOutgoing.isNotEmpty()){
+                val candidate=QrSharing.newEasySendMeCode(rawOutgoing)
+                require(QrSharing.easySendMeCode(candidate)!=null){if(isBasic)"Use at least 7 characters with no spaces." else "Enter an EasySendMe code with at least 7 characters and no spaces."}
+            }
+        } else {
+            entered=code.text.toString().trim()
+            require(entered.isNotEmpty()){if(isBasic)"Enter a code" else "Enter a code or ticket"}
+            if(effectiveMode=="EasySendMe" && !willOfferEasyLan){
+                entered=QrSharing.newEasySendMeCode(entered)
+                require(QrSharing.easySendMeCode(entered)!=null){if(isBasic)"Enter a valid code." else "Enter the sender’s EasySendMe code."}
+            } else if(effectiveMode=="Croc"){
+                require(!entered.endsWith("-esm",true)){if(isBasic)"Enter a valid code." else "That is an EasySendMe code (-esm). Switch to EasySendMe to receive it."}
+                require(entered.codePointCount(0,entered.length)>=7){if(isBasic)"Enter a valid code." else "Croc code must be at least 7 characters."}
+            }
+        }
         val customRelayForOffline=if(browserPublicRelay!=null || directHotspotJoin || hasDirectLanIp || localOnly)"" else AppSettings.relay(this)
         val allowOfflineHotspot=directHotspotJoin || hasDirectLanIp || localOnly
         if(!allowOfflineHotspot && !NetworkStatus.allowsOfflineLanCroc(effectiveMode,action=="send" && effectiveMode=="Croc" && browserSend,customRelayForOffline) && !NetworkStatus.isDeviceOnline(this)){
@@ -2241,16 +2274,8 @@ class MainActivity:ComponentActivity() {
             return
         }
         require(notificationsAllowed()){"Enable notifications to use DataBeam"}
-        var entered=""
         if(action=="receive") {
             if(Build.VERSION.SDK_INT<=28 && AppSettings.folder(this).isEmpty() && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)!=android.content.pm.PackageManager.PERMISSION_GRANTED){legacyStoragePermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);return}
-            entered=code.text.toString().trim()
-            if(effectiveMode=="EasySendMe"){
-                entered=QrSharing.newEasySendMeCode(entered)
-                require(QrSharing.easySendMeCode(entered)!=null){if(isBasic)"Enter a valid code." else "Enter the sender’s EasySendMe code."}
-            } else if(effectiveMode=="Croc") {
-                require(entered.codePointCount(0,entered.length)>=7){if(isBasic)"Enter a valid code." else "Croc code must be at least 7 characters."}
-            }
             if(!bypassEasyCache && !localOnly && !hasDirectLanIp && !(keepPairedReplacements && effectiveMode=="EasySendMe") && state.optString("action")=="receive" && state.optString("mode")==effectiveMode && state.optString("status") in listOf("paused","interrupted")) {
                 val old=if(effectiveMode=="Sendme")state.optString("ticket") else state.optString("code")
                 val same=entered==old || (effectiveMode=="Sendme" && NativeBridge.hash(entered).isNotEmpty() && NativeBridge.hash(entered)==NativeBridge.hash(old))
@@ -2308,22 +2333,8 @@ class MainActivity:ComponentActivity() {
                 }
             }
         }
-        val sendingText=action=="send" && effectiveMode=="Croc" && sendKind=="text" && (overrideMode==null || selectedMode()=="Croc")
-        val rawOutgoing=when{
-            effectiveMode=="Croc" && browserSend && !localOnly -> ""
-            action=="send" && localOnly && effectiveMode=="Croc" && selectedMode()=="EasySendMe" -> ""
-            action=="send" && overrideCode!=null -> overrideCode.trim()
-            isBasic && !basicCustomCodeExpanded -> ""
-            else -> sendCode.text.toString().trim()
-        }
-        if(action=="send" && effectiveMode=="Croc"){
-            require(!rawOutgoing.endsWith("esm",true)){if(isBasic)"Choose a code that doesn't end with esm." else "Choose a Croc code that ends with something other than esm."}
-            if(rawOutgoing.isNotEmpty())require(rawOutgoing.codePointCount(0,rawOutgoing.length)>=7){if(isBasic)"Use at least 7 characters." else "Custom Croc code must be at least 7 characters."}
-        }
         val outgoingCode=if(effectiveMode=="EasySendMe" && rawOutgoing.isNotEmpty()){
-            QrSharing.newEasySendMeCode(rawOutgoing).also{
-                require(QrSharing.easySendMeCode(it)!=null){if(isBasic)"Use at least 7 characters with no spaces." else "Enter an EasySendMe code with at least 7 characters and no spaces."}
-            }
+            QrSharing.newEasySendMeCode(rawOutgoing)
         } else {
             rawOutgoing
         }
@@ -2524,7 +2535,12 @@ class MainActivity:ComponentActivity() {
                             alert(if(isBasic)"This code didn’t match the saved files. Ask the sender to share the same files again, then enter their new code." else "This ticket didn’t match the saved files. Ask the sender to share the original files again, then paste their new ticket.")
                             return@setPositiveButton
                         }
-                        c.put("ticket",normalized)
+                        val nextLocalOnly=localOnly && NativeBridge.isDirectLanTicket(normalized)
+                        if(!nextLocalOnly && !NetworkStatus.isDeviceOnline(this)){
+                            ensureOnlineForTransfer(false)
+                            return@setPositiveButton
+                        }
+                        c.put("ticket",normalized).put("localOnly",nextLocalOnly)
                     }else {
                         val wireCode=QrSharing.newEasySendMeCode(next)
                         if(QrSharing.easySendMeCode(wireCode)==null){
@@ -2789,7 +2805,7 @@ class MainActivity:ComponentActivity() {
         for(index in 0 until sendCodeActions.childCount)sendCodeActions.getChildAt(index).isEnabled=canEditConfig
         if(!isBasic)updateRecentVisibility()
         status.text=if(isBasic)TransferLabels.basicTitle(s) else TransferLabels.title(s)
-        val connectionText=if(isBasic)null else TransferRoute.connectionSummary(s)
+        val connectionText=TransferRoute.connectionSummary(s)
         route.text=connectionText.orEmpty()
         route.visibility=if(connectionText!=null)View.VISIBLE else View.GONE
         updateVpnBadges()
@@ -2812,9 +2828,9 @@ class MainActivity:ComponentActivity() {
             !unrestricted()
         )"If the screen turned off, open Settings → Battery and choose Unrestricted." else ""
         setTextIfChanged(detail,if(isBasic){
-            if(s.optString("status")=="complete")listOf(names,TransferLabels.basicMessage(s)).filter{it.isNotEmpty()}.joinToString("\n")
+            if(s.optString("status")=="complete")listOf(names,TransferLabels.basicMessage(s),TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n")
             else listOf(TransferLabels.basicMessage(s),names,progress,rate).filter{it.isNotEmpty()}.joinToString("\n")
-        }else if(s.optString("status")=="complete")listOf(names,skipped,TransferLabels.message(s),TransferTiming.elapsedText(s)).filter{it.isNotEmpty()}.joinToString("\n")
+        }else if(s.optString("status")=="complete")listOf(names,skipped,TransferLabels.message(s),TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n")
             else listOf(TransferLabels.message(s,showedRetainedSelection),batteryHint,names,skipped,progress,files,rate,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n"))
         bar.isIndeterminate=running && m.total==0L && !s.has("percent") && s.optInt("filesTotal")==0
         bar.progress=m.permille

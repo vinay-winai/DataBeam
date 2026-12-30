@@ -359,9 +359,6 @@ internal fun MainActivity.showCrocResume(entry:JSONObject,draft:String?=null){
     val directHotspotJoin=LocalWifiHandoff.isJoined()
     val allowLanCroc=NetworkStatus.allowsOfflineLanCroc("Croc",false,entryRelay) || directHotspotJoin
     val initialDraft=draft ?: entry.optString("code")
-    if(!directHotspotJoin && !allowLanCroc && browserPublicRelayForLink(initialDraft)!=null && !NetworkStatus.isDeviceOnline(this)){
-        ensureOnlineForTransfer(false);return
-    }
     val receipt=File(filesDir,"croc-resume/${entry.getString("id")}.json")
     val canChange=runCatching{JSONObject(receipt.readText()).optBoolean("strong")}.getOrDefault(false)
     val (panel,input)=buildQrInputPanel(canChange,{launchQrScanner(crocHistoryScanner)}){

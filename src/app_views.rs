@@ -2617,16 +2617,16 @@ impl DataBeamApp {
                                 .monospace(),
                             );
                         }
+                        Self::render_transfer_route_labels(
+                            ui,
+                            p,
+                            self.sendme_route,
+                            self.selected_tool,
+                            self.croc_route,
+                            self.active_transfer_direct_kind,
+                            true,
+                        );
                         if !is_basic {
-                            Self::render_transfer_route_labels(
-                                ui,
-                                p,
-                                self.sendme_route,
-                                self.selected_tool,
-                                self.croc_route,
-                                self.active_transfer_direct_kind,
-                                true,
-                            );
                             if let Some(peer_badge) = self.peer_vpn_status_badge() {
                                 status_badge(ui, &peer_badge, WARNING);
                             }
@@ -2911,12 +2911,25 @@ impl DataBeamApp {
             if completed { rich.monospace() } else { rich }
         };
         let suffix = direct_kind.map(|k| format!(" · {k}")).unwrap_or_default();
+        let mut shown = false;
         if let Some(route) = sendme_route {
             ui.label(styled(format!("Transfer mode: {}{suffix}", route.label())));
+            shown = true;
         }
         if tool == SelectedTool::Croc {
             if let Some(route) = croc_route {
                 ui.label(styled(format!("{}{suffix}", route.label())));
+                shown = true;
+            }
+        }
+        if !shown {
+            if let Some(kind) = direct_kind {
+                let text = if completed {
+                    kind.to_string()
+                } else {
+                    format!("Connecting… · {kind}")
+                };
+                ui.label(styled(text));
             }
         }
     }

@@ -2993,7 +2993,31 @@ fn offline_prechecks_block_online_actions_with_expected_messages() {
     let mut app = DataBeamApp::default();
     app.online_check = || false;
 
-    // LAN-capable Send and Receive prompt to continue on LAN instead of hard-blocking.
+    // Empty Send (files or Croc text mode) reports missing payload before prompting to continue on LAN.
+    app.start_send(false);
+    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert!(app.pending_offline_lan.is_none());
+    assert_eq!(
+        app.toast_msg.as_ref().map(|(msg, _, _)| msg.as_str()),
+        Some("Add files first"),
+    );
+
+    app.toast_msg = None;
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_text_mode = true;
+    app.croc_text_value.clear();
+    app.start_send(false);
+    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert!(app.pending_offline_lan.is_none());
+    assert_eq!(
+        app.toast_msg.as_ref().map(|(msg, _, _)| msg.as_str()),
+        Some("Enter text to send in text mode"),
+    );
+    app.croc_text_mode = false;
+
+    // LAN-capable Send (with a payload) and Receive prompt to continue on LAN instead of hard-blocking.
+    app.toast_msg = None;
+    app.send_items.push(crate::SendItem { path: std::path::PathBuf::from("file.bin"), is_dir: false, size: Some(128) });
     app.start_send(false);
     assert_eq!(app.transfer_state, TransferState::Idle);
     assert!(matches!(app.pending_offline_lan, Some(super::PendingOfflineLanAction::StartSend)));
@@ -3072,6 +3096,10 @@ fn retry_actions_probe_online_status_at_most_once() {
 
     let mut app = DataBeamApp::default();
     app.online_check = count_online;
+    app.send_items.push(crate::SendItem { path: std::path::PathBuf::from("file.bin"), is_dir: false, size: Some(128) });
+    app.selected_tool = SelectedTool::Croc;
+    app.croc_use_custom_code = true;
+    app.croc_custom_code = "short".to_string();
 
     CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
     app.retry_send(false);
@@ -5378,6 +5406,7 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
 
     app.croc_use_custom_code = true;
     app.croc_custom_code.clear();
+    app.croc_text_value = "hello".into();
     app.start_send(false);
     assert_eq!(app.toast_msg.as_ref().map(|t| t.0.as_str()), Some("Custom code phrase is not entered"));
 
@@ -6439,6 +6468,14 @@ fn offline_lan_classification_matches_supported_modes() {
     assert_eq!(
         app.offline_lan_receive_kind(SelectedTool::Croc, "alpha-beta-gamma", false),
         Some(SelectedTool::Croc)
+    );
+    assert_eq!(
+        app.offline_lan_receive_kind(SelectedTool::Croc, "abc", false),
+        None
+    );
+    assert_eq!(
+        app.offline_lan_receive_kind(SelectedTool::Croc, "alpha-beta-gamma-esm", false),
+        None
     );
     assert_eq!(
         app.offline_lan_receive_kind(SelectedTool::Croc, "alpha-beta-gamma", true),

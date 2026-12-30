@@ -440,6 +440,22 @@ impl DataBeamApp {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
         }
+        let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
+        if croc_text_mode && !self.send_items.is_empty() {
+            self.show_toast(
+                "Croc text mode cannot send files/folders at the same time".to_string(),
+                WARNING,
+            );
+            return;
+        }
+        if !croc_text_mode && self.send_items.is_empty() {
+            self.show_toast("Add files first".to_string(), WARNING);
+            return;
+        }
+        if croc_text_mode && self.croc_text_value.trim().is_empty() {
+            self.show_toast("Enter text to send in text mode".to_string(), WARNING);
+            return;
+        }
         let allow_lan_croc = self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
         if !is_auto && !allow_lan_croc && !(self.online_check)() {
             if Self::can_offer_offline_lan_send(self.selected_tool, self.croc_browser_send) {
@@ -457,18 +473,6 @@ impl DataBeamApp {
         {
             return;
         }
-        let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
-        if croc_text_mode && !self.send_items.is_empty() {
-            self.show_toast(
-                "Croc text mode cannot send files/folders at the same time".to_string(),
-                WARNING,
-            );
-            return;
-        }
-        if !croc_text_mode && self.send_items.is_empty() {
-            self.show_toast("Add files first".to_string(), WARNING);
-            return;
-        }
         if let Some(handle) = &self.transfer_handle {
             handle.request_cancel();
         }
@@ -476,7 +480,7 @@ impl DataBeamApp {
         let saved_replacements = self.pairing.pending_replacement_targets.clone();
         self.pairing.promote_paired_offers_for_replacement();
         self.reset_transfer_inner(is_auto);
-        self.start_send_inner(is_auto, !is_auto);
+        self.start_send_inner(is_auto, true);
         self.pairing.preserving_paired_replacements = false;
         if self.transfer_state != TransferState::Running {
             self.pairing.last_paired_offers = saved_last_offers;
@@ -2694,6 +2698,22 @@ impl DataBeamApp {
             self.show_toast("DataBeam is updating. Transfers will be available after restart.".into(), WARNING);
             return;
         }
+        let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
+        if croc_text_mode && !self.send_items.is_empty() {
+            self.show_toast(
+                "Croc text mode cannot send files/folders at the same time".to_string(),
+                WARNING,
+            );
+            return;
+        }
+        if !croc_text_mode && self.send_items.is_empty() {
+            self.show_toast("Add files first".to_string(), WARNING);
+            return;
+        }
+        if croc_text_mode && self.croc_text_value.trim().is_empty() {
+            self.show_toast("Enter text to send in text mode".to_string(), WARNING);
+            return;
+        }
         self.refresh_vpn_status();
         let allow_lan_croc = local_only || self.allows_offline_lan_croc(self.selected_tool, self.croc_browser_send);
         if !online_verified && !allow_lan_croc && !(self.online_check)() {
@@ -2706,7 +2726,8 @@ impl DataBeamApp {
             }
             return;
         }
-        if local_only && self.selected_tool == SelectedTool::EazySendme {
+        let switched_from_easy_offline = local_only && self.selected_tool == SelectedTool::EazySendme;
+        if switched_from_easy_offline {
             let saved_items = std::mem::take(&mut self.send_items);
             self.switch_tool(SelectedTool::Croc);
             self.send_items = saved_items;
@@ -2723,18 +2744,6 @@ impl DataBeamApp {
         if !is_auto {
             self.eazy_retry_count = 0;
             self.eazy_next_retry_time = None;
-        }
-        let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
-        if croc_text_mode && !self.send_items.is_empty() {
-            self.show_toast(
-                "Croc text mode cannot send files/folders at the same time".to_string(),
-                WARNING,
-            );
-            return;
-        }
-        if !croc_text_mode && self.send_items.is_empty() {
-            self.show_toast("Add files first".to_string(), WARNING);
-            return;
         }
         self.pending_after_aged_cleanup = None;
 
@@ -2771,7 +2780,7 @@ impl DataBeamApp {
                         }
                     }
                 }
-                let wants_custom = !self.croc_browser_send && if is_basic {
+                let wants_custom = !switched_from_easy_offline && !self.croc_browser_send && if is_basic {
                     self.basic_custom_code_expanded && !self.croc_custom_code.trim().is_empty()
                 } else {
                     self.croc_use_custom_code
@@ -3172,7 +3181,11 @@ impl DataBeamApp {
         self.active_transfer_local_only = local_only;
         self.active_transfer_direct_kind = if self.selected_tool == SelectedTool::Croc && self.pairing.active_local_wifi.is_some() {
             Some("Hotspot")
-        } else if local_only || (self.selected_tool == SelectedTool::Croc && direct_lan_ip.is_some()) {
+        } else if local_only
+            || (self.selected_tool == SelectedTool::Croc && direct_lan_ip.is_some())
+            || (self.selected_tool == SelectedTool::Sendme
+                && backend::native_is_direct_lan_ticket(self.receive_code.trim()))
+        {
             Some("Offline LAN")
         } else {
             None

@@ -1921,6 +1921,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = DataBeamApp::new(cc);
+            app_update::kick_online_refresh();
             #[cfg(target_os = "windows")]
             {
                 app.startup_send_paths = cli_send_paths;

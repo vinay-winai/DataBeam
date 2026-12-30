@@ -77,11 +77,17 @@ object TransferRoute {
                 paths.optString(it).takeIf(::isKnown)
                     ?: lastPaths?.optString(it,"unknown") ?: "unknown"
             }?.toList() ?: emptyList()
-            if(pathValues.none(::isKnown))return null
+            if(pathValues.none(::isKnown)){
+                if(suffix.isEmpty())return null
+                return if(running || stopping)"$prefix · Connecting…$suffix" else "$prefix$suffix"
+            }
             return "$prefix · ${label(pathValues)}$suffix"
         }
         val crocRoute=s.optString("route","unknown")
-        if(!isKnown(crocRoute))return null
+        if(!isKnown(crocRoute)){
+            if(suffix.isEmpty())return null
+            return if(running || stopping)"$prefix · Connecting…$suffix" else "$prefix$suffix"
+        }
         return "$prefix · ${label(listOf(crocRoute))}$suffix"
     }
 }

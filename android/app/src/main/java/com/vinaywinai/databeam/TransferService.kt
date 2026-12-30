@@ -260,6 +260,7 @@ class TransferService : Service() {
     @Volatile private var backgroundTimedOut=false
     private var wake: PowerManager.WakeLock? = null
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private var state = JSONObject()
     private var job: Thread? = null
     private var lastProgressNotice=0L
@@ -587,6 +588,14 @@ class TransferService : Service() {
                     setReferenceCounted(false); acquire()
                 }
             }.getOrNull()
+            val needsMulticast=synchronized(this){state.optBoolean("localOnly") && state.optString("mode")!="Sendme"}
+            if(needsMulticast){
+                multicastLock=runCatching {
+                    (applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager).createMulticastLock("DataBeam:local-croc").apply {
+                        setReferenceCounted(false); acquire()
+                    }
+                }.getOrNull()
+            }
             update("running","Preparing…")
             main.post(poll)
             job=Thread {
@@ -957,9 +966,10 @@ class TransferService : Service() {
         }
         c.put("cache",cache.apply{mkdirs()}.absolutePath)
         c.put("output",File(filesDir,"received/${c.getString("id")}").apply{mkdirs()}.absolutePath)
+        val isDirectLanSendme=c.optString("mode")=="Sendme" && NativeBridge.isDirectLanTicket(c.optString("ticket"))
         val (initRecord,initRev)=recordStateSnapshot{
             state.put("output",c.getString("output")).put("cacheBase",c.getString("cache"))
-            if(c.optBoolean("localOnly")) state.put("directLinkKind","offline_lan") else state.remove("directLinkKind")
+            if(c.optBoolean("localOnly") || isDirectLanSendme) state.put("directLinkKind","offline_lan") else state.remove("directLinkKind")
         }
         TransferCleanup.record(this,initRecord,expectedSequence=initRev)
         val nativeConfig=JSONObject(c.toString()).apply {
@@ -2107,6 +2117,7 @@ class TransferService : Service() {
     private fun releaseLocks() {
         wake?.let{if(it.isHeld)runCatching{it.release()}}
         wifiLock?.let{if(it.isHeld)runCatching{it.release()}};wifiLock=null
+        multicastLock?.let{if(it.isHeld)runCatching{it.release()}};multicastLock=null
     }
     override fun onTimeout(startId:Int,fgsType:Int) {
         backgroundTimedOut=true

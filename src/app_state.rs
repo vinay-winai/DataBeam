@@ -2937,7 +2937,11 @@ impl DataBeamApp {
             return None;
         }
         match effective_tool {
-            SelectedTool::Croc => Some(SelectedTool::Croc),
+            SelectedTool::Croc => {
+                let parsed = parse_croc_receive_input(trimmed);
+                (!has_easy_sendme_wire_suffix(&parsed.code) && parsed.code.chars().count() >= 7)
+                    .then_some(SelectedTool::Croc)
+            }
             SelectedTool::Sendme => {
                 backend::native_is_direct_lan_ticket(trimmed).then_some(SelectedTool::Sendme)
             }

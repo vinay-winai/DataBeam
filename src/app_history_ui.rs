@@ -542,9 +542,11 @@ impl DataBeamApp {
                                 }
                             }
                         }
-                        if let Some(msg) = &relay_mismatch_msg {
-                            self.show_toast(msg.clone(), WARNING);
-                            return;
+                        if !defer_offline_lan {
+                            if let Some(msg) = &relay_mismatch_msg {
+                                self.show_toast(msg.clone(), WARNING);
+                                return;
+                            }
                         }
                         if let Some(reason) = unsupported_croc_link_feature(&normalized_input) {
                             let msg = if is_basic {
@@ -579,7 +581,9 @@ impl DataBeamApp {
                                 .as_ref()
                                 .map(|s| crate::local_wifi::format_host_port(&s.host_ip, 9009));
                             let (resume_relay, resume_relay_password, no_local) =
-                                if let Some(hs) = hotspot_relay {
+                                if defer_offline_lan {
+                                    (None, None, false)
+                                } else if let Some(hs) = hotspot_relay {
                                     let hs_pass = if let Some(ephemeral) = self.pairing.active_local_wifi_relay_pass.clone() {
                                         Some(ephemeral)
                                     } else if self.pairing.active_local_wifi_uses_custom_relay {
