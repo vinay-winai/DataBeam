@@ -2335,7 +2335,7 @@ impl DataBeamApp {
                     {
                         done = ((effective_progress as f64) * total as f64) as u64;
                     }
-                    if is_basic {
+                    let header_status_text = if is_basic {
                         let status_text = match self.transfer_phase {
                             _ if self.ticket_verification_deadline.is_some() => "Connecting…",
                             TransferPhase::Preparing | TransferPhase::EazySharingTicket => "Preparing…",
@@ -2375,7 +2375,36 @@ impl DataBeamApp {
                                 });
                             });
                         });
+                        status_text
                     } else {
+                        let status_text = match self.transfer_phase {
+                            _ if self.ticket_verification_deadline.is_some() => "Checking if ticket is valid…",
+                            TransferPhase::Preparing => if self.croc_status_detail.is_empty() { "Preparing…" } else { self.croc_status_detail },
+                            TransferPhase::WaitingForReceiver => {
+                                if sendme_serve_mode {
+                                    "Broadcast mode: waiting for receivers…"
+                                } else {
+                                    "Waiting for receiver…"
+                                }
+                            }
+                            TransferPhase::Transferring => {
+                                if !is_send {
+                                    if effective_progress >= 0.999 {
+                                        "Building and verifying content…"
+                                    } else {
+                                        "Downloading…"
+                                    }
+                                } else {
+                                    if sendme_serve_mode {
+                                        "Broadcast mode active…"
+                                    } else {
+                                        "Uploading on sender…"
+                                    }
+                                }
+                            }
+                            TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
+                            TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
+                        };
                         ui.horizontal_wrapped(|ui| {
                             let phase = (self.animation_time * 3.0) as usize % 4;
                             ui.label(
@@ -2383,35 +2412,6 @@ impl DataBeamApp {
                                     .color(text_accent)
                                     .monospace(),
                             );
-
-                            let status_text = match self.transfer_phase {
-                                _ if self.ticket_verification_deadline.is_some() => "Checking if ticket is valid…",
-                                TransferPhase::Preparing => if self.croc_status_detail.is_empty() { "Preparing…" } else { self.croc_status_detail },
-                                TransferPhase::WaitingForReceiver => {
-                                    if sendme_serve_mode {
-                                        "Broadcast mode: waiting for receivers…"
-                                    } else {
-                                        "Waiting for receiver…"
-                                    }
-                                }
-                                TransferPhase::Transferring => {
-                                    if !is_send {
-                                        if effective_progress >= 0.999 {
-                                            "Building and verifying content…"
-                                        } else {
-                                            "Downloading…"
-                                        }
-                                    } else {
-                                        if sendme_serve_mode {
-                                            "Broadcast mode active…"
-                                        } else {
-                                            "Uploading on sender…"
-                                        }
-                                    }
-                                }
-                                TransferPhase::EazySharingTicket => "Sharing ticket via Croc…",
-                                TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
-                            };
                             ui.label(RichText::new(status_text).color(text_accent).strong().size(13.0));
 
                             if let Some(start) = self.transfer_start_time {
@@ -2435,7 +2435,8 @@ impl DataBeamApp {
                                 status_badge(ui, &peer_badge, WARNING);
                             }
                         });
-                    }
+                        status_text
+                    };
                     if !is_basic && matches!(
                         self.transfer_phase,
                         TransferPhase::Preparing | TransferPhase::WaitingForReceiver
@@ -2505,7 +2506,9 @@ impl DataBeamApp {
                                         _ => "Preparing…",
                                     }
                                 };
-                                ui.label(RichText::new(label).size(10.0).color(p.text_secondary));
+                                if label != header_status_text {
+                                    ui.label(RichText::new(label).size(10.0).color(p.text_secondary));
+                                }
                                 if total > 0 {
                                     ui.label(
                                         RichText::new(format!("Total: {:>9}", format_file_size(total)))

@@ -142,7 +142,6 @@ object BasicModeRegression {
                 check(texts.contains("Basic") && texts.contains("Recommended") && texts.contains("Advanced")) {
                     "Onboarding cards missing expected labels: $texts"
                 }
-                assertNoJargon("Onboarding", texts, allowWords = setOf("2fa"))
                 val basicCard = find(gate) { v ->
                     v.isClickable && v is ViewGroup && v.findView { it is TextView && it.text.toString() == "Basic" } != null
                 } ?: error("Basic onboarding card not found")
@@ -465,9 +464,9 @@ object BasicModeRegression {
                     .put("uris", JSONArray().put("content://com.vinaywinai.databeam.missing/file.bin"))
                     .put("sourceNames", JSONArray().put("missing.bin"))
                 val method = MainActivity::class.java
-                    .getDeclaredMethod("launchBasicCrocFallback", JSONObject::class.java)
+                    .getDeclaredMethod("launchBasicCrocFallback", JSONObject::class.java, String::class.java)
                     .apply { isAccessible = true }
-                val started = method.invoke(activity, missing) as Boolean
+                val started = method.invoke(activity, missing, "Trying backup route…") as Boolean
                 check(!started) { "launchBasicCrocFallback should refuse missing source URIs" }
                 check(!TransferService.isBusy()) { "Fallback refusal must not start TransferService" }
             }

@@ -607,3 +607,38 @@ new file mode 100644
 +	mu.Unlock()
 +	return out, nil
 +}
+diff --git a/src/croc/terminal_display.go b/src/croc/terminal_display.go
+--- a/src/croc/terminal_display.go
++++ b/src/croc/terminal_display.go
+@@ -114,6 +114,20 @@
+ 	address = strings.TrimSpace(address)
+ 	if endpoint, err := netip.ParseAddrPort(address); err == nil {
+ 		return endpoint.Addr().WithZone("").String()
++	}
++	if zone := strings.IndexByte(address, '%'); zone >= 0 && !strings.HasPrefix(address, "[") {
++		// Windows can attach an interface zone (e.g. "169.254.83.107%Tailscale")
++		// to IPv4 link-local endpoints, which netip.ParseAddrPort/ParseAddr reject.
++		candidate := address[:zone]
++		if portIdx := strings.IndexByte(address[zone+1:], ':'); portIdx >= 0 {
++			candidate += address[zone+1+portIdx:]
++		}
++		if endpoint, err := netip.ParseAddrPort(candidate); err == nil && endpoint.Addr().Is4() {
++			return endpoint.Addr().String()
++		}
++		if ip, err := netip.ParseAddr(candidate); err == nil && ip.Is4() {
++			return ip.String()
++		}
+ 	}
+ 	if strings.HasPrefix(address, "[") && strings.HasSuffix(address, "]") {
+ 		address = address[1 : len(address)-1]
+diff --git a/src/croc/terminal_display_test.go b/src/croc/terminal_display_test.go
+--- a/src/croc/terminal_display_test.go
++++ b/src/croc/terminal_display_test.go
+@@ -42,5 +42,7 @@
+ 		"fe80::1%eth0":            "fe80::1",
+ 		"[fe80::1%zone\x1b]:9009": "fe80::1",
++		"169.254.83.107%Tailscale:55822": "169.254.83.107",
++		"169.254.83.107%Tailscale":       "169.254.83.107",
+ 		"relay.example.com:9009":  "",
+ 		"127.0.0.1:invalid":       "",
+ 		"192.168.0.1\x1b[0m":      "",

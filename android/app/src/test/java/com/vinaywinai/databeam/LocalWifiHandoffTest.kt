@@ -88,6 +88,8 @@ class LocalWifiHandoffTest {
 
         assertFalse(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = ""))
         assertTrue(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = true, customRelay = ""))
+        assertFalse(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = "1.getcroc.com:9009"))
+        assertTrue(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = true, customRelay = "1.getcroc.com:9009"))
         assertTrue(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = "relay.example.com:9009"))
         assertTrue(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = "127.0.0.1:19009"))
         assertFalse(LocalWifiHandoff.shouldUseEphemeralLocalRelayPass(isHosting = false, customRelay = "127.0.0.1:9009"))
