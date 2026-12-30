@@ -1395,7 +1395,7 @@ internal fun MainActivity.refreshPairingSendBar() {
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         return
     }
-    if (selectedMode() == "Croc" && !browserSend) {
+    if ((selectedMode() == "Croc" || (isBasic && selectedMode() == "EasySendMe")) && !browserSend) {
         syncSendBarHotspotCard(isBasic)
     } else {
         sendBarHotspotCard?.visibility = View.GONE

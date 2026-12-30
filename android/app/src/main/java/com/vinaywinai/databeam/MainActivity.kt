@@ -2204,8 +2204,9 @@ class MainActivity:ComponentActivity() {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
         if(action=="receive")normalizeInput()
-        val effectiveMode=overrideMode ?: selectedMode()
         val isBasic=AppSettings.isBasicProfile(this)
+        val basicHotspotSwitch=overrideMode==null && action=="send" && isBasic && !browserSend && LocalWifiHandoff.isHosting() && selectedMode()=="EasySendMe"
+        val effectiveMode=overrideMode ?: if(basicHotspotSwitch)"Croc" else selectedMode()
         val browserPublicRelay=if(action=="receive" && effectiveMode=="Croc")activeBrowserPublicRelay() else null
         val directHotspotJoin=action=="receive" && effectiveMode=="Croc" && LocalWifiHandoff.isJoined()
         val hasDirectLanIp=action=="receive" && effectiveMode=="Croc" && !directLanIp.isNullOrBlank()
@@ -2214,7 +2215,7 @@ class MainActivity:ComponentActivity() {
         val sendingText=action=="send" && effectiveMode=="Croc" && sendKind=="text" && (overrideMode==null || selectedMode()=="Croc")
         val rawOutgoing=when{
             effectiveMode=="Croc" && browserSend && !localOnly -> ""
-            action=="send" && localOnly && effectiveMode=="Croc" && selectedMode()=="EasySendMe" -> ""
+            action=="send" && (localOnly || basicHotspotSwitch) && effectiveMode=="Croc" && selectedMode()=="EasySendMe" -> ""
             action=="send" && overrideCode!=null -> overrideCode.trim()
             isBasic && !basicCustomCodeExpanded -> ""
             else -> sendCode.text.toString().trim()
