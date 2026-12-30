@@ -619,9 +619,10 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             alpha=if(locked).45f else 1f
             setOnClickListener{
                 customIrohCheckGen++
+                resetCustomIrohActionButtons()
                 runCatching{AppSettings.setCustomIrohRelayEnabled(this@showSettings,false)}
                     .onSuccess{
-                        resetCustomIrohActionButtons()
+                        customIrohStatus.visibility=View.GONE
                         renderCustomIrohRadios()
                     }
                     .onFailure{err->
@@ -641,9 +642,10 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 alpha=if(locked).45f else 1f
                 setOnClickListener{
                     customIrohCheckGen++
+                    resetCustomIrohActionButtons()
                     runCatching{AppSettings.setCustomIrohRelayEnabled(this@showSettings,true)}
                         .onSuccess{
-                            resetCustomIrohActionButtons()
+                            customIrohStatus.visibility=View.GONE
                             renderCustomIrohRadios()
                         }
                         .onFailure{err->
@@ -712,10 +714,10 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     customIrohCheck=actionButton(customIrohButtons,"Check",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL){}
     customIrohDelete=actionButton(customIrohButtons,"Delete",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.LINK){
         customIrohCheckGen++
+        resetCustomIrohActionButtons()
         runCatching{AppSettings.clearCustomIrohRelay(this@showSettings)}
             .onSuccess{
                 customIrohInput.setText("")
-                resetCustomIrohActionButtons()
                 renderCustomIrohRadios()
                 customIrohStatus.visibility=View.GONE
             }

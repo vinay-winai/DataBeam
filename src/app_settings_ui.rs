@@ -480,13 +480,14 @@ impl DataBeamApp {
                     {
                         self.set_custom_iroh_relay_enabled(true);
                     }
-                    ui.add(
+                    let iroh_checking = self.custom_iroh_relay_check_rx.is_some();
+                    let iroh_verifying = self.custom_iroh_relay_verify_job.is_some();
+                    ui.add_enabled(
+                        !iroh_verifying,
                         egui::TextEdit::singleline(&mut self.custom_iroh_relay_draft)
                             .desired_width(f32::INFINITY)
                             .hint_text("https://relay.example.com"),
                     );
-                    let iroh_checking = self.custom_iroh_relay_check_rx.is_some();
-                    let iroh_verifying = self.custom_iroh_relay_verify_job.is_some();
                     let is_local_iroh_url = |normalized: &str| {
                         let host = normalized
                             .split_once("://")
