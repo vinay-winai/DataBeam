@@ -903,7 +903,13 @@ internal fun MainActivity.showStorageCleanup(manual:Boolean){
                         else "Unused transfer data: ${ProgressEvents.size(bytes)}."
                     "$head\n\nSaved files and paused downloads stay safe. To free more space, remove old unfinished items in History."
                 } else {
-                    "Freed ${ProgressEvents.size(report.reclaimed)} automatically.\nIncomplete transfer data: ${ProgressEvents.size(bytes)}.\nKept for resume/restart: ${ProgressEvents.size(report.protectedBytes)}.\n\nDeleting removes older caches and temporary copies; saved files stay intact.\n\nTo remove protected resume data, delete its entry in History → Incoming first."
+                    buildString{
+                        if(!manual || report.reclaimed>0L)append("Freed ${ProgressEvents.size(report.reclaimed)} automatically.\n")
+                        append("Incomplete transfer data: ${ProgressEvents.size(bytes)}.\n")
+                        append("Kept for resume/restart: ${ProgressEvents.size(report.protectedBytes)}.\n\n")
+                        append("Deleting removes older caches and temporary copies; saved files stay intact.\n\n")
+                        append("To remove protected resume data, delete its entry in History → Incoming first.")
+                    }
                 }
                 val title=if(isBasic)"Free up space" else "Transfer storage"
                 val dismissLabel=if(candidates.isEmpty())"Close" else "Keep"
