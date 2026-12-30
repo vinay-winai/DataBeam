@@ -298,8 +298,8 @@ use self::relays::*;
 use self::sendme::*;
 use self::tools::*;
 pub(crate) use self::croc::{
-    contains_ascii_case_insensitive, is_sas_failure_line, normalize_sas_resume_token,
-    starts_with_ascii_case_insensitive, strip_ansi, CrocOfferGate,
+    contains_ascii_case_insensitive, croc_line_means_peer_joined, is_sas_failure_line,
+    normalize_sas_resume_token, starts_with_ascii_case_insensitive, strip_ansi, CrocOfferGate,
 };
 #[cfg(test)]
 pub(crate) use self::croc::next_distinct_relay_candidate;

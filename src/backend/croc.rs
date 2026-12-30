@@ -291,7 +291,7 @@ pub(super) fn croc_line_means_waiting_for_sender(line: &str) -> bool {
         || starts_with_ascii_case_insensitive(trimmed, "looking for sender")
 }
 
-pub(super) fn croc_line_means_peer_joined(line: &str) -> bool {
+pub(crate) fn croc_line_means_peer_joined(line: &str) -> bool {
     let cleaned = strip_ansi(line);
     let trimmed = cleaned.trim();
     if trimmed.starts_with("DATABEAM_SAS_")

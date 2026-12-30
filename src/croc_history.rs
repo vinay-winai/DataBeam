@@ -1555,6 +1555,14 @@ pub fn start(
                                 || status.starts_with("DATABEAM_REVIEW_V1 ")
                             {
                                 connect_deadline = None;
+                            } else if crate::backend::croc_line_means_peer_joined(status) {
+                                // Once the sender has joined (PAKE, channel setup, file list),
+                                // don't kill a healthy resumed handshake at the 7s wait cap.
+                                if let Some(deadline) = &mut connect_deadline {
+                                    *deadline = (*deadline).max(
+                                        Instant::now() + std::time::Duration::from_secs(30),
+                                    );
+                                }
                             } else if connect_deadline.is_some()
                                 && ((status.starts_with("Could not reach ")
                                     && status.contains("; checking compatible relay "))
