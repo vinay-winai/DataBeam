@@ -1933,7 +1933,7 @@ class MainActivity:ComponentActivity() {
         val basicGroupShare=isBasic && tab=="send" && selected=="Sendme" && broadcastChoice.isChecked && !inlineTransfer
         if(isBasic){
             browserGuidance.text=if(basicGroupShare)"Share one code with multiple people. Keeps sharing until you tap Cancel."
-                else "Share files with anyone using a web browser. Tap Send to get a link or QR code."
+                else "Share files or text with anyone using a web browser. Tap Send to get a link or QR code."
         }else{
             browserGuidance.text="Share files or text with a browser (https://getcroc.com). Start sharing below, then use Copy link or Show QR. Transfers here use public relays only."
             android.text.util.Linkify.addLinks(browserGuidance,android.text.util.Linkify.WEB_URLS)
@@ -2395,11 +2395,13 @@ class MainActivity:ComponentActivity() {
                 if(entry.text.isNotBlank()) {
                     val next=entry.text.toString().trim()
                     if(ticketMode){
-                        if(NativeBridge.hash(next).isEmpty() || NativeBridge.hash(next)!=NativeBridge.hash(c.optString("ticket"))){
+                        val normalized=QrSharing.sendmeCommandTicket(next)
+                            ?: runCatching{QrSharing.reconnectValueForProfile(next,"Sendme",basic=isBasic){NativeBridge.hash(it).isNotEmpty()}}.getOrDefault(next)
+                        if(NativeBridge.hash(normalized).isEmpty() || NativeBridge.hash(normalized)!=NativeBridge.hash(c.optString("ticket"))){
                             alert(if(isBasic)"This code didn’t match the saved files. Ask the sender to share the same files again, then enter their new code." else "This ticket didn’t match the saved files. Ask the sender to share the original files again, then paste their new ticket.")
                             return@setPositiveButton
                         }
-                        c.put("ticket",next)
+                        c.put("ticket",normalized)
                     }else {
                         val wireCode=QrSharing.newEasySendMeCode(next)
                         if(QrSharing.easySendMeCode(wireCode)==null){

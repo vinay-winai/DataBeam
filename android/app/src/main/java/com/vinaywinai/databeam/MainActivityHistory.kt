@@ -165,7 +165,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 val msg=if(isBasic)TransferLabels.basicMessage(entry) else entry.optString("message").ifBlank{TransferLabels.interruptedMessage(entry)}
                 if(msg.isNotBlank()){
                     addView(TextView(this@refreshHistoryPanel).apply{
-                        text=msg;textSize=12f;maxLines=4;setTextColor(ThemeTokens.warningText);setPadding(0,dp(2),0,0)
+                        text=msg;textSize=12f;maxLines=4;ellipsize=android.text.TextUtils.TruncateAt.END;setTextColor(ThemeTokens.warningText);setPadding(0,dp(2),0,0)
                     })
                 }
             }
