@@ -61,6 +61,22 @@ const WINDOW_DEFAULT_W: f32 = 620.0;
 const WINDOW_DEFAULT_H: f32 = 820.0;
 const WINDOW_MIN_W: f32 = 460.0;
 const WINDOW_MIN_H: f32 = 400.0;
+const WINDOW_MAX_W: f32 = 3840.0;
+const WINDOW_MAX_H: f32 = 2160.0;
+
+fn sanitize_window_inner_size(size: [f32; 2]) -> Option<[f32; 2]> {
+    if size[0].is_finite()
+        && size[1].is_finite()
+        && size[0] >= WINDOW_MIN_W
+        && size[1] >= WINDOW_MIN_H
+        && size[0] <= WINDOW_MAX_W
+        && size[1] <= WINDOW_MAX_H
+    {
+        Some([size[0].round(), size[1].round()])
+    } else {
+        None
+    }
+}
 
 /// Decide whether a tray restore must force the window size.
 /// Returns the size to apply when `current` is below the usable minimum
@@ -425,6 +441,10 @@ struct UserSettings {
     receive_thirty_sec_transfers_remaining: u8,
     #[serde(default)]
     send_thirty_sec_transfers_remaining: u8,
+    /// Last healthy non-iconic window inner size (logical points), saved by
+    /// DataBeam instead of eframe so tray/iconic exits never corrupt startup geometry.
+    #[serde(default)]
+    window_inner_size: Option<[f32; 2]>,
 }
 
 const CURRENT_STORAGE_COMPAT_EPOCH: u32 = 2;
@@ -804,8 +824,9 @@ struct DataBeamApp {
     /// later toggle-time init still restores via direct Win32 wake.
     startup_hwnd: Option<isize>,
     /// Last-known-good inner size, recorded on healthy visible frames.
-    /// Session-only (never persisted): stale geometry must not outlive it.
     last_good_inner: [f32; 2],
+    /// Window inner size last loaded from or written to `settings.json`.
+    saved_window_inner: Option<[f32; 2]>,
     /// One-shot launch repair done (see update()).
     launch_size_fixed: bool,
     troubleshoot_news: troubleshoot::GuideNews,
@@ -1127,7 +1148,17 @@ impl Drop for DataBeamApp {
     fn drop(&mut self) {
         self.cancel_custom_croc_relay_verification();
         self.pairing.shutdown();
-        if self.settings_dirty_at.is_some() {
+        let window_size_changed = sanitize_window_inner_size(self.last_good_inner)
+            .is_some_and(|size| match self.saved_window_inner {
+                Some(saved) => {
+                    (saved[0] - size[0]).abs() >= 1.0 || (saved[1] - size[1]).abs() >= 1.0
+                }
+                None => {
+                    (size[0] - WINDOW_DEFAULT_W).abs() >= 1.0
+                        || (size[1] - WINDOW_DEFAULT_H).abs() >= 1.0
+                }
+            });
+        if self.settings_dirty_at.is_some() || window_size_changed {
             self.persist_user_settings();
         }
         if let Some(handle) = &self.transfer_handle {
@@ -1386,6 +1417,7 @@ impl Default for DataBeamApp {
             startup_send_paths: Vec::new(),
             startup_hwnd: None,
             last_good_inner: [WINDOW_DEFAULT_W, WINDOW_DEFAULT_H],
+            saved_window_inner: None,
             launch_size_fixed: false,
             troubleshoot_news: troubleshoot::GuideNews::default(),
             troubleshoot_monitor: troubleshoot::GuideMonitor::default(),
@@ -1479,7 +1511,7 @@ impl DataBeamApp {
             let first = ctx.screen_rect();
             if let Some(size) = restore_size_override(
                 [first.width(), first.height()],
-                [WINDOW_DEFAULT_W, WINDOW_DEFAULT_H],
+                self.last_good_inner,
             ) {
                 tray::debug_log(&format!(
                     "launch size guard: forcing {}x{}",
@@ -1490,13 +1522,7 @@ impl DataBeamApp {
                 )));
             }
         }
-        // Track last-known-good window size for the restore-size guard.
-        // Only healthy visible frames qualify (below-minimum rects, e.g. a
-        // shrunken restore, are never recorded).
-        let screen = ctx.screen_rect();
-        if screen.width() >= WINDOW_MIN_W && screen.height() >= WINDOW_MIN_H {
-            self.last_good_inner = [screen.width(), screen.height()];
-        }
+        self.record_last_good_inner(ctx);
         // ── System tray: close-to-tray + menu actions ──
         #[cfg(target_os = "macos")]
         {
@@ -1985,13 +2011,30 @@ fn main() -> eframe::Result {
         &cli_send_paths,
     );
 
-        let options = eframe::NativeOptions {
+    let initial_inner_size = DataBeamApp::startup_window_inner_size()
+        .unwrap_or([WINDOW_DEFAULT_W, WINDOW_DEFAULT_H]);
+    // Use a dedicated eframe state file beside settings.json so eframe 0.31
+    // (which still reads "window" even when persist_window is false) never
+    // overrides window_inner_size with a stale legacy app.ron entry, and
+    // DATABEAM_SETTINGS_FILE isolates eframe UI state too.
+    let persistence_path = DataBeamApp::settings_file_path().map(|path| {
+        match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join("eframe-state.ron"),
+            _ => PathBuf::from("eframe-state.ron"),
+        }
+    });
+    let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([WINDOW_DEFAULT_W, WINDOW_DEFAULT_H])
+            .with_inner_size(initial_inner_size)
             .with_min_inner_size([WINDOW_MIN_W, WINDOW_MIN_H])
             .with_title("DataBeam — Encrypted & Fast Transfer")
             .with_icon(databeam_icon())
             .with_drag_and_drop(true),
+        centered: true,
+        // Persist window size inside settings.json from healthy frames only;
+        // eframe's shutdown snapshot records iconic 0x0 / off-screen rects on tray Exit.
+        persist_window: false,
+        persistence_path,
         ..Default::default()
     };
 

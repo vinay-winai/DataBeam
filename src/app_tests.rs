@@ -2472,6 +2472,59 @@ fn restore_size_override_only_fires_below_minimum() {
     );
 }
 
+#[test]
+fn window_inner_size_sanitizes_and_round_trips() {
+    use super::sanitize_window_inner_size;
+    assert_eq!(sanitize_window_inner_size([0.0, 0.0]), None);
+    assert_eq!(sanitize_window_inner_size([459.0, 400.0]), None);
+    assert_eq!(sanitize_window_inner_size([f32::NAN, 600.0]), None);
+    assert_eq!(sanitize_window_inner_size([5000.0, 800.0]), None);
+    assert_eq!(sanitize_window_inner_size([912.4, 701.6]), Some([912.0, 702.0]));
+
+    let _env = TestSettingsEnv::new();
+    let mut app = DataBeamApp::default();
+    app.last_good_inner = [912.0, 702.0];
+    app.persist_user_settings();
+    assert_eq!(app.saved_window_inner, Some([912.0, 702.0]));
+    assert_eq!(DataBeamApp::startup_window_inner_size(), Some([912.0, 702.0]));
+
+    let mut reloaded = DataBeamApp::default();
+    reloaded.load_user_settings();
+    assert_eq!(reloaded.last_good_inner, [912.0, 702.0]);
+    assert_eq!(reloaded.saved_window_inner, Some([912.0, 702.0]));
+
+    // Iconic or hidden frames must never overwrite the healthy saved size.
+    let ctx = egui::Context::default();
+    reloaded.window_in_tray = true;
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 420.0))),
+            ..Default::default()
+        },
+        |ctx| reloaded.record_last_good_inner(ctx),
+    );
+    assert_eq!(reloaded.last_good_inner, [912.0, 702.0]);
+    reloaded.window_in_tray = false;
+    reloaded.tray_quit_requested = true;
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 440.0))),
+            ..Default::default()
+        },
+        |ctx| reloaded.record_last_good_inner(ctx),
+    );
+    assert_eq!(reloaded.last_good_inner, [912.0, 702.0]);
+    reloaded.tray_quit_requested = false;
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(740.0, 610.0))),
+            ..Default::default()
+        },
+        |ctx| reloaded.record_last_good_inner(ctx),
+    );
+    assert_eq!(reloaded.last_good_inner, [740.0, 610.0]);
+}
+
 // Windows-only: drives the real tray init, whose muda Menu construction
 // panics on non-main threads on macOS (test harness uses worker threads).
 #[cfg_attr(not(target_os = "windows"), ignore)]

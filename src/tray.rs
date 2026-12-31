@@ -154,12 +154,16 @@ pub fn restore_window_now(
     ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
 }
 
-/// Only wake the native window here. The app applies the queued action
-/// once, including graceful Exit, when this wake resumes its event loop.
+/// Only wake/restore the native window here for Show. Exit uses the
+/// event-loop repaint wake without flashing a hidden or minimized window open.
 fn wake_from_handler() {
     if let Some(hwnd) = tray_hwnd() {
         sw_show(hwnd);
     }
+}
+
+fn should_wake_window(action: Option<TrayAction>) -> bool {
+    action == Some(TrayAction::Show)
 }
 
 impl Drop for TrayState {
@@ -247,7 +251,7 @@ fn install_handlers_once() {
             let fwd = guard.as_ref()?;
             map_menu_id(&fwd.show_id, &fwd.quit_id, &event)
         });
-        if action.is_some() {
+        if should_wake_window(action) {
             wake_from_handler();
         }
         forward_raw(TrayRawEvent::Menu(event));
@@ -487,6 +491,27 @@ pub fn sw_hide_to_tray(hwnd: isize) {
     }
 }
 
+/// Hide an open native window immediately before graceful exit while keeping
+/// it iconic so eframe's repaint-driven close still fires without flashing blank.
+#[cfg(windows)]
+pub fn sw_hide_for_exit(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let window = hwnd as HWND;
+        if IsWindow(window) == 0 || IsIconic(window) != 0 {
+            return;
+        }
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        ShowWindow(window, SW_HIDE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE,
+            (style & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize);
+        SetWindowPos(window, std::ptr::null_mut(), 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        ShowWindow(window, SW_SHOWMINNOACTIVE);
+    }
+}
+
 /// Wake and restore the native main window. Repeated calls leave a visible
 /// window's geometry (including maximization) alone.
 #[cfg(windows)]
@@ -624,6 +649,11 @@ mod tests {
             sw_hide_to_tray(window as isize);
             sw_show(window as isize);
             assert_eq!(GetWindowLongPtrW(window, GWL_EXSTYLE), original);
+            sw_hide_for_exit(window as isize);
+            assert_ne!(IsIconic(window), 0);
+            let exit_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            assert_eq!(exit_style & WS_EX_APPWINDOW as isize, 0);
+            assert_ne!(exit_style & WS_EX_TOOLWINDOW as isize, 0);
             DestroyWindow(window);
         }
     }
@@ -649,6 +679,9 @@ mod tests {
             map_menu_id(show_id, quit_id, &MenuEvent { id: "other".into() }),
             None
         );
+        assert!(should_wake_window(Some(TrayAction::Show)));
+        assert!(!should_wake_window(Some(TrayAction::Quit)));
+        assert!(!should_wake_window(None));
     }
 
     #[test]

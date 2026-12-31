@@ -643,6 +643,32 @@ impl DataBeamApp {
         true
     }
 
+    pub(crate) fn record_last_good_inner(&mut self, ctx: &egui::Context) {
+        // Track last-known-good window size for the restore-size guard and
+        // safe persistence (never record iconic/hidden/below-minimum frames).
+        let screen = ctx.screen_rect();
+        if !self.window_in_tray
+            && !self.tray_quit_requested
+            && ctx.input(|i| i.viewport().minimized != Some(true))
+        {
+            if let Some(valid) = sanitize_window_inner_size([screen.width(), screen.height()]) {
+                self.last_good_inner = valid;
+            }
+        }
+    }
+
+    pub(crate) fn startup_window_inner_size() -> Option<[f32; 2]> {
+        let path = Self::settings_file_path()?;
+        let parent = path.parent()?;
+        let (settings, _) = secure_storage::read_encrypted_or_legacy_json::<UserSettings>(
+            parent,
+            &path,
+            b"databeam:settings:v1",
+        )
+        .ok()?;
+        settings.window_inner_size.and_then(sanitize_window_inner_size)
+    }
+
     pub(crate) fn load_user_settings(&mut self) {
         let Some(path) = Self::settings_file_path() else {
             return;
@@ -787,6 +813,10 @@ impl DataBeamApp {
         self.connection_delay_mode = settings.connection_delay_mode;
         self.receive_thirty_sec_transfers_remaining = settings.receive_thirty_sec_transfers_remaining.min(3);
         self.send_thirty_sec_transfers_remaining = settings.send_thirty_sec_transfers_remaining.min(3);
+        self.saved_window_inner = settings.window_inner_size.and_then(sanitize_window_inner_size);
+        if let Some(size) = self.saved_window_inner {
+            self.last_good_inner = size;
+        }
     }
 
     pub(crate) fn is_basic_mode(&self) -> bool {
@@ -1092,9 +1122,10 @@ impl DataBeamApp {
             connection_delay_mode: self.connection_delay_mode,
             receive_thirty_sec_transfers_remaining: self.receive_thirty_sec_transfers_remaining.min(3),
             send_thirty_sec_transfers_remaining: self.send_thirty_sec_transfers_remaining.min(3),
+            window_inner_size: sanitize_window_inner_size(self.last_good_inner),
         };
         if let Some(parent) = path.parent() {
-            let _ = secure_storage::write_encrypted_json_atomic(
+            if secure_storage::write_encrypted_json_atomic(
                 parent,
                 parent,
                 &path,
@@ -1104,7 +1135,11 @@ impl DataBeamApp {
                 // Not pretty: the output is encrypted/opaque, pretty-printing
                 // only burns time serializing whitespace nobody can see.
                 false,
-            );
+            )
+            .is_ok()
+            {
+                self.saved_window_inner = settings.window_inner_size;
+            }
         }
     }
 
@@ -2465,6 +2500,10 @@ impl DataBeamApp {
             }
             tray::TrayAction::Quit => {
                 self.tray_quit_requested = true;
+                #[cfg(windows)]
+                if let Some(hwnd) = Self::pick_restore_hwnd(self.startup_hwnd, tray::tray_hwnd()) {
+                    tray::sw_hide_for_exit(hwnd);
+                }
                 self.cancel_custom_croc_relay_verification();
                 self.respond_croc_sas_prompt(false);
                 self.respond_croc_partial_prompt(backend::CrocPartialDecision::Cancel);
@@ -2472,6 +2511,7 @@ impl DataBeamApp {
                 self.tray_state.take();
                 self.tray_action_rx = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
             }
         }
     }
