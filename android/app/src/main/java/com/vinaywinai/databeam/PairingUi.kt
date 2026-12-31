@@ -1446,6 +1446,10 @@ internal fun MainActivity.refreshPairingSendBar() {
     } else {
         sendBarHotspotCard?.visibility = View.GONE
     }
+    val codeValid = sendCodeValidationError() == null
+    val payloadReady = sendPayloadReady()
+    val canSend = codeValid && payloadReady
+    lastPairingBlockKey = "$codeValid:$payloadReady"
     for ((kind, id, label) in items) {
         val (displayName, badgeText, badgeTone) = when {
             label.endsWith(" (LAN)") -> Triple(label.removeSuffix(" (LAN)"), "LAN", MainActivity.ButtonTone.SUCCESS)
@@ -1458,9 +1462,13 @@ internal fun MainActivity.refreshPairingSendBar() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = rippleRounded(ThemeTokens.bgCardHover, radiusDp = ThemeTokens.BUTTON_RADIUS_DP, strokeColor = ThemeTokens.borderSubtle)
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { queueSendToDevice(kind, id, label) }
+            isEnabled = canSend
+            isClickable = canSend
+            isFocusable = canSend
+            alpha = if (canSend) 1f else .45f
+            if (canSend) {
+                setSafeClick { queueSendToDevice(kind, id, label) }
+            }
         }
         row.addView(android.widget.ImageView(this).apply {
             setImageResource(R.drawable.ic_devices)
@@ -1485,9 +1493,15 @@ internal fun MainActivity.refreshPairingSendBar() {
         }
         pairingSendList.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
     }
-    if (isBasic) {
+    val hint = when {
+        !canSend && !codeValid -> if (isBasic) "Use at least 7 characters for the custom code." else "Fix the custom code before sending to a device."
+        !canSend -> if (isBasic) "Add files or text first to send to a device." else "Select files or enter text first, then tap a device to send directly."
+        isBasic -> "Open DataBeam on the other device to receive."
+        else -> ""
+    }
+    if (hint.isNotEmpty()) {
         pairingSendList.addView(TextView(this).apply {
-            text = "Open DataBeam on the other device to receive."
+            text = hint
             textSize = 11.5f
             setTextColor(ThemeTokens.textMuted)
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
@@ -1501,6 +1515,7 @@ private fun MainActivity.queueSendToDevice(kind: String, id: String, name: Strin
         else showTopToast("Preparing sharing code… try again in a moment.", 2_400L)
         return
     }
+    if (!isSendReady()) return
     pairingState.pendingTargetKind = kind
     pairingState.pendingTargetId = id
     pairingState.pendingTargetName = name

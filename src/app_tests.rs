@@ -5613,7 +5613,7 @@ fn basic_error_texts_map_cleanly_without_engine_jargon() {
         ("Relay DNS lookup failed", "No internet connection. Connect and try again."),
         ("wrong password", "Code not found or expired. Check it and try again."),
         ("EOF connection reset", "Connection dropped. Try again."),
-        ("timed out waiting for peer", "Couldn't connect. Make sure both devices are online and try again."),
+        ("timed out waiting for peer", "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."),
         ("mystery failure", "Something went wrong. Please try again."),
     ];
     for (raw, expected) in cases {

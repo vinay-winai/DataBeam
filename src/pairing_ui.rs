@@ -1386,6 +1386,32 @@ impl DataBeamApp {
 
     // ── Send Screen Peer Picker ──────────────────────────────────────
 
+    pub(crate) fn send_code_valid(&self) -> bool {
+        if self.is_basic_mode() {
+            if !self.basic_custom_code_expanded
+                || self.croc_browser_send
+                || self.selected_tool == SelectedTool::Sendme
+            {
+                true
+            } else if self.selected_tool == SelectedTool::Croc {
+                self.croc_custom_code.trim().is_empty()
+                    || self.croc_custom_code.trim().chars().count() >= 7
+            } else {
+                self.eazysendme_custom_code.trim().is_empty()
+                    || self.eazysendme_custom_code.trim().chars().count() >= 7
+            }
+        } else if self.selected_tool == SelectedTool::EazySendme {
+            self.eazysendme_random_code
+                || self.eazysendme_custom_code.trim().is_empty()
+                || self.eazysendme_custom_code.trim().chars().count() >= 7
+        } else if self.selected_tool == SelectedTool::Croc && !self.croc_browser_send && self.croc_use_custom_code {
+            self.croc_custom_code.trim().is_empty()
+                || self.croc_custom_code.trim().chars().count() >= 7
+        } else {
+            true
+        }
+    }
+
     pub(crate) fn show_pairing_send_bar(&mut self, ui: &mut egui::Ui) {
         if self.pairing.store.discovery_mode == DiscoveryMode::Off
             || self.transfer_state != TransferState::Idle
@@ -1400,7 +1426,8 @@ impl DataBeamApp {
             return;
         }
         let p = Palette::for_ui(ui);
-        let can_send = if self.selected_tool == SelectedTool::Croc && self.croc_text_mode {
+        let code_valid = self.send_code_valid();
+        let can_send = code_valid && if self.selected_tool == SelectedTool::Croc && self.croc_text_mode {
             !self.croc_text_value.trim().is_empty() && self.send_items.is_empty()
         } else {
             !self.send_items.is_empty()
@@ -1429,7 +1456,15 @@ impl DataBeamApp {
                     clicked_target = render_peer_buttons(ui, snapshot, &self.pairing.store, can_send, is_basic);
                 });
                 if !can_send {
-                    ui.label(RichText::new(if is_basic { "Open DataBeam on the other device to receive." } else { "Select files or enter text first, then click a device to send directly." }).size(10.0).color(p.text_muted));
+                    let hint = if !code_valid {
+                        if is_basic { "Use at least 7 characters for the custom code." }
+                        else { "Fix the custom code before sending to a device." }
+                    } else if is_basic {
+                        "Add files or text first to send to a device."
+                    } else {
+                        "Select files or enter text first, then click a device to send directly."
+                    };
+                    ui.label(RichText::new(hint).size(10.0).color(p.text_muted));
                 } else if is_basic {
                     ui.label(RichText::new("Open DataBeam on the other device to receive.").size(10.0).color(p.text_muted));
                 }

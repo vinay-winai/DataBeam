@@ -37,6 +37,7 @@ class MainActivity:ComponentActivity() {
     internal var engineInfoDialog:AlertDialog?=null
     internal val pairingState=PairingSessionState()
     internal lateinit var pairingSendBar:LinearLayout
+    internal var lastPairingBlockKey:String?=null
     internal lateinit var pairingSendList:LinearLayout
     internal var sendBarHotspotCard:LinearLayout?=null
     internal var sendBarHotspotControls:HotspotCardControls?=null
@@ -126,6 +127,9 @@ class MainActivity:ComponentActivity() {
             StorageSpace.customInternalFolderWarning(uri.toString(),StorageSpace.inspectDestination(this,uri.toString()).sameAsInternal)?.let{alert(it)}
         }.onFailure{alert(it.message ?: "Could not use this folder")}
     }
+    internal val photoPicker=registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()){uris->
+        if(uris.isNotEmpty())addPickedUris(uris)
+    }
     private fun registerQrScanner(fallback:()->String,onCode:(String)->Unit)=
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()){result->
             if(result.resultCode==RESULT_OK)result.data?.getStringExtra(QrScannerActivity.RESULT_CODE)?.let{raw->
@@ -171,6 +175,9 @@ class MainActivity:ComponentActivity() {
     private lateinit var receivedText:TextView
     private lateinit var receivedTextTitle:TextView
     private lateinit var selection:TextView
+    private lateinit var selectionHeader:LinearLayout
+    private lateinit var emptyFileCard:LinearLayout
+    private lateinit var addFilesButton:Button
     private lateinit var clearFiles:Button
     private lateinit var copyReceivedText:Button
     private lateinit var receiveTextTicket:Button
@@ -1200,14 +1207,63 @@ class MainActivity:ComponentActivity() {
             layoutParams=LinearLayout.LayoutParams(-2,-2).apply{bottomMargin=dp(8)}
         }
         fileSelectionPanel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;sendPanel.addView(this)}
-        selection=label(fileSelectionPanel,"No files selected")
-        clearFiles=actionButton(fileSelectionPanel,"Clear all",ButtonTone.DESTRUCTIVE,ButtonSize.LINK,iconRes=R.drawable.ic_trash){sources.clear();restartedNames.clear();clearShareAlternate();clearSendSasToken();if(!TransferService.isBusy() && !AppSettings.isBasicProfile(this))setVerifySasChecked(true,false);refreshSelection()}.apply{
-            (layoutParams as LinearLayout.LayoutParams).apply{gravity=Gravity.END;bottomMargin=dp(2)}
+        emptyFileCard=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            gravity=Gravity.CENTER
+            minimumHeight=dp(156)
+            setPadding(dp(20),dp(24),dp(20),dp(24))
+            val shape=android.graphics.drawable.GradientDrawable().apply{
+                setColor(ThemeTokens.bgInput)
+                cornerRadius=dp(16).toFloat()
+                val dashedBorder=Color.argb(150,Color.red(ThemeTokens.textMuted),Color.green(ThemeTokens.textMuted),Color.blue(ThemeTokens.textMuted))
+                setStroke(dp(1),dashedBorder,dp(6).toFloat(),dp(5).toFloat())
+            }
+            val rippleColor=if(ThemeTokens.isDark)Color.argb(36,255,255,255) else Color.argb(24,0,0,0)
+            background=android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(rippleColor),shape,shape)
+            isClickable=true;isFocusable=true
+            contentDescription="Add files, photos, or folders"
+            addView(ImageView(this@MainActivity).apply{
+                setImageResource(R.drawable.ic_send)
+                imageTintList=tintOf(ThemeTokens.textSecondary)
+                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },LinearLayout.LayoutParams(dp(34),dp(34)).apply{bottomMargin=dp(12)})
+            addView(TextView(this@MainActivity).apply{
+                text="Tap to add files, photos, or folders"
+                textSize=15f;setTextColor(ink);gravity=Gravity.CENTER
+                setTypeface(typeface,android.graphics.Typeface.BOLD)
+            })
+            addView(TextView(this@MainActivity).apply{
+                text="or use the button below"
+                textSize=12.5f;setTextColor(ThemeTokens.textMuted);gravity=Gravity.CENTER
+                setPadding(0,dp(4),0,0)
+            })
+            setSafeClick{showAddPayloadSheet()}
+            fileSelectionPanel.addView(this,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=dp(10)})
         }
-        selectionList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;fileSelectionPanel.addView(this)}
-        val pick=wrappingActionRow(fileSelectionPanel,bottomMarginDp=8)
-        actionButton(pick,"Add files",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_file){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addCategory(Intent.CATEGORY_OPENABLE),10)}
-        actionButton(pick,"Add folder",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_folder){startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
+        selectionHeader=row(fileSelectionPanel).apply{
+            gravity=Gravity.CENTER_VERTICAL
+            visibility=View.GONE
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(4)
+        }
+        selection=TextView(this).apply{
+            text="No files selected";textSize=14f;setTextColor(ThemeTokens.textSecondary)
+            setTypeface(typeface,android.graphics.Typeface.BOLD)
+        }
+        selectionHeader.addView(selection,LinearLayout.LayoutParams(0,-2,1f))
+        clearFiles=actionButton(selectionHeader,"Clear all",ButtonTone.DESTRUCTIVE,ButtonSize.LINK,iconRes=R.drawable.ic_trash){sources.clear();restartedNames.clear();clearShareAlternate();clearSendSasToken();if(!TransferService.isBusy() && !AppSettings.isBasicProfile(this))setVerifySasChecked(true,false);refreshSelection()}.apply{
+            (layoutParams as LinearLayout.LayoutParams).marginEnd=0
+        }
+        selectionList=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;visibility=View.GONE;fileSelectionPanel.addView(this)}
+        addFilesButton=actionButton(fileSelectionPanel,"Add",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_add){showAddPayloadSheet()}.apply{
+            setPadding(dp(22),paddingTop,dp(22),paddingBottom)
+            (layoutParams as LinearLayout.LayoutParams).apply{
+                width=LinearLayout.LayoutParams.WRAP_CONTENT
+                gravity=Gravity.CENTER_HORIZONTAL
+                topMargin=dp(2)
+                bottomMargin=dp(10)
+                marginEnd=0
+            }
+        }
         fun clearInputButton(parent:LinearLayout,description:String,gravity:Int,action:()->Unit)=
             ImageButton(this).apply{
                 setImageResource(R.drawable.ic_close)
@@ -1584,7 +1640,7 @@ class MainActivity:ComponentActivity() {
             } else null
         }
     }
-    private fun sendCodeValidationError():String? {
+    internal fun sendCodeValidationError():String? {
         val isBasic=AppSettings.isBasicProfile(this)
         if(isBasic && !basicCustomCodeExpanded)return null
         val selected=selectedMode()
@@ -1608,6 +1664,10 @@ class MainActivity:ComponentActivity() {
         if(QrSharing.looksLikeLink(raw))return null
         return validateShortCode(selected,raw,isSend=false)
     }
+    internal fun sendPayloadReady():Boolean =
+        if(selectedMode()=="Croc" && sendKind=="text") message.text.isNotBlank() else sources.isNotEmpty()
+    internal fun isSendReady():Boolean =
+        sendCodeValidationError()==null && sendPayloadReady()
     private fun updateValidationAndPrimary(state:JSONObject?=null){
         if(!::primary.isInitialized)return
         val sendErr=sendCodeValidationError()
@@ -1622,9 +1682,17 @@ class MainActivity:ComponentActivity() {
         }
         val locked=if(state!=null)configurationLocked(state) else configurationLocked()
         val panelLocked=if(state!=null)panelConfigurationLocked(state) else panelConfigurationLocked()
+        val sendMissingPayload=tab=="send" && !sendPayloadReady()
+        val recvEmpty=tab=="receive" && code.text.isNullOrBlank()
         val blocked=(tab=="send" && sendErr!=null) || (tab=="receive" && recvErr!=null)
-        primary.isEnabled=!panelLocked && !blocked
-        primary.alpha=if(panelLocked || blocked).45f else 1f
+        primary.isEnabled=!panelLocked && !blocked && !sendMissingPayload && !recvEmpty
+        primary.alpha=if(primary.isEnabled)1f else .45f
+        if(tab=="send" && !panelLocked){
+            val blockKey="${sendErr==null}:${!sendMissingPayload}"
+            if(lastPairingBlockKey!=blockKey){
+                refreshPairingSendBar()
+            }
+        }
         if(panelLocked && !locked){
             updateQuickEdgeVisibility()
         }
@@ -1708,8 +1776,12 @@ class MainActivity:ComponentActivity() {
         }.getOrElse{uri.lastPathSegment?.substringAfterLast('/') ?: "Selected item"}
     }
     private fun refreshSelection(){
-        clearFiles.visibility=if(sources.isEmpty())View.GONE else View.VISIBLE
-        selection.text=if(sources.isEmpty())"No files selected" else "${sources.size} item(s) selected"
+        val empty=sources.isEmpty()
+        if(::emptyFileCard.isInitialized)emptyFileCard.visibility=if(empty)View.VISIBLE else View.GONE
+        if(::selectionHeader.isInitialized)selectionHeader.visibility=if(empty)View.GONE else View.VISIBLE
+        selectionList.visibility=if(empty)View.GONE else View.VISIBLE
+        clearFiles.visibility=if(empty)View.GONE else View.VISIBLE
+        selection.text=if(empty)"No files selected" else "${sources.size} item(s) selected"
         selectionList.removeAllViews()
         sources.forEach{uri->
             val name=sourceName(uri)
@@ -1726,6 +1798,7 @@ class MainActivity:ComponentActivity() {
         }
         enableTree(selectionList,!panelConfigurationLocked())
         updateShareSwitchChip()
+        updateValidationAndPrimary()
     }
     private fun clearShareAlternate(){
         shareHasAlternate=false
@@ -3123,16 +3196,19 @@ class MainActivity:ComponentActivity() {
         catch(_:ActivityNotFoundException){startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(reuse))}
     }
     internal fun alert(s:String){AlertDialog.Builder(this).setMessage(s).setPositiveButton("OK",null).show()}
-    @Deprecated("Legacy result API") override fun onActivityResult(request:Int,result:Int,data:Intent?){
-        super.onActivityResult(request,result,data);if(request !in listOf(10,11) || result!=RESULT_OK || data==null)return
+    private fun addPickedUris(incoming:List<Uri>){
         if(panelConfigurationLocked()){showTopToast("Finish or pause the transfer before changing files",2_400L);return}
-        val incoming=mutableListOf<Uri>()
-        data.clipData?.let{for(i in 0 until it.itemCount)it.getItemAt(i).uri?.let(incoming::add)} ?: data.data?.let{incoming.add(it)}
         val fresh=incoming.distinct().filter{it !in sources}
         if(incoming.isNotEmpty()){clearSendSasToken();clearShareAlternate()}
         sources.addAll(fresh)
         fresh.forEach{restartedNames.remove(it);runCatching{contentResolver.takePersistableUriPermission(it,Intent.FLAG_GRANT_READ_URI_PERMISSION)}}
         refreshSelection()
+    }
+    @Deprecated("Legacy result API") override fun onActivityResult(request:Int,result:Int,data:Intent?){
+        super.onActivityResult(request,result,data);if(request !in listOf(10,11) || result!=RESULT_OK || data==null)return
+        val incoming=mutableListOf<Uri>()
+        data.clipData?.let{for(i in 0 until it.itemCount)it.getItemAt(i).uri?.let(incoming::add)} ?: data.data?.let{incoming.add(it)}
+        addPickedUris(incoming)
     }
     private fun isInternalAppFileUri(uri:Uri):Boolean {
         if(!"file".equals(uri.scheme,ignoreCase=true))return false

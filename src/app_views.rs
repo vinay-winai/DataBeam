@@ -1529,6 +1529,11 @@ impl DataBeamApp {
         }
 
         // ── File list ──
+        let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
+        let picker_ready =
+            !self.picker_in_flight && self.animation_time >= self.picker_block_until;
+        let can_add_items = !send_locked && !croc_text_mode && picker_ready;
+        let add_popup_id = ui.make_persistent_id("send_add_menu");
         card_frame(ui, |ui| {
             if croc_text_conflict {
                 ui.vertical_centered(|ui| {
@@ -1537,51 +1542,49 @@ impl DataBeamApp {
                 });
                 ui.add_space(4.0);
             }
-            horizontal_center_row(ui, 24.0, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
-                    let picker_ready =
-                        !self.picker_in_flight && self.animation_time >= self.picker_block_until;
-                    let mut picker_used_this_frame = false;
-                    if !send_locked
-                        && !croc_text_mode
-                        && picker_ready
-                        && !picker_used_this_frame
-                        && accent_button_sized(ui, "+ Folder", accent, Vec2::new(70.0, 22.0))
+            let show_add_header_btn = !self.send_items.is_empty();
+            if show_add_header_btn {
+                horizontal_center_row(ui, 24.0, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if can_add_items {
+                            let add_resp = accent_button_sized(ui, "+ Add", accent, Vec2::new(72.0, 24.0));
+                            if add_resp.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(add_popup_id));
+                            }
+                            egui::popup::popup_below_widget(
+                                ui,
+                                add_popup_id,
+                                &add_resp,
+                                egui::PopupCloseBehavior::CloseOnClick,
+                                |ui| {
+                                    ui.set_min_width(140.0);
+                                    if ui.button("Files...").clicked() {
+                                        self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
+                                    }
+                                    if ui.button("Folder...").clicked() {
+                                        self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
+                                    }
+                                },
+                            );
+                        }
+                        if !send_locked
+                            && accent_button_sized(
+                                ui,
+                                "Clear All",
+                                p.bg_clear_btn,
+                                Vec2::new(70.0, 24.0),
+                            )
                             .clicked()
-                    {
-                        self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
-                        picker_used_this_frame = true;
-                    }
-                    if !send_locked
-                        && !croc_text_mode
-                        && picker_ready
-                        && !picker_used_this_frame
-                        && accent_button_sized(ui, "+ File", accent, Vec2::new(60.0, 22.0))
-                            .clicked()
-                    {
-                        self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
-                    }
-                    if !self.send_items.is_empty()
-                        && !send_locked
-                        && accent_button_sized(
-                            ui,
-                            "Clear All",
-                            p.bg_clear_btn,
-                            Vec2::new(70.0, 22.0),
-                        )
-                        .clicked()
-                    {
-                        self.clear_all_send_payload();
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Items")
-                                .color(p.text_primary)
-                                .strong()
-                                .size(13.0),
-                        );
-                        if !self.send_items.is_empty() {
+                        {
+                            self.clear_all_send_payload();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Items")
+                                    .color(p.text_primary)
+                                    .strong()
+                                    .size(13.0),
+                            );
                             let n = self.send_items.len();
                             let total = self.total_size();
                             let total_text = if self.total_size_complete() {
@@ -1604,25 +1607,124 @@ impl DataBeamApp {
                                 )
                                 .truncate(),
                             );
-                        }
+                        });
                     });
                 });
-            });
+            }
 
             if self.send_items.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(20.0);
-                    let (fr, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
-                    paint_icon(ui.painter(), fr, UiIcon::Folder, p.text_muted);
-                    let message = if croc_text_mode {
-                        RichText::new("Text mode enabled: file/folder selection is disabled")
-                            .color(p.warning_text).strong()
-                    } else {
-                        RichText::new("Drag & drop files here").color(p.text_muted)
-                    };
-                    ui.label(message.size(14.0));
-                    ui.add_space(20.0);
-                });
+                let drop_height = if croc_text_mode { 84.0 } else { 136.0 };
+                let desired = Vec2::new(ui.available_width(), drop_height);
+                let (zone_rect, zone_resp) = ui.allocate_exact_size(
+                    desired,
+                    if can_add_items { egui::Sense::click() } else { egui::Sense::hover() },
+                );
+                let hovered = can_add_items && zone_resp.hovered();
+                let zone_fill = if hovered { p.bg_input } else { p.bg_card };
+                let border_color = if hovered { accent } else { p.text_muted.gamma_multiply(0.55) };
+                ui.painter().rect_filled(zone_rect, 12.0, zone_fill);
+                let inset = zone_rect.shrink(1.0);
+                let r = 11.0_f32.min(inset.width() * 0.5).min(inset.height() * 0.5);
+                let mut pts = Vec::with_capacity(37);
+                let corners = [
+                    (egui::pos2(inset.right() - r, inset.top() + r), -std::f32::consts::FRAC_PI_2, 0.0),
+                    (egui::pos2(inset.right() - r, inset.bottom() - r), 0.0, std::f32::consts::FRAC_PI_2),
+                    (egui::pos2(inset.left() + r, inset.bottom() - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+                    (egui::pos2(inset.left() + r, inset.top() + r), std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2),
+                ];
+                for (center, start, end) in corners {
+                    for step in 0..=6 {
+                        let a = start + (end - start) * (step as f32 / 6.0);
+                        pts.push(egui::pos2(center.x + r * a.cos(), center.y + r * a.sin()));
+                    }
+                }
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
+                }
+                ui.painter().add(egui::Shape::dashed_line(
+                    &pts,
+                    egui::Stroke::new(1.5, border_color),
+                    6.0,
+                    5.0,
+                ));
+                let center = zone_rect.center();
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(center.x, center.y - if croc_text_mode { 14.0 } else { 24.0 }),
+                    Vec2::splat(34.0),
+                );
+                paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    if croc_text_mode { UiIcon::Folder } else { UiIcon::Send },
+                    if hovered { accent } else { p.text_muted },
+                );
+                if croc_text_mode {
+                    ui.painter().text(
+                        egui::pos2(center.x, center.y + 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Text mode enabled: file/folder selection is disabled",
+                        egui::FontId::proportional(13.5),
+                        p.warning_text,
+                    );
+                } else {
+                    ui.painter().text(
+                        egui::pos2(center.x, center.y + 10.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop files or folders here",
+                        egui::FontId::proportional(15.0),
+                        p.text_primary,
+                    );
+                    ui.painter().text(
+                        egui::pos2(center.x, center.y + 30.0),
+                        egui::Align2::CENTER_CENTER,
+                        "or click to add files or folders",
+                        egui::FontId::proportional(12.0),
+                        p.text_muted,
+                    );
+                }
+                let zone_resp = if can_add_items {
+                    zone_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    zone_resp
+                };
+                if can_add_items && zone_resp.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(add_popup_id));
+                }
+                if can_add_items {
+                    ui.add_space(10.0);
+                    let mut add_btn_resp = None;
+                    ui.vertical_centered(|ui| {
+                        let resp = accent_button_sized(ui, "+ Add", accent, Vec2::new(108.0, 32.0));
+                        if resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(add_popup_id));
+                        }
+                        add_btn_resp = Some(resp);
+                    });
+                    if let Some(resp) = add_btn_resp {
+                        // Ignore the opening click when triggered via the drop zone
+                        // so CloseOnClick does not immediately dismiss the popup.
+                        let close_behavior = if zone_resp.clicked() {
+                            egui::PopupCloseBehavior::IgnoreClicks
+                        } else {
+                            egui::PopupCloseBehavior::CloseOnClick
+                        };
+                        egui::popup::popup_below_widget(
+                            ui,
+                            add_popup_id,
+                            &resp,
+                            close_behavior,
+                            |ui| {
+                                ui.set_min_width(140.0);
+                                if ui.button("Files...").clicked() {
+                                    self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
+                                }
+                                if ui.button("Folder...").clicked() {
+                                    self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
+                                }
+                            },
+                        );
+                    }
+                }
             } else {
                 ui.add_space(4.0);
                 let mut to_remove = Vec::new();
@@ -1766,30 +1868,20 @@ impl DataBeamApp {
                             .color(p.error_text),
                     );
                 }
-                let enabled = if is_basic {
-                    if !self.basic_custom_code_expanded || self.croc_browser_send || self.selected_tool == SelectedTool::Sendme {
-                        true
-                    } else if self.selected_tool == SelectedTool::Croc {
-                        self.croc_custom_code.trim().is_empty()
-                            || self.croc_custom_code.trim().chars().count() >= 7
-                    } else {
-                        self.eazysendme_custom_code.trim().is_empty()
-                            || self.eazysendme_custom_code.trim().chars().count() >= 7
-                    }
-                } else if self.selected_tool == SelectedTool::EazySendme {
-                    self.eazysendme_random_code
-                        || self.eazysendme_custom_code.trim().is_empty()
-                        || self.eazysendme_custom_code.trim().chars().count() >= 7
+                let code_valid = self.send_code_valid();
+                let payload_ready = if croc_text_mode {
+                    !croc_text_conflict && !self.croc_text_value.trim().is_empty()
                 } else {
-                    true
+                    !self.send_items.is_empty()
                 };
+                let enabled = code_valid && payload_ready;
 
                 ui.add_enabled_ui(enabled, |ui| {
                     if accent_button(ui, &label, color).clicked() {
                         self.start_send(false);
                     }
                 });
-                if !enabled && (is_basic || self.selected_tool == SelectedTool::EazySendme) {
+                if !code_valid && (is_basic || self.selected_tool == SelectedTool::EazySendme) {
                     ui.label(
                         RichText::new(if is_basic { "Use at least 7 characters." } else { "Code too short (min 7 chars)" })
                             .color(p.error_text)
@@ -2241,9 +2333,12 @@ impl DataBeamApp {
                         SelectedTool::EazySendme => (EAZYSENDME_COLOR, "Receive"),
                     }
                 };
-                if accent_button(ui, label, color).clicked() {
-                    self.start_receive(false);
-                }
+                let receive_enabled = !self.receive_code.trim().is_empty();
+                ui.add_enabled_ui(receive_enabled, |ui| {
+                    if accent_button(ui, label, color).clicked() {
+                        self.start_receive(false);
+                    }
+                });
             }
             TransferState::Running => {
                 self.show_transfer_status(ui);

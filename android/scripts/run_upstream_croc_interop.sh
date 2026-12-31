@@ -20,8 +20,16 @@ touch "${PUBLISHED_URIS}"
 RELAY_PID=""
 PEER_PID=""
 cleanup() {
+  rc=$?
   if [ -n "${PEER_PID}" ]; then kill "${PEER_PID}" 2>/dev/null || true; wait "${PEER_PID}" 2>/dev/null || true; fi
   if [ -n "${RELAY_PID}" ]; then kill "${RELAY_PID}" 2>/dev/null || true; wait "${RELAY_PID}" 2>/dev/null || true; fi
+  if [ "${rc}" -ne 0 ]; then
+    for log_file in "${WORK}"/*.log; do
+      [ -f "${log_file}" ] || continue
+      echo "--- $(basename "${log_file}") (last 30 lines, redacted) ---"
+      tail -n 30 "${log_file}" | sed "s/${RELAY_PASS}/[REDACTED]/g" || true
+    done
+  fi
   if [ -s "${PUBLISHED_URIS}" ]; then
     while IFS= read -r uri; do
       [ -n "${uri}" ] || continue

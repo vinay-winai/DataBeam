@@ -323,7 +323,8 @@ object TransferLabels {
                 lower.contains("did not join") || lower.contains("no response") ||
                 lower.contains("could not reach") || lower.contains("connection refused") ||
                 lower.contains("stopped sharing")->
-                "Couldn't connect. Make sure both devices are online and try again."
+                if(receiving)"Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."
+                else "Couldn't connect. Make sure both devices are online and try again."
             else->if(receiving)"Something went wrong. Please try again." else "Something went wrong. Tap Send again to retry."
         }
     }

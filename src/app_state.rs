@@ -985,7 +985,11 @@ impl DataBeamApp {
         } else if lower.contains("eof") || lower.contains("connection reset") || lower.contains("network changed") {
             "Connection dropped. Try again."
         } else if lower.contains("timed out") || lower.contains("timeout") {
-            "Couldn't connect. Make sure both devices are online and try again."
+            if receiving {
+                "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."
+            } else {
+                "Couldn't connect. Make sure both devices are online and try again."
+            }
         } else {
             "Something went wrong. Please try again."
         }

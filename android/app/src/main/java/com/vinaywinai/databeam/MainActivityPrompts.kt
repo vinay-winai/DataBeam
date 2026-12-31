@@ -107,7 +107,7 @@ internal fun MainActivity.showQuickActions(){
             setPadding(dp(12),dp(10),dp(12),dp(10))
             background=rippleRounded(style.fill,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=style.stroke)
             isClickable=true;isFocusable=true
-            setOnClickListener{dialog.dismiss();onClick()}
+            setSafeClick{dialog.dismiss();onClick()}
         }
         row.addView(ImageView(this).apply{
             setImageResource(iconRes)
@@ -212,6 +212,78 @@ internal fun MainActivity.showQuickActions(){
         setGravity(Gravity.END or Gravity.TOP)
         setLayout(minOf(dp(300),resources.displayMetrics.widthPixels-dp(40)),ViewGroup.LayoutParams.MATCH_PARENT)
     }
+}
+internal fun MainActivity.showAddPayloadSheet(){
+    if(panelConfigurationLocked())return
+    val dialog=Dialog(this)
+    val r=dp(20).toFloat()
+    val panel=LinearLayout(this).apply{
+        orientation=LinearLayout.VERTICAL
+        setPadding(dp(20),dp(18),dp(20),dp(22))
+        background=android.graphics.drawable.GradientDrawable().apply{
+            setColor(ThemeTokens.bgPanel)
+            setStroke(dp(1),ThemeTokens.borderSubtle)
+            cornerRadii=floatArrayOf(r,r,r,r,0f,0f,0f,0f)
+        }
+    }
+    val heading=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;panel.addView(this)}
+    heading.addView(TextView(this).apply{
+        text="Add to send";textSize=18f;setTextColor(ThemeTokens.textPrimary)
+        setTypeface(typeface,android.graphics.Typeface.BOLD)
+    },LinearLayout.LayoutParams(0,-2,1f))
+    iconActionButton(heading,R.drawable.ic_close,"Close",MainActivity.ButtonTone.GHOST,sizeDp=36){dialog.dismiss()}
+
+    fun optionRow(title:String,subtitle:String,iconRes:Int,onClick:()->Unit){
+        val style=ThemeTokens.tone(MainActivity.ButtonTone.SECONDARY)
+        val row=LinearLayout(this).apply{
+            orientation=LinearLayout.HORIZONTAL
+            gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(14),dp(12),dp(14),dp(12))
+            background=rippleRounded(style.fill,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=style.stroke)
+            isClickable=true;isFocusable=true
+            setSafeClick{dialog.dismiss();onClick()}
+        }
+        row.addView(ImageView(this).apply{
+            setImageResource(iconRes)
+            imageTintList=tintOf(style.ink)
+            importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        },LinearLayout.LayoutParams(dp(22),dp(22)).apply{marginEnd=dp(14)})
+        val copy=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+        copy.addView(TextView(this).apply{text=title;textSize=15f;setTextColor(style.ink);setTypeface(typeface,android.graphics.Typeface.BOLD)})
+        copy.addView(TextView(this).apply{text=subtitle;textSize=12f;setTextColor(ThemeTokens.textMuted)})
+        row.addView(copy,LinearLayout.LayoutParams(0,-2,1f))
+        panel.addView(row,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(10)})
+    }
+
+    optionRow("Files","Documents, archives, or any file",R.drawable.ic_file){
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addCategory(Intent.CATEGORY_OPENABLE),10)
+    }
+    optionRow("Folder","Send an entire folder and its subfolders",R.drawable.ic_folder){
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),11)
+    }
+    optionRow("Photos & videos","Choose media from your gallery",R.drawable.ic_photo){
+        photoPicker.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+    }
+
+    panel.setOnApplyWindowInsetsListener{v,insets->
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            val bars=insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
+            v.setPadding(dp(20)+bars.left,dp(18),dp(20)+bars.right,dp(22)+bars.bottom)
+        }
+        insets
+    }
+    val sheetScroll=ScrollView(this).apply{
+        isVerticalScrollBarEnabled=false
+        addView(panel,ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+    dialog.setContentView(sheetScroll)
+    dialog.setCanceledOnTouchOutside(true)
+    dialog.window?.apply{
+        setBackgroundDrawableResource(android.R.color.transparent)
+        setLayout(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT)
+        setGravity(Gravity.BOTTOM)
+    }
+    dialog.show()
 }
 internal fun MainActivity.quickAction(action:Int){
     require(!panelConfigurationLocked()){"Finish or stop the active transfer first"}

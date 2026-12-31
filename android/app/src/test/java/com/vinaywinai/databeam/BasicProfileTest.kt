@@ -138,7 +138,7 @@ class BasicProfileTest {
             TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "network changed")),
         )
         assertEquals(
-            "Couldn't connect. Make sure both devices are online and try again.",
+            "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared.",
             TransferLabels.basicErrorText(JSONObject().put("action", "receive").put("message", "timed out waiting")),
         )
         assertEquals(
