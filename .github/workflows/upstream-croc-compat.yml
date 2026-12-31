@@ -93,6 +93,8 @@ jobs:
           python-version: '3.x'
 
       - name: Dry-run DataBeam patches against upstream tag
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/check_upstream_croc_compat.py patch-check --tag "${{ needs.check.outputs.target_tag }}" --report patch-report.md
 
       - name: Upload patch report
@@ -196,7 +198,26 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
+      - name: Cache Android x86_64 Rust engine
+        id: android-rust-so-x86-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: android/app/src/main/jniLibs/x86_64/libdatabeam_android.so
+          key: android-rust-so-x86_64-ndk28.2.13676358-${{ hashFiles('android/native/Cargo.toml', 'android/native/Cargo.lock', 'android/native/src/**', 'third_party/**', 'android/scripts/build.py') }}
+
+      - name: Cache Android x86_64 Croc engine
+        id: android-croc-x86-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            android/app/src/main/jniLibs/x86_64/libcroc.so
+            android/.tools/croc/*.zip
+          key: android-croc-x86_64-1.27.4-ndk28.2.13676358-${{ hashFiles('android/croc-engine.json', 'android/scripts/build.py', 'patches/**') }}
+          restore-keys: |
+            android-croc-x86_64-1.27.4-ndk28.2.13676358-
+
       - name: Install Rust
+        if: steps.android-rust-so-x86-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
@@ -214,6 +235,7 @@ jobs:
           python-version: '3.x'
 
       - name: Cache Rust artifacts
+        if: steps.android-rust-so-x86-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "android/native -> target"
@@ -262,51 +284,57 @@ jobs:
             "${SDKMANAGER}" --install "${missing[@]}"
           fi
 
-      - name: Cache Android x86_64 Croc engine
-        id: android-croc-x86-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            android/app/src/main/jniLibs/x86_64/libcroc.so
-            android/.tools/croc/*.zip
-          key: android-croc-x86_64-1.27.4-ndk28.2.13676358-${{ hashFiles('android/croc-engine.json', 'android/scripts/build.py', 'patches/**') }}
-          restore-keys: |
-            android-croc-x86_64-1.27.4-ndk28.2.13676358-
-
       - name: Build x86_64 Android native engines
         shell: bash
         run: |
           set -euo pipefail
+          HAVE_RUST=false
+          HAVE_CROC=false
+          if [ "${{ steps.android-rust-so-x86-cache.outputs.cache-hit }}" = "true" ] && [ -s "android/app/src/main/jniLibs/x86_64/libdatabeam_android.so" ]; then
+            HAVE_RUST=true
+          fi
           if [ "${{ steps.android-croc-x86-cache.outputs.cache-hit }}" = "true" ] && [ -s "android/app/src/main/jniLibs/x86_64/libcroc.so" ]; then
+            HAVE_CROC=true
+          fi
+          if [ "${HAVE_RUST}" = "true" ] && [ "${HAVE_CROC}" = "true" ]; then
+            echo "Reused cached x86_64 libdatabeam_android.so and libcroc.so."
+          elif [ "${HAVE_CROC}" = "true" ]; then
             python android/scripts/build.py --sdk "${ANDROID_HOME}" --arch x86_64 --rust-only
+          elif [ "${HAVE_RUST}" = "true" ]; then
+            python android/scripts/build.py --sdk "${ANDROID_HOME}" --arch x86_64 --croc-only
           else
             python android/scripts/build.py --sdk "${ANDROID_HOME}" --arch x86_64
           fi
-
-      - name: Build upstream Croc CLI
-        shell: bash
-        run: |
-          python3 scripts/check_upstream_croc_compat.py build-upstream \
-            --tag "${{ needs.check.outputs.target_tag }}" \
-            --output "${RUNNER_TEMP}/upstream-croc"
 
       - name: Cache Gradle artifacts
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           cache-read-only: false
 
-      - name: Build preview debug and androidTest APKs (x86_64)
+      - name: Build APKs and upstream Croc CLI in parallel
         shell: bash
         run: |
           set -euo pipefail
+          UPSTREAM_LOG="${RUNNER_TEMP}/upstream-croc-build.log"
+          python3 scripts/check_upstream_croc_compat.py build-upstream \
+            --tag "${{ needs.check.outputs.target_tag }}" \
+            --output "${RUNNER_TEMP}/upstream-croc" >"${UPSTREAM_LOG}" 2>&1 &
+          UPSTREAM_PID=$!
+          GRADLE_RC=0
           chmod +x android/gradlew
-          ./android/gradlew -p android assembleDebug assembleDebugAndroidTest -Ppreview=true -PabiFilters=x86_64 --console=plain
+          ./android/gradlew -p android assembleDebug assembleDebugAndroidTest -Ppreview=true -PabiFilters=x86_64 --console=plain || GRADLE_RC=$?
+          UPSTREAM_RC=0
+          wait "${UPSTREAM_PID}" || UPSTREAM_RC=$?
+          echo "--- upstream croc build log ---"
+          cat "${UPSTREAM_LOG}"
+          if [ "${GRADLE_RC}" -ne 0 ]; then exit "${GRADLE_RC}"; fi
+          if [ "${UPSTREAM_RC}" -ne 0 ]; then exit "${UPSTREAM_RC}"; fi
 
       - name: Run Android vs upstream Croc interop on emulator
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 34
-          target: google_apis
+          target: aosp_atd
           arch: x86_64
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
@@ -390,6 +418,7 @@ jobs:
           gh label create upstream-croc --repo "${GITHUB_REPOSITORY}" --color "0E8A16" --description "Upstream schollz/croc release compatibility tracking" --force >/dev/null 2>&1 || true
           EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state all --search "in:title \"${TITLE}\"" --json number,title --jq ".[] | select(.title == \"${TITLE}\") | .number" | head -n 1 || true)"
           if [ -n "${EXISTING}" ]; then
+            gh issue edit "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
             gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
           else
             gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --label upstream-croc --body "${BODY}"

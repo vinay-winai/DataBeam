@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import subprocess
@@ -52,9 +53,9 @@ def append_summary(markdown: str) -> None:
             fh.write(markdown + "\n")
 
 
-def fetch_latest_tag() -> str:
+def github_json(url: str) -> dict | list:
     req = urllib.request.Request(
-        GITHUB_API_LATEST,
+        url,
         headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": "DataBeam-Upstream-Croc-Compat",
@@ -64,11 +65,94 @@ def fetch_latest_tag() -> str:
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_latest_tag() -> str:
+    payload = github_json(GITHUB_API_LATEST)
+    assert isinstance(payload, dict)
     tag = str(payload.get("tag_name", "")).strip()
     if not tag:
         raise SystemExit("GitHub API returned empty tag_name for schollz/croc latest release")
     return tag
+
+
+def fetch_release_notes_between(current_tag: str, target_tag: str) -> tuple[str, list[str]]:
+    errors: list[str] = []
+    list_ok = False
+    try:
+        releases = github_json("https://api.github.com/repos/schollz/croc/releases?per_page=30")
+        if isinstance(releases, list):
+            list_ok = True
+            tags = [str(rel.get("tag_name") or "") for rel in releases]
+            if target_tag in tags:
+                target_idx = tags.index(target_tag)
+                if current_tag in tags:
+                    current_idx = tags.index(current_tag)
+                    if current_idx < target_idx:
+                        return "", [f"target tag `{target_tag}` precedes pinned `{current_tag}`; release-note range skipped"]
+                    return "\n".join(str(rel.get("body") or "") for rel in releases[target_idx:current_idx]), errors
+                errors.append(f"current tag `{current_tag}` older than latest 30 releases; notes may be incomplete")
+                return "\n".join(str(rel.get("body") or "") for rel in releases[target_idx:]), errors
+    except Exception as exc:
+        errors.append(f"release list lookup failed: {exc}")
+    if list_ok:
+        errors.append(f"target tag `{target_tag}` outside latest 30 releases; only target release notes inspected")
+    try:
+        rel = github_json(f"https://api.github.com/repos/schollz/croc/releases/tags/{target_tag}")
+        if isinstance(rel, dict):
+            return str(rel.get("body") or ""), errors
+    except Exception as exc:
+        errors.append(f"release notes lookup failed: {exc}")
+    return "", errors
+
+
+def build_risk_report(current_tag: str, target_tag: str) -> str:
+    if current_tag == target_tag:
+        return f"### Risk areas touched (`{current_tag}` → `{target_tag}`)\n- Same tag pinned; no upstream diff to inspect."
+    notes, errors = fetch_release_notes_between(current_tag, target_tag)
+    changed_files: list[str] = []
+    try:
+        cmp = github_json(f"https://api.github.com/repos/schollz/croc/compare/{current_tag}...{target_tag}")
+        if isinstance(cmp, dict):
+            changed_files = [str(f.get("filename", "")) for f in (cmp.get("files") or []) if f.get("filename")]
+            if len(changed_files) >= 300:
+                errors.append("GitHub compare API caps changed files at 300; review full diff on GitHub")
+    except Exception as exc:
+        errors.append(f"compare diff lookup failed: {exc}")
+
+    notes_lower = notes.lower()
+    buckets = [
+        ("Tailcat / direct P2P", (r"internal/tailcat/", r"src/tailcattransport/"), (r"\btailcat\b", r"\bderp\b")),
+        ("PAKE / PQ", (r"pake",), (r"\bpake\b", r"post-quantum", r"\bpq\b")),
+        ("Resume / transfer", (r"^src/croc/(?!.*_test\.go$)", r"^src/receivefs/"), (r"\bresume\b", r"\bpartial\b", r"\boffers?\b")),
+        ("CLI flags / output", (r"^src/cli/", r"terminal_display"), (r"\bflags?\b", r"\bcli\b", r"\boutput\b")),
+        ("Relay server (`src/tcp/`, `src/comm/` — check OCI relays)", (r"^src/tcp/", r"^src/comm/"), (r"\brelay\b",)),
+    ]
+    lines = [
+        f"### Risk areas touched (`{current_tag}` → `{target_tag}`)",
+        "",
+        "| Area | Files | Release-notes mention |",
+        "| --- | --- | --- |",
+    ]
+    for label, path_patterns, note_patterns in buckets:
+        matched_files = [p for p in changed_files if any(re.search(pat, p.lower()) for pat in path_patterns)]
+        matched_notes = [
+            re.sub(r"\\b|\^|\$", "", pat).replace("?", "")
+            for pat in note_patterns
+            if re.search(pat, notes_lower)
+        ]
+        files_cell = ", ".join(f"`{p}`" for p in matched_files[:4])
+        if len(matched_files) > 4:
+            files_cell += f" (+{len(matched_files) - 4} more)"
+        if not files_cell:
+            files_cell = "none"
+        notes_cell = ", ".join(f"`{tok}`" for tok in matched_notes) or "none"
+        lines.append(f"| {label} | {files_cell} | {notes_cell} |")
+    if errors:
+        lines.append("")
+        lines.append("Notes: " + "; ".join(errors))
+    return "\n".join(lines)
 
 
 def download_source(tag: str, dest_dir: Path) -> Path:
@@ -168,10 +252,12 @@ def cmd_patch_check(args: argparse.Namespace) -> int:
         safe_detail = detail.replace("|", "\\|")
         lines.append(f"| `{patch_name}` | {status} | {safe_detail} |")
     markdown = "\n".join(lines)
-    print(markdown)
-    append_summary(markdown)
+    risk_md = build_risk_report(recipe["upstream_tag"], args.tag)
+    full_markdown = markdown + "\n\n" + risk_md
+    print(full_markdown)
+    append_summary(full_markdown)
     if args.report:
-        Path(args.report).write_text(markdown + "\n", encoding="utf-8")
+        Path(args.report).write_text(full_markdown + "\n", encoding="utf-8")
     return 1 if any_failed else 0
 
 
@@ -222,6 +308,7 @@ def run_transfer(
     text: str | None = None,
     payload_path: Path | None = None,
     expected_hashes: dict[str, str] | None = None,
+    extra_global_args: tuple[str, ...] = (),
     timeout_s: int = 90,
 ) -> None:
     code = f"compat-{secrets.token_hex(8)}"
@@ -239,6 +326,7 @@ def run_transfer(
         relay_addr,
         "--pass",
         relay_pass,
+        *extra_global_args,
         "send",
         "--transport",
         "relay",
@@ -260,6 +348,7 @@ def run_transfer(
         relay_addr,
         "--pass",
         relay_pass,
+        *extra_global_args,
         "--out",
         str(out_dir),
     ]
@@ -388,15 +477,16 @@ def cmd_interop(args: argparse.Namespace) -> int:
                 }
 
                 cases = [
-                    ("databeam-to-upstream-text", databeam_bin, upstream_bin, sample_text, None, None),
-                    ("upstream-to-databeam-text", upstream_bin, databeam_bin, sample_text, None, None),
-                    ("databeam-to-upstream-file", databeam_bin, upstream_bin, None, sample_file, file_hashes),
-                    ("upstream-to-databeam-file", upstream_bin, databeam_bin, None, sample_file, file_hashes),
-                    ("databeam-to-upstream-folder", databeam_bin, upstream_bin, None, sample_folder, folder_hashes),
-                    ("upstream-to-databeam-folder", upstream_bin, databeam_bin, None, sample_folder, folder_hashes),
+                    ("databeam-to-upstream-text", databeam_bin, upstream_bin, sample_text, None, None, ()),
+                    ("upstream-to-databeam-text", upstream_bin, databeam_bin, sample_text, None, None, ()),
+                    ("databeam-to-upstream-pq-text", databeam_bin, upstream_bin, sample_text, None, None, ("--pake", "pq")),
+                    ("databeam-to-upstream-file", databeam_bin, upstream_bin, None, sample_file, file_hashes, ()),
+                    ("upstream-to-databeam-file", upstream_bin, databeam_bin, None, sample_file, file_hashes, ()),
+                    ("databeam-to-upstream-folder", databeam_bin, upstream_bin, None, sample_folder, folder_hashes, ()),
+                    ("upstream-to-databeam-folder", upstream_bin, databeam_bin, None, sample_folder, folder_hashes, ()),
                 ]
                 any_failed = False
-                for name, sender, receiver, text, path, hashes in cases:
+                for name, sender, receiver, text, path, hashes, extra_args in cases:
                     try:
                         run_transfer(
                             name,
@@ -408,6 +498,7 @@ def cmd_interop(args: argparse.Namespace) -> int:
                             text=text,
                             payload_path=path,
                             expected_hashes=hashes,
+                            extra_global_args=extra_args,
                         )
                         results.append((name, "PASS"))
                     except Exception as exc:
