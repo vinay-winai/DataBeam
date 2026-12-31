@@ -17,6 +17,7 @@ object TransferLabels {
         return "$retry $receiver"
     }
     fun broadcast(s:JSONObject)=s.optString("action")=="send" && s.optString("mode")=="Sendme" && s.optBoolean("broadcast")
+    fun shouldAutoHideQr(s:JSONObject)=!broadcast(s) && (s.optString("phase")=="Transferring" || s.optLong("done")>0L)
     /** Custom relay endpoint once croc has actually joined its room; null before that. */
     private fun customRelayHint(s:JSONObject):String?=
         if(s.optString("mode")=="Croc" && s.optBoolean("customRelayJoined")) s.optString("customRelay").takeIf{it.isNotEmpty()} else null

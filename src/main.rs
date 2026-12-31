@@ -365,7 +365,7 @@ struct UserSettings {
     sendme_one_shot: bool,
     #[serde(default)]
     skip_duplicate_files: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     croc_copy_to_clipboard: bool,
     #[serde(default)]
     croc_route_preference: CrocRoutePreference,
@@ -688,6 +688,7 @@ struct DataBeamApp {
     croc_status_detail: &'static str,
     easy_receive_attempt: EasyReceiveAttempt,
     croc_qr_popup_open: bool,
+    croc_qr_auto_hidden: bool,
     croc_text_popup_open: bool,
     croc_text_copied_until: Option<f64>,
     croc_relay_check_rx: Option<mpsc::Receiver<Vec<PublicRelayStatus>>>,
@@ -1210,7 +1211,7 @@ impl Default for DataBeamApp {
             croc_text_mode: false,
             croc_text_value: String::new(),
             skip_duplicate_files: false,
-            croc_copy_to_clipboard: true,
+            croc_copy_to_clipboard: false,
             croc_route_preference: CrocRoutePreference::default(),
             croc_verify_sas_send: false,
             croc_verify_sas_receive: false,
@@ -1288,6 +1289,7 @@ impl Default for DataBeamApp {
             croc_status_detail: "",
             easy_receive_attempt: EasyReceiveAttempt::New,
             croc_qr_popup_open: false,
+            croc_qr_auto_hidden: false,
             croc_text_popup_open: false,
             croc_text_copied_until: None,
             tray_debug_log: false,

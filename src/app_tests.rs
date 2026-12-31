@@ -370,11 +370,11 @@ fn croc_conflict_card_includes_the_affected_item() {
 }
 
 #[test]
-fn startup_defaults_to_easysendme_and_croc_routing_defaults_to_relay_keep_lan() {
+fn startup_defaults_to_easysendme_and_croc_routing_defaults_to_auto() {
     use super::{default_startup_tool, CrocRoutePreference, Tool, ToolStatus};
     let app = DataBeamApp::default();
     assert_eq!(app.selected_tool, SelectedTool::EazySendme);
-    assert_eq!(app.croc_route_preference, CrocRoutePreference::PreferRelayKeepLan);
+    assert_eq!(app.croc_route_preference, CrocRoutePreference::Auto);
     let status = |tool, available| ToolStatus { tool, available, path: None, version: None };
     assert_eq!(default_startup_tool(&[status(Tool::Sendme, true), status(Tool::Croc, true)]), SelectedTool::EazySendme);
     assert_eq!(default_startup_tool(&[status(Tool::Sendme, true), status(Tool::Croc, false)]), SelectedTool::Sendme);
@@ -440,10 +440,10 @@ fn recent_code_history_stores_only_custom_codes() {
 }
 
 #[test]
-fn croc_route_preference_defaults_to_relay_keep_lan_and_survives_settings_round_trip() {
+fn croc_route_preference_defaults_to_auto_and_survives_settings_round_trip() {
     let mut settings: super::UserSettings = serde_json::from_str("{}").unwrap();
     use super::CrocRoutePreference;
-    assert_eq!(settings.croc_route_preference, CrocRoutePreference::PreferRelayKeepLan);
+    assert_eq!(settings.croc_route_preference, CrocRoutePreference::Auto);
     for mode in CrocRoutePreference::ALL {
         settings.croc_route_preference = mode;
         let actual: super::UserSettings = serde_json::from_value(
@@ -4661,23 +4661,23 @@ fn active_minimized_and_waiting_for_peer_throttle_repaints_and_skip_hidden_ui() 
 }
 
 #[test]
-fn croc_copy_to_clipboard_defaults_on_and_persists_when_toggled() {
+fn croc_copy_to_clipboard_defaults_off_and_persists_when_toggled() {
     let _env = TestSettingsEnv::new();
 
     let app = DataBeamApp::default();
-    assert!(app.croc_copy_to_clipboard);
+    assert!(!app.croc_copy_to_clipboard);
 
     let settings: super::UserSettings = serde_json::from_str("{}").unwrap();
-    assert!(settings.croc_copy_to_clipboard);
+    assert!(!settings.croc_copy_to_clipboard);
 
     let mut saved = DataBeamApp::default();
-    saved.croc_copy_to_clipboard = false;
+    saved.croc_copy_to_clipboard = true;
     saved.persist_user_settings();
 
     let mut reloaded = DataBeamApp::default();
-    assert!(reloaded.croc_copy_to_clipboard);
-    reloaded.load_user_settings();
     assert!(!reloaded.croc_copy_to_clipboard);
+    reloaded.load_user_settings();
+    assert!(reloaded.croc_copy_to_clipboard);
 }
 
 #[test]
@@ -4929,6 +4929,133 @@ fn non_running_send_hides_share_code_qr_offer_and_closes_qr_popup() {
         );
         assert!(!app.croc_qr_popup_open, "{state:?} must close stale QR popup");
     }
+}
+
+#[test]
+fn qr_popup_auto_hides_once_when_bytes_start_except_broadcast() {
+    let ctx = egui::Context::default();
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Croc;
+    app.view = AppView::Send;
+    app.transfer_is_send = Some(true);
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.transfer_code = Some("amber-river-cloud".into());
+    app.croc_qr_popup_open = true;
+
+    // Waiting before bytes move keeps QR open.
+    let _ = ctx.run(egui::RawInput::default(), |ui_ctx| app.render_popups(ui_ctx));
+    assert!(app.croc_qr_popup_open);
+    assert!(!app.croc_qr_auto_hidden);
+
+    // Entering Transferring auto-hides QR once for non-broadcast modes.
+    app.transfer_phase = TransferPhase::Transferring;
+    let _ = ctx.run(egui::RawInput::default(), |ui_ctx| app.render_popups(ui_ctx));
+    assert!(!app.croc_qr_popup_open);
+    assert!(app.croc_qr_auto_hidden);
+
+    // Manually re-opening QR mid-transfer stays open.
+    app.croc_qr_popup_open = true;
+    let _ = ctx.run(egui::RawInput::default(), |ui_ctx| app.render_popups(ui_ctx));
+    assert!(app.croc_qr_popup_open);
+
+    // Sendme Broadcast keeps QR open even while transferring bytes.
+    app.selected_tool = SelectedTool::Sendme;
+    app.ui_mode = crate::UiMode::Advanced;
+    app.sendme_one_shot = false;
+    app.croc_qr_auto_hidden = false;
+    app.transfer_done_bytes = Some(4096);
+    app.croc_qr_popup_open = true;
+    let _ = ctx.run(egui::RawInput::default(), |ui_ctx| app.render_popups(ui_ctx));
+    assert!(app.croc_qr_popup_open);
+    assert!(!app.croc_qr_auto_hidden);
+}
+
+#[test]
+fn croc_text_mode_preserves_and_hides_queued_files() {
+    let env = TestSettingsEnv::new();
+    let ctx = egui::Context::default();
+    let screen = egui::vec2(620.0, 820.0);
+    let mut app = DataBeamApp::default();
+    app.ui_mode = crate::UiMode::Basic;
+    app.view = AppView::Send;
+    app.selected_tool = SelectedTool::EazySendme;
+    app.send_items.push(crate::SendItem {
+        path: env.dir.path().join("kept.bin"),
+        is_dir: false,
+        size: Some(4096),
+    });
+
+    // Basic: switching to Text preserves send_items without toast/wipe and hides the file card.
+    click_label_in_ui(&ctx, screen, "Text", |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    });
+    assert!(app.croc_text_mode);
+    assert_eq!(app.selected_tool, SelectedTool::Croc);
+    assert_eq!(app.send_items.len(), 1);
+    assert!(app.toast_msg.is_none());
+    let labels = extract_test_labels(&ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() }, |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    }));
+    assert!(!labels.iter().any(|(t, _)| t.contains("kept.bin") || t.contains("Text mode enabled")));
+
+    // Advanced Croc: switching Files/Folders <-> Text also preserves send_items and allows Text send.
+    app.ui_mode = crate::UiMode::Advanced;
+    app.croc_text_mode = false;
+    click_label_in_ui(&ctx, screen, "Text", |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    });
+    assert!(app.croc_text_mode);
+    assert_eq!(app.send_items.len(), 1);
+    app.croc_text_value = "Hello text".into();
+    let adv_labels = extract_test_labels(&ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() }, |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    }));
+    assert!(!adv_labels.iter().any(|(t, _)| t.contains("Clear files/folders")));
+
+    // Recording a text send draft/history must not include hidden send_items.
+    app.record_send_draft(Some("Hello text".into()), None);
+    let draft_path = DataBeamApp::send_draft_path().unwrap();
+    let (draft, _) = crate::secure_storage::read_encrypted_or_legacy_json::<crate::SendDraft>(
+        draft_path.parent().unwrap(),
+        &draft_path,
+        b"databeam:send-draft:v1",
+    )
+    .unwrap();
+    assert!(draft.paths.is_empty());
+    assert_eq!(draft.text.as_deref(), Some("Hello text"));
+    app.begin_send_history(Some("Hello text".into()), None, 0, false);
+    let entry = app.active_send_entry.as_ref().unwrap();
+    assert!(entry.paths.is_empty());
+    assert_eq!(entry.text.as_deref(), Some("Hello text"));
+    assert_eq!(entry.title, "Text: Hello text");
+
+    // Paired offer draft in text mode must report text size, never hidden send_items bytes.
+    app.transfer_state = TransferState::Running;
+    app.transfer_phase = TransferPhase::WaitingForReceiver;
+    app.transfer_is_send = Some(true);
+    app.transfer_code = Some("amber-river-cloud".into());
+    app.transfer_total_bytes = None;
+    let offer = app.current_offer_draft().unwrap();
+    assert!(offer.is_text);
+    assert_eq!(offer.summary, "Text message");
+    assert_eq!(offer.item_count, 1);
+    assert_eq!(offer.total_bytes, "Hello text".len() as u64);
+    app.transfer_state = TransferState::Idle;
+    app.transfer_phase = TransferPhase::Preparing;
+    app.transfer_is_send = None;
+    app.transfer_code = None;
+
+    // Switching back to Files restores the preserved item in the UI.
+    click_label_in_ui(&ctx, screen, "Files/Folders", |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    });
+    assert!(!app.croc_text_mode);
+    assert_eq!(app.send_items.len(), 1);
+    let back_labels = extract_test_labels(&ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() }, |ui_ctx| {
+        egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
+    }));
+    assert!(back_labels.iter().any(|(t, _)| t.contains("kept.bin")));
 }
 
 #[test]
@@ -5542,7 +5669,7 @@ fn apply_ui_mode_basic_preserves_custom_relays_and_sas_preferences() {
     assert_eq!(app.effective_croc_route_preference(), CrocRoutePreference::PreferRelayKeepLan);
     assert!(!app.effective_skip_duplicate_files());
     assert!(app.effective_always_unwrap());
-    assert!(app.effective_croc_copy_to_clipboard());
+    assert!(!app.effective_croc_copy_to_clipboard());
     assert_eq!(app.effective_transfer_cleanup_days(), 7);
     assert!(app.effective_transfer_history_cap());
     assert_eq!(app.effective_connection_delay_mode(), ConnectionDelayMode::Auto);
@@ -6267,8 +6394,11 @@ fn onboarding_esm_hint_and_basic_quick_actions_render() {
 
     let mut app = DataBeamApp::default();
     let onboarding = capture(&mut |c| app.show_onboarding_chooser(c));
-    assert!(onboarding.contains("Uses DataBeam codes by default"), "{onboarding}");
-    assert!(onboarding.contains("Unlocks the engine picker (Croc, Sendme, EasySendMe)"), "{onboarding}");
+    assert!(onboarding.contains("Recommended default"), "{onboarding}");
+    assert!(onboarding.contains("opinionated defaults"), "{onboarding}");
+    assert!(onboarding.contains("Uses DataBeam codes for sending files, and Croc codes for sending text."), "{onboarding}");
+    assert!(onboarding.contains("Croc") && onboarding.contains("Iroh Sendme"), "{onboarding}");
+    assert!(onboarding.contains("Exposes all engines (Croc, Sendme, EasySendMe)"), "{onboarding}");
 
     app.apply_ui_mode(UiMode::Basic);
     app.view = AppView::Send;

@@ -368,6 +368,7 @@ internal fun MainActivity.showUpdateDialog(update:AppUpdateInfo){
 
 internal fun MainActivity.showQr(){
     val saved=TransferService.state(this)
+    if(TransferLabels.shouldAutoHideQr(saved)){qrAutoHiddenSession=saved.optString("id")}
     val value=browserShareUrl(saved)
     val bitmap=if(value==cachedQrValue && cachedQrBitmap!=null) cachedQrBitmap!! else {
         val matrix=QrSharing.matrix(value)

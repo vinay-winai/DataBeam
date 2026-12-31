@@ -455,9 +455,9 @@ impl SendmeRoute {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrocRoutePreference {
+    #[default]
     Auto,
     PreferDirect,
-    #[default]
     PreferRelayKeepLan,
     #[serde(alias = "prefer_relay")]
     AlwaysRelay,

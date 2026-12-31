@@ -188,10 +188,11 @@ impl DataBeamApp {
         if self.active_transfer_is_send() && (message.starts_with("Auto troubleshooting") || suggest_sendme) {
             self.transfer_code = None;
             self.croc_qr_popup_open = false;
+            self.croc_qr_auto_hidden = false;
         }
         self.transfer_log.push(message);
         if let Some(code) = replacement {
-            self.transfer_code = None; self.croc_qr_popup_open = false;
+            self.transfer_code = None; self.croc_qr_popup_open = false; self.croc_qr_auto_hidden = false;
             if !self.is_basic_mode() {
                 if self.selected_tool == SelectedTool::EazySendme {
                     if !self.eazysendme_random_code {
@@ -453,13 +454,6 @@ impl DataBeamApp {
             return;
         }
         let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
-        if croc_text_mode && !self.send_items.is_empty() {
-            self.show_toast(
-                "Croc text mode cannot send files/folders at the same time".to_string(),
-                WARNING,
-            );
-            return;
-        }
         if !croc_text_mode && self.send_items.is_empty() {
             self.show_toast("Add files first".to_string(), WARNING);
             return;
@@ -2850,13 +2844,6 @@ impl DataBeamApp {
             return;
         }
         let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
-        if croc_text_mode && !self.send_items.is_empty() {
-            self.show_toast(
-                "Croc text mode cannot send files/folders at the same time".to_string(),
-                WARNING,
-            );
-            return;
-        }
         if !croc_text_mode && self.send_items.is_empty() {
             self.show_toast("Add files first".to_string(), WARNING);
             return;
@@ -3016,7 +3003,11 @@ impl DataBeamApp {
         self.active_transfer_local_only = local_only;
         self.active_transfer_direct_kind = local_only.then_some("Offline LAN");
         let croc_confirm_sas = !self.croc_browser_send && verify_sas;
-        let known_total = self.known_total_size().filter(|_| !self.effective_skip_duplicate_files());
+        let known_total = if croc_text_mode {
+            None
+        } else {
+            self.known_total_size().filter(|_| !self.effective_skip_duplicate_files())
+        };
 
         match self.selected_tool {
             SelectedTool::Croc => {
@@ -3034,7 +3025,11 @@ impl DataBeamApp {
                     }
                 };
                 let opts = CrocSendOptions {
-                    paths: self.send_paths(),
+                    paths: if self.croc_text_mode {
+                        Vec::new()
+                    } else {
+                        self.send_paths()
+                    },
                     custom_code: croc_custom_code_validated,
                     text_mode: self.croc_text_mode,
                     route_preference: if local_only || self.croc_browser_send {
@@ -3694,11 +3689,18 @@ impl DataBeamApp {
 
     pub(crate) fn render_popups(&mut self, ctx: &egui::Context) {
         if self.croc_qr_popup_open {
+            let is_broadcast =
+                self.selected_tool == SelectedTool::Sendme && !self.effective_send_one_shot();
+            let bytes_started = self.transfer_phase == TransferPhase::Transferring
+                || self.transfer_done_bytes.unwrap_or(0) > 0;
             if self.transfer_state != TransferState::Running
                 || !self.active_transfer_is_send()
                 || self.transfer_code.is_none()
             {
                 self.croc_qr_popup_open = false;
+            } else if !is_broadcast && bytes_started && !self.croc_qr_auto_hidden {
+                self.croc_qr_popup_open = false;
+                self.croc_qr_auto_hidden = true;
             } else {
                 self.render_croc_qr_popup(ctx);
             }

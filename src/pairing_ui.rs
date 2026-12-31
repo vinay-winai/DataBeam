@@ -846,7 +846,7 @@ impl DataBeamApp {
         }
     }
 
-    fn current_offer_draft(&self) -> Option<OfferDraft> {
+    pub(crate) fn current_offer_draft(&self) -> Option<OfferDraft> {
         if self.transfer_state != TransferState::Running {
             return None;
         }
@@ -879,7 +879,11 @@ impl DataBeamApp {
             is_text,
             secret_value: code,
             summary,
-            total_bytes: self.transfer_total_bytes.unwrap_or_else(|| self.total_size()),
+            total_bytes: if is_text {
+                self.croc_text_value.trim().len() as u64
+            } else {
+                self.transfer_total_bytes.unwrap_or_else(|| self.total_size())
+            },
             item_count: if is_text { 1 } else { self.send_items.len().min(u32::MAX as usize) as u32 },
             content_hash,
             replaces_offer_id: None,
@@ -1428,7 +1432,7 @@ impl DataBeamApp {
         let p = Palette::for_ui(ui);
         let code_valid = self.send_code_valid();
         let can_send = code_valid && if self.selected_tool == SelectedTool::Croc && self.croc_text_mode {
-            !self.croc_text_value.trim().is_empty() && self.send_items.is_empty()
+            !self.croc_text_value.trim().is_empty()
         } else {
             !self.send_items.is_empty()
         };

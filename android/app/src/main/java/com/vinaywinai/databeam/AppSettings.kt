@@ -24,7 +24,7 @@ enum class CrocRoutePreference(val label:String,val fileArguments:List<String>) 
     companion object {
         fun fromStored(value:String?)=when(value){
             "PREFER_RELAY"->ALWAYS_RELAY
-            else->entries.firstOrNull { it.name==value } ?: PREFER_RELAY_KEEP_LAN
+            else->entries.firstOrNull { it.name==value } ?: AUTO
         }
     }
 }
@@ -196,7 +196,7 @@ object AppSettings {
                     settings.put("disabledEngines",JSONArray())
                 }
                 if(!settings.has("crocRoutePreference")){
-                    settings.put("crocRoutePreference",CrocRoutePreference.PREFER_DIRECT.name)
+                    settings.put("crocRoutePreference",CrocRoutePreference.AUTO.name)
                 }
             }
         }

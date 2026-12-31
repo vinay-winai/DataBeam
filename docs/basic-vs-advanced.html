@@ -319,7 +319,7 @@
                         <tr>
                             <td>Croc routing preference</td>
                             <td><strong>Prefer Relay (keep LAN)</strong> — avoids slower Tailcat/DERP relays on remote transfers while still using direct LAN when available.</td>
-                            <td>Configurable: <em>Auto</em>, <em>Prefer Direct</em>, <em>Prefer Relay (keep LAN)</em>, or <em>Always Relay</em>. Android sets <em>Prefer Direct</em> on first switch to Advanced; Desktop stays on <em>Prefer Relay (keep LAN)</em> unless changed.</td>
+                            <td>Configurable: <em>Auto</em>, <em>Prefer Direct</em>, <em>Prefer Relay (keep LAN)</em>, or <em>Always Relay</em>. Defaults to <em>Auto</em> on both Desktop and Android.</td>
                         </tr>
                         <tr>
                             <td>Custom Croc relay</td>
@@ -353,8 +353,8 @@
                         </tr>
                         <tr>
                             <td>Auto-copy Croc code to clipboard <span class="badge-plat">Desktop</span></td>
-                            <td><strong>On</strong> (auto-copies outgoing sharing code on send for Croc &amp; EasySendMe).</td>
-                            <td>User toggle in Settings.</td>
+                            <td><strong>Off</strong>.</td>
+                            <td>User toggle in Settings (defaults to <strong>Off</strong>).</td>
                         </tr>
                         <tr>
                             <td>Storage cleanup</td>
@@ -387,7 +387,7 @@
 
             <h2>4. What Happens When You Switch Modes</h2>
             <ul>
-                <li><strong>Fresh installs:</strong> New users see a one-time <em>Choose how DataBeam looks</em> onboarding screen with <strong>Basic</strong> (Recommended) and <strong>Advanced</strong>. Existing Desktop upgrades without a saved mode stay on <strong>Advanced</strong>; Android upgrades without a saved custom Croc relay default to <strong>Basic</strong> (those with a saved custom relay stay on <strong>Advanced</strong>).</li>
+                <li><strong>Fresh installs:</strong> New users see a one-time <em>Choose how DataBeam looks</em> onboarding screen with <strong>Basic</strong> (Recommended default) and <strong>Advanced</strong> (<strong>Croc</strong>, <strong>Iroh Sendme</strong>). Existing Desktop upgrades without a saved mode stay on <strong>Advanced</strong>; Android upgrades without a saved custom Croc relay default to <strong>Basic</strong> (those with a saved custom relay stay on <strong>Advanced</strong>).</li>
                 <li><strong>Switching Advanced &rarr; Basic:</strong> You must finish or stop an active transfer first on both Desktop and Android. Your saved <strong>custom Croc &amp; Iroh relays</strong>, <strong>2FA preferences</strong>, <strong>Sendme Broadcast preference</strong>, <strong>routing preference</strong>, <strong>paired devices</strong>, <strong>saved files</strong>, and <strong>history</strong> are preserved &mdash; not wiped (in-flight custom Iroh checks are cancelled).</li>
                 <li><strong>Switching Basic &rarr; Advanced:</strong> Immediately unlocks the engine picker, <strong>Transfers</strong> / <strong>Relays</strong> <span class="badge-plat">Desktop</span> or <strong>Transfers &amp; routing</strong> / <strong>Relays &amp; diagnostics</strong> <span class="badge-plat">Android</span>, expanded Quick actions, and restores your previously saved Advanced settings.</li>
                 <li><strong>Settings available in both modes:</strong> <strong>Appearance</strong> (<em>Follow system</em>, <em>Light</em>, <em>Dark</em>, <em>Original (black)</em>), <strong>My devices / Paired devices</strong> (QR pairing; <em>Discovery mode</em> is in Quick actions in Basic), <strong>Save folder / Files and storage</strong>, <strong>Storage</strong> (<em>Free up space</em> in Basic / <em>Review and clean storage</em> in Advanced), <strong>Keep running in background</strong> (Desktop tray toggle), <strong>Help &amp; About</strong> (Basic), and top-bar <strong>?</strong> for Troubleshooting. <em>Background transfers</em> on Android is Advanced-only.</li>

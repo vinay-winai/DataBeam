@@ -355,11 +355,14 @@ impl DataBeamApp {
         if is_auto && self.active_send_entry.is_some() {
             return;
         }
-        let paths: Vec<PathBuf> = self
-            .send_items
-            .iter()
-            .map(|item| std::path::absolute(&item.path).unwrap_or_else(|_| item.path.clone()))
-            .collect();
+        let paths: Vec<PathBuf> = if text.is_some() {
+            Vec::new()
+        } else {
+            self.send_items
+                .iter()
+                .map(|item| std::path::absolute(&item.path).unwrap_or_else(|_| item.path.clone()))
+                .collect()
+        };
         let title = Self::send_payload_title(&paths, text.as_deref());
         let mut entry = croc_history::SendEntry {
             id: format!("{:032x}", rand::random::<u128>()),
@@ -469,9 +472,13 @@ impl DataBeamApp {
     pub(crate) fn record_send_draft(&mut self, text: Option<String>, custom_code: Option<String>) {
         let draft = SendDraft {
             tool: self.selected_tool,
-            paths: self.send_items.iter().map(|item|
-                std::path::absolute(&item.path).unwrap_or_else(|_| item.path.clone())
-            ).collect(),
+            paths: if text.is_some() {
+                Vec::new()
+            } else {
+                self.send_items.iter().map(|item|
+                    std::path::absolute(&item.path).unwrap_or_else(|_| item.path.clone())
+                ).collect()
+            },
             text,
             custom_code,
             browser: self.selected_tool == SelectedTool::Croc && self.croc_browser_send,
@@ -799,7 +806,7 @@ impl DataBeamApp {
     }
 
     pub(crate) fn effective_croc_copy_to_clipboard(&self) -> bool {
-        if self.is_basic_mode() { true } else { self.croc_copy_to_clipboard }
+        if self.is_basic_mode() { false } else { self.croc_copy_to_clipboard }
     }
 
     pub(crate) fn effective_connection_delay_mode(&self) -> ConnectionDelayMode {
@@ -2165,6 +2172,7 @@ impl DataBeamApp {
         self.transfer_payload_start_time = None;
         self.transfer_end_time = None;
         self.croc_qr_popup_open = false;
+        self.croc_qr_auto_hidden = false;
         self.ticket_verification_deadline = None;
         self.sas_reject_deadline = None;
         self.ticket_verification_status = "";

@@ -3,28 +3,9 @@
 **Please join this group to participate in Google Play closed testing.**
 https://groups.google.com/g/databeam-closed-test
 
-## DataBeam 1.6.0 released
-
-`v1.6.0` (Desktop & Android `versionCode` 828, superseding `1.5.0`) adds **Sendme & EasySendMe modified-batch diff review** (`Replace`/`Add`/`Remove` preview keeping unchanged files' progress) with **upfront `1×`/`2×` free-space checks** using sparse-safe allocated-byte sizing, **`Delete old & start fresh`** (only when deleting the old partial frees enough space, with live recheck and safety guards) and **`Free up space`** recovery right inside the review dialog, **Advanced custom Iroh relay support** with fail-fast save-time verification, **per-relay TCP RTT (`ms`) diagnostics** and **EasySendMe relay pre-check/fallback**, a dismissible **Desktop cleanup result dialog** and Android Basic-mode cleanup/history-cap parity, **Windows installer-first website downloads** with the public **EasySendMe relay status page** (`https://stats.uptimerobot.com/XZFMcrsrOr`), aligned Desktop Croc Basic review buttons (`Keep current` / `Update and continue`), and refreshed documentation. No OCI relay server update is required.
-
-## DataBeam for Android
-
-The native Android app supports **Android 8.0+ on ARM64** phones and tablets.
-
-[Android APK downloads](https://github.com/vinay-winai/DataBeam/releases)
-
-Android shares the desktop transfer engines and adds Share Sheet support, camera QR scanning, and background transfer notifications.
-
-- Send and receive files or text with Croc, Sendme, and EasySendMe; generate and scan transfer QR codes; optionally confirm two-factor SAS code words before transfer.
-- Share files or text to DataBeam from other Android apps, with background transfer notifications.
-- Follow the latest Direct/Relay path, payload progress, and elapsed time; view or copy received Croc text and open saved folders from History → Incoming.
-- Public & custom relay checks (with latency), optional custom Iroh relay (Advanced), modified-batch diff review across Croc, Sendme, and EasySendMe, safe `Free up space` cleanup, Croc relay recovery, and a Resend action to restart an interrupted send when its original files are still accessible.
-
-The AArch64 AppImage also runs through DroidDeck on Android; it is separate from the native APK.
-
-[Download DataBeam](https://wisesloth.pages.dev/DataBeam/)
-
 # Troubleshooting DataBeam
+
+- **Codes ending with `-esm`:** These work with DataBeam apps only (EasySendMe). Use a code without `-esm` (**Advanced → Croc**) to share with the Croc CLI, or **Send to browser** to share through `getcroc.com` (public relays).
 
 ## macOS Permissions & Updating
 
@@ -68,7 +49,7 @@ Always prefer this order:
 - **App modes (`Basic` vs `Advanced`):** **Basic** (default) shows **EasySendMe** for files (and switches automatically to **Croc** for text), uses plain labels, and sets Croc routing to **Prefer Relay (keep LAN)**. **Advanced** makes all engines selectable and unlocks routing, custom Croc & Iroh relays, 2FA, Broadcast, Send to browser, filters, and diagnostics. Switching **Advanced → Basic** applies Basic defaults without wiping saved custom Croc or Iroh relays, 2FA preferences, paired devices, saved files, or history. While in Basic mode, 7-day auto-clear and the 20/20 history cap are enforced (your customized Advanced values return when you switch back). Full breakdown: [Basic vs Advanced guide](https://wisesloth.pages.dev/DataBeam/basic-vs-advanced.html).
 
 - **Croc**
-Defaults to **Prefer Relay (keep LAN)** (Android **Advanced** sets **Prefer Direct** on first switch when unset). If Croc selects a relay, it keeps that route for the rest of the transfer while the connection stays up. Supports resumable file transfers (including file-diff reviews), text, and browser sharing.
+Defaults to **Auto** in **Advanced** on both Desktop and Android (**Basic** stays on **Prefer Relay (keep LAN)**). If Croc selects a relay, it keeps that route for the rest of the transfer while the connection stays up. Supports resumable file transfers (including file-diff reviews), text, and browser sharing.
 
 - **Sendme**
 Always prefers a direct connection and can switch from relay to direct mid-transfer when a suitable route becomes available. Transfers can continue across network changes and resume from saved data, including modified-batch diff review (`Unchanged`, `Replace`, `Add`, `Remove`) for overlapping multi-file batches (removed blobs are excluded on export and freed when staging is removed). Supports Broadcast for multiple receivers and an optional **Custom Iroh relay** pin (Advanced).

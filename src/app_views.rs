@@ -21,19 +21,19 @@ impl DataBeamApp {
                     let card_w = (ui.available_width()).min(460.0);
                     let pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
                     let mut picked: Option<UiMode> = None;
-                    for (mode, title, badge, body, emphasized) in [
+                    for (mode, title, badges, body, emphasized) in [
                         (
                             UiMode::Basic,
                             "Basic",
-                            Some("Recommended"),
-                            "Just send and receive files in a few clicks. Uses DataBeam codes by default - everything technical runs automatically.",
+                            &[("Recommended default", EAZYSENDME_COLOR)][..],
+                            "Send and receive files or text in a few clicks with opinionated defaults. Uses DataBeam codes for sending files, and Croc codes for sending text.",
                             true,
                         ),
                         (
                             UiMode::Advanced,
                             "Advanced",
-                            None,
-                            "Unlocks the engine picker (Croc, Sendme, EasySendMe) and additional options like routing, custom relays, 2FA code words, and diagnostics.",
+                            &[("Croc", CROC_COLOR), ("Iroh Sendme", SENDME_COLOR)][..],
+                            "Exposes all engines (Croc, Sendme, EasySendMe) and options including routing, custom relays, 2FA code words, and diagnostics.",
                             false,
                         ),
                     ] {
@@ -66,15 +66,17 @@ impl DataBeamApp {
                                             ui.set_width(inner_w);
                                             horizontal_center_row(ui, 24.0, |ui| {
                                                 ui.label(RichText::new(title).size(18.0).strong().color(p.text_primary));
-                                                if let Some(badge_text) = badge {
+                                                if !badges.is_empty() {
                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                        egui::Frame::NONE
-                                                            .fill(EAZYSENDME_COLOR)
-                                                            .corner_radius(PILL_ROUNDING)
-                                                            .inner_margin(egui::Margin::symmetric(9, 2))
-                                                            .show(ui, |ui| {
-                                                                ui.label(RichText::new(badge_text).size(11.0).strong().color(contrast_text_color(EAZYSENDME_COLOR)));
-                                                            });
+                                                        for &(badge_text, badge_fill) in badges.iter().rev() {
+                                                            egui::Frame::NONE
+                                                                .fill(badge_fill)
+                                                                .corner_radius(PILL_ROUNDING)
+                                                                .inner_margin(egui::Margin::symmetric(9, 2))
+                                                                .show(ui, |ui| {
+                                                                    ui.label(RichText::new(badge_text).size(11.0).strong().color(contrast_text_color(badge_fill)));
+                                                                });
+                                                        }
                                                     });
                                                 }
                                             });
@@ -917,17 +919,10 @@ impl DataBeamApp {
                     };
                     if accent_button_sized(ui, "Text", text_color, Vec2::new(64.0, 24.0)).clicked()
                     {
-                        if self.send_items.is_empty() {
-                            if !self.croc_text_mode {
-                                self.clear_send_sas_resume_token();
-                            }
-                            self.croc_text_mode = true;
-                        } else {
-                            self.show_toast(
-                                "Clear files/folders first to switch to text mode".to_string(),
-                                WARNING,
-                            );
+                        if !self.croc_text_mode {
+                            self.clear_send_sas_resume_token();
                         }
+                        self.croc_text_mode = true;
                     }
                 });
                 if self.croc_text_mode {
@@ -1304,10 +1299,6 @@ impl DataBeamApp {
                             }
                         }
                         if accent_button_sized(ui, "Text", text_color, Vec2::new(82.0, 28.0)).clicked() && !is_text {
-                            if !self.send_items.is_empty() {
-                                self.send_items.clear();
-                                self.show_toast("Cleared selected files to send text.".to_string(), WARNING);
-                            }
                             self.basic_broadcast_mode = false;
                             self.basic_restored_tool = None;
                             self.croc_text_mode = true;
@@ -1358,7 +1349,6 @@ impl DataBeamApp {
         ui.add_space(4.0);
         let send_locked = self.transfer_state == TransferState::Running;
         let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
-        let croc_text_conflict = croc_text_mode && !self.send_items.is_empty();
 
         if self.selected_tool == SelectedTool::Croc && !is_basic {
             self.show_croc_send_setup(ui, send_locked);
@@ -1532,40 +1522,23 @@ impl DataBeamApp {
         let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
         let picker_ready =
             !self.picker_in_flight && self.animation_time >= self.picker_block_until;
-        let can_add_items = !send_locked && !croc_text_mode && picker_ready;
-        let add_popup_id = ui.make_persistent_id("send_add_menu");
+        let show_add_items = !send_locked && !croc_text_mode;
+        let can_click_dropzone = show_add_items && picker_ready;
+        if !croc_text_mode {
         card_frame(ui, |ui| {
-            if croc_text_conflict {
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Text mode enabled: clear files/folders to send only text.")
-                        .size(13.0).strong().color(p.warning_text));
-                });
-                ui.add_space(4.0);
-            }
             let show_add_header_btn = !self.send_items.is_empty();
             if show_add_header_btn {
                 horizontal_center_row(ui, 24.0, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if can_add_items {
-                            let add_resp = accent_button_sized(ui, "+ Add", accent, Vec2::new(72.0, 24.0));
-                            if add_resp.clicked() {
-                                ui.memory_mut(|m| m.toggle_popup(add_popup_id));
-                            }
-                            egui::popup::popup_below_widget(
-                                ui,
-                                add_popup_id,
-                                &add_resp,
-                                egui::PopupCloseBehavior::CloseOnClick,
-                                |ui| {
-                                    ui.set_min_width(140.0);
-                                    if ui.button("Files...").clicked() {
-                                        self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
-                                    }
-                                    if ui.button("Folder...").clicked() {
-                                        self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
-                                    }
-                                },
-                            );
+                        if show_add_items {
+                            ui.add_enabled_ui(picker_ready, |ui| {
+                                if accent_button_sized(ui, "Add folder", accent, Vec2::new(82.0, 24.0)).clicked() {
+                                    self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
+                                }
+                                if accent_button_sized(ui, "Add files", accent, Vec2::new(76.0, 24.0)).clicked() {
+                                    self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
+                                }
+                            });
                         }
                         if !send_locked
                             && accent_button_sized(
@@ -1613,13 +1586,12 @@ impl DataBeamApp {
             }
 
             if self.send_items.is_empty() {
-                let drop_height = if croc_text_mode { 84.0 } else { 136.0 };
-                let desired = Vec2::new(ui.available_width(), drop_height);
+                let desired = Vec2::new(ui.available_width(), 136.0);
                 let (zone_rect, zone_resp) = ui.allocate_exact_size(
                     desired,
-                    if can_add_items { egui::Sense::click() } else { egui::Sense::hover() },
+                    if can_click_dropzone { egui::Sense::click() } else { egui::Sense::hover() },
                 );
-                let hovered = can_add_items && zone_resp.hovered();
+                let hovered = can_click_dropzone && zone_resp.hovered();
                 let zone_fill = if hovered { p.bg_input } else { p.bg_card };
                 let border_color = if hovered { accent } else { p.text_muted.gamma_multiply(0.55) };
                 ui.painter().rect_filled(zone_rect, 12.0, zone_fill);
@@ -1649,81 +1621,54 @@ impl DataBeamApp {
                 ));
                 let center = zone_rect.center();
                 let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(center.x, center.y - if croc_text_mode { 14.0 } else { 24.0 }),
+                    egui::pos2(center.x, center.y - 24.0),
                     Vec2::splat(34.0),
                 );
                 paint_icon(
                     ui.painter(),
                     icon_rect,
-                    if croc_text_mode { UiIcon::Folder } else { UiIcon::Send },
+                    UiIcon::Send,
                     if hovered { accent } else { p.text_muted },
                 );
-                if croc_text_mode {
-                    ui.painter().text(
-                        egui::pos2(center.x, center.y + 18.0),
-                        egui::Align2::CENTER_CENTER,
-                        "Text mode enabled: file/folder selection is disabled",
-                        egui::FontId::proportional(13.5),
-                        p.warning_text,
-                    );
-                } else {
-                    ui.painter().text(
-                        egui::pos2(center.x, center.y + 10.0),
-                        egui::Align2::CENTER_CENTER,
-                        "Drop files or folders here",
-                        egui::FontId::proportional(15.0),
-                        p.text_primary,
-                    );
-                    ui.painter().text(
-                        egui::pos2(center.x, center.y + 30.0),
-                        egui::Align2::CENTER_CENTER,
-                        "or click to add files or folders",
-                        egui::FontId::proportional(12.0),
-                        p.text_muted,
-                    );
-                }
-                let zone_resp = if can_add_items {
+                ui.painter().text(
+                    egui::pos2(center.x, center.y + 10.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Drop files or folders here",
+                    egui::FontId::proportional(15.0),
+                    p.text_primary,
+                );
+                ui.painter().text(
+                    egui::pos2(center.x, center.y + 30.0),
+                    egui::Align2::CENTER_CENTER,
+                    "or click to add files",
+                    egui::FontId::proportional(12.0),
+                    p.text_muted,
+                );
+                let zone_resp = if can_click_dropzone {
                     zone_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                 } else {
                     zone_resp
                 };
-                if can_add_items && zone_resp.clicked() {
-                    ui.memory_mut(|m| m.toggle_popup(add_popup_id));
+                if can_click_dropzone && zone_resp.clicked() {
+                    self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
                 }
-                if can_add_items {
+                if show_add_items {
                     ui.add_space(10.0);
-                    let mut add_btn_resp = None;
-                    ui.vertical_centered(|ui| {
-                        let resp = accent_button_sized(ui, "+ Add", accent, Vec2::new(108.0, 32.0));
-                        if resp.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(add_popup_id));
-                        }
-                        add_btn_resp = Some(resp);
+                    ui.add_enabled_ui(picker_ready, |ui| {
+                        ui.horizontal(|ui| {
+                            let btn_w = 112.0;
+                            let gap = 10.0;
+                            let pad = ((ui.available_width() - (btn_w * 2.0 + gap)) * 0.5).max(0.0);
+                            ui.add_space(pad);
+                            if accent_button_sized(ui, "Add files", accent, Vec2::new(btn_w, 32.0)).clicked() {
+                                self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
+                            }
+                            ui.add_space(gap);
+                            if accent_button_sized(ui, "Add folder", accent, Vec2::new(btn_w, 32.0)).clicked() {
+                                self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
+                            }
+                        });
                     });
-                    if let Some(resp) = add_btn_resp {
-                        // Ignore the opening click when triggered via the drop zone
-                        // so CloseOnClick does not immediately dismiss the popup.
-                        let close_behavior = if zone_resp.clicked() {
-                            egui::PopupCloseBehavior::IgnoreClicks
-                        } else {
-                            egui::PopupCloseBehavior::CloseOnClick
-                        };
-                        egui::popup::popup_below_widget(
-                            ui,
-                            add_popup_id,
-                            &resp,
-                            close_behavior,
-                            |ui| {
-                                ui.set_min_width(140.0);
-                                if ui.button("Files...").clicked() {
-                                    self.launch_picker(ui.ctx(), PickerRequest::SendFiles);
-                                }
-                                if ui.button("Folder...").clicked() {
-                                    self.launch_picker(ui.ctx(), PickerRequest::SendFolder);
-                                }
-                            },
-                        );
-                    }
                 }
             } else {
                 ui.add_space(4.0);
@@ -1785,6 +1730,7 @@ impl DataBeamApp {
                 }
             }
         });
+        }
         // Removing the old bottom buttons block entirely
 
         if !is_basic && self.selected_tool == SelectedTool::Sendme {
@@ -1861,16 +1807,9 @@ impl DataBeamApp {
                         ),
                     }
                 };
-                if croc_text_conflict {
-                    ui.label(
-                        RichText::new("Clear files/folders or disable text mode before sending.")
-                            .size(10.5)
-                            .color(p.error_text),
-                    );
-                }
                 let code_valid = self.send_code_valid();
                 let payload_ready = if croc_text_mode {
-                    !croc_text_conflict && !self.croc_text_value.trim().is_empty()
+                    !self.croc_text_value.trim().is_empty()
                 } else {
                     !self.send_items.is_empty()
                 };
@@ -2988,6 +2927,11 @@ impl DataBeamApp {
             }
         }
         if wants_show_qr {
+            if self.transfer_phase == TransferPhase::Transferring
+                || self.transfer_done_bytes.unwrap_or(0) > 0
+            {
+                self.croc_qr_auto_hidden = true;
+            }
             self.croc_qr_popup_open = true;
         }
     }

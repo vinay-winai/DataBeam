@@ -59,7 +59,7 @@ internal fun MainActivity.buildOnboardingGate(): LinearLayout {
 
     fun optionCard(
         title: String,
-        badge: String?,
+        badges: List<Pair<String, Int>>,
         body: String,
         emphasized: Boolean,
         profile: SettingsProfile,
@@ -93,15 +93,18 @@ internal fun MainActivity.buildOnboardingGate(): LinearLayout {
             },
             LinearLayout.LayoutParams(0, -2, 1f),
         )
-        if (badge != null) {
+        badges.forEachIndexed { idx, (label, badgeBg) ->
             titleRow.addView(
                 TextView(this).apply {
-                    text = badge
+                    text = label
                     textSize = 11f
-                    setTextColor(ThemeTokens.contrastInk(ThemeTokens.brandAccent))
+                    setTextColor(ThemeTokens.contrastInk(badgeBg))
                     setTypeface(typeface, Typeface.BOLD)
                     setPadding(dp(10), dp(3), dp(10), dp(3))
-                    background = rounded(ThemeTokens.brandAccent).apply { cornerRadius = dp(12).toFloat() }
+                    background = rounded(badgeBg).apply { cornerRadius = dp(12).toFloat() }
+                },
+                LinearLayout.LayoutParams(-2, -2).apply {
+                    if (idx < badges.lastIndex) marginEnd = dp(6)
                 },
             )
         }
@@ -118,15 +121,15 @@ internal fun MainActivity.buildOnboardingGate(): LinearLayout {
 
     optionCard(
         title = "Basic",
-        badge = "Recommended",
-        body = "Just send and receive files in a tap. Uses DataBeam codes by default — everything technical runs automatically.",
+        badges = listOf("Recommended default" to ThemeTokens.brandAccent),
+        body = "Send and receive files or text in a tap with opinionated defaults. Uses DataBeam codes for sending files, and Croc codes for sending text.",
         emphasized = true,
         profile = SettingsProfile.CASUAL,
     )
     optionCard(
         title = "Advanced",
-        badge = null,
-        body = "Unlocks the engine picker (Croc, Sendme, EasySendMe) and additional options like routing, custom relays, 2FA code words, and diagnostics.",
+        badges = listOf("Croc" to ThemeTokens.crocAccent, "Iroh Sendme" to ThemeTokens.sendmeAccent),
+        body = "Exposes all engines (Croc, Sendme, EasySendMe) and options including routing, custom relays, 2FA code words, and diagnostics.",
         emphasized = false,
         profile = SettingsProfile.PRO,
     )

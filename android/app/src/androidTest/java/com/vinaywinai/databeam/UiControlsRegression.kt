@@ -247,7 +247,7 @@ object UiControlsRegression {
                 (field("settingsProfileSwitch") as Switch).isChecked=true
                 check(AppSettings.isProProfile(c))
                 check(AppSettings.modes(c)==EngineOptions.all){"Advanced mode should enable all engines"}
-                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.PREFER_DIRECT){"Advanced mode should set Croc routing to Prefer Direct"}
+                check(AppSettings.crocRoutePreference(c)==CrocRoutePreference.AUTO){"Advanced mode should set Croc routing to Auto"}
                 val root=settingsRoot()
                 for(description in listOf("Transfers & routing, collapsed","Files and storage, collapsed","Background transfers, collapsed","Relays & diagnostics, collapsed")){
                     check(find(root){it.contentDescription==description}!=null){"Reset did not restore collapsed section state: $description"}

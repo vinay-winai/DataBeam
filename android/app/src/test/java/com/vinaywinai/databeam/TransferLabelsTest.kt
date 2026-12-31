@@ -177,4 +177,11 @@ class TransferLabelsTest {
         assertEquals(TransferLabels.CrocRestartAction.CLEAR, TransferLabels.evaluatePendingCrocRestart("croc-1", state("receive", "complete").put("id", "croc-1"), serviceBusy = false))
         assertEquals(TransferLabels.CrocRestartAction.CLEAR, TransferLabels.evaluatePendingCrocRestart("croc-1", stoppedNotIdleYet.put("id", "other"), serviceBusy = false))
     }
+    @Test fun qrAutoHidesOnceBytesStartExceptBroadcast() {
+        assertFalse(TransferLabels.shouldAutoHideQr(state("send", "running", "Waiting for receiver").put("mode", "Croc")))
+        assertTrue(TransferLabels.shouldAutoHideQr(state("send", "running", "Transferring").put("mode", "Croc")))
+        assertTrue(TransferLabels.shouldAutoHideQr(state("send", "running", "Waiting for receiver").put("mode", "EasySendMe").put("done", 128)))
+        assertTrue(TransferLabels.shouldAutoHideQr(state("send", "running", "Transferring").put("mode", "Sendme").put("broadcast", false)))
+        assertFalse(TransferLabels.shouldAutoHideQr(state("send", "running", "Transferring").put("mode", "Sendme").put("broadcast", true).put("done", 4096)))
+    }
 }
