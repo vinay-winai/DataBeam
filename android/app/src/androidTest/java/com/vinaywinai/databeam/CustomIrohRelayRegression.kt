@@ -77,28 +77,43 @@ object CustomIrohRelayRegression {
                 val headerAdv = findTextView(decorAdv) { it.text?.toString() == "Custom Iroh relay (Sendme)" }
                     ?: error("Missing Custom Iroh relay header in Advanced mode")
                 check(headerAdv.visibility == View.VISIBLE) { "Header not visible in Advanced mode" }
-                val input = findInputWithHint(decorAdv, "https://relay.example.com")
-                    ?: error("Missing custom Iroh relay URL input")
-                val container = input.parent as ViewGroup
-                val saveBtn = container.findButton("Save") ?: error("Missing Save button")
-                val checkBtn = container.findButton("Check") ?: error("Missing Check button")
+                val parentCol = headerAdv.parent as ViewGroup
+                val headerIdx = parentCol.indexOfChild(headerAdv)
+                val container = parentCol.getChildAt(headerIdx + 1) as ViewGroup
+                val addBtn = container.findButton("+ Add custom Iroh relay")
+                    ?: error("Missing + Add custom Iroh relay button")
+                main { addBtn.performClick() }
+                r.waitForIdleSync()
+                val addDlg = activity.mainField("customRelayDialog") as? android.app.AlertDialog
+                    ?: error("Add custom Iroh relay dialog did not open")
                 main {
-                    input.setText(rawUrl)
-                    saveBtn.performClick()
+                    val urlInput = findInputWithHint(addDlg.window!!.decorView, "https://relay.example.com")
+                        ?: error("Missing URL input in dialog")
+                    urlInput.setText(rawUrl)
+                    addDlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
                 }
                 val saveDeadline = System.currentTimeMillis() + 30_000L
                 while (System.currentTimeMillis() < saveDeadline) {
-                    var saveEnabled = false
-                    main { saveEnabled = saveBtn.isEnabled }
-                    if (AppSettings.activeCustomIrohRelay(c) == normalized && saveEnabled) break
+                    var showing = false
+                    main { showing = addDlg.isShowing }
+                    if (AppSettings.activeCustomIrohRelay(c) == normalized && !showing) break
                     Thread.sleep(250)
                 }
                 r.waitForIdleSync()
                 check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Save did not verify and persist relay" }
-                // Unreachable relay must fail save-time verification without overwriting saved URL.
+                main { check(!addDlg.isShowing) { "Add custom Iroh relay dialog did not close after Save" } }
+
+                // Unreachable relay via Edit dialog must fail verification without overwriting saved URL.
+                val editBtn = container.findButton("Edit") ?: error("Missing Edit button after save")
+                main { editBtn.performClick() }
+                r.waitForIdleSync()
+                val editDlg = activity.mainField("customRelayDialog") as? android.app.AlertDialog
+                    ?: error("Edit custom Iroh relay dialog did not open")
                 main {
-                    input.setText("https://127.0.0.1:1/")
-                    saveBtn.performClick()
+                    val urlInput = findInputWithHint(editDlg.window!!.decorView, "https://relay.example.com")
+                        ?: error("Missing URL input in Edit dialog")
+                    urlInput.setText("https://127.0.0.1:1/")
+                    editDlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
                 }
                 val failSaveDeadline = System.currentTimeMillis() + 25_000L
                 var failSaveText = ""
@@ -106,8 +121,8 @@ object CustomIrohRelayRegression {
                     Thread.sleep(250)
                     var saveEnabled = false
                     main {
-                        saveEnabled = saveBtn.isEnabled
-                        failSaveText = findTextView(container) {
+                        saveEnabled = editDlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).isEnabled
+                        failSaveText = findTextView(editDlg.window!!.decorView) {
                             it.text?.toString().orEmpty().startsWith("Could not save")
                         }?.text?.toString().orEmpty()
                     }
@@ -115,8 +130,9 @@ object CustomIrohRelayRegression {
                 }
                 check(failSaveText.startsWith("Could not save")) { "Unreachable Save did not report error: '$failSaveText'" }
                 check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Failed Save overwrote existing relay" }
-                main { input.setText(normalized) }
+                main { editDlg.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick() }
                 r.waitForIdleSync()
+
                 val savedRadio = findTextView(container) { it.text?.toString() == normalized } as? android.widget.RadioButton
                     ?: error("Missing saved relay radio button")
                 check(savedRadio.isChecked) { "Saved relay radio should be checked" }
@@ -131,6 +147,7 @@ object CustomIrohRelayRegression {
                 main { reEnableRadio.performClick() }
                 r.waitForIdleSync()
                 check(AppSettings.activeCustomIrohRelay(c) == normalized) { "Clicking saved radio should re-enable" }
+                val checkBtn = container.findButton("Check") ?: error("Missing Check button")
                 main { checkBtn.performClick() }
                 val checkDeadline = System.currentTimeMillis() + 30_000L
                 while (System.currentTimeMillis() < checkDeadline) {
@@ -143,7 +160,7 @@ object CustomIrohRelayRegression {
                     }
                     if (checkText.isNotEmpty()) break
                 }
-                check(checkText.startsWith("Reachable") && checkText.contains(normalized)) {
+                check(checkText == "Reachable") {
                     "UI Check did not report Reachable: '$checkText'"
                 }
                 if (args.getString("capture_screenshot") == "true") {

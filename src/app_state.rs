@@ -836,6 +836,7 @@ impl DataBeamApp {
             self.croc_relay_help_open = false;
             self.pairing.reset_confirm_open = false;
             self.close_custom_croc_relay_editor();
+            self.custom_iroh_relay_editor_open = false;
             self.custom_iroh_relay_check_rx = None;
             self.custom_iroh_relay_verify_job = None;
             self.sync_custom_croc_relay_cache();
@@ -2916,6 +2917,7 @@ impl DataBeamApp {
         self.custom_iroh_relay_enabled = true;
         self.custom_iroh_relay_draft = normalized.clone();
         self.custom_iroh_relay_error = None;
+        self.custom_iroh_relay_editor_open = false;
         self.custom_iroh_relay_result = Some(Ok(normalized));
         self.custom_iroh_relay_check_rx = None;
         self.mark_settings_dirty();
@@ -2935,6 +2937,7 @@ impl DataBeamApp {
     pub(crate) fn set_custom_iroh_relay_enabled(&mut self, enabled: bool) {
         self.custom_iroh_relay_enabled = enabled && !self.custom_iroh_relay_url.trim().is_empty();
         self.custom_iroh_relay_error = None;
+        self.custom_iroh_relay_result = None;
         self.custom_iroh_relay_check_rx = None;
         self.custom_iroh_relay_verify_job = None;
         self.mark_settings_dirty();
@@ -2945,6 +2948,7 @@ impl DataBeamApp {
         self.custom_iroh_relay_enabled = false;
         self.custom_iroh_relay_draft.clear();
         self.custom_iroh_relay_error = None;
+        self.custom_iroh_relay_editor_open = false;
         self.custom_iroh_relay_result = None;
         self.custom_iroh_relay_check_rx = None;
         self.custom_iroh_relay_verify_job = None;

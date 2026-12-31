@@ -499,19 +499,8 @@ impl DataBeamApp {
                     {
                         self.set_custom_iroh_relay_enabled(false);
                     }
-                    if !saved_iroh.is_empty()
-                        && ui.radio(iroh_active, &saved_iroh).clicked()
-                    {
-                        self.set_custom_iroh_relay_enabled(true);
-                    }
                     let iroh_checking = self.custom_iroh_relay_check_rx.is_some();
                     let iroh_verifying = self.custom_iroh_relay_verify_job.is_some();
-                    ui.add_enabled(
-                        !iroh_verifying,
-                        egui::TextEdit::singleline(&mut self.custom_iroh_relay_draft)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("https://relay.example.com"),
-                    );
                     let is_local_iroh_url = |normalized: &str| {
                         let host = normalized
                             .split_once("://")
@@ -524,76 +513,134 @@ impl DataBeamApp {
                         };
                         backend::is_local_sendme_relay_host(host_only)
                     };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui.add_enabled_ui(!iroh_verifying && !iroh_checking, |ui| {
-                            tone_button(
-                                ui,
-                                if iroh_verifying { "Verifying…" } else { "Save" },
-                                Some(UiIcon::Check),
-                                SemanticTone::Primary,
-                                ButtonSize::Small,
-                            )
-                        }).inner.clicked() {
-                            match backend::parse_custom_iroh_relay_url(&self.custom_iroh_relay_draft) {
-                                Ok(normalized) => {
-                                    if is_local_iroh_url(&normalized) || self.ensure_online_for_action() {
-                                        self.start_custom_iroh_relay_verification(normalized);
-                                        ctx.request_repaint();
+                    if !saved_iroh.is_empty() {
+                        if ui.radio(iroh_active, &saved_iroh).clicked() {
+                            self.set_custom_iroh_relay_enabled(true);
+                        }
+                        ui.indent("iroh_relay_actions", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if tone_button_enabled(
+                                    ui,
+                                    !iroh_checking && !iroh_verifying,
+                                    if iroh_checking { "Checking…" } else { "Check" },
+                                    None,
+                                    SemanticTone::Info,
+                                    ButtonSize::Small,
+                                )
+                                .clicked()
+                                {
+                                    match backend::parse_custom_iroh_relay_url(&saved_iroh) {
+                                        Ok(normalized) => {
+                                            if is_local_iroh_url(&normalized) || self.ensure_online_for_action() {
+                                                self.custom_iroh_relay_error = None;
+                                                self.custom_iroh_relay_result = None;
+                                                self.custom_iroh_relay_check_rx = Some(backend::check_custom_sendme_relay(normalized));
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.custom_iroh_relay_error = Some(err);
+                                        }
                                     }
                                 }
-                                Err(err) => {
-                                    self.custom_iroh_relay_error = Some(err);
+                                if tone_button_enabled(
+                                    ui,
+                                    !iroh_verifying,
+                                    "Edit",
+                                    None,
+                                    SemanticTone::Secondary,
+                                    ButtonSize::Small,
+                                )
+                                .clicked()
+                                {
+                                    self.custom_iroh_relay_draft = saved_iroh.clone();
+                                    self.custom_iroh_relay_error = None;
+                                    self.custom_iroh_relay_editor_open = true;
                                 }
+                                if link_button(ui, "Delete", SemanticTone::Destructive).clicked() {
+                                    self.delete_custom_iroh_relay();
+                                }
+                            });
+                        });
+                        if iroh_checking {
+                            ui.indent("iroh_relay_health", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new(format!("Checking {saved_iroh}…")).size(11.0).color(p.text_muted));
+                                });
+                            });
+                        } else if !self.custom_iroh_relay_editor_open {
+                            if let Some(result) = &self.custom_iroh_relay_result {
+                                let (status_text, status_color) = match result {
+                                    Ok(_) => ("Reachable".to_string(), p.success_text),
+                                    Err(error) => (error.clone(), p.warning_text),
+                                };
+                                ui.indent("iroh_relay_health", |ui| {
+                                    ui.label(RichText::new(status_text).size(11.0).color(status_color));
+                                });
                             }
                         }
-                        if ui.add_enabled_ui(!iroh_checking && !iroh_verifying, |ui| {
-                            tone_button(
-                                ui,
-                                if iroh_checking { "Checking…" } else { "Check" },
-                                Some(UiIcon::Globe),
-                                SemanticTone::Info,
-                                ButtonSize::Small,
-                            )
-                        }).inner.clicked() {
-                            let candidate = if self.custom_iroh_relay_draft.trim().is_empty() {
-                                self.custom_iroh_relay_url.clone()
-                            } else {
-                                self.custom_iroh_relay_draft.clone()
-                            };
-                            match backend::parse_custom_iroh_relay_url(&candidate) {
-                                Ok(normalized) => {
-                                    if is_local_iroh_url(&normalized) || self.ensure_online_for_action() {
-                                        self.custom_iroh_relay_error = None;
-                                        self.custom_iroh_relay_result = None;
-                                        self.custom_iroh_relay_check_rx = Some(backend::check_custom_sendme_relay(normalized));
-                                        ctx.request_repaint();
-                                    }
-                                }
-                                Err(err) => {
-                                    self.custom_iroh_relay_error = Some(err);
-                                }
-                            }
-                        }
-                        if !saved_iroh.is_empty()
-                            && tone_button(ui, "Delete", None, SemanticTone::Destructive, ButtonSize::Link).clicked()
+                    }
+                    if !self.custom_iroh_relay_editor_open {
+                        if saved_iroh.is_empty()
+                            && tone_button(ui, "+ Add custom Iroh relay", None, SemanticTone::Secondary, ButtonSize::Small).clicked()
                         {
-                            self.delete_custom_iroh_relay();
+                            self.custom_iroh_relay_draft.clear();
+                            self.custom_iroh_relay_error = None;
+                            self.custom_iroh_relay_editor_open = true;
                         }
-                    });
-                    if iroh_verifying {
-                        ui.horizontal(|ui| { ui.spinner(); ui.label("Verifying custom Iroh relay…"); });
-                    } else if iroh_checking {
-                        ui.horizontal(|ui| { ui.spinner(); ui.label("Connecting to custom Iroh relay…"); });
-                    }
-                    if let Some(error) = &self.custom_iroh_relay_error {
-                        ui.label(RichText::new(error).size(11.0).color(p.warning_text));
-                    }
-                    if let Some(result) = &self.custom_iroh_relay_result {
-                        match result {
-                            Ok(url) => { ui.label(RichText::new(format!("Reachable · {url}")).size(11.0).color(p.success_text)); }
-                            Err(error) => { ui.label(RichText::new(error).size(11.0).color(p.warning_text)); }
-                        }
+                    } else {
+                        ui.add_space(4.0);
+                        ui.group(|ui| {
+                            let title = if saved_iroh.is_empty() {
+                                "Add custom Iroh relay"
+                            } else {
+                                "Edit custom Iroh relay"
+                            };
+                            ui.label(RichText::new(title).strong().size(11.5));
+                            ui.add_enabled(
+                                !iroh_verifying,
+                                egui::TextEdit::singleline(&mut self.custom_iroh_relay_draft)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("https://relay.example.com"),
+                            );
+                            if iroh_verifying {
+                                ui.horizontal(|ui| { ui.spinner(); ui.label("Verifying custom Iroh relay…"); });
+                            }
+                            if let Some(error) = &self.custom_iroh_relay_error {
+                                ui.label(RichText::new(error).size(11.0).color(p.warning_text));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui.add_enabled_ui(!iroh_verifying && !iroh_checking, |ui| {
+                                    tone_button(
+                                        ui,
+                                        if iroh_verifying { "Verifying…" } else { "Save" },
+                                        None,
+                                        SemanticTone::Primary,
+                                        ButtonSize::Small,
+                                    )
+                                }).inner.clicked() {
+                                    match backend::parse_custom_iroh_relay_url(&self.custom_iroh_relay_draft) {
+                                        Ok(normalized) => {
+                                            if is_local_iroh_url(&normalized) || self.ensure_online_for_action() {
+                                                self.start_custom_iroh_relay_verification(normalized);
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.custom_iroh_relay_error = Some(err);
+                                        }
+                                    }
+                                }
+                                if tone_button(ui, "Cancel", None, SemanticTone::Secondary, ButtonSize::Small).clicked() {
+                                    self.custom_iroh_relay_verify_job = None;
+                                    self.custom_iroh_relay_error = None;
+                                    self.custom_iroh_relay_editor_open = false;
+                                }
+                            });
+                        });
                     }
                     ui.label(
                         RichText::new("Applies to Sendme transfers (and EasySendMe payload only). Pairing and EasySendMe's Croc handoff are unaffected.")

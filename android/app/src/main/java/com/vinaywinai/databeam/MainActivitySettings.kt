@@ -584,187 +584,191 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         orientation=LinearLayout.VERTICAL
         relays.addView(this,LinearLayout.LayoutParams(-1,-2))
     }
-    val customIrohRadios=LinearLayout(this).apply{
-        orientation=LinearLayout.VERTICAL
-        customIrohContainer.addView(this,LinearLayout.LayoutParams(-1,-2))
-    }
-    val customIrohInput=EditText(this).apply{
-        hint="https://relay.example.com"
-        setSingleLine()
-        setText(AppSettings.savedCustomIrohRelay(this@showSettings))
-        customIrohContainer.addView(this,LinearLayout.LayoutParams(-1,-2))
-    }
-    val customIrohStatus=label(customIrohContainer,"").apply{textSize=12f;visibility=View.GONE;setTextIsSelectable(true)}
-    val customIrohButtons=wrappingActionRow(customIrohContainer,topMarginDp=4,bottomMarginDp=4)
     var customIrohCheckGen=0
-    val customIrohRadioViews=mutableListOf<View>()
-    lateinit var customIrohSave:Button
-    lateinit var customIrohCheck:Button
-    lateinit var customIrohDelete:Button
-    fun resetCustomIrohActionButtons(){
-        val locked=configurationLocked()
-        customIrohSave.text="Save"
-        customIrohSave.isEnabled=!locked
-        customIrohCheck.text="Check"
-        customIrohCheck.isEnabled=!locked
+    var customIrohChecking=false
+    var customIrohHealth:Result<Pair<Boolean,String>>?=null
+    val dynamicIrohSettingsViews=mutableListOf<View>()
+    lateinit var renderCustomIrohRelay:()->Unit
+    fun openCustomIrohRelayEditor(existingUrl:String){
+        customRelayDialog?.dismiss()
+        val body=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(20),dp(12),dp(20),0)
+        }
+        val urlInput=EditText(this).apply{
+            hint="https://relay.example.com"
+            setSingleLine()
+            setText(existingUrl)
+            body.addView(this)
+        }
+        val errorLabel=TextView(this).apply{
+            textSize=12f
+            setTextColor(ThemeTokens.warningText)
+            setPadding(0,dp(8),0,0)
+            visibility=View.GONE
+            body.addView(this)
+        }
+        val verifyGen=++customIrohCheckGen
+        var activeGen=verifyGen
+        val dlg=AlertDialog.Builder(this)
+            .setTitle(if(existingUrl.isNotEmpty())"Edit custom Iroh relay" else "Add custom Iroh relay")
+            .setView(body)
+            .setNegativeButton("Cancel",null)
+            .setPositiveButton("Save",null)
+            .create()
+        customRelayDialog=dlg
+        dlg.setOnDismissListener{
+            activeGen=++customIrohCheckGen
+            if(customRelayDialog===dlg)customRelayDialog=null
+        }
+        dlg.show()
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+            val validated=AppSettings.validateCustomIrohRelayUrl(urlInput.text.toString())
+            if(validated.isFailure){
+                errorLabel.text=validated.exceptionOrNull()?.message ?: "Invalid custom Iroh relay URL."
+                errorLabel.visibility=View.VISIBLE
+                return@setOnClickListener
+            }
+            val normalized=validated.getOrThrow()
+            val host=runCatching{java.net.URI(normalized).host.orEmpty()}.getOrDefault("")
+            if(!AppSettings.isLocalIrohRelayHost(host) && !ensureOnlineForAction())return@setOnClickListener
+            val saveButton=dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            saveButton.isEnabled=false;saveButton.text="Verifying…"
+            urlInput.isEnabled=false
+            errorLabel.visibility=View.GONE
+            val gen=++customIrohCheckGen
+            activeGen=gen
+            Thread{
+                val outcome=runCatching{JSONObject(NativeBridge.checkCustomSendmeRelay(normalized))}
+                runOnUiThread{
+                    if(isFinishing || isDestroyed || !dlg.isShowing || gen!=activeGen)return@runOnUiThread
+                    saveButton.isEnabled=true;saveButton.text="Save"
+                    urlInput.isEnabled=true
+                    val result=outcome.getOrNull()
+                    if(result?.optBoolean("reachable")==true){
+                        val verifiedUrl=result.optString("url",normalized)
+                        runCatching{AppSettings.saveCustomIrohRelay(this@showSettings,verifiedUrl).getOrThrow()}
+                            .onSuccess{
+                                customIrohChecking=false
+                                customIrohHealth=null
+                                dlg.dismiss()
+                                renderCustomIrohRelay()
+                            }
+                            .onFailure{err->
+                                errorLabel.text=err.message ?: "Could not save custom Iroh relay."
+                                errorLabel.visibility=View.VISIBLE
+                            }
+                    } else {
+                        val reason=result?.optString("message")?.takeIf{it.isNotBlank()}
+                            ?: outcome.exceptionOrNull()?.message
+                            ?: "Could not connect to custom Iroh relay."
+                        errorLabel.text="Could not save · $reason"
+                        errorLabel.visibility=View.VISIBLE
+                    }
+                }
+            }.start()
+        }
     }
-    fun renderCustomIrohRadios(){
-        customIrohRadios.removeAllViews()
-        settingsConfiguration.removeAll(customIrohRadioViews)
-        customIrohRadioViews.clear()
+    renderCustomIrohRelay=render@{
+        settingsConfiguration.removeAll(dynamicIrohSettingsViews)
+        dynamicIrohSettingsViews.clear()
+        customIrohContainer.removeAllViews()
+        if(!AppSettings.isProProfile(this))return@render
         val saved=AppSettings.savedCustomIrohRelay(this@showSettings)
         val active=saved.isNotEmpty() && AppSettings.isCustomIrohRelayEnabled(this@showSettings)
         val locked=configurationLocked()
         val noneRadio=RadioButton(this@showSettings).apply{
             text="None (Default public Iroh relays)"
             isChecked=!active
-            isEnabled=!locked
-            alpha=if(locked).45f else 1f
+            setTextColor(ink)
+            buttonTintList=tintOf()
             setOnClickListener{
+                if(configurationLocked())return@setOnClickListener
                 customIrohCheckGen++
-                resetCustomIrohActionButtons()
+                customIrohChecking=false
+                customIrohHealth=null
                 runCatching{AppSettings.setCustomIrohRelayEnabled(this@showSettings,false)}
-                    .onSuccess{
-                        customIrohStatus.visibility=View.GONE
-                        renderCustomIrohRadios()
-                    }
-                    .onFailure{err->
-                        customIrohStatus.visibility=View.VISIBLE
-                        customIrohStatus.setTextColor(ThemeTokens.warningText)
-                        customIrohStatus.text=err.message ?: "Could not update custom Iroh relay."
-                    }
+                    .onSuccess{renderCustomIrohRelay()}
+                    .onFailure{err->alert(err.message ?: "Could not update custom Iroh relay.")}
             }
         }
-        customIrohRadios.addView(noneRadio)
-        customIrohRadioViews.add(noneRadio)
+        customIrohContainer.addView(noneRadio)
+        dynamicIrohSettingsViews.add(noneRadio)
         if(saved.isNotEmpty()){
             val savedRadio=RadioButton(this@showSettings).apply{
                 text=saved
                 isChecked=active
-                isEnabled=!locked
-                alpha=if(locked).45f else 1f
+                setTextColor(ink)
+                buttonTintList=tintOf()
                 setOnClickListener{
+                    if(configurationLocked())return@setOnClickListener
                     customIrohCheckGen++
-                    resetCustomIrohActionButtons()
+                    customIrohChecking=false
+                    customIrohHealth=null
                     runCatching{AppSettings.setCustomIrohRelayEnabled(this@showSettings,true)}
-                        .onSuccess{
-                            customIrohStatus.visibility=View.GONE
-                            renderCustomIrohRadios()
-                        }
-                        .onFailure{err->
-                            customIrohStatus.visibility=View.VISIBLE
-                            customIrohStatus.setTextColor(ThemeTokens.warningText)
-                            customIrohStatus.text=err.message ?: "Could not update custom Iroh relay."
-                        }
+                        .onSuccess{renderCustomIrohRelay()}
+                        .onFailure{err->alert(err.message ?: "Could not update custom Iroh relay.")}
                 }
             }
-            customIrohRadios.addView(savedRadio)
-            customIrohRadioViews.add(savedRadio)
-        }
-        settingsConfiguration.addAll(customIrohRadioViews)
-        customIrohDelete.visibility=if(saved.isNotEmpty())View.VISIBLE else View.GONE
-    }
-    customIrohSave=actionButton(customIrohButtons,"Save",MainActivity.ButtonTone.PRIMARY,MainActivity.ButtonSize.SMALL){
-        val validated=AppSettings.validateCustomIrohRelayUrl(customIrohInput.text.toString())
-        if(validated.isFailure){
-            customIrohStatus.visibility=View.VISIBLE
-            customIrohStatus.setTextColor(ThemeTokens.warningText)
-            customIrohStatus.text=validated.exceptionOrNull()?.message ?: "Invalid custom Iroh relay URL."
-            return@actionButton
-        }
-        val normalized=validated.getOrThrow()
-        val host=runCatching{java.net.URI(normalized).host.orEmpty()}.getOrDefault("")
-        if(!AppSettings.isLocalIrohRelayHost(host) && !ensureOnlineForAction())return@actionButton
-        val gen=++customIrohCheckGen
-        customIrohSave.text="Verifying…"
-        customIrohSave.isEnabled=false
-        customIrohCheck.isEnabled=false
-        customIrohStatus.visibility=View.VISIBLE
-        customIrohStatus.setTextColor(ThemeTokens.textSecondary)
-        customIrohStatus.text="Verifying custom Iroh relay…"
-        Thread{
-            val outcome=runCatching{JSONObject(NativeBridge.checkCustomSendmeRelay(normalized))}
-            runOnUiThread{
-                if(isFinishing || isDestroyed || gen!=customIrohCheckGen)return@runOnUiThread
-                resetCustomIrohActionButtons()
-                val result=outcome.getOrNull()
-                if(result?.optBoolean("reachable")==true){
-                    val verifiedUrl=result.optString("url",normalized)
-                    runCatching{AppSettings.saveCustomIrohRelay(this@showSettings,verifiedUrl).getOrThrow()}
-                        .onSuccess{saved->
-                            customIrohInput.setText(saved)
-                            renderCustomIrohRadios()
-                            customIrohStatus.visibility=View.VISIBLE
-                            customIrohStatus.setTextColor(ThemeTokens.successText)
-                            customIrohStatus.text="Saved · $saved"
-                        }
-                        .onFailure{err->
-                            customIrohStatus.visibility=View.VISIBLE
-                            customIrohStatus.setTextColor(ThemeTokens.warningText)
-                            customIrohStatus.text=err.message ?: "Could not save custom Iroh relay."
-                        }
-                } else {
-                    val reason=result?.optString("message")?.takeIf{it.isNotBlank()}
-                        ?: outcome.exceptionOrNull()?.message
-                        ?: "Could not connect to custom Iroh relay."
-                    customIrohStatus.visibility=View.VISIBLE
-                    customIrohStatus.setTextColor(ThemeTokens.warningText)
-                    customIrohStatus.text="Could not save · $reason"
+            customIrohContainer.addView(savedRadio)
+            dynamicIrohSettingsViews.add(savedRadio)
+            val statusLabel=label(customIrohContainer,"").apply{textSize=12f;visibility=View.GONE;setTextIsSelectable(true)}
+            if(customIrohChecking){
+                statusLabel.visibility=View.VISIBLE
+                statusLabel.setTextColor(ThemeTokens.textSecondary)
+                statusLabel.text="Checking $saved…"
+            } else customIrohHealth?.let{health->
+                statusLabel.visibility=View.VISIBLE
+                health.onSuccess{(ok,msg)->
+                    statusLabel.text=if(ok)"Reachable" else "Unreachable · $msg"
+                    statusLabel.setTextColor(if(ok)ThemeTokens.successText else ThemeTokens.warningText)
+                }.onFailure{err->
+                    statusLabel.text="Check failed: ${err.message}"
+                    statusLabel.setTextColor(ThemeTokens.warningText)
                 }
             }
-        }.start()
-    }
-    customIrohCheck=actionButton(customIrohButtons,"Check",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL){}
-    customIrohDelete=actionButton(customIrohButtons,"Delete",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.LINK){
-        customIrohCheckGen++
-        resetCustomIrohActionButtons()
-        runCatching{AppSettings.clearCustomIrohRelay(this@showSettings)}
-            .onSuccess{
-                customIrohInput.setText("")
-                renderCustomIrohRadios()
-                customIrohStatus.visibility=View.GONE
+            val btnRow=wrappingActionRow(customIrohContainer,bottomMarginDp=4)
+            val checkBtn=actionButton(btnRow,if(customIrohChecking)"Checking…" else "Check",MainActivity.ButtonTone.INFO,MainActivity.ButtonSize.SMALL){
+                val host=runCatching{java.net.URI(saved).host.orEmpty()}.getOrDefault("")
+                if(!AppSettings.isLocalIrohRelayHost(host) && !ensureOnlineForAction())return@actionButton
+                val gen=++customIrohCheckGen
+                customIrohChecking=true
+                customIrohHealth=null
+                renderCustomIrohRelay()
+                Thread{
+                    val outcome=runCatching{JSONObject(NativeBridge.checkCustomSendmeRelay(saved))}
+                    runOnUiThread{
+                        if(isFinishing || isDestroyed || gen!=customIrohCheckGen)return@runOnUiThread
+                        customIrohChecking=false
+                        customIrohHealth=outcome.map{result->
+                            (result.optBoolean("reachable")==true) to result.optString("message","Could not connect to custom Iroh relay.")
+                        }
+                        renderCustomIrohRelay()
+                    }
+                }.start()
             }
-            .onFailure{err->
-                customIrohStatus.visibility=View.VISIBLE
-                customIrohStatus.setTextColor(ThemeTokens.warningText)
-                customIrohStatus.text=err.message ?: "Could not delete custom Iroh relay."
+            val editBtn=actionButton(btnRow,"Edit",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.SMALL){openCustomIrohRelayEditor(saved)}
+            val delBtn=actionButton(btnRow,"Delete",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.LINK){
+                customIrohCheckGen++
+                customIrohChecking=false
+                customIrohHealth=null
+                runCatching{AppSettings.clearCustomIrohRelay(this@showSettings)}
+                    .onSuccess{renderCustomIrohRelay()}
+                    .onFailure{err->alert(err.message ?: "Could not delete custom Iroh relay.")}
             }
-    }
-    renderCustomIrohRadios()
-    customIrohCheck.setOnClickListener{
-        val candidate=customIrohInput.text.toString().ifBlank{AppSettings.savedCustomIrohRelay(this@showSettings)}
-        val validated=AppSettings.validateCustomIrohRelayUrl(candidate)
-        if(validated.isFailure){
-            customIrohStatus.visibility=View.VISIBLE
-            customIrohStatus.setTextColor(ThemeTokens.warningText)
-            customIrohStatus.text=validated.exceptionOrNull()?.message ?: "Invalid custom Iroh relay URL."
-            return@setOnClickListener
+            dynamicIrohSettingsViews.addAll(listOf(checkBtn,editBtn,delBtn))
+        } else {
+            val addBtn=actionButton(customIrohContainer,"+ Add custom Iroh relay",MainActivity.ButtonTone.SECONDARY,MainActivity.ButtonSize.SMALL){openCustomIrohRelayEditor("")}
+            dynamicIrohSettingsViews.add(addBtn)
         }
-        val normalized=validated.getOrThrow()
-        val host=runCatching{java.net.URI(normalized).host.orEmpty()}.getOrDefault("")
-        if(!AppSettings.isLocalIrohRelayHost(host) && !ensureOnlineForAction())return@setOnClickListener
-        val gen=++customIrohCheckGen
-        customIrohSave.isEnabled=false
-        customIrohCheck.text="Checking…"
-        customIrohCheck.isEnabled=false
-        customIrohStatus.visibility=View.VISIBLE
-        customIrohStatus.setTextColor(ThemeTokens.textSecondary)
-        customIrohStatus.text="Connecting to custom Iroh relay…"
-        Thread{
-            val outcome=runCatching{JSONObject(NativeBridge.checkCustomSendmeRelay(normalized))}
-            runOnUiThread{
-                if(isFinishing || isDestroyed || gen!=customIrohCheckGen)return@runOnUiThread
-                resetCustomIrohActionButtons()
-                val ok=outcome.getOrNull()?.optBoolean("reachable")==true
-                customIrohStatus.text=outcome.fold({result->
-                    if(ok)"Reachable · ${result.optString("url",normalized)}"
-                    else "Unreachable · ${result.optString("message","Could not connect to custom Iroh relay.")}"
-                },{"Check failed: ${it.message}"})
-                customIrohStatus.setTextColor(if(ok)ThemeTokens.successText else ThemeTokens.warningText)
-            }
-        }.start()
+        settingsConfiguration.addAll(dynamicIrohSettingsViews)
+        for(v in dynamicIrohSettingsViews){
+            val busyCheck=customIrohChecking && v is Button
+            v.isEnabled=!locked && !busyCheck
+            v.alpha=if(locked).45f else 1f
+        }
     }
-    settingsConfiguration.addAll(listOf(customIrohInput,customIrohSave,customIrohCheck,customIrohDelete))
+    renderCustomIrohRelay()
     val customIrohNote=label(relays,"Applies to Sendme transfers (and EasySendMe payload only). Pairing and EasySendMe's Croc handoff are unaffected.").apply{textSize=12f}
     if(!isPro){
         customRelaysHeader.visibility=View.GONE
