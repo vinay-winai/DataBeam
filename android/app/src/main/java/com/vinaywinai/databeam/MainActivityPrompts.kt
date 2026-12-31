@@ -285,7 +285,7 @@ internal fun MainActivity.showUpdateDialog(update:AppUpdateInfo){
             .setPositiveButton("Open Play Store"){_,_->openPlayStore()}
     }else{
         builder
-            .setMessage("Installed version: v$installed\n\nDownload the signed Android APK from GitHub Releases, or open Google Play if you installed through the Play Store.")
+            .setMessage("Installed version: v$installed\n\nDownload the latest APK from GitHub Releases, or switch to Google Play for automatic updates.")
             .setPositiveButton("Open GitHub Releases"){_,_->
                 openExternalUrl(update.url,"Could not open release page")
             }
