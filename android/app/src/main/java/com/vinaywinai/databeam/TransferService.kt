@@ -31,7 +31,7 @@ class TransferService : Service() {
                     "Cannot delete saved files while they are being saved. Your existing files were kept."
                 }
                 check(oldStore.deleteRecursively()){
-                    "Could not delete your old partial files. Your existing files were kept."
+                    "Could not delete old partial files completely; some partial files may have been removed."
                 }
             }
         }
@@ -1156,6 +1156,10 @@ class TransferService : Service() {
         }
         val newPayloadBytes=if(diffJson.has("newPayloadBytes") && !diffJson.isNull("newPayloadBytes"))
             diffJson.optLong("newPayloadBytes",-1L) else -1L
+        val reusableBytes=if(diffJson.has("reusableBytes") && !diffJson.isNull("reusableBytes"))
+            diffJson.optLong("reusableBytes").coerceAtLeast(0L)
+        else
+            diffJson.optLong("unchangedBytes").coerceAtLeast(0L)
         val reviewStorage=if(newPayloadBytes>=0L){
             val dest=StorageSpace.inspectDestination(this,config.optString("saveFolder"))
             StorageSpace.evaluateSendmeReviewStorage(
@@ -1165,7 +1169,7 @@ class TransferService : Service() {
                 destDirectCroc=dest.directCroc,
                 downloadsDirectCroc=android.os.Build.VERSION.SDK_INT >= 29,
                 payloadSize=newPayloadBytes,
-                unchangedBytes=diffJson.optLong("unchangedBytes").coerceAtLeast(0L),
+                unchangedBytes=reusableBytes,
                 oldStoreBytes=diffJson.optLong("oldStoreBytes").coerceAtLeast(0L),
             )
         } else null
@@ -1213,7 +1217,7 @@ class TransferService : Service() {
                 destDirectCroc=recheckedDest.directCroc,
                 downloadsDirectCroc=android.os.Build.VERSION.SDK_INT >= 29,
                 payloadSize=newPayloadBytes,
-                unchangedBytes=diffJson.optLong("unchangedBytes").coerceAtLeast(0L),
+                unchangedBytes=reusableBytes,
                 oldStoreBytes=diffJson.optLong("oldStoreBytes").coerceAtLeast(0L),
             )
         }

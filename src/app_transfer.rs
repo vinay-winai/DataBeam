@@ -11,7 +11,9 @@ impl DataBeamApp {
         if let Some(job) = self.sendme_diff_job.take() {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.sendme_replace_delete_job = None;
+        if let Some(job) = self.sendme_replace_delete_job.as_mut() {
+            job.cancelled = true;
+        }
         self.pending_sendme_review = None;
     }
 
@@ -592,7 +594,7 @@ impl DataBeamApp {
     }
 
     pub(crate) fn start_easy_sendme_download(&mut self, ticket: String, attempt: EasyReceiveAttempt) {
-        if self.cleanup_deleting {
+        if self.cleanup_deleting || self.sendme_replace_delete_job.is_some() {
             self.show_toast("Finishing cleanup first. Try again in a moment.".to_owned(), WARNING);
             return;
         }
@@ -638,7 +640,7 @@ impl DataBeamApp {
             blob_free,
             out_free,
             payload_size,
-            diff.unchanged_bytes,
+            diff.reusable_bytes,
         ) else {
             return (None, false);
         };
@@ -3216,7 +3218,7 @@ impl DataBeamApp {
             effective_tool
         };
         let accepted_paired_offer = self.pairing.pending_active_paired_offer.take().map(Box::new);
-        if self.cleanup_deleting {
+        if self.cleanup_deleting || self.sendme_replace_delete_job.is_some() {
             self.show_toast("Finishing cleanup first. Try again in a moment.".to_owned(), WARNING);
             return;
         }
@@ -3902,21 +3904,27 @@ impl DataBeamApp {
                             entry,
                         );
                     }
-                    self.native_receive_entry = None;
-                    self.transfer_done_bytes = None;
-                    self.transfer_total_bytes = None;
                     self.invalidate_history_cache();
-                    self.launch_reviewed_sendme_transfer(job.review);
+                    if !job.cancelled {
+                        self.native_receive_entry = None;
+                        self.transfer_done_bytes = None;
+                        self.transfer_total_bytes = None;
+                        self.launch_reviewed_sendme_transfer(job.review);
+                    }
                 }
                 Ok(Err(err)) => {
-                    self.keep_old_sendme_partial(&job.review, &err, WARNING);
+                    if !job.cancelled {
+                        self.keep_old_sendme_partial(&job.review, &err, WARNING);
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.keep_old_sendme_partial(
-                        &job.review,
-                        "Could not delete old partial files. Your existing files were kept.",
-                        WARNING,
-                    );
+                    if !job.cancelled {
+                        self.keep_old_sendme_partial(
+                            &job.review,
+                            "Could not delete old partial files completely; some partial files may have been removed.",
+                            WARNING,
+                        );
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.sendme_replace_delete_job = Some(job);

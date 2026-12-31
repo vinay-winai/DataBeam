@@ -474,6 +474,7 @@ struct SendmeReplaceDeleteJob {
     review: PendingSendmeReview,
     history_dir: PathBuf,
     stale_entries: Vec<croc_history::ReceiveEntry>,
+    cancelled: bool,
     rx: mpsc::Receiver<Result<(), String>>,
 }
 

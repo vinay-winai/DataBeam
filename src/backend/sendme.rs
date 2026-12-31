@@ -1525,3 +1525,46 @@ pub(crate) fn rekey_sendme_store(
         .map_err(|error| error.to_string())
 }
 
+/// Deletes a single verified `.sendme-recv-<64-hex>` directory under
+/// `SENDME_RECEIVE_LOCK` so concurrent receive startup or re-keying cannot
+/// overlap with recursive deletion, and redirects (symlinks/junctions) even
+/// within `blob_dir` are refused.
+pub(crate) fn delete_verified_sendme_store(blob_dir: &Path, dir: &Path) -> Result<(), String> {
+    let _cache = SENDME_RECEIVE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return Err("Could not verify saved partial folder. Your existing files were kept.".to_string());
+    };
+    let name_ok = name
+        .strip_prefix(".sendme-recv-")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !name_ok {
+        return Err("Could not verify saved partial folder. Your existing files were kept.".to_string());
+    }
+    if !dir.exists() && std::fs::symlink_metadata(dir).is_err() {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|_| "Could not verify saved partial folder. Your existing files were kept.".to_string())?;
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return Err("Could not verify saved partial folder. Your existing files were kept.".to_string());
+    }
+    let canonical_ok = std::fs::canonicalize(dir)
+        .ok()
+        .zip(std::fs::canonicalize(blob_dir).ok())
+        .is_some_and(|(d, b)| d == b.join(name));
+    if !canonical_ok {
+        return Err("Could not verify saved partial folder. Your existing files were kept.".to_string());
+    }
+    if dir.join(sendme_native::core::storage::EXPORT_MOVED_MARKER).exists() {
+        return Err("Cannot delete saved files while they are being saved. Your existing files were kept.".to_string());
+    }
+    remove_dir_sync_with_retries(dir);
+    if dir.exists() {
+        Err("Could not delete old partial files completely; some partial files may have been removed.".to_string())
+    } else {
+        Ok(())
+    }
+}
+

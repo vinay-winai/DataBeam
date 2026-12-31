@@ -2110,7 +2110,9 @@ impl DataBeamApp {
         if let Some(job) = self.sendme_diff_job.take() {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.sendme_replace_delete_job = None;
+        if let Some(job) = self.sendme_replace_delete_job.as_mut() {
+            job.cancelled = true;
+        }
         self.pending_sendme_review = None;
         self.transfer_state = TransferState::Idle;
         self.transfer_progress = 0.0;

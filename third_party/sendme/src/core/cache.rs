@@ -16,7 +16,7 @@ const MAX_PREVIEW_METADATA_CHUNKS: u64 = MAX_PREVIEW_METADATA_BYTES / IROH_BLOB_
 const MAX_PREVIEW_SIZE_PROBE_ENTRIES: usize = 2048;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     str::FromStr,
     sync::{atomic::AtomicBool, Arc, Mutex},
@@ -39,6 +39,8 @@ pub struct CollectionDiff {
     pub new_hash: String,
     pub unchanged_count: usize,
     pub unchanged_bytes: u64,
+    #[serde(default)]
+    pub reusable_bytes: u64,
     pub replaced: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
@@ -69,6 +71,13 @@ pub fn compute_collection_diff(
         .iter()
         .map(|(name, hash, bytes)| (name.as_str(), (*hash, *bytes)))
         .collect();
+    let mut old_bytes_by_hash: HashMap<Hash, u64> = HashMap::new();
+    for (_, hash, bytes) in old_entries {
+        old_bytes_by_hash
+            .entry(*hash)
+            .and_modify(|existing| *existing = (*existing).max(*bytes))
+            .or_insert(*bytes);
+    }
     let new_map: HashMap<&str, Hash> = new_entries
         .iter()
         .map(|(name, hash)| (name.as_str(), *hash))
@@ -78,7 +87,13 @@ pub fn compute_collection_diff(
         new_hash,
         ..Default::default()
     };
+    let mut seen_new_hashes: HashSet<Hash> = HashSet::new();
     for (name, new_entry_hash) in new_entries {
+        if seen_new_hashes.insert(*new_entry_hash) {
+            if let Some(bytes) = old_bytes_by_hash.get(new_entry_hash) {
+                diff.reusable_bytes = diff.reusable_bytes.saturating_add(*bytes);
+            }
+        }
         match old_map.get(name.as_str()) {
             Some((old_entry_hash, local_bytes)) if old_entry_hash == new_entry_hash => {
                 diff.unchanged_count += 1;
@@ -496,6 +511,27 @@ mod tests {
         );
         assert!(single_replace.has_changes());
         assert!(single_replace.has_overlap());
+
+        // Renamed file keeps content-hash cache credit in reusable_bytes without inflating unchanged_count.
+        let renamed_hash = Hash::new(b"renamed-large");
+        let renamed_diff = compute_collection_diff(
+            &[
+                ("keep.bin".into(), same, 100),
+                ("old-name.mkv".into(), renamed_hash, 1000),
+            ],
+            &[
+                ("keep.bin".into(), same),
+                ("new-name.mkv".into(), renamed_hash),
+                ("twin-name.mkv".into(), renamed_hash),
+            ],
+            "old".into(),
+            "new".into(),
+        );
+        assert_eq!(renamed_diff.unchanged_count, 1);
+        assert_eq!(renamed_diff.unchanged_bytes, 100);
+        assert_eq!(renamed_diff.reusable_bytes, 1100);
+        assert!(renamed_diff.added.contains(&"new-name.mkv".into()));
+        assert!(renamed_diff.removed.contains(&"old-name.mkv".into()));
     }
 
     #[tokio::test]
@@ -643,6 +679,7 @@ mod tests {
         let json = serde_json::to_value(&diff)?;
         assert_eq!(json.get("newPayloadBytes").and_then(|v| v.as_u64()), diff.new_payload_bytes);
         assert_eq!(json.get("oldStoreBytes").and_then(|v| v.as_u64()), Some(diff.old_store_bytes));
+        assert_eq!(json.get("reusableBytes").and_then(|v| v.as_u64()), Some(diff.reusable_bytes));
         assert_eq!(diff.replaced, vec!["batch/edit.bin"]);
         assert_eq!(diff.added, vec!["batch/added.bin"]);
         assert_eq!(diff.removed, vec!["batch/gone.bin"]);

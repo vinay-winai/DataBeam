@@ -38,12 +38,14 @@ object SendmeReviewUiRegression {
         val transferPrefs = c.getSharedPreferences("transfer", 0)
         val settingsBackup = PrefsBackup(settingsPrefs)
         val originalTransfer = transferPrefs.getString("state", null)
+        var ownsTestState = false
         var activity: MainActivity? = null
         val out = Bundle()
         var exit = 1
 
         try {
             check(!TransferService.isBusy()) { "TransferService is busy" }
+            ownsTestState = true
             AppSettings.applySettingsProfile(c, SettingsProfile.PRO)
             activity = r.launchMainActivity()
             r.waitForIdleSync()
@@ -141,7 +143,9 @@ object SendmeReviewUiRegression {
         } catch (e: Throwable) {
             out.putString("error", e.stackTraceToString())
         } finally {
-            TransferService.setBusyForTests(false)
+            if (ownsTestState) {
+                TransferService.setBusyForTests(false)
+            }
             r.runOnMain {
                 (activity?.mainField("crocReviewDialog") as? AlertDialog)?.dismiss()
                 (activity?.mainField("cleanupDialog") as? AlertDialog)?.dismiss()
@@ -149,9 +153,11 @@ object SendmeReviewUiRegression {
                 activity?.finish()
             }
             r.waitForIdleSync()
-            restoreTransferState(c, originalTransfer)
-            settingsBackup.restore()
-            AppSettings.resetCacheForTests()
+            if (ownsTestState) {
+                restoreTransferState(c, originalTransfer)
+                settingsBackup.restore()
+                AppSettings.resetCacheForTests()
+            }
         }
         r.finish(exit, out)
     }
@@ -323,6 +329,7 @@ object SendmeReviewUiRegression {
         try {
             check(!TransferService.isBusy()) { "TransferService is busy" }
             check(v1Code.isNotEmpty() && v2Code.isNotEmpty() && v2Code2.isNotEmpty()) { "Missing EasySendMe codes" }
+            check(keepSha.isNotEmpty() && editSha.isNotEmpty() && addedSha.isNotEmpty()) { "Missing expected SHA-256 hashes" }
             settingsBackup = PrefsBackup(settingsPrefs)
             originalTransfer = transferPrefs.getString("state", null)
             ownsTransfer = true
@@ -434,9 +441,9 @@ object SendmeReviewUiRegression {
             val editKey = keys.firstOrNull { it.endsWith("edit.bin") } ?: error("Missing edit.bin: $keys")
             val addedKey = keys.firstOrNull { it.endsWith("added.bin") } ?: error("Missing added.bin: $keys")
             check(keys.none { it.endsWith("gone.bin") }) { "Removed gone.bin leaked into export: $keys" }
-            if (keepSha.isNotEmpty()) check(c.sha256Uri(Uri.parse(pub.getString(keepKey))) == keepSha) { "keep.bin SHA mismatch" }
-            if (editSha.isNotEmpty()) check(c.sha256Uri(Uri.parse(pub.getString(editKey))) == editSha) { "edit.bin SHA mismatch" }
-            if (addedSha.isNotEmpty()) check(c.sha256Uri(Uri.parse(pub.getString(addedKey))) == addedSha) { "added.bin SHA mismatch" }
+            check(c.sha256Uri(Uri.parse(pub.getString(keepKey))) == keepSha) { "keep.bin SHA mismatch" }
+            check(c.sha256Uri(Uri.parse(pub.getString(editKey))) == editSha) { "edit.bin SHA mismatch" }
+            check(c.sha256Uri(Uri.parse(pub.getString(addedKey))) == addedSha) { "added.bin SHA mismatch" }
             out.putString("phase3", "PASS esm-apply")
             out.putString("result", "PASS EasySendMeDiffReview")
             exit = 0

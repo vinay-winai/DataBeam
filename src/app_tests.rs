@@ -6639,6 +6639,7 @@ fn sendme_review_storage_check_detects_delete_old_to_fit() {
         new_hash: "b".repeat(64),
         unchanged_count: 1,
         unchanged_bytes: gib / 2,
+        reusable_bytes: gib / 2,
         replaced: vec!["movie.mkv".into()],
         added: vec![],
         removed: vec![],
@@ -6677,10 +6678,23 @@ fn sendme_review_storage_check_detects_delete_old_to_fit() {
     // Missing size probe falls back cleanly without blocking.
     let unknown_size = crate::backend::NativeCollectionDiff {
         new_payload_bytes: None,
-        ..base_diff
+        ..base_diff.clone()
     };
     assert_eq!(
         DataBeamApp::evaluate_sendme_review_storage_with_free(true, 1024, 1024, &unknown_size),
+        (None, false)
+    );
+
+    // Renamed 11 GiB file with 10 GiB cached + 1 GiB unchanged fits in 2 GiB free via reusable_bytes
+    // (would fail with unchanged_bytes alone since 12 GiB - 1 GiB = 11 GiB > 2 GiB).
+    let renamed_diff = crate::backend::NativeCollectionDiff {
+        unchanged_bytes: gib,
+        reusable_bytes: 11 * gib,
+        new_payload_bytes: Some(12 * gib),
+        ..base_diff
+    };
+    assert_eq!(
+        DataBeamApp::evaluate_sendme_review_storage_with_free(true, 2 * gib, 2 * gib, &renamed_diff),
         (None, false)
     );
 }
@@ -6701,6 +6715,7 @@ fn sendme_replace_delete_job_respects_cancel_and_preserves_error_toast() {
             new_hash: "b".repeat(64),
             unchanged_count: 1,
             unchanged_bytes: 1024,
+            reusable_bytes: 1024,
             replaced: vec!["movie.mkv".into()],
             added: vec![],
             removed: vec![],
@@ -6712,32 +6727,45 @@ fn sendme_replace_delete_job_respects_cancel_and_preserves_error_toast() {
         can_delete_old_to_fit: true,
     };
 
-    // 1. Cancel clears pending replace-delete job so a late Ok(()) never launches a transfer.
+    // 1. Cancel marks replace-delete job cancelled while retaining the barrier until the worker finishes.
     let mut app = DataBeamApp::default();
     let (tx, rx) = std::sync::mpsc::channel();
     app.sendme_replace_delete_job = Some(SendmeReplaceDeleteJob {
         review: review.clone(),
         history_dir: std::env::temp_dir(),
         stale_entries: Vec::new(),
+        cancelled: false,
         rx,
     });
     app.cancel_transfer();
-    assert!(app.sendme_replace_delete_job.is_none());
+    assert!(
+        app.sendme_replace_delete_job.as_ref().is_some_and(|job| job.cancelled),
+        "cancel must retain replace-delete barrier until worker finishes"
+    );
+    app.toast_msg = None;
+    app.start_easy_sendme_download(review.old_ticket.clone(), crate::EasyReceiveAttempt::SavedTicket);
+    assert!(
+        app.transfer_rx.is_none()
+            && app.toast_msg.as_ref().is_some_and(|(m, _, _)| m.contains("Finishing cleanup")),
+        "new receive must wait while replace-delete worker is still running"
+    );
     let _ = tx.send(Ok(()));
     app.poll_relay_checks();
+    assert!(app.sendme_replace_delete_job.is_none());
     assert!(app.transfer_rx.is_none());
     assert!(matches!(app.transfer_state, TransferState::Failed(ref m) if m == "Transfer cancelled"));
 
-    // 2. Delete failure on Sendme preserves the exact deletion warning toast instead of overwriting it.
+    // 2. Delete failure on Sendme preserves the exact honest partial-deletion warning toast.
     let (err_tx, err_rx) = std::sync::mpsc::channel();
     app.sendme_replace_delete_job = Some(SendmeReplaceDeleteJob {
         review: review.clone(),
         history_dir: std::env::temp_dir(),
         stale_entries: Vec::new(),
+        cancelled: false,
         rx: err_rx,
     });
     err_tx
-        .send(Err("Could not delete old partial files. Your existing files were kept.".into()))
+        .send(Err("Could not delete old partial files completely; some partial files may have been removed.".into()))
         .unwrap();
     app.poll_relay_checks();
     assert!(
@@ -6750,7 +6778,7 @@ fn sendme_replace_delete_job_respects_cancel_and_preserves_error_toast() {
     assert_eq!(
         app.toast_msg.as_ref().map(|(msg, _, color)| (msg.as_str(), *color)),
         Some((
-            "Could not delete old partial files. Your existing files were kept.",
+            "Could not delete old partial files completely; some partial files may have been removed.",
             crate::WARNING,
         ))
     );
@@ -6860,6 +6888,7 @@ fn sendme_review_live_disk_guards_recheck_and_free_up_space() {
         new_hash: "b".repeat(64),
         unchanged_count: 1,
         unchanged_bytes: 0,
+        reusable_bytes: 0,
         replaced: vec!["movie.mkv".into()],
         added: vec![],
         removed: vec![],
@@ -7012,6 +7041,26 @@ fn sendme_review_live_disk_guards_recheck_and_free_up_space() {
             "unexpected junction toast: {:?}",
             app.toast_msg
         );
+        let _ = std::fs::remove_dir(&old_dir);
+        // Also reject an ordinary direct child and a junction targeting a sibling inside blob_dir.
+        let photos = blob_dir.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::write(photos.join("pic.jpg"), b"keep-photo").unwrap();
+        assert!(crate::backend::delete_verified_sendme_store(&blob_dir, &photos).is_err());
+        assert_eq!(std::fs::read(photos.join("pic.jpg")).unwrap(), b"keep-photo");
+
+        let sibling_store = blob_dir.join(format!(".sendme-recv-{}", "f".repeat(64)));
+        std::fs::create_dir_all(&sibling_store).unwrap();
+        std::fs::write(sibling_store.join("keep.bin"), b"sibling-safe").unwrap();
+        let sib_status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&old_dir)
+            .arg(&sibling_store)
+            .status()
+            .expect("mklink /J sibling");
+        assert!(sib_status.success(), "mklink /J sibling failed");
+        assert!(crate::backend::delete_verified_sendme_store(&blob_dir, &old_dir).is_err());
+        assert_eq!(std::fs::read(sibling_store.join("keep.bin")).unwrap(), b"sibling-safe");
         let _ = std::fs::remove_dir(&old_dir);
         std::fs::create_dir_all(&old_dir).unwrap();
     }

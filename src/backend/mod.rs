@@ -23,6 +23,7 @@ use sendme_native::{
     local_ticket_size_on_disk_in as native_local_ticket_size_on_disk_in,
     preview_collection_diff as native_preview_collection_diff,
     rekey_recv_store as native_rekey_recv_store,
+    remove_dir_sync_with_retries,
     start_share as native_sendme_start_share,
     cleanup_sendme_receive_artifacts_for_ticket as native_cleanup_sendme_receive_artifacts_for_ticket,
     AddrInfoOptions as NativeAddrInfoOptions, AppHandle as NativeSendmeAppHandle,
@@ -313,7 +314,7 @@ pub(crate) use self::relays::{
     random_croc_code,
 };
 pub(crate) use self::sendme::{available_disk_space, evaluate_sendme_storage, spawn_sendme_sender};
-pub(crate) use sendme_native::{remove_dir_sync_with_retries, same_storage_volume};
+pub(crate) use sendme_native::same_storage_volume;
 pub use self::croc::parse_croc_direction;
 pub use self::croc::CrocRoute;
 pub(crate) use self::relays::resolve_sendme_relay_mode;
@@ -328,7 +329,7 @@ pub use self::sendme::{
     cleanup_sendme_receive_artifacts_for_ticket, format_size_unit,
     get_sendme_blob_directory_size, sendme_check_local, sendme_receive,
 };
-pub(crate) use self::sendme::{preview_sendme_diff, rekey_sendme_store};
+pub(crate) use self::sendme::{delete_verified_sendme_store, preview_sendme_diff, rekey_sendme_store};
 pub use self::tools::{
     croc_update_apply, croc_update_check, croc_version_string, detect_all_tools,
     detect_tool_paths, init_bundled_binaries_fast, install_managed_binary,

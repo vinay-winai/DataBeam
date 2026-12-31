@@ -178,5 +178,20 @@ class StorageSpaceTest {
         )
         assertNull(nearMax.warning)
         assertFalse(nearMax.canDeleteOldToFit)
+
+        // Android internal 2x: renamed 11 GiB file (10 GiB cached) + 1 GiB unchanged = 11 GiB reusable credits
+        // -> needs (12 - 11) + 12 = 13 GiB <= 15 GiB free (would fail with unchangedBytes alone: 11 + 12 = 23 GiB > 15 GiB).
+        val renamedFits = StorageSpace.evaluateSendmeReviewStorage(
+            internalFree = 15 * gib,
+            destFree = 15 * gib,
+            destSameAsInternal = true,
+            destDirectCroc = true,
+            downloadsDirectCroc = true,
+            payloadSize = 12 * gib,
+            unchangedBytes = 11 * gib,
+            oldStoreBytes = 11 * gib,
+        )
+        assertNull(renamedFits.warning)
+        assertFalse(renamedFits.canDeleteOldToFit)
     }
 }

@@ -573,10 +573,16 @@ impl DataBeamApp {
                                     if !dir.exists() {
                                         self.launch_reviewed_sendme_transfer(review);
                                     } else {
-                                        let canonical_ok = std::fs::canonicalize(&dir)
-                                            .ok()
-                                            .zip(std::fs::canonicalize(&review.blob_dir).ok())
-                                            .is_some_and(|(d, b)| d.parent() == Some(b.as_path()));
+                                        let expected_name = dir.file_name().and_then(|n| n.to_str());
+                                        let is_symlink = std::fs::symlink_metadata(&dir)
+                                            .is_ok_and(|m| m.file_type().is_symlink());
+                                        let canonical_ok = !is_symlink
+                                            && expected_name.is_some_and(|name| {
+                                                std::fs::canonicalize(&dir)
+                                                    .ok()
+                                                    .zip(std::fs::canonicalize(&review.blob_dir).ok())
+                                                    .is_some_and(|(d, b)| d == b.join(name))
+                                            });
                                         let moving = dir.join(sendme_native::core::storage::EXPORT_MOVED_MARKER).exists();
                                         if !canonical_ok {
                                             self.keep_old_sendme_partial(
@@ -607,17 +613,16 @@ impl DataBeamApp {
                                                             })
                                                     })
                                                     .collect();
+                                            let delete_blob_dir = review.blob_dir.clone();
                                             let delete_dir = dir.clone();
                                             let (tx, rx) = mpsc::channel();
                                             let wake = ctx.clone();
                                             backend::spawn_worker(move || {
-                                                // Remove only the exact verified store directory; never touch temp_dir.
-                                                backend::remove_dir_sync_with_retries(&delete_dir);
-                                                let result = if delete_dir.exists() {
-                                                    Err("Could not delete old partial files. Your existing files were kept.".to_string())
-                                                } else {
-                                                    Ok(())
-                                                };
+                                                // Serialize deletion under SENDME_RECEIVE_LOCK and re-verify guards.
+                                                let result = backend::delete_verified_sendme_store(
+                                                    &delete_blob_dir,
+                                                    &delete_dir,
+                                                );
                                                 let _ = tx.send(result);
                                                 wake.request_repaint();
                                             });
@@ -627,6 +632,7 @@ impl DataBeamApp {
                                                 review,
                                                 history_dir: directory.clone(),
                                                 stale_entries,
+                                                cancelled: false,
                                                 rx,
                                             });
                                         }
