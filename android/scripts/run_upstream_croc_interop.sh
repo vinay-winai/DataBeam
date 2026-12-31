@@ -9,6 +9,7 @@ adb install -r -t -g android/app/build/outputs/apk/debug/app-debug.apk
 adb install -r -t android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell input keyevent 82
 adb shell wm dismiss-keyguard
+adb logcat -c >/dev/null 2>&1 || true
 
 PKG="com.vinaywinai.databeam.preview"
 RUNNER="${PKG}.test/com.vinaywinai.databeam.SmokeInstrumentation"
@@ -34,6 +35,11 @@ cleanup() {
         | tail -n 30 \
         | if [ -n "${RELAY_PASS:-}" ]; then sed "s/${RELAY_PASS}/[REDACTED]/g"; else cat; fi || true
     done
+    echo "--- logcat TransferService (last 40 lines, redacted) ---"
+    adb logcat -d -v brief -s TransferService:D 2>/dev/null \
+      | grep -viE 'relayPassword|CROC_PASS|pass=' \
+      | tail -n 40 \
+      | if [ -n "${RELAY_PASS:-}" ]; then sed "s/${RELAY_PASS}/[REDACTED]/g"; else cat; fi || true
   fi
   if [ -s "${PUBLISHED_URIS}" ]; then
     while IFS= read -r uri; do
@@ -97,7 +103,7 @@ PY
 log_safe_summary() {
   local label="$1"
   local log_path="$2"
-  python3 - "${label}" "${log_path}" <<'PY'
+  python3 - "${label}" "${log_path}" <<'PY' | if [ -n "${RELAY_PASS:-}" ]; then sed "s/${RELAY_PASS}/[REDACTED]/g"; else cat; fi
 import base64, json, sys
 label, log_path = sys.argv[1], sys.argv[2]
 raw = open(log_path, "r", encoding="utf-8", errors="replace").read().replace("\r", "")
@@ -108,7 +114,7 @@ prefix = "INSTRUMENTATION_RESULT: state_b64="
 matches = [line[len(prefix):].strip() for line in raw.splitlines() if line.startswith(prefix)]
 if matches:
     state = json.loads(base64.b64decode(matches[-1]).decode("utf-8"))
-    summary = {k: state.get(k) for k in ("id", "action", "mode", "status", "phase") if k in state}
+    summary = {k: state.get(k) for k in ("id", "action", "mode", "status", "phase", "message", "customRelayJoined", "route") if k in state}
     print(f"[{label}] state={json.dumps(summary)}")
 PY
 }
