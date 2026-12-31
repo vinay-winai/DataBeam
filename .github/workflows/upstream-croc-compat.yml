@@ -1,0 +1,398 @@
+name: Upstream Croc Compatibility
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional schollz/croc tag to test (defaults to latest release)'
+        required: false
+        type: string
+      force:
+        description: 'Run matrix even when tag matches patches/croc-engine.json'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-croc-compat
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  check:
+    name: Check latest schollz/croc release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      target_tag: ${{ steps.check.outputs.target_tag }}
+      current_tag: ${{ steps.check.outputs.current_tag }}
+      is_new: ${{ steps.check.outputs.is_new }}
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Check upstream release tag
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ARGS=(check)
+          if [ -n "${{ inputs.tag }}" ]; then
+            ARGS+=(--tag "${{ inputs.tag }}")
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          python3 scripts/check_upstream_croc_compat.py "${ARGS[@]}"
+          TARGET_TAG="$(grep '^target_tag=' "${GITHUB_OUTPUT}" | tail -n 1 | cut -d= -f2-)"
+          SHOULD_RUN="$(grep '^should_run=' "${GITHUB_OUTPUT}" | tail -n 1 | cut -d= -f2-)"
+          if [ "${SHOULD_RUN}" = "true" ] && [ "${{ inputs.force }}" != "true" ]; then
+            TITLE="Upstream croc ${TARGET_TAG} compatibility check"
+            EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state all --search "in:title \"${TITLE}\"" --json title --jq ".[] | select(.title == \"${TITLE}\") | .title" | head -n 1 || true)"
+            if [ -n "${EXISTING}" ]; then
+              echo "Issue '${TITLE}' already exists; skipping duplicate scheduled run."
+              echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            fi
+          fi
+
+  patch-check:
+    name: Patch dry-run
+    needs: check
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Dry-run DataBeam patches against upstream tag
+        run: python3 scripts/check_upstream_croc_compat.py patch-check --tag "${{ needs.check.outputs.target_tag }}" --report patch-report.md
+
+      - name: Upload patch report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: patch-report
+          path: patch-report.md
+          if-no-files-found: ignore
+
+  desktop-interop:
+    name: Desktop interop (${{ matrix.os }})
+    needs: check
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Cache prepared DataBeam Croc payload
+        id: croc-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/croc-bundle
+            target/croc-build/*.zip
+          key: croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-${{ hashFiles('patches/**', 'scripts/prepare_croc.py') }}
+          restore-keys: |
+            croc-host-${{ runner.os }}-${{ runner.arch }}-1.27.4-
+
+      - name: Build patched host DataBeam Croc engine
+        if: steps.croc-cache.outputs.cache-hit != 'true'
+        run: python scripts/prepare_croc.py --target host
+
+      - name: Build upstream Croc CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
+          python scripts/check_upstream_croc_compat.py build-upstream \
+            --tag "${{ needs.check.outputs.target_tag }}" \
+            --output "${RUNNER_TEMP}/upstream-croc${EXT}"
+
+      - name: Run bidirectional Desktop interop
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            DATABEAM_BIN="$(find target/croc-bundle -maxdepth 2 -type f -name croc.exe | head -n 1)"
+            UPSTREAM_BIN="${RUNNER_TEMP}/upstream-croc.exe"
+          else
+            DATABEAM_BIN="$(find target/croc-bundle -maxdepth 2 -type f -name croc | head -n 1)"
+            UPSTREAM_BIN="${RUNNER_TEMP}/upstream-croc"
+          fi
+          test -f "${DATABEAM_BIN}"
+          test -f "${UPSTREAM_BIN}"
+          python scripts/check_upstream_croc_compat.py interop \
+            --databeam-croc "${DATABEAM_BIN}" \
+            --upstream-croc "${UPSTREAM_BIN}" \
+            --platform "${{ matrix.os }}"
+
+  android-interop:
+    name: Android interop (API 34 x86_64)
+    needs: check
+    if: needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-linux-android
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "android/native -> target"
+          shared-key: android-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache Android SDK packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-36
+            /usr/local/lib/android/sdk/build-tools/36.0.0
+            /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: android-sdk-linux-p36-bt36.0.0-ndk28.2.13676358
+
+      - name: Configure JDK 17 and Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${JAVA_HOME_17_X64:-}" ] || [ ! -x "${JAVA_HOME_17_X64}/bin/java" ]; then
+            sudo apt-get update
+            sudo apt-get install -y openjdk-17-jdk-headless
+            JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
+          else
+            JAVA_HOME="${JAVA_HOME_17_X64}"
+          fi
+          echo "JAVA_HOME=${JAVA_HOME}" >> "${GITHUB_ENV}"
+          echo "${JAVA_HOME}/bin" >> "${GITHUB_PATH}"
+
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+
+          missing=()
+          [ -x "${SDK_ROOT}/platform-tools/adb" ] || missing+=("platform-tools")
+          [ -f "${SDK_ROOT}/platforms/android-36/android.jar" ] || missing+=("platforms;android-36")
+          [ -x "${SDK_ROOT}/build-tools/36.0.0/apksigner" ] || missing+=("build-tools;36.0.0")
+          [ -x "${SDK_ROOT}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang" ] || missing+=("ndk;28.2.13676358")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "${SDKMANAGER}" ]; then
+              SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f -executable 2>/dev/null | head -n 1 || true)"
+            fi
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --install "${missing[@]}"
+          fi
+
+      - name: Cache Android x86_64 Croc engine
+        id: android-croc-x86-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            android/app/src/main/jniLibs/x86_64/libcroc.so
+            android/.tools/croc/*.zip
+          key: android-croc-x86_64-1.27.4-ndk28.2.13676358-${{ hashFiles('android/croc-engine.json', 'android/scripts/build.py', 'patches/**') }}
+          restore-keys: |
+            android-croc-x86_64-1.27.4-ndk28.2.13676358-
+
+      - name: Build x86_64 Android native engines
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.android-croc-x86-cache.outputs.cache-hit }}" = "true" ] && [ -s "android/app/src/main/jniLibs/x86_64/libcroc.so" ]; then
+            python android/scripts/build.py --sdk "${ANDROID_HOME}" --arch x86_64 --rust-only
+          else
+            python android/scripts/build.py --sdk "${ANDROID_HOME}" --arch x86_64
+          fi
+
+      - name: Build upstream Croc CLI
+        shell: bash
+        run: |
+          python3 scripts/check_upstream_croc_compat.py build-upstream \
+            --tag "${{ needs.check.outputs.target_tag }}" \
+            --output "${RUNNER_TEMP}/upstream-croc"
+
+      - name: Cache Gradle artifacts
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: false
+
+      - name: Build preview debug and androidTest APKs (x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          ./android/gradlew -p android assembleDebug assembleDebugAndroidTest -Ppreview=true -PabiFilters=x86_64 --console=plain
+
+      - name: Run Android vs upstream Croc interop on emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: bash android/scripts/run_upstream_croc_interop.sh "${RUNNER_TEMP}/upstream-croc"
+
+  notify:
+    name: Open or update tracking issue
+    needs: [check, patch-check, desktop-interop, android-interop]
+    if: always() && needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether failures are capacity-only
+        id: capacity
+        if: >-
+          github.run_attempt == '1' &&
+          (needs.patch-check.result != 'success' ||
+           needs.desktop-interop.result != 'success' ||
+           needs.android-interop.result != 'success')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/retry_ci_capacity.py check-capacity-only "${{ github.run_id }}" "Open or update tracking issue"
+
+      - name: Download patch report
+        if: steps.capacity.outputs.capacity_only != 'true'
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        continue-on-error: true
+        with:
+          name: patch-report
+          path: patch-report
+
+      - name: Create or update upstream tracking issue
+        if: steps.capacity.outputs.capacity_only != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ needs.check.outputs.target_tag }}
+          CURRENT_TAG: ${{ needs.check.outputs.current_tag }}
+          PATCH_RESULT: ${{ needs.patch-check.result }}
+          DESKTOP_RESULT: ${{ needs.desktop-interop.result }}
+          ANDROID_RESULT: ${{ needs.android-interop.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TITLE="Upstream croc ${TARGET_TAG} compatibility check"
+          STATUS="PASS"
+          if [ "${PATCH_RESULT}" != "success" ] || [ "${DESKTOP_RESULT}" != "success" ] || [ "${ANDROID_RESULT}" != "success" ]; then
+            STATUS="ACTION NEEDED"
+          fi
+          PATCH_MD=""
+          if [ -f patch-report/patch-report.md ]; then
+            PATCH_MD="$(cat patch-report/patch-report.md)"
+          fi
+          BODY="$(cat <<EOF
+          Automated compatibility check for \`schollz/croc\` **\`${TARGET_TAG}\`** (DataBeam currently pins \`${CURRENT_TAG}\`).
+
+          **Overall:** ${STATUS}
+
+          | Check | Result |
+          | --- | --- |
+          | Patch dry-run | \`${PATCH_RESULT}\` |
+          | Desktop interop (Linux + Windows) | \`${DESKTOP_RESULT}\` |
+          | Android interop (API 34 x86_64) | \`${ANDROID_RESULT}\` |
+
+          Workflow run: ${RUN_URL}
+
+          ${PATCH_MD}
+          EOF
+          )"
+          gh label create upstream-croc --repo "${GITHUB_REPOSITORY}" --color "0E8A16" --description "Upstream schollz/croc release compatibility tracking" --force >/dev/null 2>&1 || true
+          EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state all --search "in:title \"${TITLE}\"" --json number,title --jq ".[] | select(.title == \"${TITLE}\") | .number" | head -n 1 || true)"
+          if [ -n "${EXISTING}" ]; then
+            gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --label upstream-croc --body "${BODY}"
+          fi
+          # Keep notify green so ci-capacity-retry.yml only sees genuine job
+          # failures (capacity vs compat/patch) on the workflow run itself.
