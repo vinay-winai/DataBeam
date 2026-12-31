@@ -186,12 +186,12 @@
                 </div>
                 <div class="mode-card">
                     <h3>Advanced</h3>
-                    <p>Full control over engines, networking, and privacy. Unlocks the engine picker (<strong>Croc</strong>, <strong>Sendme</strong>, <strong>EasySendMe</strong>), custom Croc relays, routing mode, 2FA code words, Broadcast, Send to browser, connection wait tuning, history filters, and diagnostics.</p>
+                    <p>Full control over engines, networking, and privacy. Unlocks the engine picker (<strong>Croc</strong>, <strong>Sendme</strong>, <strong>EasySendMe</strong>), custom Croc &amp; Iroh relays, routing mode, 2FA code words, Broadcast, Send to browser, connection wait tuning, history filters, and diagnostics.</p>
                 </div>
             </div>
 
             <div class="guide-note">
-                <strong>Encryption &amp; core transfers are identical in both modes.</strong> Basic mode never weakens encryption or removes offline LAN / direct Wi-Fi hotspot transfers. Switching <strong>Advanced &rarr; Basic</strong> only hides controls and applies Basic defaults &mdash; it <strong>keeps</strong> your saved custom Croc relays, 2FA checkboxes, saved files, paired devices, and transfer history intact for when you switch back.
+                <strong>Encryption &amp; core transfers are identical in both modes.</strong> Basic mode never weakens encryption or removes offline LAN / direct Wi-Fi hotspot transfers. Switching <strong>Advanced &rarr; Basic</strong> only hides controls and applies Basic defaults &mdash; it <strong>keeps</strong> your saved custom Croc &amp; Iroh relays, 2FA checkboxes, saved files, paired devices, and transfer history intact for when you switch back.
             </div>
 
             <h2>1. Interface &amp; Navigation</h2>
@@ -216,14 +216,14 @@
                             <td>Visible selector for <strong>Croc</strong>, <strong>Sendme</strong>, and <strong>EasySendMe</strong> (styled bottom sheet on Android, engine buttons on Desktop).</td>
                         </tr>
                         <tr>
-                            <td>Quick actions drawer <span class="badge-plat">Android</span></td>
-                            <td>Hidden (only everyday Send/Receive/History/Settings).</td>
-                            <td>Available from the right-edge drawer for one-tap Croc text, Croc relay, Broadcast, and Send to browser shortcuts.</td>
+                            <td>Quick actions</td>
+                            <td>Simplified shortcuts: <em>Send to web browser</em>, <em>Show pairing QR</em>, <em>Enter pairing code</em> / <em>Scan QR or enter code</em>, and <em>Visible to nearby</em> (plus <em>Send to multiple people</em> on Android).</td>
+                            <td>Full shortcuts: top-bar/Home popup <span class="badge-plat">Desktop</span> or right-edge drawer <span class="badge-plat">Android</span> adding engine/mode shortcuts (and Receive-tab shortcuts on Android).</td>
                         </tr>
                         <tr>
                             <td>Labels &amp; error copy</td>
-                            <td>Simplified copy (<em>My devices</em>, <em>Save folder</em>, <em>History</em>, <em>Incoming / Outgoing</em>, <em>Send again</em>, <em>Continue on same Wi-Fi</em>, plain offline/connection messages).</td>
-                            <td>Technical copy (<em>Paired devices</em>, <em>Files and storage</em>, <em>Transfer history</em>, <em>Receive / Send</em>, <em>Resend</em>, <em>Continue on LAN</em>, relay/DNS details &amp; logs).</td>
+                            <td>Simplified copy (<em>My devices</em>, <em>Save folder</em>, <em>History</em>, <em>Incoming / Outgoing</em>, <em>Send again</em>, <em>Continue on same Wi-Fi</em> <span class="badge-plat">Android</span> / <em>Continue on LAN</em> <span class="badge-plat">Desktop</span>, plain offline/connection messages).</td>
+                            <td>Technical copy (<em>Paired devices</em>, <em>Files and storage</em>, <em>Transfer history</em>, <em>Receive / Send</em> <span class="badge-plat">Desktop</span> / <em>Incoming / Outgoing</em> <span class="badge-plat">Android</span>, <em>Resend</em>, <em>Continue on LAN</em>, relay/DNS details &amp; logs).</td>
                         </tr>
                         <tr>
                             <td>Custom sharing code</td>
@@ -233,12 +233,12 @@
                         <tr>
                             <td>Logs &amp; diagnostics</td>
                             <td>Hidden.</td>
-                            <td>Collapsible transfer logs, relay reachability checks, and route details.</td>
+                            <td>Collapsible transfer logs <span class="badge-plat">Desktop</span>, relay reachability checks with latency (<code>Reachable · &lt;ms&gt;ms</code>; unreachable omits <code>ms</code>), and route details.</td>
                         </tr>
                         <tr>
                             <td>Update badge</td>
-                            <td><span class="tag-both">Shown in both modes</span> when a newer release (or Play Store update on Android) is available.</td>
-                            <td><span class="tag-both">Shown in both modes.</span></td>
+                            <td><span class="tag-both">Shown in both modes</span> when a newer release (or Play Store update on Android) is available. On Desktop Basic, the bottom update footer appears only when an update is available/installing (and inside <em>Help &amp; About</em>).</td>
+                            <td><span class="tag-both">Shown in both modes.</span> Sideloaded Android APKs link to GitHub Releases or Play Store for automatic updates; Play Store installs open Google Play.</td>
                         </tr>
                     </tbody>
                 </table>
@@ -258,37 +258,42 @@
                         <tr>
                             <td>Default send engine</td>
                             <td><strong>EasySendMe</strong> for files/folders; <strong>Croc</strong> automatically when switching to <strong>Text</strong>.</td>
-                            <td>User-selected engine (<strong>Croc</strong>, <strong>Sendme</strong>, or <strong>EasySendMe</strong>). Individual engines can also be toggled in Settings.</td>
+                            <td>User-selected engine (<strong>Croc</strong>, <strong>Sendme</strong>, or <strong>EasySendMe</strong>). Individual engines can also be toggled in Settings <span class="badge-plat">Android</span>.</td>
                         </tr>
                         <tr>
                             <td>Direct Wi-Fi hotspot toggle <span class="badge-plat">Android</span></td>
-                            <td>Available on Send page as <strong>Fast direct Wi-Fi</strong> for both Files and Text (automatically switches file sends to Croc while hosting).</td>
-                            <td>Available on Send page as <strong>Direct Wi-Fi hotspot</strong> across Croc, EasySendMe, and non-broadcast Sendme (shows <em>Via Croc</em> note when a non-Croc engine is selected). Active transfer card picker is Croc-only; if a custom relay is active and hotspot is turned on after sending starts, a note explains the receiver must match your custom relay.</td>
+                            <td>Inside <strong>Send to device</strong> (when discovery is on and a device is visible) as <strong>Fast direct Wi-Fi</strong> for both Files and Text (automatically switches file sends to Croc while hosting).</td>
+                            <td>Inside <strong>Send to device</strong> (when discovery is on and a device is visible) as <strong>Direct Wi-Fi hotspot</strong> across Croc, EasySendMe, and non-broadcast Sendme (shows <em>Via Croc</em> note when a non-Croc engine is selected). Active transfer card picker is Croc-only; if a custom relay is active and hotspot is turned on after sending starts, a note explains the receiver must match your custom relay.</td>
                         </tr>
                         <tr>
                             <td>Sendme Broadcast (multi-receiver)</td>
-                            <td>Hidden / off (can still receive a Broadcast link/ticket).</td>
-                            <td>Full <strong>Broadcast · keep sharing for multiple receivers</strong> toggle under Sendme.</td>
+                            <td>Exposed as <strong>Send to multiple people</strong> (checkbox on Send <span class="badge-plat">Desktop</span>; inside <strong>Quick actions</strong> <span class="badge-plat">Android</span>). Can also receive a Broadcast ticket.</td>
+                            <td><strong>Broadcast</strong> / <strong>Broadcast On</strong> toggle button <span class="badge-plat">Desktop</span> or <strong>Broadcast · keep sharing for multiple receivers</strong> checkbox <span class="badge-plat">Android</span> under Sendme.</td>
                         </tr>
                         <tr>
                             <td>Send to browser (<code>getcroc.com</code>)</td>
-                            <td>Hidden / off on Send.</td>
-                            <td>Available under Croc Send to generate a one-tap link/QR pinned to a public Croc relay.</td>
+                            <td>Not shown on the default Send screen; available via <strong>Quick actions &rarr; Send to web browser</strong>.</td>
+                            <td>Available under Croc Send (and Quick actions) to generate a one-tap link/QR pinned to a public Croc relay.</td>
                         </tr>
                         <tr>
                             <td>2FA code words (SAS)</td>
-                            <td>Checkbox hidden (not initiated by Basic). Still shows plain verification prompt if the <em>other</em> side requires 2FA.</td>
+                            <td>Checkbox hidden (not initiated by Basic). Still shows the <em>Verify 2FA code words</em> prompt if the <em>other</em> side requires 2FA.</td>
                             <td>Explicit <strong>Verify 2 code words before transfer (2FA)</strong> checkboxes on Send and Receive for Croc and EasySendMe.</td>
                         </tr>
                         <tr>
                             <td>Offline LAN prompt</td>
-                            <td>Works automatically in both modes (<strong>Continue on same Wi-Fi</strong>, plus <strong>Try online anyway</strong> when VPN/network validation is uncertain on Android).</td>
+                            <td>Works automatically in both modes (<strong>Continue on same Wi-Fi</strong> <span class="badge-plat">Android</span> / <strong>Continue on LAN</strong> <span class="badge-plat">Desktop</span>, plus <strong>Try online anyway</strong> when VPN/network validation is uncertain on Android).</td>
                             <td>Works automatically in both modes (<strong>Continue on LAN</strong>, plus <strong>Try online anyway</strong> when VPN/network validation is uncertain on Android).</td>
                         </tr>
                         <tr>
                             <td>Incoming paired / LAN offers</td>
                             <td><span class="tag-both">Supported in both modes.</span> Shows simple prompts and hides technical relay/discovery badges.</td>
                             <td><span class="tag-both">Supported in both modes.</span> Shows <code>LAN</code>, <code>Remote</code>, and <code>UNPAIRED</code> badges plus custom-relay mismatch notices.</td>
+                        </tr>
+                        <tr>
+                            <td>Modified-batch diff &amp; resume</td>
+                            <td><span class="tag-both">Supported in both modes</span> across Croc, Sendme, and EasySendMe (unchanged files keep progress; modified files re-download from 0%). Shows <em>Review updated files</em> (<em>Update and continue</em> / <em>Keep current</em>). On Sendme and EasySendMe, also runs an upfront 1&times;/2&times; free-space check: offers <em>Delete old &amp; start fresh</em> when removing old partial files frees enough space, or <em>Free up space</em> (plus <em>Recheck space</em> on Desktop) otherwise.</td>
+                            <td><span class="tag-both">Supported in both modes.</span> Shows <em>Review updated Sendme files</em> (<em>Apply changes and resume</em> / <em>Keep partial files</em>) for Sendme/EasySendMe, with the same upfront 1&times;/2&times; free-space check and <em>Delete old &amp; start fresh</em> / <em>Free up space</em> (plus Desktop <em>Recheck space</em>) recovery.</td>
                         </tr>
                         <tr>
                             <td>Custom relay links / commands</td>
@@ -314,12 +319,22 @@
                         <tr>
                             <td>Croc routing preference</td>
                             <td><strong>Prefer Relay (keep LAN)</strong> — avoids slower Tailcat/DERP relays on remote transfers while still using direct LAN when available.</td>
-                            <td>Defaults to <strong>Prefer Direct</strong> (when switching to Advanced for the first time) or user choice: <em>Prefer Direct</em>, <em>Prefer Relay (keep LAN)</em>, or <em>Always Relay</em>.</td>
+                            <td>Configurable: <em>Auto</em>, <em>Prefer Direct</em>, <em>Prefer Relay (keep LAN)</em>, or <em>Always Relay</em>. Android sets <em>Prefer Direct</em> on first switch to Advanced; Desktop stays on <em>Prefer Relay (keep LAN)</em> unless changed.</td>
                         </tr>
                         <tr>
                             <td>Custom Croc relay</td>
-                            <td>Ignored / disabled (uses public relays automatically).</td>
-                            <td>Uses your selected saved custom Croc relay and password (privacy-pinned; never silently falls back to public relays).</td>
+                            <td>Ignored / disabled (uses public relays automatically; EasySendMe uses a 2 s quick pre-check on both sender and receiver).</td>
+                            <td>Selectable saved custom Croc relay and password (privacy-pinned; mandatory save-time password check; TCP-only <em>Check</em> shows <code>Reachable · &lt;ms&gt;ms</code>).</td>
+                        </tr>
+                        <tr>
+                            <td>Custom Iroh relay (Sendme)</td>
+                            <td>Ignored / disabled (uses default public Iroh relays; saved URL is preserved).</td>
+                            <td>Single saved <code>https://</code> URL (<code>http://</code> allowed for loopback/LAN only) with non-destructive <em>None</em> off toggle, <em>Check</em> (<code>Reachable · &lt;ms&gt;ms</code>), <em>Edit</em>, <em>Delete</em>, and fail-fast save-time reachability check. Applies to Sendme &amp; EasySendMe payload only (not pairing or Croc handoff).</td>
+                        </tr>
+                        <tr>
+                            <td>Relay diagnostics</td>
+                            <td>Hidden.</td>
+                            <td>All 4 checks (custom Croc, custom Iroh, Croc public/ESM, Sendme public) report RTT latency when reachable and omit <code>ms</code> when unreachable. Sendme public check races default n0 relays in parallel with Ping/Pong RTT.</td>
                         </tr>
                         <tr>
                             <td>Connection wait / VPN timeout</td>
@@ -337,29 +352,34 @@
                             <td>User toggle in Transfers settings.</td>
                         </tr>
                         <tr>
-                            <td>Auto-copy received Croc text <span class="badge-plat">Desktop</span></td>
-                            <td><strong>On</strong>.</td>
+                            <td>Auto-copy Croc code to clipboard <span class="badge-plat">Desktop</span></td>
+                            <td><strong>On</strong> (auto-copies outgoing sharing code on send for Croc &amp; EasySendMe).</td>
                             <td>User toggle in Settings.</td>
                         </tr>
                         <tr>
+                            <td>Storage cleanup</td>
+                            <td><strong>Settings &rarr; Storage &rarr; Free up space</strong> (plus inline button on low-storage errors). Launch prompt triggers only at <strong>&ge; 1 GiB</strong> unused data. Protects saved files &amp; paused downloads and shows a dismissible freed-bytes result dialog.</td>
+                            <td><strong>Review and clean storage</strong> (also reports protected resume bytes; launch prompt at <code>&gt; 1 MiB</code>, manual scan hides automatic freed line on Android). Same low-storage button &amp; result dialog.</td>
+                        </tr>
+                        <tr>
                             <td>Auto-clear history &amp; partials</td>
-                            <td><strong>After 7 days</strong> (1 week).</td>
+                            <td><strong>After 7 days</strong> (enforced on both Desktop and Android).</td>
                             <td>Configurable: <strong>Off</strong>, <strong>After 1 week</strong>, or <strong>After 1 month</strong>.</td>
                         </tr>
                         <tr>
                             <td>Transfer history entry cap</td>
-                            <td><strong>On</strong> (keeps history compact automatically).</td>
+                            <td><strong>On</strong> (enforced on both Desktop and Android: keeps history compact).</td>
                             <td>User toggle.</td>
                         </tr>
                         <tr>
-                            <td>Enabled engines list</td>
+                            <td>Enabled engines list <span class="badge-plat">Android</span></td>
                             <td>Shows EasySendMe for files &amp; Croc for text automatically.</td>
                             <td>Toggle individual engines on/off in Settings (keeping at least one enabled).</td>
                         </tr>
                         <tr>
                             <td>History filters &amp; actions</td>
-                            <td>Simple list with <strong>Tap for more</strong> details dialog (Android), <strong>Open</strong>, <strong>Continue</strong>, <strong>Send again</strong>, and <strong>Remove</strong>.</td>
-                            <td>Adds <strong>Status</strong> and <strong>Engine</strong> dropdown filters, <strong>Unwrap</strong>, <strong>Broadcast</strong> tags, and full route/speed metadata.</td>
+                            <td>Simple list with <strong>Tap for more</strong> details dialog (Android; inline <em>Copy</em>/<em>Remove</em>), <strong>Open</strong>, <strong>Continue</strong>, <strong>Send again</strong>, and <strong>Remove</strong>.</td>
+                            <td>Adds <strong>Status</strong> (buttons on Desktop; dropdown on Android) and <strong>Engine</strong> dropdown filters, <strong>Unwrap</strong>, <strong>Broadcast</strong> tags, and full route/speed metadata.</td>
                         </tr>
                     </tbody>
                 </table>
@@ -367,10 +387,10 @@
 
             <h2>4. What Happens When You Switch Modes</h2>
             <ul>
-                <li><strong>Fresh installs:</strong> New users see a one-time <em>Choose how DataBeam looks</em> onboarding screen with <strong>Basic</strong> (Recommended) and <strong>Advanced</strong>. Existing upgrades from older versions stay on <strong>Advanced</strong> automatically.</li>
-                <li><strong>Switching Advanced &rarr; Basic:</strong> Stops nothing during an active transfer (you must finish/stop an active transfer first on Android). Your saved <strong>custom Croc relays</strong>, <strong>2FA preferences</strong>, <strong>Sendme Broadcast preference</strong>, <strong>routing preference</strong>, <strong>paired devices</strong>, <strong>saved files</strong>, and <strong>history</strong> are preserved — not wiped.</li>
-                <li><strong>Switching Basic &rarr; Advanced:</strong> Immediately unlocks the engine picker, <strong>Transfers &amp; routing</strong>, <strong>Relays &amp; diagnostics</strong>, Quick actions, and restores your previously saved Advanced settings.</li>
-                <li><strong>Settings available in both modes:</strong> Appearance / theme (<em>Follow system</em>, <em>Light</em>, <em>Dark</em>, <em>Original</em>), <strong>My devices / Paired devices</strong> (QR pairing &amp; discovery mode), <strong>Save folder</strong>, <strong>Background transfers</strong> (Android), and <strong>Help / About / Troubleshooting</strong>.</li>
+                <li><strong>Fresh installs:</strong> New users see a one-time <em>Choose how DataBeam looks</em> onboarding screen with <strong>Basic</strong> (Recommended) and <strong>Advanced</strong>. Existing Desktop upgrades without a saved mode stay on <strong>Advanced</strong>; Android upgrades without a saved custom Croc relay default to <strong>Basic</strong> (those with a saved custom relay stay on <strong>Advanced</strong>).</li>
+                <li><strong>Switching Advanced &rarr; Basic:</strong> You must finish or stop an active transfer first on both Desktop and Android. Your saved <strong>custom Croc &amp; Iroh relays</strong>, <strong>2FA preferences</strong>, <strong>Sendme Broadcast preference</strong>, <strong>routing preference</strong>, <strong>paired devices</strong>, <strong>saved files</strong>, and <strong>history</strong> are preserved &mdash; not wiped (in-flight custom Iroh checks are cancelled).</li>
+                <li><strong>Switching Basic &rarr; Advanced:</strong> Immediately unlocks the engine picker, <strong>Transfers</strong> / <strong>Relays</strong> <span class="badge-plat">Desktop</span> or <strong>Transfers &amp; routing</strong> / <strong>Relays &amp; diagnostics</strong> <span class="badge-plat">Android</span>, expanded Quick actions, and restores your previously saved Advanced settings.</li>
+                <li><strong>Settings available in both modes:</strong> <strong>Appearance</strong> (<em>Follow system</em>, <em>Light</em>, <em>Dark</em>, <em>Original (black)</em>), <strong>My devices / Paired devices</strong> (QR pairing; <em>Discovery mode</em> is in Quick actions in Basic), <strong>Save folder / Files and storage</strong>, <strong>Storage</strong> (<em>Free up space</em> in Basic / <em>Review and clean storage</em> in Advanced), <strong>Keep running in background</strong> (Desktop tray toggle), <strong>Help &amp; About</strong> (Basic), and top-bar <strong>?</strong> for Troubleshooting. <em>Background transfers</em> on Android is Advanced-only.</li>
             </ul>
 
             <div class="guide-note">

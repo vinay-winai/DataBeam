@@ -13,6 +13,7 @@ use iroh_blobs::{
 const MAX_PREVIEW_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const IROH_BLOB_CHUNK_BYTES: u64 = 1024;
 const MAX_PREVIEW_METADATA_CHUNKS: u64 = MAX_PREVIEW_METADATA_BYTES / IROH_BLOB_CHUNK_BYTES;
+const MAX_PREVIEW_SIZE_PROBE_ENTRIES: usize = 2048;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -41,6 +42,10 @@ pub struct CollectionDiff {
     pub replaced: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
+    #[serde(default)]
+    pub new_payload_bytes: Option<u64>,
+    #[serde(default)]
+    pub old_store_bytes: u64,
 }
 
 impl CollectionDiff {
@@ -116,6 +121,7 @@ pub async fn preview_collection_diff(
     if !old_dir.is_dir() || old_dir.join(super::storage::EXPORT_MOVED_MARKER).exists() {
         return Ok(None);
     }
+    let old_store_bytes = super::receive::calculate_dir_allocated_size(&old_dir);
 
     // Read old collection entries without modifying the partial staging directory.
     let db = match super::storage::load_store_with(&old_dir, |opts| opts).await {
@@ -219,16 +225,46 @@ pub async fn preview_collection_diff(
             .iter()
             .map(|(name, hash)| (name.clone(), *hash))
             .collect();
-        connection.close(0u32.into(), b"metadata preview done");
-        if used_fallback {
-            super::receive::close_endpoint_bounded(active_ep, Duration::from_millis(450)).await;
-        }
-        Ok(Some(compute_collection_diff(
+        let mut diff = compute_collection_diff(
             &old_entries,
             &new_entries,
             old.hash().to_hex().to_string(),
             new.hash().to_hex().to_string(),
-        )))
+        );
+        diff.old_store_bytes = old_store_bytes;
+        // Only probe child sizes (last chunk per child, zero full payload downloads)
+        // when we are actually going to show the review prompt.
+        if diff.has_changes()
+            && diff.has_overlap()
+            && new_entries.len() <= MAX_PREVIEW_SIZE_PROBE_ENTRIES
+        {
+            if let Ok(Ok((_, sizes))) = super::receive::before_verification_idle(
+                metadata_idle,
+                iroh_blobs::get::request::get_hash_seq_and_sizes(
+                    &connection,
+                    &new.hash(),
+                    MAX_PREVIEW_METADATA_BYTES,
+                    None,
+                ),
+            )
+            .await
+            {
+                if sizes.len() > 1 {
+                    diff.new_payload_bytes = Some(
+                        sizes
+                            .iter()
+                            .skip(1)
+                            .copied()
+                            .fold(0u64, u64::saturating_add),
+                    );
+                }
+            }
+        }
+        connection.close(0u32.into(), b"metadata preview done");
+        if used_fallback {
+            super::receive::close_endpoint_bounded(active_ep, Duration::from_millis(450)).await;
+        }
+        Ok(Some(diff))
     };
 
     let cancelled = async {
@@ -566,7 +602,8 @@ mod tests {
             "raw-blob ticket preview must not contact the provider"
         );
 
-        // 1. Preview diff is strictly read-only and requests only root HashSeq + metadata child 0.
+        // 1. Preview diff is strictly read-only: root HashSeq + metadata child 0,
+        //    plus a single last-chunk size query only when overlap triggers review.
         let diff = preview_collection_diff(
             &old_ticket,
             &new_ticket,
@@ -585,18 +622,27 @@ mod tests {
             vec![
                 (new_root.hash(), false, true, true),
                 (new_meta_hash, false, true, true),
+                (new_root.hash(), true, true, false),
             ],
-            "preview must fetch only root HashSeq and metadata child 0, with zero payload requests"
+            "preview must fetch only root HashSeq, metadata child 0, and last-chunk size probe"
         );
         for payload_hash in [s_keep.hash, s_edit.hash, s_added.hash] {
             assert!(
                 seen.iter().all(|(h, ..)| *h != payload_hash),
-                "preview must never request payload blob {payload_hash}"
+                "preview must never request payload blob {payload_hash} directly"
             );
         }
         assert!(old_dir.is_dir(), "preview must not rename or remove old partial store");
         assert_eq!(diff.unchanged_count, 1);
         assert_eq!(diff.unchanged_bytes, keep_bytes.len() as u64);
+        assert_eq!(
+            diff.new_payload_bytes,
+            Some((keep_bytes.len() + new_edit_bytes.len() + added_bytes.len()) as u64)
+        );
+        assert!(diff.old_store_bytes > 0, "expected non-zero old staging store size");
+        let json = serde_json::to_value(&diff)?;
+        assert_eq!(json.get("newPayloadBytes").and_then(|v| v.as_u64()), diff.new_payload_bytes);
+        assert_eq!(json.get("oldStoreBytes").and_then(|v| v.as_u64()), Some(diff.old_store_bytes));
         assert_eq!(diff.replaced, vec!["batch/edit.bin"]);
         assert_eq!(diff.added, vec!["batch/added.bin"]);
         assert_eq!(diff.removed, vec!["batch/gone.bin"]);

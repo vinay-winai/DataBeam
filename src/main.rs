@@ -454,6 +454,8 @@ struct PendingSendmeReview {
     local_only: bool,
     diff: backend::NativeCollectionDiff,
     attempt: EasyReceiveAttempt,
+    storage_warning: Option<String>,
+    can_delete_old_to_fit: bool,
 }
 
 struct SendmeDiffPreviewJob {
@@ -466,6 +468,13 @@ struct SendmeDiffPreviewJob {
     attempt: EasyReceiveAttempt,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     rx: mpsc::Receiver<Result<Option<backend::NativeCollectionDiff>, String>>,
+}
+
+struct SendmeReplaceDeleteJob {
+    review: PendingSendmeReview,
+    history_dir: PathBuf,
+    stale_entries: Vec<croc_history::ReceiveEntry>,
+    rx: mpsc::Receiver<Result<(), String>>,
 }
 
 #[derive(Clone)]
@@ -564,6 +573,7 @@ struct DataBeamApp {
     croc_sas_prompt: Option<CrocSasPromptState>,
     croc_partial_prompt: Option<CrocPartialPromptState>,
     sendme_diff_job: Option<SendmeDiffPreviewJob>,
+    sendme_replace_delete_job: Option<SendmeReplaceDeleteJob>,
     pending_sendme_review: Option<PendingSendmeReview>,
     active_send_entry: Option<croc_history::SendEntry>,
     native_receive_entry: Option<croc_history::ReceiveEntry>,
@@ -1180,6 +1190,7 @@ impl Default for DataBeamApp {
             croc_sas_prompt: None,
             croc_partial_prompt: None,
             sendme_diff_job: None,
+            sendme_replace_delete_job: None,
             pending_sendme_review: None,
             active_send_entry: None,
             native_receive_entry: None,
@@ -1526,7 +1537,7 @@ impl DataBeamApp {
         #[cfg(target_os = "windows")]
         self.poll_shell_send_paths(ctx);
         self.poll_relay_checks();
-        if self.sendme_diff_job.is_some() {
+        if self.sendme_diff_job.is_some() || self.sendme_replace_delete_job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 

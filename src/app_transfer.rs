@@ -11,6 +11,7 @@ impl DataBeamApp {
         if let Some(job) = self.sendme_diff_job.take() {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        self.sendme_replace_delete_job = None;
         self.pending_sendme_review = None;
     }
 
@@ -620,6 +621,84 @@ impl DataBeamApp {
         self.transfer_phase = TransferPhase::Preparing;
         self.transfer_start_time = Some(self.animation_time);
         self.transfer_end_time = None;
+    }
+
+    pub(crate) fn evaluate_sendme_review_storage_with_free(
+        same_vol: bool,
+        blob_free: u64,
+        out_free: u64,
+        diff: &backend::NativeCollectionDiff,
+    ) -> (Option<String>, bool) {
+        let Some(payload_size) = diff.new_payload_bytes else {
+            return (None, false);
+        };
+        let Err(err) = backend::evaluate_sendme_storage(
+            same_vol,
+            same_vol,
+            blob_free,
+            out_free,
+            payload_size,
+            diff.unchanged_bytes,
+        ) else {
+            return (None, false);
+        };
+        let can_delete_old = diff.old_store_bytes > 0 && {
+            let blob_free_after = blob_free.saturating_add(diff.old_store_bytes);
+            let out_free_after = if same_vol { blob_free_after } else { out_free };
+            backend::evaluate_sendme_storage(
+                same_vol,
+                same_vol,
+                blob_free_after,
+                out_free_after,
+                payload_size,
+                0,
+            )
+            .is_ok()
+        };
+        (Some(err.message), can_delete_old)
+    }
+
+    pub(crate) fn evaluate_sendme_review_storage(
+        &self,
+        blob_dir: &Path,
+        diff: &backend::NativeCollectionDiff,
+        tool: SelectedTool,
+        old_ticket: &str,
+    ) -> (Option<String>, bool) {
+        use croc_history::ReceiveMode;
+        if diff.new_payload_bytes.is_none() {
+            return (None, false);
+        }
+        let mode = if tool == SelectedTool::Sendme {
+            ReceiveMode::Sendme
+        } else {
+            ReceiveMode::EasySendMe
+        };
+        let hash = native_ticket_to_hex_hash(old_ticket);
+        let draft = self.native_receive_draft.as_ref().filter(|entry| {
+            entry.mode == mode
+                && hash.is_some()
+                && entry.ticket.as_deref().and_then(native_ticket_to_hex_hash) == hash
+        });
+        let Some(destination) = draft
+            .map(|entry| entry.destination.clone())
+            .or_else(|| self.receive_output_dir.clone())
+            .or_else(dirs::download_dir)
+            .or_else(|| std::env::current_dir().ok())
+            .map(|path| blob_cleanup::absolute(&path))
+        else {
+            return (None, false);
+        };
+        let Ok(out_free) = backend::available_disk_space(&destination) else {
+            return (None, false);
+        };
+        let same_vol = backend::same_storage_volume(blob_dir, &destination);
+        let blob_free = if same_vol {
+            out_free
+        } else {
+            backend::available_disk_space(blob_dir).unwrap_or(out_free)
+        };
+        Self::evaluate_sendme_review_storage_with_free(same_vol, blob_free, out_free, diff)
     }
 
     pub(crate) fn native_receive_options(&mut self, ticket: String) -> SendmeReceiveOptions {
@@ -3654,6 +3733,51 @@ impl DataBeamApp {
         self.render_offline_lan_modal(ctx);
     }
 
+    pub(crate) fn launch_reviewed_sendme_transfer(&mut self, review: PendingSendmeReview) {
+        if let Some(ref mut draft) = self.native_receive_draft {
+            draft.ticket = Some(review.new_ticket.clone());
+            draft.blob_root = Some(review.blob_dir.clone());
+        }
+        if review.tool == SelectedTool::EazySendme {
+            if let Some(code_key) = review.code.clone() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                self.eazysendme_code_ticket_map.insert(
+                    code_key,
+                    EazyCacheEntry { ticket: review.new_ticket.clone(), timestamp: now },
+                );
+                self.mark_settings_dirty();
+            }
+            self.start_easy_sendme_download(review.new_ticket, review.attempt);
+        } else {
+            self.ticket_verification_deadline = Some(Instant::now() + self.connection_wait_duration());
+            match self.sendme_relay_mode(review.local_only) {
+                Ok(relay_mode) => {
+                    let opts = self.native_receive_options(review.new_ticket);
+                    let (rx, handle) = backend::sendme_receive_with_relay_mode(opts, relay_mode);
+                    self.attach_transfer_stream(rx, handle);
+                }
+                Err(err) => self.fail_transfer(err),
+            }
+        }
+    }
+
+    pub(crate) fn keep_old_sendme_partial(&mut self, review: &PendingSendmeReview, msg: &str, toast_color: Color32) {
+        self.ticket_verification_status = "";
+        if review.tool == SelectedTool::EazySendme {
+            let expected = native_ticket_to_hex_hash(&review.old_ticket).unwrap_or_default();
+            self.require_fresh_easy_ticket(expected, msg);
+        } else {
+            self.transfer_code = None;
+            self.ticket_verification_deadline = None;
+            self.transfer_phase = TransferPhase::Preparing;
+            self.transfer_state = TransferState::Idle;
+        }
+        self.show_toast(msg.to_string(), toast_color);
+    }
+
     pub(crate) fn poll_relay_checks(&mut self) {
         if let Some(rx) = &self.croc_relay_check_rx {
             match rx.try_recv() {
@@ -3724,6 +3848,12 @@ impl DataBeamApp {
             match job.rx.try_recv() {
                 Ok(Ok(Some(diff))) if diff.has_changes() && diff.has_overlap() => {
                     self.ticket_verification_deadline = None;
+                    let (storage_warning, can_delete_old_to_fit) = self.evaluate_sendme_review_storage(
+                        &job.blob_dir,
+                        &diff,
+                        job.tool,
+                        &job.old_ticket,
+                    );
                     self.pending_sendme_review = Some(PendingSendmeReview {
                         tool: job.tool,
                         old_ticket: job.old_ticket,
@@ -3733,6 +3863,8 @@ impl DataBeamApp {
                         local_only: job.local_only,
                         diff,
                         attempt: job.attempt,
+                        storage_warning,
+                        can_delete_old_to_fit,
                     });
                     self.ticket_verification_status = "Review updated files";
                 }
@@ -3758,6 +3890,36 @@ impl DataBeamApp {
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.sendme_diff_job = Some(job);
+                }
+            }
+        }
+        if let Some(job) = self.sendme_replace_delete_job.take() {
+            match job.rx.try_recv() {
+                Ok(Ok(())) => {
+                    for entry in &job.stale_entries {
+                        let _ = croc_history::remove_unchanged_incomplete_receipt(
+                            &job.history_dir,
+                            entry,
+                        );
+                    }
+                    self.native_receive_entry = None;
+                    self.transfer_done_bytes = None;
+                    self.transfer_total_bytes = None;
+                    self.invalidate_history_cache();
+                    self.launch_reviewed_sendme_transfer(job.review);
+                }
+                Ok(Err(err)) => {
+                    self.keep_old_sendme_partial(&job.review, &err, WARNING);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.keep_old_sendme_partial(
+                        &job.review,
+                        "Could not delete old partial files. Your existing files were kept.",
+                        WARNING,
+                    );
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.sendme_replace_delete_job = Some(job);
                 }
             }
         }

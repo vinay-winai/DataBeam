@@ -495,9 +495,25 @@ internal fun MainActivity.renderSendmeReview(state:JSONObject){
     }
     val key="sendme:$token"
     if(key==shownCrocReview || key==answeredCrocReview)return
+    val storageWarning=review!!.optString("storageWarning").takeIf{it.isNotEmpty()}
+    val canDeleteOldToFit=storageWarning!=null && review.optBoolean("canDeleteOldToFit")
+    val oldStoreBytes=review.optLong("oldStoreBytes").coerceAtLeast(0L)
     val message=buildString{
-        append("Unchanged files keep their progress. Removed files are excluded when saving.")
-        val unchangedCount=review!!.optInt("unchangedCount")
+        if(storageWarning!=null){
+            append(if(canDeleteOldToFit) storageWarning.removeSuffix(" Free up space and try again.") else storageWarning)
+            append("\n\n")
+            if(canDeleteOldToFit){
+                append("Deleting your saved partial files (${ProgressEvents.size(oldStoreBytes)}) frees enough space to download the updated files from scratch.")
+            } else {
+                append("Free up space first. Your saved partial files will stay untouched.")
+            }
+            append("\n\n")
+        }
+        append(
+            if(canDeleteOldToFit) "Starting fresh downloads all files from 0%. Removed files are excluded when saving."
+            else "Unchanged files keep their progress. Removed files are excluded when saving."
+        )
+        val unchangedCount=review.optInt("unchangedCount")
         val unchangedBytes=review.optLong("unchangedBytes")
         if(unchangedCount>0){
             append("\n\nUnchanged: $unchangedCount file(s) (${ProgressEvents.size(unchangedBytes)})")
@@ -511,7 +527,7 @@ internal fun MainActivity.renderSendmeReview(state:JSONObject){
         }
     }
     val transferId=state.optString("id")
-    fun answer(apply:Boolean){
+    fun answer(decision:String){
         answeredCrocReview=key
         runCatching{
             startService(
@@ -519,17 +535,32 @@ internal fun MainActivity.renderSendmeReview(state:JSONObject){
                     .setAction("sendmeReviewDecision")
                     .putExtra("transferId",transferId)
                     .putExtra("token",token)
-                    .putExtra("apply",apply)
+                    .putExtra("decision",decision)
+                    .putExtra("apply",decision=="apply")
             )
         }.onFailure{alert(it.message ?: "Could not send the review decision")}
     }
     val isBasic=AppSettings.isBasicProfile(this)
+    val positiveLabel=when{
+        storageWarning==null -> if(isBasic)"Update and continue" else "Apply changes and resume"
+        canDeleteOldToFit -> "Delete old & start fresh"
+        else -> "Free up space"
+    }
     crocReviewDialog?.dismiss()
     shownCrocReview=key
     crocReviewDialog=AlertDialog.Builder(this).setTitle(if(isBasic)"Review updated files" else "Review updated Sendme files").setMessage(message)
-        .setPositiveButton(if(isBasic)"Update and continue" else "Apply changes and resume"){_,_->answer(true)}
-        .setNegativeButton(if(isBasic)"Keep current" else "Keep partial files"){_,_->answer(false)}
-        .setOnCancelListener{answer(false)}
+        .setPositiveButton(positiveLabel){_,_->
+            when{
+                storageWarning==null -> answer("apply")
+                canDeleteOldToFit -> answer("replaceFresh")
+                else -> {
+                    openStorageCleanupWhenIdle=true
+                    answer("keep")
+                }
+            }
+        }
+        .setNegativeButton(if(isBasic)"Keep current" else "Keep partial files"){_,_->answer("keep")}
+        .setOnCancelListener{answer("keep")}
         .create().also{it.setCanceledOnTouchOutside(false);it.show()}
 }
 

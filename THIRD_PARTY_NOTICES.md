@@ -9,7 +9,7 @@ The license notices below are provided to satisfy attribution requirements.
 - Copyright: (c) 2017-2025 Zack and contributors to `croc`
 - License: MIT
 - License text: [LICENSES/CROC-MIT.txt](LICENSES/CROC-MIT.txt), unchanged upstream notice
-- Bundled desktop engine: upstream v11.7.5 plus DataBeam's patch stack configured in [patches/croc-engine.json](patches/croc-engine.json) (`croc-v11.6.8-databeam.patch`, `croc-v11.6.8-android-local-route.patch`, `croc-v11.6.8-databeam-receive.patch`, `croc-v11.6.8-databeam-downloads.patch`, `croc-v11.6.8-databeam-revisions.patch`, and `croc-v11.6.8-android-tailcat.patch`), labeled `11.7.5-databeam`.
+- Bundled desktop engine: upstream v11.7.5 plus DataBeam's patch stack configured in [patches/croc-engine.json](patches/croc-engine.json) (`croc-v11.6.8-databeam.patch`, `croc-v11.6.8-android-local-route.patch`, `croc-v11.6.8-databeam-receive.patch`, `croc-v11.6.8-databeam-downloads.patch`, `croc-v11.6.8-databeam-revisions.patch`, `croc-v11.6.8-android-tailcat.patch`, and `croc-v11.7.5-local-relay-pass.patch`), labeled `11.7.5-databeam`.
 
 - Bundled Android engine: upstream v11.7.5 plus DataBeam's patch stack configured in [android/croc-engine.json](android/croc-engine.json) (the desktop patches above plus `croc-v11.6.8-android-sources.patch` and `croc-v11.6.8-android-source-fds.patch`), labeled `11.7.5-databeam`, built with `-tags croc_no_tailcat` or with the in-process Tailcat transport.
 
@@ -31,7 +31,16 @@ The license notices below are provided to satisfy attribution requirements.
   - [LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt)
   - [LICENSE](LICENSE)
 
-## 4) iroh-blobs (vendored & patched)
+## 4) iroh &amp; iroh-relay
+
+- Project: [n0-computer/iroh](https://github.com/n0-computer/iroh)
+- Crates / Version: `iroh` `1.7.0`, `iroh-relay` `1.7.0`
+- License: MIT OR Apache-2.0
+- License texts:
+  - [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+  - [LICENSES/MIT.txt](LICENSES/MIT.txt)
+
+## 5) iroh-blobs (vendored & patched)
 
 - Project: [n0-computer/iroh-blobs](https://github.com/n0-computer/iroh-blobs)
 - Version: `0.105.0`
@@ -44,7 +53,7 @@ The license notices below are provided to satisfy attribution requirements.
   - [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
   - [LICENSES/MIT.txt](LICENSES/MIT.txt)
 
-## 5) Google English No-Swears Wordlist
+## 6) Google English No-Swears Wordlist
 
 - Source: Derived from the Google Web Trillion Word Corpus (Thorsten Brants and Alex Franz), distributed by the Linguistic Data Consortium (`LDC2006T13`), with subsets distributed by Peter Norvig and cleaned by Josh Kaufman; bundled to stay compatible with [croc v11.6.8 wordlists](https://github.com/schollz/croc/tree/v11.6.8/src/codephrase/wordlists).
 - Paths in this repo: `assets/wordlists/google-english-no-swears.txt` and `assets/wordlists/google-LICENSE.md`

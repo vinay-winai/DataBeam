@@ -138,10 +138,10 @@
 
             <h2>1. Quick Start</h2>
             <ol>
-                <li><strong>Pick an engine:</strong> EasySendMe is enabled by default for fast short-code transfers. On Android, open <strong>Quick actions</strong>, toggle individual engines under <strong>Settings &rarr; Transfers</strong>, or switch <strong>App mode</strong> to <strong>Advanced</strong> (which also sets Croc routing to <em>Prefer Direct</em>) to choose between <strong>Croc</strong>, <strong>Sendme</strong>, and <strong>EasySendMe</strong>. See the full <a href="basic-vs-advanced.html">Basic vs Advanced comparison</a>.</li>
-                <li><strong>Send:</strong> Select files, a folder, or text (Croc only), optionally enable <strong>Verify 2 code words before transfer (2FA)</strong>, and tap Send / Share files. Share the generated code/ticket or QR with the receiver.</li>
-                <li><strong>Receive:</strong> Enter the code/ticket or scan the QR, check <strong>2FA</strong> if desired, and start download. If 2FA is enabled on either side, confirm both devices show the same 2 code words.</li>
-                <li><strong>Resume if interrupted:</strong> Open <strong>Transfer history</strong> (Desktop) or <strong>History &rarr; Incoming</strong> (Android) to resume incomplete transfers without losing already downloaded data.</li>
+                <li><strong>Pick an engine:</strong> EasySendMe is enabled by default for fast short-code transfers (and Croc is used automatically for text in Basic mode). Switch <strong>App mode</strong> to <strong>Advanced</strong> to choose between <strong>Croc</strong>, <strong>Sendme</strong>, and <strong>EasySendMe</strong> (on Android Advanced, you can also toggle engines in <strong>Settings &rarr; Transfers &amp; routing</strong> or use <strong>Quick actions</strong>, and switching to Advanced sets Croc routing to <em>Prefer Direct</em>; Desktop stays on <em>Prefer Relay (keep LAN)</em> unless changed). See the full <a href="basic-vs-advanced.html">Basic vs Advanced comparison</a>.</li>
+                <li><strong>Send:</strong> Select files, a folder, or text (Croc only), optionally enable <strong>Verify 2 code words before transfer (2FA)</strong> (Advanced), and click/tap <strong>Send</strong> (Advanced Android: <strong>Share files</strong> / <strong>Share text</strong>; Advanced Desktop: <strong>Send</strong> / <strong>Send Text</strong> / <strong>EasySendMe</strong>). Share the generated code/ticket or QR with the receiver.</li>
+                <li><strong>Receive:</strong> Enter the code/ticket (or scan the QR on Android), check <strong>2FA</strong> if desired (Advanced), and click/tap <strong>Receive</strong> (Advanced Android: <strong>Start download</strong>). If 2FA is enabled on either side, confirm both devices show the same 2 code words.</li>
+                <li><strong>Resume if interrupted:</strong> Open <strong>Transfer history</strong> (Desktop Advanced; <em>History &rarr; Incoming</em> in Desktop Basic and on Android) to resume incomplete transfers without losing already downloaded data.</li>
             </ol>
 
             <h2>2. Which Engine to Use in Which Scenario</h2>
@@ -173,12 +173,12 @@
                         <li>Strongest default security without 2FA (Ed25519 + BLAKE3)</li>
                         <li>Best on unstable and changing networks (upgrades relay &rarr; direct)</li>
                         <li>Best performance on direct paths</li>
+                        <li>Resumes even when files change (shows review prompt; unchanged files keep progress)</li>
                         <li>Broadcast mode for multiple receivers</li>
                     </ul>
                     <div class="tag-cons">Cons</div>
                     <ul>
                         <li>Requires a long exchange ticket/code</li>
-                        <li>Modifying files restarts resume from 0%</li>
                         <li>More disk writes; up to ~2x temp space on Android (or Desktop cross-drive blob cache; ~1x same-drive)</li>
                     </ul>
                 </div>
@@ -190,11 +190,12 @@
                     <ul>
                         <li>Sendme's direct speed &amp; unstable-network resilience</li>
                         <li>Croc's short code (+ optional 2FA) instead of long tickets</li>
+                        <li>Resumes even when files change (shows review prompt; unchanged files keep progress)</li>
                     </ul>
                     <div class="tag-cons">Cons</div>
                     <ul>
                         <li>Same weak-code security con as Croc if 2FA is off</li>
-                        <li>Same fixed-payload resume &amp; Sendme storage overhead (~2x temp space on Android or Desktop cross-drive blob cache)</li>
+                        <li>Same Sendme storage overhead (~2x temp space on Android or Desktop cross-drive blob cache; ~1x same-drive on Desktop)</li>
                     </ul>
                 </div>
             </div>
@@ -203,31 +204,34 @@
             <ul>
                 <li><strong>Everyday phone &harr; computer transfer:</strong> Use <strong>EasySendMe</strong> (turn on 2FA if you pick a custom code).</li>
                 <li><strong>Sending on Wi-Fi while moving to mobile data:</strong> Use <strong>EasySendMe</strong> or <strong>Sendme</strong>.</li>
-                <li><strong>Remote transfer stuck on a slow Sendme relay (&lt; 500 KiB/s on a faster connection):</strong> Switch to <strong>Croc</strong> &mdash; Desktop &amp; Android Basic default to <em>Prefer Relay (keep LAN)</em>, or tap <strong>Quick actions &rarr; Croc relay</strong> on Android to use Croc's faster public relays.</li>
+                <li><strong>Remote transfer stuck on a slow Sendme relay (&lt; 500 KiB/s on a faster connection):</strong> Basic mode prompts <strong>Try faster route</strong> after 2 minutes under 500 KiB/s (below 50% progress). In Advanced, switch to <strong>Croc</strong> &mdash; Desktop defaults to <em>Prefer Relay (keep LAN)</em> in both modes (Android Basic forces it; Android Advanced also offers <strong>Receive via Croc relay</strong> in Quick actions).</li>
                 <li><strong>Low storage space (especially on Android or cross-drive Desktop blob cache) or minimal disk writes:</strong> Use <strong>Croc</strong>.</li>
-                <li><strong>Send then realize you forgot/removed a file:</strong> Use <strong>Croc</strong> &mdash; resume from History with the sender's new code and review the changes while keeping partial files.</li>
+                <li><strong>Send then realize you forgot/removed a file:</strong> Works across <strong>Croc</strong>, <strong>Sendme</strong>, and <strong>EasySendMe</strong> &mdash; resume from History with the sender's new code/ticket, review the changes, and keep unchanged files' progress (modified files re-download from <code>0%</code> on all three; Croc deletes superseded partial files immediately, while Sendme/EasySendMe free removed blobs when staging is removed).</li>
                 <li><strong>Quick text snippet or receiver has no app installed:</strong> Use <strong>Croc</strong> (Text mode works app-to-app, CLI, or with <code>getcroc.com</code>; <em>Send to browser</em> creates a one-tap link/QR for files or text).</li>
-                <li><strong>Share one folder to multiple devices at once:</strong> Use <strong>Sendme</strong> with Broadcast enabled (or Android Quick actions &rarr; Broadcast).</li>
+                <li><strong>Share one folder to multiple devices at once:</strong> Use <strong>Send to multiple people</strong> in Basic (checkbox on Desktop Send; Quick actions on Android) or <strong>Sendme</strong> with <strong>Broadcast</strong> enabled in Advanced.</li>
             </ul>
 
             <h2>4. Paired Devices &amp; Direct Wi-Fi Hotspot</h2>
             <ul>
                 <li><strong>Pair once via QR:</strong> Open <strong>Settings &rarr; Paired devices</strong> (or Quick actions) to pair Desktop or Android devices with a matching confirmation code. No global device ID is stored: LAN uses 5-minute rotating HMAC tags (plus same-subnet UDP heartbeats on Android), and remote discovery uses per-pair daily rotating keys (up to 10 active slots via <strong>Pin</strong> + most recently used).</li>
-                <li><strong>Pinning stays intact:</strong> Pinning a paired device reserves its remote slot regardless of whether it currently shows <code>LAN</code>, <code>Remote</code>, or <code>Offline</code>.</li>
+                <li><strong>Pinning stays intact:</strong> Pinning a paired device reserves its remote slot regardless of whether it currently shows <code>LAN</code>, <code>Remote</code>, or <code>Paired</code>.</li>
                 <li><strong>Discovery modes:</strong> <strong>Paired only</strong> (default) works with paired devices anytime. <strong>Everyone on LAN</strong> lets unpaired nearby devices appear in <strong>Send to device</strong>, always requires manual <strong>Accept/Decline</strong>, and <strong>auto-reverts after 15 minutes</strong> &mdash; use it only around trusted people and avoid it on public Wi-Fi.</li>
-                <li><strong>Direct Wi-Fi hotspot (Android host &rarr; Android / Desktop join):</strong> Inside <strong>Send to device</strong>, flip the <strong>Direct Wi-Fi hotspot</strong> switch card before picking a proximate device (works across Croc, EasySendMe, and non-broadcast Sendme with a <em>Via Croc</em> note on non-Croc engines, for both paired devices and unpaired devices in <em>Everyone on LAN</em>). It creates a temporary local-only hotspot with no internet sharing; receivers see <strong>Join direct Wi-Fi</strong> / <strong>Accept without hotspot</strong> / <strong>Decline</strong>. On ColorOS/OnePlus, the OS briefly opens the Wi-Fi list and narrows to the <code>AndroidShare_&hellip;</code> network after ~2 s; on older single-radio phones without STA+AP concurrency, the switch warns that Wi-Fi may drop before sending to unpaired devices.</li>
+                <li><strong>Direct Wi-Fi hotspot (Android host &rarr; Android / Desktop join):</strong> Inside <strong>Send to device</strong> (visible when discovery is on and at least one device is available), flip the <strong>Direct Wi-Fi hotspot</strong> switch (labeled <strong>Fast direct Wi-Fi</strong> in Basic) before picking a proximate device (works across Croc, EasySendMe, and non-broadcast Sendme with a <em>Via Croc</em> note on non-Croc engines, for both paired devices and unpaired devices in <em>Everyone on LAN</em>). It creates a temporary local-only hotspot with no internet sharing; receivers see <strong>Join direct Wi-Fi</strong> / <strong>Accept without hotspot</strong> / <strong>Decline</strong>. On ColorOS/OnePlus, the OS briefly opens the Wi-Fi list and narrows to the <code>AndroidShare_&hellip;</code> network after ~2 s; on older single-radio phones without STA+AP concurrency, the switch warns that Wi-Fi may drop before sending to unpaired devices.</li>
                 <li><strong>Auto-accept &amp; hotspot:</strong> Enabling <strong>Auto-accept</strong> for a paired device skips prompts on normal offers, and intentionally pauses on unjoined hotspot offers so receivers can tap <strong>Join direct Wi-Fi</strong> instead of skipping the faster link.</li>
             </ul>
 
             <h2>5. Security, 2FA, Themes &amp; Routing Tips</h2>
             <ul>
                 <li><strong>Custom codes &amp; 2FA:</strong> Avoid easy-to-guess codes like <code>1234567</code>. When using <strong>Croc</strong> or <strong>EasySendMe</strong> with custom codes, enable <strong>Verify 2 code words before transfer (2FA)</strong> &mdash; checking it on either side prompts both devices to verify before files transfer with DataBeam peers, live <code>getcroc.com</code> sessions, and Croc CLI <code>v11.6+</code> (<em>Send to browser</em> leaves sender 2FA off unless enabled on the browser receiver; older Croc clients lack 2FA). Receive links also honor <code>pake=pq</code> / <code>pake=spake2</code> (default <code>auto</code>).</li>
-                <li><strong>Offline LAN &amp; VPN checks:</strong> When offline, DataBeam offers to continue directly over the same Wi-Fi/LAN for compatible Croc and Sendme transfers (on Android, if a VPN is active over an unvalidated Wi-Fi/mobile network, a bottom sheet offers <strong>Continue on LAN</strong>, <strong>Try online anyway</strong>, and <strong>Cancel</strong>).</li>
+                <li><strong>Offline LAN &amp; VPN checks:</strong> When offline, DataBeam offers to continue directly over the same Wi-Fi/LAN for compatible Croc and Sendme transfers (on Android Basic the sheet asks <em>No internet detected</em> with <strong>Continue on same Wi-Fi</strong>; Advanced and Desktop use <strong>Continue on LAN</strong>, plus <strong>Try online anyway</strong> on Android when a VPN is active over an unvalidated network).</li>
+                <li><strong>Custom relays (Advanced):</strong> <strong>Custom Croc relays</strong> (in <strong>Settings &rarr; Relays</strong> / <strong>Relays &amp; diagnostics</strong>) act as privacy pins for non-browser Croc transfers with mandatory save-time password verification and TCP-only <em>Check</em>. An optional <strong>Custom Iroh relay (Sendme)</strong> (<code>https://</code>, or <code>http://</code> for loopback/LAN only) has a non-destructive <em>None</em> off toggle, <em>Delete</em>, and fail-fast save-time reachability check; it applies to Sendme transfers and EasySendMe payload only (not pairing or Croc handoff).</li>
+                <li><strong>Relay diagnostics &amp; ESM pre-check:</strong> All 4 relay checks report RTT latency (<code>Reachable · &lt;ms&gt;ms</code>; unreachable omits <code>ms</code>), and <em>Check Sendme public relay</em> races default n0 relays in parallel. EasySendMe also runs a 2-second quick TCP pre-check on both sender and receiver (public relays only) to skip dead/blackholed relays quickly.</li>
+                <li><strong>Android updates:</strong> Play Store installs open Google Play (rollouts may lag slightly behind GitHub Releases); sideloaded APKs offer <strong>Open GitHub Releases</strong> or <strong>Open Play Store</strong> for automatic updates.</li>
                 <li><strong>Send to browser links:</strong> When receiving a <code>getcroc.com</code> / <code>www.getcroc.com</code> link that carries a known public Croc <code>relay=</code>, DataBeam skips your custom relay for that receive with a visible notice so public browser links still work.</li>
                 <li><strong>2FA stays checked on retries:</strong> Once enabled for Send or Receive, that checkbox stays checked across stops, failures, and restarts until a transfer in that direction completes, you uncheck it manually, or (for Send) you tap Clear all / Clear All.</li>
                 <li><strong>Route labels:</strong> <code>Direct</code> means peer-to-peer / LAN; <code>DERP relay</code> means Croc Tailcat via Tailscale DERP relays; <code>Relay</code> means Croc or Iroh public relays.</li>
                 <li><strong>Themes &amp; text history:</strong> Choose <strong>Follow system</strong>, <strong>Light</strong>, <strong>Dark</strong>, or <strong>Original (black)</strong> in Settings. Both sent and received Croc text entries can be viewed or copied from History.</li>
-                <li><strong>Storage cleanup:</strong> On Android, delete old incomplete transfer caches anytime in <strong>Settings &rarr; Files and storage &rarr; Review and clean transfer storage</strong>; both Desktop and Android offer automatic cleanup via <strong>Auto-clear transfer history and partials</strong> / <strong>Auto-clear history and partials</strong>.</li>
+                <li><strong>Storage cleanup:</strong> On both Desktop and Android, remove unused incomplete transfer data anytime using <strong>Settings &rarr; Storage &rarr; Free up space</strong> in Basic mode (also shown inline on low-storage failure cards; automatic launch prompt triggers at <strong>&ge; 1 GiB</strong>) or <strong>Review and clean storage</strong> in Advanced mode (manual scans on Android hide the automatic freed line). Saved files and paused downloads stay protected, and both platforms show a dismissible freed-bytes result dialog. Automatic cleanup is configured via <strong>Auto-clear transfer history and partials</strong> / <strong>Auto-clear history and partials</strong> (forced to 7 days in Basic).</li>
             </ul>
 
             <div class="guide-note">

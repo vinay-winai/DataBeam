@@ -23,7 +23,6 @@ use sendme_native::{
     local_ticket_size_on_disk_in as native_local_ticket_size_on_disk_in,
     preview_collection_diff as native_preview_collection_diff,
     rekey_recv_store as native_rekey_recv_store,
-    remove_dir_sync_with_retries, same_storage_volume,
     start_share as native_sendme_start_share,
     cleanup_sendme_receive_artifacts_for_ticket as native_cleanup_sendme_receive_artifacts_for_ticket,
     AddrInfoOptions as NativeAddrInfoOptions, AppHandle as NativeSendmeAppHandle,
@@ -313,9 +312,8 @@ pub(crate) use self::relays::{
     fastest_browser_croc_code, has_easy_sendme_wire_suffix, is_generated_random_code,
     random_croc_code,
 };
-pub(crate) use self::sendme::{available_disk_space, spawn_sendme_sender};
-#[cfg(test)]
-pub(crate) use self::sendme::evaluate_sendme_storage;
+pub(crate) use self::sendme::{available_disk_space, evaluate_sendme_storage, spawn_sendme_sender};
+pub(crate) use sendme_native::{remove_dir_sync_with_retries, same_storage_volume};
 pub use self::croc::parse_croc_direction;
 pub use self::croc::CrocRoute;
 pub(crate) use self::relays::resolve_sendme_relay_mode;
@@ -671,6 +669,7 @@ pub(super) fn kill_pid(pid: u32) {
 
 /// Immediate force-kill for the instant-quit path, where the process is
 /// about to exit and no escalation thread would get to run.
+#[cfg(not(test))]
 pub(super) fn kill_pid_force(pid: u32) {
     #[cfg(unix)]
     {
@@ -704,6 +703,7 @@ pub(crate) fn untrack_child_pid(pid: u32) {
 }
 
 /// Best-effort kill of every tracked child (tray instant-quit path).
+#[cfg(not(test))]
 pub(crate) fn kill_all_tracked_children() {
     let pids: Vec<u32> = MANAGED_CHILD_PIDS
         .lock()
@@ -713,6 +713,13 @@ pub(crate) fn kill_all_tracked_children() {
         kill_pid_force(pid);
     }
 }
+
+/// Under parallel `cargo test`, draining the process-global PID registry from
+/// `TrayAction::Quit` kills unrelated sibling tests' child processes (which
+/// made `receive_rotates_on_candidate_zero_connect_error_without_sticky_override`
+/// fail on Windows with `exit code: 1`).
+#[cfg(test)]
+pub(crate) fn kill_all_tracked_children() {}
 
 /// Bind a spawned child to a process-lifetime Job Object configured with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so Windows kills orphaned children even

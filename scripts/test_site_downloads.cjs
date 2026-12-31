@@ -73,6 +73,7 @@ test('Linux links match AppImage filenames without linux prefix and offer the ot
 test('Untrusted API URLs are rejected and macOS secondary link avoids innerHTML', () => {
     const hostile = {tag_name: 'v1.2.0', html_url: 'javascript:alert(1)', assets: [
         {name: 'DataBeam_windows-x64.exe', browser_download_url: 'https://evil.example/payload.exe'},
+        {name: 'databeam_macos-universal.dmg', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v1.2.0/databeam_macos-universal.dmg'},
         {name: 'databeam_macos-aarch64.dmg', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v1.2.0/databeam_macos-aarch64.dmg'},
     ]};
     const win = page('windows', hostile);
@@ -81,4 +82,10 @@ test('Untrusted API URLs are rejected and macOS secondary link avoids innerHTML'
     assert.equal(mac.element('secondary-download').innerHTML, '');
     assert.equal(mac.element('secondary-download').children.length, 1);
     assert.equal(mac.element('secondary-download').children[0].href, 'https://github.com/vinay-winai/DataBeam/releases/download/v1.2.0/databeam_macos-aarch64.dmg');
+
+    const aarchOnly = {tag_name: 'v1.2.0', assets: [
+        {name: 'databeam_macos-aarch64.dmg', browser_download_url: 'https://github.com/vinay-winai/DataBeam/releases/download/v1.2.0/databeam_macos-aarch64.dmg'},
+    ]};
+    const macSingle = page('mac', aarchOnly);
+    assert.equal(macSingle.element('secondary-download').children.length, 0);
 });

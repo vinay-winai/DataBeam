@@ -680,6 +680,36 @@ fn read_entries(history: &Path) -> Vec<ReceiveEntry> {
     entries
 }
 
+/// Removes an incomplete receive receipt only if every field on disk still
+/// matches the captured snapshot (preventing same-second timestamp collisions
+/// and never wiping a newer or completed receive). Callers running on the UI
+/// thread ensure no concurrent writer races between load and remove.
+pub fn remove_unchanged_incomplete_receipt(
+    history: &Path,
+    expected: &ReceiveEntry,
+) -> io::Result<bool> {
+    if !valid_id(&expected.id) || expected.complete {
+        return Ok(false);
+    }
+    let receipt = history.join(format!("{}.json", expected.id));
+    if !receipt.is_file() {
+        return Ok(false);
+    }
+    let aad = format!("databeam:history-recv:{}", expected.id);
+    let Ok((current, _)) = crate::secure_storage::read_encrypted_or_legacy_json::<ReceiveEntry>(
+        key_dir_for_history(history),
+        &receipt,
+        aad.as_bytes(),
+    ) else {
+        return Ok(false);
+    };
+    if current.complete || serde_json::to_value(&current).ok() != serde_json::to_value(expected).ok() {
+        return Ok(false);
+    }
+    remove_if_present(&receipt)?;
+    Ok(true)
+}
+
 pub fn discard(history: &Path, entry: &ReceiveEntry) -> io::Result<()> {
     if !valid_id(&entry.id) {
         return Err(io::Error::other("Invalid receive record"));

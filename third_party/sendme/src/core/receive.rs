@@ -1572,18 +1572,74 @@ pub async fn check_and_export_local_in_with_check(
 
     Ok(true)
 }
-/// Recursively calculates the size of a directory.
-fn calculate_dir_size(path: &std::path::Path) -> u64 {
-    let mut total = 0;
+/// Recursively calculates the allocated on-disk size of a directory without
+/// following symlinks, clamped to logical length so sparse partial files never
+/// overstate reclaimable space.
+pub(super) fn calculate_dir_allocated_size(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.filter_map(|e| e.ok()) {
-            let metadata = entry.metadata().ok();
-            if let Some(m) = metadata {
-                if m.is_dir() {
-                    total += calculate_dir_size(&entry.path());
-                } else {
-                    total += m.len();
-                }
+            let entry_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                total = total.saturating_add(calculate_dir_allocated_size(&entry_path));
+            } else {
+                total = total.saturating_add(allocated_file_bytes(&entry_path, &meta));
+            }
+        }
+    }
+    total
+}
+
+#[cfg(unix)]
+fn allocated_file_bytes(_path: &std::path::Path, meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.blocks().saturating_mul(512).min(meta.len())
+}
+
+#[cfg(windows)]
+fn allocated_file_bytes(path: &std::path::Path, meta: &std::fs::Metadata) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    const INVALID_FILE_SIZE: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCompressedFileSizeW(lp_file_name: *const u16, lp_file_size_high: *mut u32) -> u32;
+        fn GetLastError() -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut high = 0u32;
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == INVALID_FILE_SIZE && unsafe { GetLastError() } != 0 {
+        return 0;
+    }
+    (((high as u64) << 32) | (low as u64)).min(meta.len())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn allocated_file_bytes(_path: &std::path::Path, _meta: &std::fs::Metadata) -> u64 {
+    0
+}
+
+/// Recursively calculates the size of a directory without following symlinks.
+pub(super) fn calculate_dir_size(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                total = total.saturating_add(calculate_dir_size(&entry.path()));
+            } else {
+                total = total.saturating_add(meta.len());
             }
         }
     }
@@ -1921,5 +1977,48 @@ mod direct_lan_ticket_tests {
         .to_string();
         assert!(!is_direct_lan_ticket(&public_ip_ticket));
         assert!(!is_direct_lan_ticket("not-a-ticket"));
+    }
+
+    #[test]
+    fn calculate_dir_allocated_size_counts_regular_files_and_clamps_sparse() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("data");
+        std::fs::create_dir_all(&nested).unwrap();
+        let regular = nested.join("regular.bin");
+        let payload = vec![0xABu8; 128 * 1024];
+        std::fs::write(&regular, &payload).unwrap();
+        let total = calculate_dir_allocated_size(dir.path());
+        assert!(total > 0 && total <= payload.len() as u64, "unexpected allocated size: {total}");
+
+        #[cfg(unix)]
+        {
+            let sparse_dir = tempfile::tempdir().unwrap();
+            let sparse = sparse_dir.path().join("sparse.bin");
+            let file = std::fs::File::create(&sparse).unwrap();
+            file.set_len(16 * 1024 * 1024).unwrap();
+            drop(file);
+            assert!(calculate_dir_allocated_size(sparse_dir.path()) < 1024 * 1024);
+        }
+        #[cfg(windows)]
+        {
+            // Verify sparse NTFS files return allocated bytes (< logical length).
+            let sparse_dir = tempfile::tempdir().unwrap();
+            let sparse = sparse_dir.path().join("sparse.bin");
+            let file = std::fs::File::create(&sparse).unwrap();
+            drop(file);
+            let marked = std::process::Command::new("fsutil")
+                .args(["sparse", "setflag", &sparse.to_string_lossy()])
+                .status()
+                .is_ok_and(|s| s.success());
+            if marked {
+                let file = std::fs::OpenOptions::new().write(true).open(&sparse).unwrap();
+                file.set_len(16 * 1024 * 1024).unwrap();
+                drop(file);
+                assert!(
+                    calculate_dir_allocated_size(sparse_dir.path()) < 1024 * 1024,
+                    "sparse NTFS file should not report full 16 MiB logical length"
+                );
+            }
+        }
     }
 }

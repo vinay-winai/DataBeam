@@ -6630,3 +6630,462 @@ fn basic_cleanup_uses_total_one_gib_threshold_and_protects_history_entries() {
     assert!(DataBeamApp::is_low_storage_error("Not enough storage space on this device."));
     assert!(!DataBeamApp::is_low_storage_error("Connection timed out."));
 }
+
+#[test]
+fn sendme_review_storage_check_detects_delete_old_to_fit() {
+    let gib = 1024u64 * 1024 * 1024;
+    let base_diff = crate::backend::NativeCollectionDiff {
+        old_hash: "a".repeat(64),
+        new_hash: "b".repeat(64),
+        unchanged_count: 1,
+        unchanged_bytes: gib / 2,
+        replaced: vec!["movie.mkv".into()],
+        added: vec![],
+        removed: vec![],
+        new_payload_bytes: Some(12 * gib + gib / 2),
+        old_store_bytes: 12 * gib,
+    };
+
+    // Same volume (1x zero-copy): 14 GiB free fits 12 GiB remaining -> no warning.
+    assert_eq!(
+        DataBeamApp::evaluate_sendme_review_storage_with_free(true, 14 * gib, 14 * gib, &base_diff),
+        (None, false)
+    );
+
+    // Same volume (1x zero-copy): 8 GiB free fails (needs 12 GiB), deleting 12 GiB old frees 20 GiB -> fits.
+    let (warn, can_delete) =
+        DataBeamApp::evaluate_sendme_review_storage_with_free(true, 8 * gib, 8 * gib, &base_diff);
+    assert!(warn.is_some());
+    assert!(can_delete);
+
+    // Same volume with no old store bytes -> cannot delete old to fit.
+    let no_old = crate::backend::NativeCollectionDiff {
+        old_store_bytes: 0,
+        ..base_diff.clone()
+    };
+    let (warn, can_delete) =
+        DataBeamApp::evaluate_sendme_review_storage_with_free(true, 8 * gib, 8 * gib, &no_old);
+    assert!(warn.is_some());
+    assert!(!can_delete);
+
+    // Cross-volume where output volume is too small -> deleting blob store does not free output volume.
+    let (warn, can_delete) =
+        DataBeamApp::evaluate_sendme_review_storage_with_free(false, 20 * gib, 8 * gib, &base_diff);
+    assert!(warn.is_some());
+    assert!(!can_delete);
+
+    // Missing size probe falls back cleanly without blocking.
+    let unknown_size = crate::backend::NativeCollectionDiff {
+        new_payload_bytes: None,
+        ..base_diff
+    };
+    assert_eq!(
+        DataBeamApp::evaluate_sendme_review_storage_with_free(true, 1024, 1024, &unknown_size),
+        (None, false)
+    );
+}
+
+#[test]
+fn sendme_replace_delete_job_respects_cancel_and_preserves_error_toast() {
+    use crate::{PendingSendmeReview, SendmeReplaceDeleteJob, TransferState};
+    let _env = TestSettingsEnv::new();
+    let review = PendingSendmeReview {
+        tool: SelectedTool::Sendme,
+        old_ticket: "blob-old".into(),
+        new_ticket: "blob-new".into(),
+        code: None,
+        blob_dir: std::env::temp_dir(),
+        local_only: false,
+        diff: crate::backend::NativeCollectionDiff {
+            old_hash: "a".repeat(64),
+            new_hash: "b".repeat(64),
+            unchanged_count: 1,
+            unchanged_bytes: 1024,
+            replaced: vec!["movie.mkv".into()],
+            added: vec![],
+            removed: vec![],
+            new_payload_bytes: Some(2048),
+            old_store_bytes: 2048,
+        },
+        attempt: crate::EasyReceiveAttempt::New,
+        storage_warning: Some("Not enough free space to receive.".into()),
+        can_delete_old_to_fit: true,
+    };
+
+    // 1. Cancel clears pending replace-delete job so a late Ok(()) never launches a transfer.
+    let mut app = DataBeamApp::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.sendme_replace_delete_job = Some(SendmeReplaceDeleteJob {
+        review: review.clone(),
+        history_dir: std::env::temp_dir(),
+        stale_entries: Vec::new(),
+        rx,
+    });
+    app.cancel_transfer();
+    assert!(app.sendme_replace_delete_job.is_none());
+    let _ = tx.send(Ok(()));
+    app.poll_relay_checks();
+    assert!(app.transfer_rx.is_none());
+    assert!(matches!(app.transfer_state, TransferState::Failed(ref m) if m == "Transfer cancelled"));
+
+    // 2. Delete failure on Sendme preserves the exact deletion warning toast instead of overwriting it.
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    app.sendme_replace_delete_job = Some(SendmeReplaceDeleteJob {
+        review: review.clone(),
+        history_dir: std::env::temp_dir(),
+        stale_entries: Vec::new(),
+        rx: err_rx,
+    });
+    err_tx
+        .send(Err("Could not delete old partial files. Your existing files were kept.".into()))
+        .unwrap();
+    app.poll_relay_checks();
+    assert!(
+        matches!(app.transfer_state, TransferState::Idle),
+        "state={:?} toast={:?} review_open={}",
+        app.transfer_state,
+        app.toast_msg,
+        app.pending_sendme_review.is_some()
+    );
+    assert_eq!(
+        app.toast_msg.as_ref().map(|(msg, _, color)| (msg.as_str(), *color)),
+        Some((
+            "Could not delete old partial files. Your existing files were kept.",
+            crate::WARNING,
+        ))
+    );
+
+    // 3. Review modal renders the expected buttons across normal, delete-to-fit, and free-up-space states.
+    let ctx = egui::Context::default();
+    crate::theme::configure_fonts(&ctx);
+    crate::theme::apply_theme_mode(&ctx, crate::ThemeMode::Dark);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    let render = |state: &mut DataBeamApp| -> Vec<String> {
+        let mut labels = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui_ctx| state.show_croc_history(ui_ctx),
+            );
+            labels = extract_test_labels(&out).into_iter().map(|(t, _)| t).collect();
+        }
+        labels
+    };
+
+    app.pending_sendme_review = Some(PendingSendmeReview {
+        storage_warning: None,
+        can_delete_old_to_fit: false,
+        ..review.clone()
+    });
+    let normal_labels = render(&mut app);
+    assert!(normal_labels.iter().any(|s| s.contains("Apply changes and resume")));
+    assert!(!normal_labels.iter().any(|s| s.contains("Delete old & start fresh")));
+    assert!(!normal_labels.iter().any(|s| s.contains("Recheck space")));
+
+    app.pending_sendme_review = Some(review.clone());
+    let delete_labels = render(&mut app);
+    assert!(delete_labels.iter().any(|s| s.contains("Delete old & start fresh")));
+    assert!(delete_labels.iter().any(|s| s.contains("Recheck space")));
+    assert!(!delete_labels.iter().any(|s| s.contains("Apply changes and resume")));
+
+    app.pending_sendme_review = Some(PendingSendmeReview {
+        can_delete_old_to_fit: false,
+        ..review
+    });
+    let free_labels = render(&mut app);
+    assert!(free_labels.iter().any(|s| s.contains("Free up space")));
+    assert!(free_labels.iter().any(|s| s.contains("Recheck space")));
+    assert!(!free_labels.iter().any(|s| s.contains("Delete old & start fresh")));
+}
+
+#[test]
+fn sendme_review_live_disk_guards_recheck_and_free_up_space() {
+    use crate::{PendingSendmeReview, TransferState};
+    let env = TestSettingsEnv::new();
+    let saved_ticket = "blobacxfr74igmsbvsbnn73wcecg5vt3kbzncqwfrdiampuufwnhkublmaaaaafyju2y4tel43bymjvsdax7k5mbrotl2p2lsbdetff6ctftksqhe";
+    let old_hash = crate::backend::native_ticket_to_hex_hash(saved_ticket).unwrap();
+    let blob_dir = env.path().join("blobs");
+    let dest_dir = env.path().join("dest");
+    std::fs::create_dir_all(&blob_dir).unwrap();
+    std::fs::create_dir_all(&dest_dir).unwrap();
+    let old_dir = blob_dir.join(format!(".sendme-recv-{old_hash}"));
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("partial.bin"), vec![0x42u8; 4096]).unwrap();
+
+    // Real decoy in std::env::temp_dir() with EXPORT_MOVED_MARKER to prove ReplaceFresh never touches it.
+    let decoy_dir = std::env::temp_dir().join(format!(".sendme-recv-{old_hash}"));
+    struct RemoveDirGuard(std::path::PathBuf, bool);
+    impl Drop for RemoveDirGuard {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    let decoy_owned = !decoy_dir.exists();
+    if decoy_owned {
+        std::fs::create_dir_all(&decoy_dir).unwrap();
+        std::fs::write(
+            decoy_dir.join(sendme_native::core::storage::EXPORT_MOVED_MARKER),
+            b"moving",
+        )
+        .unwrap();
+        std::fs::write(decoy_dir.join("keep.txt"), b"must-survive").unwrap();
+    }
+    let _decoy_guard = RemoveDirGuard(decoy_dir.clone(), decoy_owned);
+
+    let history_dir = DataBeamApp::croc_history_path().expect("isolated history dir");
+    let stale_entry = crate::croc_history::remember_native(
+        &history_dir,
+        crate::croc_history::ReceiveMode::Sendme,
+        saved_ticket.to_string(),
+        None,
+        dest_dir.clone(),
+        blob_dir.clone(),
+    )
+    .unwrap();
+    let stale_receipt = history_dir.join(format!("{}.json", stale_entry.id));
+    assert!(stale_receipt.is_file());
+
+    let out_free = crate::backend::available_disk_space(&dest_dir).expect("available_disk_space");
+    let mut app = DataBeamApp::default();
+    app.selected_tool = SelectedTool::Sendme;
+    app.receive_output_dir = Some(dest_dir.clone());
+
+    let make_diff = |new_payload_bytes: u64, old_store_bytes: u64| crate::backend::NativeCollectionDiff {
+        old_hash: old_hash.clone(),
+        new_hash: "b".repeat(64),
+        unchanged_count: 1,
+        unchanged_bytes: 0,
+        replaced: vec!["movie.mkv".into()],
+        added: vec![],
+        removed: vec![],
+        new_payload_bytes: Some(new_payload_bytes),
+        old_store_bytes,
+    };
+
+    // Use a large margin over live OS free space so parallel tests cannot flip Check 1.
+    let gib = 1024u64 * 1024 * 1024;
+    let diff_fit_on_delete = make_diff(out_free.saturating_add(10 * gib), 20 * gib);
+    let (warn, can_delete) =
+        app.evaluate_sendme_review_storage(&blob_dir, &diff_fit_on_delete, SelectedTool::Sendme, saved_ticket);
+    assert!(warn.is_some(), "expected shortage warning against real free space {out_free}");
+    assert!(can_delete, "deleting 20 GiB old store should make out_free+10 GiB fit");
+
+    let new_ticket = "blobaatsilcmt5tqs2unein5va24gxavkmlzuwwrbdn53yjt344u55v26ajjnb2hi4dthixs6zdpm5txszdpm4xdcmrzfuzdenjnha2c2mrthaxhg43mnfyc42lpf4babqfiafajdoidadakqoabsg4qganm7afueb7cj2qe7lxv7mkixumelzjdhxt66s575txwahge63x7fa";
+    let new_hash = crate::backend::native_ticket_to_hex_hash(new_ticket).unwrap();
+    let new_dir = blob_dir.join(format!(".sendme-recv-{new_hash}"));
+    let base_review = PendingSendmeReview {
+        tool: SelectedTool::Sendme,
+        old_ticket: saved_ticket.to_string(),
+        new_ticket: new_ticket.to_string(),
+        code: None,
+        blob_dir: blob_dir.clone(),
+        local_only: true,
+        diff: diff_fit_on_delete,
+        attempt: crate::EasyReceiveAttempt::New,
+        storage_warning: warn,
+        can_delete_old_to_fit: can_delete,
+    };
+
+    let ctx = egui::Context::default();
+    crate::theme::configure_fonts(&ctx);
+    crate::theme::apply_theme_mode(&ctx, crate::ThemeMode::Dark);
+    let size = egui::vec2(1024.0, 768.0);
+
+    // 1. Delete old & start fresh removes ONLY blob_dir store + pre-captured History receipt, leaving temp_dir decoy intact.
+    app.pending_sendme_review = Some(base_review.clone());
+    let _ = click_label_in_ui(&ctx, size, "Delete old & start fresh", |ui_ctx| {
+        app.show_croc_history(ui_ctx);
+    });
+    assert!(app.sendme_replace_delete_job.is_some(), "expected async delete worker to start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.sendme_replace_delete_job.is_some() && std::time::Instant::now() < deadline {
+        app.poll_relay_checks();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(app.sendme_replace_delete_job.is_none(), "delete worker timed out");
+    if let Some(handle) = app.transfer_handle.take() {
+        handle.request_cancel();
+    }
+    app.transfer_rx = None;
+    assert!(!old_dir.exists(), "expected verified old_dir to be deleted");
+    assert!(!stale_receipt.exists(), "expected pre-captured stale history receipt to be discarded");
+    if decoy_owned {
+        assert_eq!(std::fs::read(decoy_dir.join("keep.txt")).unwrap(), b"must-survive");
+    }
+
+    // 2. Recheck space clears warning and switches button back to Apply when disk space frees up.
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("partial.bin"), vec![0x42u8; 4096]).unwrap();
+    app.pending_sendme_review = Some(PendingSendmeReview {
+        diff: make_diff(1024, 4096),
+        ..base_review.clone()
+    });
+    let _ = click_label_in_ui(&ctx, size, "Recheck space", |ui_ctx| {
+        app.show_croc_history(ui_ctx);
+    });
+    let after_recheck = app.pending_sendme_review.as_ref().expect("review should stay open");
+    assert!(after_recheck.storage_warning.is_none());
+    assert!(!after_recheck.can_delete_old_to_fit);
+
+    // 3. Clicking Delete old & start fresh after space frees up preserves partial data via re-key (auto-switches to Apply).
+    app.toast_msg = None;
+    app.pending_sendme_review = Some(PendingSendmeReview {
+        diff: make_diff(1024, 4096),
+        ..base_review.clone()
+    });
+    let _ = click_label_in_ui(&ctx, size, "Delete old & start fresh", |ui_ctx| {
+        app.show_croc_history(ui_ctx);
+    });
+    if let Some(handle) = app.transfer_handle.take() {
+        handle.request_cancel();
+    }
+    app.transfer_rx = None;
+    assert!(
+        new_dir.is_dir() && new_dir.join("partial.bin").is_file(),
+        "old partial must be preserved & re-keyed when space is now available"
+    );
+    assert!(
+        app.toast_msg
+            .as_ref()
+            .is_some_and(|(m, _, _)| m.contains("Enough space is now available")),
+        "unexpected toast: {:?}",
+        app.toast_msg
+    );
+    std::fs::remove_dir_all(&new_dir).unwrap();
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("partial.bin"), vec![0x42u8; 4096]).unwrap();
+
+    // 4. EXPORT_MOVED_MARKER blocks deletion and keeps old_dir + Idle state + warning toast.
+    let marker = old_dir.join(sendme_native::core::storage::EXPORT_MOVED_MARKER);
+    std::fs::write(&marker, b"moving").unwrap();
+    app.toast_msg = None;
+    app.pending_sendme_review = Some(base_review.clone());
+    let _ = click_label_in_ui(&ctx, size, "Delete old & start fresh", |ui_ctx| {
+        app.show_croc_history(ui_ctx);
+    });
+    assert!(old_dir.is_dir() && marker.is_file());
+    assert!(
+        matches!(app.transfer_state, TransferState::Idle),
+        "state={:?} toast={:?} review_open={}",
+        app.transfer_state,
+        app.toast_msg,
+        app.pending_sendme_review.is_some()
+    );
+    assert!(
+        app.toast_msg
+            .as_ref()
+            .is_some_and(|(m, _, c)| m.contains("being saved") && *c == crate::WARNING),
+        "unexpected toast: {:?}",
+        app.toast_msg
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    // 5. NTFS junction guard refuses deletion and preserves victim target.
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir_all(&old_dir).unwrap();
+        let victim = env.path().join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("secret.txt"), b"do-not-delete").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&old_dir)
+            .arg(&victim)
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "mklink /J failed");
+        app.toast_msg = None;
+        app.pending_sendme_review = Some(base_review.clone());
+        let _ = click_label_in_ui(&ctx, size, "Delete old & start fresh", |ui_ctx| {
+            app.show_croc_history(ui_ctx);
+        });
+        assert_eq!(std::fs::read(victim.join("secret.txt")).unwrap(), b"do-not-delete");
+        assert!(
+            app.toast_msg
+                .as_ref()
+                .is_some_and(|(m, _, c)| m.contains("Could not verify saved partial folder") && *c == crate::WARNING),
+            "unexpected junction toast: {:?}",
+            app.toast_msg
+        );
+        let _ = std::fs::remove_dir(&old_dir);
+        std::fs::create_dir_all(&old_dir).unwrap();
+    }
+
+    // 6. Free up space preserves old_dir and launches manual storage cleanup scan.
+    app.transfer_state = TransferState::Idle;
+    app.cleanup_manual_pending = false;
+    app.pending_sendme_review = Some(PendingSendmeReview {
+        diff: make_diff(u64::MAX / 2, 1024),
+        can_delete_old_to_fit: false,
+        ..base_review
+    });
+    let _ = click_label_in_ui(&ctx, size, "Free up space", |ui_ctx| {
+        app.show_croc_history(ui_ctx);
+    });
+    assert!(old_dir.is_dir(), "Free up space must keep old partial files");
+    assert!(app.cleanup_manual_pending, "Free up space should start manual storage cleanup");
+
+    // 7. Conditional receipt removal preserves records updated in the same second or completed after capture.
+    let mut updated_entry = crate::croc_history::remember_native(
+        &history_dir,
+        crate::croc_history::ReceiveMode::Sendme,
+        saved_ticket.to_string(),
+        None,
+        dest_dir.clone(),
+        blob_dir.clone(),
+    )
+    .unwrap();
+    let captured_snapshot = updated_entry.clone();
+    updated_entry.done = updated_entry.done.saturating_add(4096);
+    updated_entry.save(&history_dir).unwrap();
+    assert!(
+        !crate::croc_history::remove_unchanged_incomplete_receipt(&history_dir, &captured_snapshot)
+            .unwrap(),
+        "same-second updated incomplete receipt must never be removed by stale snapshot"
+    );
+    let updated_incomplete_snapshot = updated_entry.clone();
+    updated_entry.complete = true;
+    updated_entry.save(&history_dir).unwrap();
+    assert!(
+        !crate::croc_history::remove_unchanged_incomplete_receipt(
+            &history_dir,
+            &updated_incomplete_snapshot
+        )
+        .unwrap(),
+        "completed receipt must never be removed by stale snapshot"
+    );
+    assert!(history_dir.join(format!("{}.json", updated_entry.id)).is_file());
+
+    // 8. EasySendMe failure keeps warning toast visible even in Basic mode.
+    app.ui_mode = crate::UiMode::Basic;
+    app.toast_msg = None;
+    let esm_review = PendingSendmeReview {
+        tool: SelectedTool::EazySendme,
+        old_ticket: saved_ticket.to_string(),
+        new_ticket: new_ticket.to_string(),
+        code: Some("testcode-esm".into()),
+        blob_dir,
+        local_only: false,
+        diff: make_diff(1024, 1024),
+        attempt: crate::EasyReceiveAttempt::SavedTicket,
+        storage_warning: None,
+        can_delete_old_to_fit: false,
+    };
+    app.keep_old_sendme_partial(
+        &esm_review,
+        "Cannot delete saved files while they are being saved. Your existing files were kept.",
+        crate::WARNING,
+    );
+    assert!(
+        app.toast_msg
+            .as_ref()
+            .is_some_and(|(m, _, c)| m.contains("being saved") && *c == crate::WARNING),
+        "EasySendMe must retain warning toast in Basic mode: {:?}",
+        app.toast_msg
+    );
+}

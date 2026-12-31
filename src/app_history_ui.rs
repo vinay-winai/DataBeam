@@ -366,7 +366,8 @@ impl DataBeamApp {
                     let mut open = true;
                     let mut answer = None;
                     let review_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
-                    let review_title = if self.is_basic_mode() { "Review updated files" } else { "Review updated Croc files" };
+                    let is_basic = self.is_basic_mode();
+                    let review_title = if is_basic { "Review updated files" } else { "Review updated Croc files" };
                     egui::Window::new(review_title).open(&mut open)
                         .collapsible(false)
                         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -385,8 +386,10 @@ impl DataBeamApp {
                                 }
                             });
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Keep partial files").clicked() { answer = Some(false); }
-                                if ui.button("Apply changes and resume").clicked() { answer = Some(true); }
+                                let cancel_label = if is_basic { "Keep current" } else { "Keep partial files" };
+                                let apply_label = if is_basic { "Update and continue" } else { "Apply changes and resume" };
+                                if ui.button(cancel_label).clicked() { answer = Some(false); }
+                                if ui.button(apply_label).clicked() { answer = Some(true); }
                             });
                         });
                     if let Some(apply) = answer.or_else(|| (!open).then_some(false)) {
@@ -402,8 +405,15 @@ impl DataBeamApp {
             self.history_review_entry = None;
         }
         if let Some(review) = self.pending_sendme_review.clone() {
+            enum SendmeReviewAnswer {
+                Keep,
+                Apply,
+                ReplaceFresh,
+                FreeUpSpace,
+                RecheckSpace,
+            }
             let mut open = true;
-            let mut answer = None;
+            let mut answer: Option<SendmeReviewAnswer> = None;
             let is_basic = self.is_basic_mode();
             let review_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
             let title = if is_basic { "Review updated files" } else { "Review updated Sendme files" };
@@ -414,7 +424,31 @@ impl DataBeamApp {
                 .default_width(review_w)
                 .max_width(review_w)
                 .show(ctx, |ui| {
-                    ui.label("Unchanged files keep their progress. Removed files are excluded when saving.");
+                    let p = Palette::for_ui(ui);
+                    if let Some(warning) = review.storage_warning.as_deref() {
+                        let shown_warning = if review.can_delete_old_to_fit {
+                            warning.strip_suffix(" Free up space and try again.").unwrap_or(warning)
+                        } else {
+                            warning
+                        };
+                        ui.label(RichText::new(shown_warning).color(p.warning_text).strong());
+                        let note = if review.can_delete_old_to_fit {
+                            format!(
+                                "Deleting your saved partial files ({}) frees enough space to download the updated files from scratch.",
+                                backend::format_size_unit(review.diff.old_store_bytes),
+                            )
+                        } else {
+                            "Free up space first. Your saved partial files will stay untouched.".to_string()
+                        };
+                        ui.label(RichText::new(note).size(11.5).color(p.text_secondary));
+                        ui.add_space(6.0);
+                    }
+                    let summary = if review.storage_warning.is_some() && review.can_delete_old_to_fit {
+                        "Starting fresh downloads all files from 0%. Removed files are excluded when saving."
+                    } else {
+                        "Unchanged files keep their progress. Removed files are excluded when saving."
+                    };
+                    ui.label(summary);
                     if review.diff.unchanged_count > 0 {
                         ui.label(
                             RichText::new(format!(
@@ -423,7 +457,7 @@ impl DataBeamApp {
                                 backend::format_size_unit(review.diff.unchanged_bytes)
                             ))
                             .size(11.5)
-                            .color(Palette::for_ui(ui).text_secondary),
+                            .color(p.text_secondary),
                         );
                     }
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
@@ -443,55 +477,178 @@ impl DataBeamApp {
                     ui.horizontal_wrapped(|ui| {
                         let cancel_label = if is_basic { "Keep current" } else { "Keep partial files" };
                         let apply_label = if is_basic { "Update and continue" } else { "Apply changes and resume" };
-                        if ui.button(cancel_label).clicked() { answer = Some(false); }
-                        if ui.button(apply_label).clicked() { answer = Some(true); }
+                        if ui.button(cancel_label).clicked() {
+                            answer = Some(SendmeReviewAnswer::Keep);
+                        }
+                        if review.storage_warning.is_none() {
+                            if ui.button(apply_label).clicked() {
+                                answer = Some(SendmeReviewAnswer::Apply);
+                            }
+                        } else {
+                            if review.can_delete_old_to_fit {
+                                if tone_button(
+                                    ui,
+                                    "Delete old & start fresh",
+                                    Some(UiIcon::Trash),
+                                    SemanticTone::Destructive,
+                                    ButtonSize::Small,
+                                )
+                                .clicked()
+                                {
+                                    answer = Some(SendmeReviewAnswer::ReplaceFresh);
+                                }
+                            } else if tone_button(
+                                ui,
+                                "Free up space",
+                                Some(UiIcon::Trash),
+                                SemanticTone::Warning,
+                                ButtonSize::Small,
+                            )
+                            .clicked()
+                            {
+                                answer = Some(SendmeReviewAnswer::FreeUpSpace);
+                            }
+                            if ui.button("Recheck space").clicked() {
+                                answer = Some(SendmeReviewAnswer::RecheckSpace);
+                            }
+                        }
                     });
                 });
-            if let Some(apply) = answer.or_else(|| (!open).then_some(false)) {
-                self.pending_sendme_review = None;
-                if apply {
-                    if let Err(err) = backend::rekey_sendme_store(&review.old_ticket, &review.new_ticket, &review.blob_dir) {
-                        self.show_toast(format!("Could not reuse saved files: {err}"), WARNING);
+            if let Some(choice) = answer.or_else(|| (!open).then_some(SendmeReviewAnswer::Keep)) {
+                match choice {
+                    SendmeReviewAnswer::RecheckSpace => {
+                        let (fresh_warn, fresh_can_delete) = self.evaluate_sendme_review_storage(
+                            &review.blob_dir,
+                            &review.diff,
+                            review.tool,
+                            &review.old_ticket,
+                        );
+                        if let Some(ref mut pending) = self.pending_sendme_review {
+                            pending.storage_warning = fresh_warn.clone();
+                            pending.can_delete_old_to_fit = fresh_can_delete;
+                        }
+                        if fresh_warn.is_none() {
+                            self.show_toast("Enough space is now available to resume.".to_string(), SUCCESS);
+                        }
                     }
-                    if let Some(ref mut draft) = self.native_receive_draft {
-                        draft.ticket = Some(review.new_ticket.clone());
-                        draft.blob_root = Some(review.blob_dir.clone());
+                    SendmeReviewAnswer::Apply => {
+                        self.pending_sendme_review = None;
+                        if let Err(err) = backend::rekey_sendme_store(&review.old_ticket, &review.new_ticket, &review.blob_dir) {
+                            self.show_toast(format!("Could not reuse saved files: {err}"), WARNING);
+                        }
+                        self.launch_reviewed_sendme_transfer(review);
                     }
-                    if review.tool == SelectedTool::EazySendme {
-                        if let Some(code_key) = review.code.clone() {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs();
-                            self.eazysendme_code_ticket_map.insert(
-                                code_key,
-                                EazyCacheEntry { ticket: review.new_ticket.clone(), timestamp: now },
+                    SendmeReviewAnswer::ReplaceFresh => {
+                        if self.sendme_replace_delete_job.is_none() {
+                            let (fresh_warn, fresh_can_delete) = self.evaluate_sendme_review_storage(
+                                &review.blob_dir,
+                                &review.diff,
+                                review.tool,
+                                &review.old_ticket,
                             );
-                            self.mark_settings_dirty();
-                        }
-                        self.start_easy_sendme_download(review.new_ticket, review.attempt);
-                    } else {
-                        self.ticket_verification_deadline = Some(Instant::now() + self.connection_wait_duration());
-                        match self.sendme_relay_mode(review.local_only) {
-                            Ok(relay_mode) => {
-                                let opts = self.native_receive_options(review.new_ticket);
-                                let (rx, handle) = backend::sendme_receive_with_relay_mode(opts, relay_mode);
-                                self.attach_transfer_stream(rx, handle);
+                            if fresh_warn.is_none() {
+                                self.pending_sendme_review = None;
+                                self.show_toast(
+                                    "Enough space is now available. Resuming with your saved partial files.".to_string(),
+                                    SUCCESS,
+                                );
+                                if let Err(err) = backend::rekey_sendme_store(&review.old_ticket, &review.new_ticket, &review.blob_dir) {
+                                    self.show_toast(format!("Could not reuse saved files: {err}"), WARNING);
+                                }
+                                self.launch_reviewed_sendme_transfer(review);
+                            } else if !fresh_can_delete {
+                                if let Some(ref mut pending) = self.pending_sendme_review {
+                                    pending.storage_warning = fresh_warn;
+                                    pending.can_delete_old_to_fit = false;
+                                }
+                                self.show_toast(
+                                    "Available space changed. Your existing partial files were kept.".to_string(),
+                                    WARNING,
+                                );
+                            } else {
+                                self.pending_sendme_review = None;
+                                let old_hash = native_ticket_to_hex_hash(&review.old_ticket);
+                                let old_dir = old_hash.as_deref().map(|h| review.blob_dir.join(format!(".sendme-recv-{h}")));
+                                if let Some(dir) = old_dir {
+                                    if !dir.exists() {
+                                        self.launch_reviewed_sendme_transfer(review);
+                                    } else {
+                                        let canonical_ok = std::fs::canonicalize(&dir)
+                                            .ok()
+                                            .zip(std::fs::canonicalize(&review.blob_dir).ok())
+                                            .is_some_and(|(d, b)| d.parent() == Some(b.as_path()));
+                                        let moving = dir.join(sendme_native::core::storage::EXPORT_MOVED_MARKER).exists();
+                                        if !canonical_ok {
+                                            self.keep_old_sendme_partial(
+                                                &review,
+                                                "Could not verify saved partial folder. Your existing files were kept.",
+                                                WARNING,
+                                            );
+                                        } else if moving {
+                                            self.keep_old_sendme_partial(
+                                                &review,
+                                                "Cannot delete saved files while they are being saved. Your existing files were kept.",
+                                                WARNING,
+                                            );
+                                        } else {
+                                            // Capture exact History snapshots before deletion because
+                                            // croc_history::entries() filters out records once their cache is gone.
+                                            // Removal runs on the UI thread once the worker succeeds (no TOCTOU race
+                                            // with concurrent saves, and cancelled jobs never touch receipts).
+                                            let canonical_old = blob_cleanup::canonical_or_absolute(&dir);
+                                            let stale_entries: Vec<croc_history::ReceiveEntry> =
+                                                croc_history::entries(&directory)
+                                                    .into_iter()
+                                                    .filter(|entry| {
+                                                        !entry.complete
+                                                            && entry.mode != croc_history::ReceiveMode::Croc
+                                                            && entry.native_cache().is_some_and(|c| {
+                                                                blob_cleanup::canonical_or_absolute(&c) == canonical_old
+                                                            })
+                                                    })
+                                                    .collect();
+                                            let delete_dir = dir.clone();
+                                            let (tx, rx) = mpsc::channel();
+                                            let wake = ctx.clone();
+                                            backend::spawn_worker(move || {
+                                                // Remove only the exact verified store directory; never touch temp_dir.
+                                                backend::remove_dir_sync_with_retries(&delete_dir);
+                                                let result = if delete_dir.exists() {
+                                                    Err("Could not delete old partial files. Your existing files were kept.".to_string())
+                                                } else {
+                                                    Ok(())
+                                                };
+                                                let _ = tx.send(result);
+                                                wake.request_repaint();
+                                            });
+                                            self.ticket_verification_status = "Removing old partial files";
+                                            self.transfer_state = TransferState::Running;
+                                            self.sendme_replace_delete_job = Some(SendmeReplaceDeleteJob {
+                                                review,
+                                                history_dir: directory.clone(),
+                                                stale_entries,
+                                                rx,
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    self.keep_old_sendme_partial(
+                                        &review,
+                                        "Could not verify saved partial folder. Your existing files were kept.",
+                                        WARNING,
+                                    );
+                                }
                             }
-                            Err(err) => self.fail_transfer(err),
                         }
                     }
-                } else {
-                    self.ticket_verification_status = "";
-                    if review.tool == SelectedTool::EazySendme {
-                        let expected = native_ticket_to_hex_hash(&review.old_ticket).unwrap_or_default();
-                        self.require_fresh_easy_ticket(expected, "Kept your existing partial files.");
-                    } else {
-                        self.transfer_code = None;
-                        self.ticket_verification_deadline = None;
-                        self.transfer_phase = TransferPhase::Preparing;
-                        self.transfer_state = TransferState::Idle;
-                        self.show_toast("Kept your existing partial files.".to_string(), ACCENT_BLUE);
+                    SendmeReviewAnswer::Keep => {
+                        self.pending_sendme_review = None;
+                        self.keep_old_sendme_partial(&review, "Kept your existing partial files.", ACCENT_BLUE);
+                    }
+                    SendmeReviewAnswer::FreeUpSpace => {
+                        self.pending_sendme_review = None;
+                        self.keep_old_sendme_partial(&review, "Kept your existing partial files.", ACCENT_BLUE);
+                        self.start_manual_storage_cleanup(ctx);
                     }
                 }
             }

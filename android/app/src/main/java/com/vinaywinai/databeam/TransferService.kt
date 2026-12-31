@@ -16,6 +16,51 @@ class TransferService : Service() {
         private val busy = AtomicBoolean(false)
         fun isBusy()=busy.get()
         internal fun setBusyForTests(active:Boolean){busy.set(active)}
+        internal fun deleteOldSendmeStore(baseDir:String,previousTicket:String){
+            val oldHash=NativeBridge.hash(previousTicket)
+            check(oldHash.matches(Regex("[0-9a-f]{64}"))){
+                "Could not verify saved partial folder. Your existing files were kept."
+            }
+            val baseCanonical=File(baseDir).canonicalFile
+            val oldStore=File(baseCanonical,".sendme-recv-$oldHash")
+            if(oldStore.exists()){
+                check(oldStore.canonicalFile==File(baseCanonical,oldStore.name)){
+                    "Could not verify saved partial folder. Your existing files were kept."
+                }
+                check(!File(oldStore,".exporting-moved").exists()){
+                    "Cannot delete saved files while they are being saved. Your existing files were kept."
+                }
+                check(oldStore.deleteRecursively()){
+                    "Could not delete your old partial files. Your existing files were kept."
+                }
+            }
+        }
+        internal fun resolveSendmeReviewAction(
+            decision:String,
+            reviewStorage:StorageSpace.ReviewStorageStatus?,
+            config:JSONObject,
+            baseDir:String,
+            previousTicket:String,
+            newTicket:String,
+            isEasySendMe:Boolean,
+            recheckStorage:()->StorageSpace.ReviewStorageStatus,
+        ):SendmeReviewOutcome {
+            if(decision=="replaceFresh" && reviewStorage?.canDeleteOldToFit==true){
+                val rechecked=recheckStorage()
+                if(rechecked.warning==null)return SendmeReviewOutcome.APPLY
+                check(rechecked.canDeleteOldToFit){
+                    "Available space changed. Your existing files were kept."
+                }
+                deleteOldSendmeStore(baseDir,previousTicket)
+                config.put("ticket",newTicket).put("cacheBase",baseDir).remove("candidateTicket")
+                if(isEasySendMe){
+                    config.put("ticketCode",config.getString("code")).remove("refresh")
+                }
+                return SendmeReviewOutcome.REPLACE_FRESH
+            }
+            return if(decision=="apply" && reviewStorage?.warning==null)
+                SendmeReviewOutcome.APPLY else SendmeReviewOutcome.KEEP_OLD
+        }
         const val CHANNEL = "transfers"
         private const val CROC_SAME_CODE_COOLDOWN_MS=1_500L
         private val SAS_TOKEN_HEX_REGEX=Regex("[0-9a-fA-F]{64}")
@@ -283,7 +328,7 @@ class TransferService : Service() {
     @Volatile private var partialLatch:java.util.concurrent.CountDownLatch?=null
     @Volatile private var sasDecision:String?=null
     @Volatile private var sasLatch:java.util.concurrent.CountDownLatch?=null
-    @Volatile private var sendmeReviewDecision:Boolean?=null
+    @Volatile private var sendmeReviewDecision:String?=null
     @Volatile private var sendmeReviewLatch:java.util.concurrent.CountDownLatch?=null
     @Volatile private var activeSendmeReviewId:String?=null
     @Volatile private var activeSendmeReviewToken:String?=null
@@ -490,7 +535,12 @@ class TransferService : Service() {
             }
             if(matches){
                 sendmeReviewLatch?.let{latch->
-                    sendmeReviewDecision=intent.getBooleanExtra("apply",false)
+                    val raw=intent.getStringExtra("decision")
+                    sendmeReviewDecision=when{
+                        raw in listOf("apply","keep","replaceFresh") -> raw
+                        intent.getBooleanExtra("apply",false) -> "apply"
+                        else -> "keep"
+                    }
                     latch.countDown()
                 }
             }
@@ -729,6 +779,22 @@ class TransferService : Service() {
                                     };persist()
                                     runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
                                 }
+                                SendmeReviewOutcome.REPLACE_FRESH -> {
+                                    synchronized(this){
+                                        state.put("code",config.getString("code")).put("ticket",ticket)
+                                            .put("ticketCode",config.getString("code"))
+                                            .put("cacheBase",config.optString("cacheBase"))
+                                            .remove("candidateTicket")
+                                        listOf(
+                                            "cachedReceiveBytes","done","total",
+                                            "nativeReadyToSave","nativeWrapper","nativeMoved",
+                                            "nativeMoveTargets","published","publishedDirectories",
+                                            "workingCleaned","directLinkKind",
+                                        ).forEach(state::remove)
+                                        timing=TransferTiming().apply{resume(SystemClock.elapsedRealtime());save(state)}
+                                    };persist()
+                                    runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
+                                }
                                 SendmeReviewOutcome.START_FRESH -> error("This code didn’t provide a ticket for the saved files. Ask the sender to share the original files again, then enter their current EasySendMe code.")
                             }
                         } else {
@@ -755,6 +821,21 @@ class TransferService : Service() {
                             SendmeReviewOutcome.APPLY -> {
                                 synchronized(this){
                                     state.put("ticket",candidateTicket).remove("candidateTicket")
+                                };persist()
+                                true
+                            }
+                            SendmeReviewOutcome.REPLACE_FRESH -> {
+                                synchronized(this){
+                                    state.put("ticket",candidateTicket)
+                                        .put("cacheBase",config.optString("cacheBase"))
+                                        .remove("candidateTicket")
+                                    listOf(
+                                        "cachedReceiveBytes","done","total",
+                                        "nativeReadyToSave","nativeWrapper","nativeMoved",
+                                        "nativeMoveTargets","published","publishedDirectories",
+                                        "workingCleaned","directLinkKind",
+                                    ).forEach(state::remove)
+                                    timing=TransferTiming().apply{resume(SystemClock.elapsedRealtime());save(state)}
                                 };persist()
                                 true
                             }
@@ -1049,7 +1130,7 @@ class TransferService : Service() {
                 .put("skippedDuplicateFiles",selected.size-files.size)
         };persist()
     }
-    private enum class SendmeReviewOutcome { APPLY, KEEP_OLD, START_FRESH }
+    internal enum class SendmeReviewOutcome { APPLY, KEEP_OLD, REPLACE_FRESH, START_FRESH }
     private fun maybeReviewChangedSendmeTicket(
         config:JSONObject,
         previousTicket:String,
@@ -1073,8 +1154,27 @@ class TransferService : Service() {
             config.remove("candidateTicket")
             return SendmeReviewOutcome.START_FRESH
         }
+        val newPayloadBytes=if(diffJson.has("newPayloadBytes") && !diffJson.isNull("newPayloadBytes"))
+            diffJson.optLong("newPayloadBytes",-1L) else -1L
+        val reviewStorage=if(newPayloadBytes>=0L){
+            val dest=StorageSpace.inspectDestination(this,config.optString("saveFolder"))
+            StorageSpace.evaluateSendmeReviewStorage(
+                internalFree=StorageSpace.internalFreeBytes(this),
+                destFree=dest.freeBytes,
+                destSameAsInternal=dest.sameAsInternal,
+                destDirectCroc=dest.directCroc,
+                downloadsDirectCroc=android.os.Build.VERSION.SDK_INT >= 29,
+                payloadSize=newPayloadBytes,
+                unchangedBytes=diffJson.optLong("unchangedBytes").coerceAtLeast(0L),
+                oldStoreBytes=diffJson.optLong("oldStoreBytes").coerceAtLeast(0L),
+            )
+        } else null
         val token=java.util.UUID.randomUUID().toString()
         val review=JSONObject(diffJson.toString()).put("token",token).put("mode",if(isEasySendMe)"EasySendMe" else "Sendme")
+        if(reviewStorage?.warning!=null){
+            review.put("storageWarning",reviewStorage.warning)
+            review.put("canDeleteOldToFit",reviewStorage.canDeleteOldToFit)
+        }
         val latch=java.util.concurrent.CountDownLatch(1)
         sendmeReviewDecision=null
         sendmeReviewLatch=latch
@@ -1095,7 +1195,30 @@ class TransferService : Service() {
                 state.remove("sendmeReview")
             };persist()
         }
-        val apply=!stopping.get() && sendmeReviewDecision==true
+        val decision=if(stopping.get()) "keep" else sendmeReviewDecision ?: "keep"
+        val outcome=resolveSendmeReviewAction(
+            decision=decision,
+            reviewStorage=reviewStorage,
+            config=config,
+            baseDir=baseDir,
+            previousTicket=previousTicket,
+            newTicket=newTicket,
+            isEasySendMe=isEasySendMe,
+        ){
+            val recheckedDest=StorageSpace.inspectDestination(this,config.optString("saveFolder"))
+            StorageSpace.evaluateSendmeReviewStorage(
+                internalFree=StorageSpace.internalFreeBytes(this),
+                destFree=recheckedDest.freeBytes,
+                destSameAsInternal=recheckedDest.sameAsInternal,
+                destDirectCroc=recheckedDest.directCroc,
+                downloadsDirectCroc=android.os.Build.VERSION.SDK_INT >= 29,
+                payloadSize=newPayloadBytes,
+                unchangedBytes=diffJson.optLong("unchangedBytes").coerceAtLeast(0L),
+                oldStoreBytes=diffJson.optLong("oldStoreBytes").coerceAtLeast(0L),
+            )
+        }
+        if(outcome==SendmeReviewOutcome.REPLACE_FRESH)return outcome
+        val apply=outcome==SendmeReviewOutcome.APPLY
         if(!apply){
             synchronized(this){
                 state.put("ticket",previousTicket)
@@ -2350,7 +2473,7 @@ class TransferService : Service() {
         stopping.set(true)
         sasDecision="reject";sasLatch?.countDown()
         partialDecision="cancel";partialLatch?.countDown()
-        sendmeReviewDecision=false;sendmeReviewLatch?.countDown()
+        sendmeReviewDecision="keep";sendmeReviewLatch?.countDown()
         runCatching{NativeBridge.cancel()}
         val child=process
         val pid=crocPid

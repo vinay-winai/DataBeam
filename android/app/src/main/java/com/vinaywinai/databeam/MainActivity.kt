@@ -52,6 +52,7 @@ class MainActivity:ComponentActivity() {
     internal var crocReviewDialog:AlertDialog?=null
     internal var shownCrocReview=""
     internal var answeredCrocReview=""
+    internal var openStorageCleanupWhenIdle=false
     internal var crocSasDialog:AlertDialog?=null
     internal var shownCrocSasKey=""
     internal var answeredCrocSasKey=""
@@ -2879,6 +2880,11 @@ class MainActivity:ComponentActivity() {
             }
         }
         val isBusy=TransferService.isBusy()
+        val canOpenStorageCleanup=openStorageCleanupWhenIdle && !isBusy && !configurationLocked()
+        if(canOpenStorageCleanup){
+            openStorageCleanupWhenIdle=false
+            showStorageCleanup(true)
+        }
         val isBasic=AppSettings.isBasicProfile(this)
         val pendingSwitch=pendingBasicCrocSwitch
         val canRunPendingSwitch=pendingSwitch!=null && !isBusy && s.optString("status") !in listOf("running","stopping","complete")

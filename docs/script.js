@@ -235,7 +235,7 @@ function updateDownloadLinks() {
             ? `${versionPrefix} (macOS Universal)`
             : `${versionPrefix} (macOS Apple Silicon)`;
         btnText.textContent = "Download for macOS";
-        if (secStatus && macAarchAsset) {
+        if (secStatus && macUnivAsset && macAarchAsset) {
             secStatus.style.display = "block";
             secStatus.textContent = "On Apple Silicon? ";
             const aarchLink = document.createElement("a");

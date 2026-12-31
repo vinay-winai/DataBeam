@@ -51,4 +51,132 @@ class StorageSpaceTest {
         assertFalse(extNote!!.second)
         assertTrue(extNote.first.contains("1× temporary internal"))
     }
+
+    @Test fun sendmeReviewStorageChecksKeepVsDeleteOldToFit() {
+        val gib = 1024L * 1024L * 1024L
+        // Internal 2x: 20 GiB free + 12 GiB old partial on disk, modified 12 GiB file (0 unchanged).
+        // Keeping old fails (needs 24 GiB, has 20 GiB); deleting old frees 12 GiB -> 32 GiB >= 24 GiB.
+        val fitsAfterDelete = StorageSpace.evaluateSendmeReviewStorage(
+            internalFree = 20 * gib,
+            destFree = 20 * gib,
+            destSameAsInternal = true,
+            destDirectCroc = true,
+            downloadsDirectCroc = true,
+            payloadSize = 12 * gib,
+            unchangedBytes = 0L,
+            oldStoreBytes = 12 * gib,
+        )
+        assertNotNull(fitsAfterDelete.warning)
+        assertTrue(fitsAfterDelete.canDeleteOldToFit)
+
+        // Internal 2x with 0 old store -> cannot recover space by deleting old.
+        val noOldStore = StorageSpace.evaluateSendmeReviewStorage(
+            internalFree = 20 * gib,
+            destFree = 20 * gib,
+            destSameAsInternal = true,
+            destDirectCroc = true,
+            downloadsDirectCroc = true,
+            payloadSize = 12 * gib,
+            unchangedBytes = 0L,
+            oldStoreBytes = 0L,
+        )
+        assertNotNull(noOldStore.warning)
+        assertFalse(noOldStore.canDeleteOldToFit)
+
+        // External destination is too small even if internal partial is deleted.
+        val externalFull = StorageSpace.evaluateSendmeReviewStorage(
+            internalFree = 20 * gib,
+            destFree = 8 * gib,
+            destSameAsInternal = false,
+            destDirectCroc = false,
+            downloadsDirectCroc = true,
+            payloadSize = 12 * gib,
+            unchangedBytes = 0L,
+            oldStoreBytes = 12 * gib,
+        )
+        assertNotNull(externalFull.warning)
+        assertFalse(externalFull.canDeleteOldToFit)
+
+        // External destination fits 1x internal + 1x dest -> no warning.
+        val externalFits = StorageSpace.evaluateSendmeReviewStorage(
+            internalFree = 13 * gib,
+            destFree = 13 * gib,
+            destSameAsInternal = false,
+            destDirectCroc = false,
+            downloadsDirectCroc = true,
+            payloadSize = 12 * gib,
+            unchangedBytes = 2 * gib,
+            oldStoreBytes = 12 * gib,
+        )
+        assertNull(externalFits.warning)
+        assertFalse(externalFits.canDeleteOldToFit)
+
+        // Internal 2x where 1x fits recommends Croc.
+        val recommendCroc = StorageSpace.evaluateSendmeReviewStorage(
+            internalFree = 15 * gib,
+            destFree = 15 * gib,
+            destSameAsInternal = true,
+            destDirectCroc = true,
+            downloadsDirectCroc = true,
+            payloadSize = 12 * gib,
+            unchangedBytes = 0L,
+            oldStoreBytes = 0L,
+        )
+        assertTrue(recommendCroc.warning?.contains("Switch to Croc") == true)
+        assertFalse(recommendCroc.canDeleteOldToFit)
+
+        // Custom internal SAF where Downloads/DataBeam direct Croc fits recommends switching folder + Croc.
+        val switchFolder = StorageSpace.evaluateSendmeReviewStorage(
+            internalFree = 15 * gib,
+            destFree = 15 * gib,
+            destSameAsInternal = true,
+            destDirectCroc = false,
+            downloadsDirectCroc = true,
+            payloadSize = 12 * gib,
+            unchangedBytes = 0L,
+            oldStoreBytes = 0L,
+        )
+        assertTrue(switchFolder.warning?.contains("Downloads / DataBeam") == true)
+        assertFalse(switchFolder.canDeleteOldToFit)
+
+        // Zero payload and unknown internal free skip warning cleanly.
+        assertNull(
+            StorageSpace.evaluateSendmeReviewStorage(
+                internalFree = 0L,
+                destFree = 0L,
+                destSameAsInternal = true,
+                destDirectCroc = true,
+                downloadsDirectCroc = true,
+                payloadSize = 0L,
+                unchangedBytes = 0L,
+                oldStoreBytes = 0L,
+            ).warning
+        )
+        assertNull(
+            StorageSpace.evaluateSendmeReviewStorage(
+                internalFree = null,
+                destFree = null,
+                destSameAsInternal = true,
+                destDirectCroc = true,
+                downloadsDirectCroc = true,
+                payloadSize = 12 * gib,
+                unchangedBytes = 0L,
+                oldStoreBytes = 0L,
+            ).warning
+        )
+
+        // Overflow guard near Long.MAX_VALUE never wraps negative.
+        val nearMax = StorageSpace.evaluateSendmeReviewStorage(
+            internalFree = Long.MAX_VALUE - gib,
+            destFree = Long.MAX_VALUE - gib,
+            destSameAsInternal = true,
+            destDirectCroc = true,
+            downloadsDirectCroc = true,
+            payloadSize = 12 * gib,
+            unchangedBytes = 0L,
+            oldStoreBytes = 10 * gib,
+        )
+        assertNull(nearMax.warning)
+        assertFalse(nearMax.canDeleteOldToFit)
+    }
 }

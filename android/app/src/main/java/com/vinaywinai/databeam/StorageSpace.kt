@@ -14,6 +14,82 @@ import java.io.File
 /** Free-space inspection and connected pre-download storage checks. */
 object StorageSpace {
     data class Destination(val freeBytes: Long?, val sameAsInternal: Boolean, val directCroc: Boolean)
+    data class ReviewStorageStatus(val warning: String?, val canDeleteOldToFit: Boolean)
+
+    private fun saturatingAdd(a: Long, b: Long): Long =
+        if (b > 0L && Long.MAX_VALUE - a < b) Long.MAX_VALUE else a + b
+
+    private fun evaluateSendmeStorageWarning(
+        internalFree: Long?,
+        destFree: Long?,
+        destSameAsInternal: Boolean,
+        destDirectCroc: Boolean,
+        downloadsDirectCroc: Boolean,
+        payloadSize: Long,
+        localBytes: Long,
+    ): String? {
+        if (payloadSize <= 0L) return null
+        val remainingBlob = (payloadSize - localBytes.coerceAtLeast(0L)).coerceAtLeast(0L)
+        val neededInternal = if (destSameAsInternal) saturatingAdd(remainingBlob, payloadSize) else remainingBlob
+        if (!destSameAsInternal && destFree != null && destFree < payloadSize) {
+            return "Not enough free space in the selected save folder (needs ${ProgressEvents.size(payloadSize)}; ${ProgressEvents.size(destFree)} available). Free up space and try again."
+        }
+        if (internalFree != null && internalFree < neededInternal) {
+            val extOk = destSameAsInternal || destFree == null || destFree >= payloadSize
+            val recommendCroc = if (destSameAsInternal) {
+                destDirectCroc && internalFree >= payloadSize
+            } else {
+                extOk && internalFree >= payloadSize
+            }
+            val switchFolderAndCroc = destSameAsInternal &&
+                !destDirectCroc &&
+                downloadsDirectCroc &&
+                internalFree >= payloadSize
+            return when {
+                recommendCroc ->
+                    "Not enough free space for Sendme (needs ${ProgressEvents.size(neededInternal)}; ${ProgressEvents.size(internalFree)} available). Switch to Croc instead, which only needs ${ProgressEvents.size(payloadSize)}."
+                switchFolderAndCroc ->
+                    "Not enough free space when copying to a custom folder (needs ${ProgressEvents.size(neededInternal)}; ${ProgressEvents.size(internalFree)} available). Switch save location to Downloads / DataBeam and use Croc instead, which only needs ${ProgressEvents.size(payloadSize)}, or free up space."
+                else ->
+                    "Not enough free space to receive (needs ${ProgressEvents.size(neededInternal)}; ${ProgressEvents.size(internalFree)} available). Free up space and try again."
+            }
+        }
+        return null
+    }
+
+    fun evaluateSendmeReviewStorage(
+        internalFree: Long?,
+        destFree: Long?,
+        destSameAsInternal: Boolean,
+        destDirectCroc: Boolean,
+        downloadsDirectCroc: Boolean,
+        payloadSize: Long,
+        unchangedBytes: Long,
+        oldStoreBytes: Long,
+    ): ReviewStorageStatus {
+        val warning = evaluateSendmeStorageWarning(
+            internalFree = internalFree,
+            destFree = destFree,
+            destSameAsInternal = destSameAsInternal,
+            destDirectCroc = destDirectCroc,
+            downloadsDirectCroc = downloadsDirectCroc,
+            payloadSize = payloadSize,
+            localBytes = unchangedBytes,
+        ) ?: return ReviewStorageStatus(null, canDeleteOldToFit = false)
+        if (oldStoreBytes <= 0L) return ReviewStorageStatus(warning, canDeleteOldToFit = false)
+        val internalAfter = internalFree?.let { saturatingAdd(it, oldStoreBytes) }
+        val destAfter = if (destSameAsInternal) internalAfter else destFree
+        val afterDelete = evaluateSendmeStorageWarning(
+            internalFree = internalAfter,
+            destFree = destAfter,
+            destSameAsInternal = destSameAsInternal,
+            destDirectCroc = destDirectCroc,
+            downloadsDirectCroc = downloadsDirectCroc,
+            payloadSize = payloadSize,
+            localBytes = 0L,
+        )
+        return ReviewStorageStatus(warning, canDeleteOldToFit = afterDelete == null)
+    }
 
     fun internalFreeBytes(c: Context): Long? = runCatching {
         StatFs(c.filesDir.canonicalPath).availableBytes
