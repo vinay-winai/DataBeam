@@ -2908,17 +2908,17 @@ impl DataBeamApp {
     #[cfg(test)]
     pub(crate) fn save_custom_iroh_relay_draft(&mut self) -> Result<String, String> {
         let normalized = backend::parse_custom_iroh_relay_url(&self.custom_iroh_relay_draft)?;
-        self.apply_verified_custom_iroh_relay(normalized.clone());
+        self.apply_verified_custom_iroh_relay(normalized.clone(), None);
         Ok(normalized)
     }
 
-    pub(crate) fn apply_verified_custom_iroh_relay(&mut self, normalized: String) {
+    pub(crate) fn apply_verified_custom_iroh_relay(&mut self, normalized: String, rtt_ms: Option<u64>) {
         self.custom_iroh_relay_url = normalized.clone();
         self.custom_iroh_relay_enabled = true;
         self.custom_iroh_relay_draft = normalized.clone();
         self.custom_iroh_relay_error = None;
         self.custom_iroh_relay_editor_open = false;
-        self.custom_iroh_relay_result = Some(Ok(normalized));
+        self.custom_iroh_relay_result = Some(Ok((normalized, rtt_ms)));
         self.custom_iroh_relay_check_rx = None;
         self.mark_settings_dirty();
     }

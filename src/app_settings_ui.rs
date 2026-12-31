@@ -391,8 +391,8 @@ impl DataBeamApp {
                         });
                         if let Some(health) = self.croc_custom_relay_health.get(&relay.id) {
                             let (status_text, status_color) = match health {
-                                Ok(true) => ("Reachable".to_string(), p.success_text),
-                                Ok(false) => ("Unreachable".to_string(), p.warning_text),
+                                Ok(Some(ms)) => (format!("Reachable · {ms}ms"), p.success_text),
+                                Ok(None) => ("Unreachable".to_string(), p.warning_text),
                                 Err(err) => (err.clone(), p.warning_text),
                             };
                             ui.indent(("relay_health", &relay.id), |ui| {
@@ -573,7 +573,8 @@ impl DataBeamApp {
                         } else if !self.custom_iroh_relay_editor_open {
                             if let Some(result) = &self.custom_iroh_relay_result {
                                 let (status_text, status_color) = match result {
-                                    Ok(_) => ("Reachable".to_string(), p.success_text),
+                                    Ok((_, Some(ms))) => (format!("Reachable · {ms}ms"), p.success_text),
+                                    Ok((_, None)) => ("Reachable".to_string(), p.success_text),
                                     Err(error) => (error.clone(), p.warning_text),
                                 };
                                 ui.indent("iroh_relay_health", |ui| {
@@ -664,7 +665,12 @@ impl DataBeamApp {
                     }
                     for result in &self.croc_relay_results {
                         let suffix = if result.is_esm { " (ESM)" } else { "" };
-                        ui.label(RichText::new(format!("{}{} · {}", result.endpoint, suffix, if result.reachable { "Reachable" } else { "Unreachable" }))
+                        let status = match result.elapsed_ms {
+                            Some(ms) if result.reachable => format!("Reachable · {ms}ms"),
+                            _ if result.reachable => "Reachable".to_string(),
+                            _ => "Unreachable".to_string(),
+                        };
+                        ui.label(RichText::new(format!("{}{} · {}", result.endpoint, suffix, status))
                             .size(11.0).color(if result.reachable { p.success_text } else { p.warning_text }));
                     }
                     if !self.croc_relay_results.is_empty() && self.croc_relay_results.iter().all(|result| !result.reachable) {
@@ -685,7 +691,8 @@ impl DataBeamApp {
                     }
                     if let Some(result) = &self.sendme_relay_result {
                         match result {
-                            Ok(relays) => { ui.label(RichText::new(format!("Reachable · {}", relays.join(", "))).size(11.0).color(p.success_text)); }
+                            Ok((relays, Some(ms))) => { ui.label(RichText::new(format!("Reachable · {} · {ms}ms", relays.join(", "))).size(11.0).color(p.success_text)); }
+                            Ok((relays, None)) => { ui.label(RichText::new(format!("Reachable · {}", relays.join(", "))).size(11.0).color(p.success_text)); }
                             Err(error) => { ui.label(RichText::new(error).size(11.0).color(p.warning_text)); }
                         }
                     }

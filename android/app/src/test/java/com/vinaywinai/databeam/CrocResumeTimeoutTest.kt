@@ -142,4 +142,40 @@ class CrocResumeTimeoutTest {
         assertFalse(fastFail(lastProgressAtMs=10_112L,nowMs=15_111L))
         assertTrue(fastFail(lastProgressAtMs=10_112L,nowMs=15_112L))
     }
+
+    @Test fun failedResolvedCandidatesAreSkippedInPrimaryAndFallbackPasses() {
+        val candidates = listOf("dead.esm:9009", "2.getcroc.com:9009", "3.getcroc.com:9009")
+        val resolve: (String) -> String = { ep ->
+            when (ep) {
+                "dead.esm:9009" -> "127.0.0.1:60000"
+                "2.getcroc.com:9009" -> "1.2.3.4:9009"
+                else -> "5.6.7.8:9009"
+            }
+        }
+        // When dead ESM is in failedResolved and both healthy relays were already tried,
+        // rotation must wrap back to a healthy relay instead of the dead ESM endpoint.
+        assertEquals(
+            1 to "1.2.3.4:9009",
+            CrocResumeTimeout.nextDistinctRelayCandidate(
+                candidates = candidates,
+                currentIndex = 2,
+                triedResolved = setOf("127.0.0.1:60000", "1.2.3.4:9009", "5.6.7.8:9009"),
+                lastResolved = "5.6.7.8:9009",
+                resolve = resolve,
+                failedResolved = setOf("127.0.0.1:60000"),
+            ),
+        )
+        // When all distinct candidates have failed, return null.
+        assertEquals(
+            null,
+            CrocResumeTimeout.nextDistinctRelayCandidate(
+                candidates = candidates,
+                currentIndex = 0,
+                triedResolved = setOf("127.0.0.1:60000", "1.2.3.4:9009", "5.6.7.8:9009"),
+                lastResolved = "127.0.0.1:60000",
+                resolve = resolve,
+                failedResolved = setOf("127.0.0.1:60000", "1.2.3.4:9009", "5.6.7.8:9009"),
+            ),
+        )
+    }
 }

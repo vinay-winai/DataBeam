@@ -246,11 +246,11 @@ fn relay_checks_do_not_block_and_recover_when_a_worker_disconnects() {
     app.poll_relay_checks();
     assert!(app.croc_relay_check_rx.is_some() && app.sendme_relay_check_rx.is_some());
     drop(croc_tx);
-    sendme_tx.send(Ok(vec!["https://relay.example/".into()])).unwrap();
+    sendme_tx.send(Ok((vec!["https://relay.example/".into()], Some(42)))).unwrap();
     app.poll_relay_checks();
     assert!(app.croc_relay_check_rx.is_none());assert!(app.croc_relay_check_error.is_some());
     assert!(app.sendme_relay_check_rx.is_none());
-    assert_eq!(app.sendme_relay_result,Some(Ok(vec!["https://relay.example/".into()])));
+    assert_eq!(app.sendme_relay_result,Some(Ok((vec!["https://relay.example/".into()], Some(42)))));
 }
 
 #[test]
@@ -261,8 +261,8 @@ fn desktop_live_public_relay_checks() {
     assert_eq!(public_count, super::backend::public_croc_relays().len());
     assert!(public_count >= 5);
     for result in croc {println!("{} esm={} reachable={}",result.endpoint,result.is_esm,result.reachable);}
-    let sendme=super::backend::check_public_sendme_relay().recv_timeout(std::time::Duration::from_secs(24)).unwrap().unwrap();
-    assert!(!sendme.is_empty());println!("Sendme Iroh relay connected: {}",sendme.join(", "));
+    let (sendme, sendme_ms)=super::backend::check_public_sendme_relay().recv_timeout(std::time::Duration::from_secs(24)).unwrap().unwrap();
+    assert!(!sendme.is_empty());println!("Sendme Iroh relay connected (rtt={sendme_ms:?}ms): {}",sendme.join(", "));
 }
 
 #[test]

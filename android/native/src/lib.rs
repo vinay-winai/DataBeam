@@ -356,7 +356,7 @@ pub extern "system" fn Java_com_vinaywinai_databeam_NativeBridge_rekeySendmeStor
 fn check_sendme_relay() -> anyhow::Result<Value> {
     shared_runtime()?.block_on(async {
         match sendme::check_public_relay().await {
-            Ok(relays) => Ok(json!({"reachable": true, "relays": relays})),
+            Ok((relays, elapsed_ms)) => Ok(json!({"reachable": true, "relays": relays, "elapsedMs": elapsed_ms})),
             Err(error) => {
                 let text = format!("{error:#}");
                 if text.contains("No Sendme public relay connection established within 20 seconds") {
@@ -375,7 +375,7 @@ fn check_sendme_relay() -> anyhow::Result<Value> {
 fn check_custom_sendme_relay(url: &str) -> anyhow::Result<Value> {
     shared_runtime()?.block_on(async {
         match sendme::check_custom_relay(url).await {
-            Ok(normalized) => Ok(json!({"reachable": true, "url": normalized})),
+            Ok((normalized, elapsed_ms)) => Ok(json!({"reachable": true, "url": normalized, "elapsedMs": elapsed_ms})),
             Err(error) => Ok(json!({"reachable": false, "message": format!("{error:#}")})),
         }
     })

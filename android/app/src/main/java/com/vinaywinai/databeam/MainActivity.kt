@@ -478,7 +478,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var receiveRelayOff:Button
     internal var customRelayDialog:AlertDialog?=null
     internal lateinit var renderCustomRelaysList:()->Unit
-    internal val customRelayHealth=linkedMapOf<String,Result<Boolean>>()
+    internal val customRelayHealth=linkedMapOf<String,Result<Long?>>()
     internal val dynamicRelaySettingsViews=mutableListOf<View>()
     internal var checkingCustomRelayId:String?=null
     internal var browserSend=false

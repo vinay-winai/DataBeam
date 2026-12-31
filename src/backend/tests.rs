@@ -3595,3 +3595,54 @@ fn croc_send_uses_fastest_relay_only_for_random_public_croc_sends() {
     assert!(!croc_send_uses_fastest_relay(false, false, None, None, true));
     assert!(!croc_send_uses_fastest_relay(false, true, None, None, false));
 }
+
+#[test]
+fn croc_startup_sending_lines_do_not_count_as_peer_joined_and_windows_refused_is_connection_error() {
+    assert!(!super::croc_line_means_peer_joined("Sending 0 files (26 B)"));
+    assert!(!super::croc_line_means_peer_joined("Sending 'text' (26 B)"));
+    assert!(!super::croc_line_means_peer_joined("Sending 691 files and 15 folders (26.8 GB)"));
+    assert!(super::croc_line_means_peer_joined("Sending (38.254.175.8->169.254.83.107)"));
+    assert!(super::croc_line_means_peer_joined("Receiving (169.254.83.107<-38.254.175.8)"));
+
+    assert!(super::relays::public_relay_connection_error(
+        "could not connect to 127.0.0.1:60049: comm.NewConnection failed: dial tcp 127.0.0.1:60049: connectex: No connection could be made because the target machine actively refused it."
+    ));
+    assert!(super::relays::public_relay_connection_error(
+        "relay connection failed: could not connect to 192.0.2.1:9009: dial tcp 192.0.2.1:9009: timed out"
+    ));
+}
+
+#[test]
+fn quick_probe_esm_relay_accepts_open_rejects_closed_and_caps_blackhole() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    let cancel = AtomicBool::new(false);
+
+    let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open_ep = open.local_addr().unwrap().to_string();
+    assert!(super::relays::quick_probe_esm_relay(
+        &open_ep,
+        &cancel,
+        Instant::now() + Duration::from_secs(2),
+    ));
+    drop(open);
+
+    // `open_ep` is now closed.
+    assert!(!super::relays::quick_probe_esm_relay(
+        &open_ep,
+        &cancel,
+        Instant::now() + Duration::from_secs(2),
+    ));
+
+    let started = Instant::now();
+    assert!(!super::relays::quick_probe_esm_relay(
+        "192.0.2.1:9009",
+        &cancel,
+        Instant::now() + Duration::from_millis(600),
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "blackhole quick probe exceeded deadline: {:?}",
+        started.elapsed()
+    );
+}

@@ -290,7 +290,7 @@ async fn custom_relay_end_to_end_check_transfer_and_pin() -> anyhow::Result<()> 
 
     tokio::time::timeout(Duration::from_secs(120), async {
         // 1. Live Check succeeds on the configured relay and fails cleanly on an unreachable one.
-        let checked = super::diagnostics::check_custom_relay(&raw_url).await?;
+        let (checked, _ms) = super::diagnostics::check_custom_relay(&raw_url).await?;
         assert_eq!(checked, relay_url.to_string());
         assert!(super::diagnostics::check_custom_relay("https://127.0.0.1:1/").await.is_err());
 

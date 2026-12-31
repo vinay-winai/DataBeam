@@ -3704,8 +3704,8 @@ impl DataBeamApp {
         }
         if let Some((_url, rx)) = self.custom_iroh_relay_verify_job.take() {
             match rx.try_recv() {
-                Ok(Ok(verified_url)) => {
-                    self.apply_verified_custom_iroh_relay(verified_url);
+                Ok(Ok((verified_url, rtt_ms))) => {
+                    self.apply_verified_custom_iroh_relay(verified_url, rtt_ms);
                 }
                 Ok(Err(err)) => {
                     self.custom_iroh_relay_error = Some(err);

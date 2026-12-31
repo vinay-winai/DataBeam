@@ -28,6 +28,7 @@ internal object CrocResumeTimeout {
         triedResolved: Set<String>,
         lastResolved: String?,
         resolve: (String) -> String,
+        failedResolved: Set<String> = emptySet(),
     ): Pair<Int, String>? {
         if (candidates.size <= 1) return null
         val size = candidates.size
@@ -36,7 +37,7 @@ internal object CrocResumeTimeout {
         for (offset in 1 until size) {
             val idx = (currentIndex + offset) % size
             val resolved = resolve(candidates[idx]).trim().ifEmpty { candidates[idx] }
-            if (last.isNotEmpty() && resolved == last) continue
+            if ((last.isNotEmpty() && resolved == last) || resolved in failedResolved) continue
             if (resolved !in triedResolved) return idx to resolved
             if (fallback == null) fallback = idx to resolved
         }

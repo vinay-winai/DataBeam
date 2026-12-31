@@ -306,8 +306,6 @@ pub(crate) fn croc_line_means_peer_joined(line: &str) -> bool {
     starts_with_ascii_case_insensitive(trimmed, "authenticating code")
         || starts_with_ascii_case_insensitive(trimmed, "opening transfer channels")
         || starts_with_ascii_case_insensitive(trimmed, "waiting for file list")
-        || starts_with_ascii_case_insensitive(trimmed, "receiving ")
-        || starts_with_ascii_case_insensitive(trimmed, "sending ")
         || starts_with_ascii_case_insensitive(trimmed, "receiving (")
         || starts_with_ascii_case_insensitive(trimmed, "sending (")
         || contains_ascii_case_insensitive(trimmed, b"retrying securely")
@@ -674,22 +672,94 @@ where
             Vec::new()
         };
         let mut esm_send_index = 0usize;
-        if easy_sendme && !custom_relay {
+        let mut candidate_index = 0usize;
+        if easy_sendme && !custom_relay && !local_only {
+            let esm_probe_deadline = Instant::now() + ESM_QUICK_PROBE_TIMEOUT;
             if !announce_code {
-                if let (Some(first), Some(c)) = (receive_candidates.first(), code.as_deref()) {
+                while candidate_index + 1 < receive_candidates.len()
+                    && pool_snapshot
+                        .esm_relays
+                        .iter()
+                        .any(|ep| ep == &receive_candidates[candidate_index])
+                {
+                    if cancel2.load(Ordering::Relaxed) {
+                        let _ = tx.send(TransferMsg::Error("Transfer cancelled".to_string()));
+                        return;
+                    }
+                    if Instant::now() >= esm_probe_deadline {
+                        break;
+                    }
+                    if quick_probe_esm_relay(&receive_candidates[candidate_index], &cancel2, esm_probe_deadline) {
+                        break;
+                    }
+                    let prev = &receive_candidates[candidate_index];
+                    candidate_index += 1;
+                    let next = &receive_candidates[candidate_index];
+                    let _ = tx.send(TransferMsg::Output(format!(
+                        "EasySendMe relay {prev} did not respond quickly; checking {next}…"
+                    )));
+                }
+                if let (Some(first), Some(c)) = (receive_candidates.get(candidate_index), code.as_deref()) {
                     if *first != croc_relay_for_code(c) {
                         rotation_relay = Some(resolve_or_raw(first));
                     }
                 }
             } else if esm_send_candidates.len() > 1 {
-                rotation_relay = Some(resolve_or_raw(&esm_send_candidates[0]));
+                while esm_send_index + 1 < esm_send_candidates.len()
+                    && pool_snapshot
+                        .esm_relays
+                        .iter()
+                        .any(|ep| ep == &esm_send_candidates[esm_send_index])
+                {
+                    if cancel2.load(Ordering::Relaxed) {
+                        let _ = tx.send(TransferMsg::Error("Transfer cancelled".to_string()));
+                        return;
+                    }
+                    if Instant::now() >= esm_probe_deadline {
+                        break;
+                    }
+                    if quick_probe_esm_relay(&esm_send_candidates[esm_send_index], &cancel2, esm_probe_deadline) {
+                        break;
+                    }
+                    let prev = &esm_send_candidates[esm_send_index];
+                    esm_send_index += 1;
+                    let next = &esm_send_candidates[esm_send_index];
+                    let _ = tx.send(TransferMsg::Output(format!(
+                        "EasySendMe relay {prev} did not respond quickly; trying {next}…"
+                    )));
+                }
+                rotation_relay = Some(resolve_or_raw(&esm_send_candidates[esm_send_index]));
             }
         }
-        let mut candidate_index = 0usize;
         let mut rotation_hops = 0u32;
         let mut candidates_failed = 0usize;
         let mut tried_resolved_relays = std::collections::HashSet::<String>::new();
+        let mut failed_resolved_relays = std::collections::HashSet::<String>::new();
         let mut last_resolved_relay: Option<String> = None;
+        let pick_next_candidate = |candidates: &[String],
+                                   current_index: usize,
+                                   tried: &std::collections::HashSet<String>,
+                                   failed: &std::collections::HashSet<String>,
+                                   last: Option<&str>|
+         -> Option<(usize, String)> {
+            let last = last.map(str::trim).unwrap_or("");
+            let mut healthy_fallback: Option<(usize, String)> = None;
+            for offset in 1..candidates.len() {
+                let idx = (current_index + offset) % candidates.len();
+                let candidate = &candidates[idx];
+                let resolved = resolve_or_raw(candidate);
+                if (!last.is_empty() && resolved == last) || failed.contains(&resolved) {
+                    continue;
+                }
+                if !tried.contains(&resolved) {
+                    return Some((idx, resolved));
+                }
+                if healthy_fallback.is_none() {
+                    healthy_fallback = Some((idx, resolved));
+                }
+            }
+            healthy_fallback
+        };
         let seed_current_relay = |candidates: &[String],
                                   idx: usize,
                                   tried: &mut std::collections::HashSet<String>,
@@ -723,6 +793,7 @@ where
         // One code replacement plus the existing probe/DNS fallbacks, before
         // payload transfer only. Alternate-relay rotations do not consume error retries.
         let mut retry_attempts = 0u8;
+        let mut eof_retries = 0u8;
         while retry_attempts < 4 {
             if cancel2.load(Ordering::Relaxed) {
                 break;
@@ -732,6 +803,7 @@ where
                     last_resolved_relay = Some(active_resolved.clone());
                     if !tried_resolved_relays.insert(active_resolved.clone()) {
                         tried_resolved_relays.clear();
+                        tried_resolved_relays.extend(failed_resolved_relays.iter().cloned());
                         tried_resolved_relays.insert(active_resolved.clone());
                     }
                 }
@@ -1060,12 +1132,12 @@ where
                                             &mut tried_resolved_relays,
                                             &mut last_resolved_relay,
                                         );
-                                        if let Some(target) = next_distinct_relay_candidate(
+                                        if let Some(target) = pick_next_candidate(
                                             &receive_candidates,
                                             candidate_index,
                                             &tried_resolved_relays,
+                                            &failed_resolved_relays,
                                             last_resolved_relay.as_deref(),
-                                            &resolve_relay,
                                         ) {
                                             pending_next_rotation = Some(target);
                                             rotated_this_attempt = true;
@@ -1244,17 +1316,21 @@ where
                     &mut tried_resolved_relays,
                     &mut last_resolved_relay,
                 );
-                if let Some((next_index, next_resolved)) = next_distinct_relay_candidate(
+                if let Some(dead) = last_resolved_relay.as_ref() {
+                    if failed_resolved_relays.insert(dead.clone()) {
+                        candidates_failed += 1;
+                    }
+                }
+                if let Some((next_index, next_resolved)) = pick_next_candidate(
                     &receive_candidates,
                     candidate_index,
                     &tried_resolved_relays,
+                    &failed_resolved_relays,
                     last_resolved_relay.as_deref(),
-                    &resolve_relay,
                 ) {
                     let prev = &receive_candidates[candidate_index];
                     candidate_index = next_index;
                     let next = &receive_candidates[candidate_index];
-                    candidates_failed += 1;
                     rotation_hops += 1;
                     rotation_relay = Some(next_resolved);
                     let _ = tx.send(TransferMsg::Output(format!(
@@ -1361,6 +1437,21 @@ where
                 .error
                 .clone()
                 .unwrap_or_else(|| format!("Process exited with code: {status}"));
+            if announce_code
+                && !custom_relay
+                && !output.payload_started
+                && !peer_joined.load(Ordering::Acquire)
+                && eof_retries < 2
+                && error.trim().eq_ignore_ascii_case("EOF")
+            {
+                eof_retries += 1;
+                retry_attempts += 1;
+                let _ = tx.send(TransferMsg::Output(
+                    "Peer disconnected before handshake; reopening room…".to_string(),
+                ));
+                let _ = tx.send(TransferMsg::CrocRoute(None));
+                continue;
+            }
             if !announce_code
                 && !custom_relay
                 && !output.payload_started
@@ -1665,6 +1756,7 @@ pub fn croc_receive(
 
 /// Returns the next candidate index and resolved endpoint that does not share
 /// an IP:port with the immediately preceding attempt (`last_resolved`).
+#[cfg(test)]
 pub(crate) fn next_distinct_relay_candidate(
     candidates: &[String],
     current_index: usize,

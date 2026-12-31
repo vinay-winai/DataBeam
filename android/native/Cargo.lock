@@ -3253,6 +3253,7 @@ dependencies = [
  "hex",
  "iroh",
  "iroh-blobs",
+ "iroh-relay",
  "irpc",
  "n0-future 0.1.3",
  "num_cpus",

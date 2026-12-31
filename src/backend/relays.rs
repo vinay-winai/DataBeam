@@ -421,7 +421,7 @@ pub(super) fn public_relay_connection_error(error: &str) -> bool {
     !lower.contains("lookup ") && !lower.contains("room ") &&
     (lower.contains("relay admission rejected")
         || ((lower.contains("could not connect to ") || lower.contains("relay connection failed")) &&
-            ["i/o timeout", "connection refused", "connection reset", "network is unreachable", "no route to host", "relay closed"].iter().any(|cause| lower.contains(cause))))
+            ["i/o timeout", "timed out", "connection refused", "actively refused", "connection reset", "network is unreachable", "no route to host", "relay closed"].iter().any(|cause| lower.contains(cause))))
 }
 
 // Bounded connectivity checks on worker threads; cancellation never waits for DNS.
@@ -433,6 +433,7 @@ pub fn public_croc_relays() -> Vec<String> {
 pub struct PublicRelayStatus {
     pub endpoint: String,
     pub reachable: bool,
+    pub elapsed_ms: Option<u64>,
     pub is_esm: bool,
 }
 
@@ -443,7 +444,50 @@ pub struct PublicRelayStatus {
 // `fastest_public_compat_relay`, `tcp_connect_first_reachable_timed`, and
 // `resolve_endpoint_addrs` exactly as before.
 pub(super) const RELAY_CHECK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const ESM_QUICK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const RELAY_CHECK_STAGGER: Duration = Duration::from_millis(80);
+
+/// Fast, slow-path-silent TCP pre-check for leading EasySendMe relay candidates.
+/// Caps DNS + TCP connect together under `deadline` so a dead or blackholed ESM
+/// relay is skipped in at most 2 seconds.
+pub(super) fn quick_probe_esm_relay(endpoint: &str, cancel: &AtomicBool, deadline: Instant) -> bool {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    if remaining.is_zero() || cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    let endpoint_owned = endpoint.to_owned();
+    let (tx, rx) = mpsc::channel();
+    if thread::Builder::new()
+        .name("esm-quick-probe".to_string())
+        .spawn(move || {
+            let _ = tx.send(resolve_endpoint_addrs_for_check(&endpoint_owned));
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let addrs = match rx.recv_timeout(remaining) {
+        Ok(addrs) => addrs,
+        Err(_) => return false,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    if remaining.is_zero() {
+        return false;
+    }
+    connect_first_reachable_with(
+        addrs,
+        cancel,
+        remaining,
+        |addr, timeout| std::net::TcpStream::connect_timeout(addr, timeout).is_ok(),
+    )
+}
 pub(super) const RELAY_CHECK_STAGGER_CAP: Duration = Duration::from_secs(2);
 pub(super) const RELAY_CHECK_POOL_DEADLINE: Duration = Duration::from_secs(20);
 
@@ -555,27 +599,29 @@ where
 }
 
 pub(super) fn relay_check_probe_endpoint(endpoint: &str, cancel: &AtomicBool) -> (bool, Duration) {
-    probe_endpoint_with(
-        endpoint,
+    let addrs = resolve_endpoint_addrs_for_check(endpoint);
+    let started = Instant::now();
+    let reachable = connect_first_reachable_with(
+        addrs,
         cancel,
         RELAY_CHECK_CONNECT_TIMEOUT,
-        resolve_endpoint_addrs_for_check,
         |addr, timeout| std::net::TcpStream::connect_timeout(addr, timeout).is_ok(),
-    )
+    );
+    (reachable, started.elapsed())
 }
 
-pub(super) fn relay_check_probe_pool_with<P>(
+pub(super) fn relay_check_probe_pool_timed_with<P>(
     endpoints: &[String],
     cancel: &Arc<AtomicBool>,
     probe: P,
-) -> Vec<String>
+) -> std::collections::HashMap<String, u64>
 where
     P: Fn(&str, &AtomicBool) -> (bool, Duration) + Send + Sync + Clone + 'static,
 {
     const MAX_RELAY_CHECK_CONCURRENCY: usize = 32;
     let total = endpoints.len();
     if total == 0 {
-        return Vec::new();
+        return std::collections::HashMap::new();
     }
     let (tx, rx) = mpsc::channel();
     let next_index = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -610,14 +656,15 @@ where
                         return;
                     }
                 }
-                let (reachable, _) = probe(endpoint, &cancel);
-                let _ = tx.send((endpoint.clone(), reachable));
+                let (reachable, elapsed) = probe(endpoint, &cancel);
+                let ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+                let _ = tx.send((endpoint.clone(), reachable, ms));
             }
         });
     }
     drop(tx);
     let deadline = Instant::now() + RELAY_CHECK_POOL_DEADLINE;
-    let mut healthy = Vec::new();
+    let mut healthy = std::collections::HashMap::new();
     let mut replies = 0;
     while replies < total && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -625,21 +672,39 @@ where
             break;
         }
         match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
-            Ok((endpoint, true)) => {
+            Ok((endpoint, true, ms)) => {
                 replies += 1;
-                healthy.push(endpoint);
+                healthy.insert(endpoint, ms);
             }
-            Ok((_, false)) => replies += 1,
+            Ok((_, false, _)) => replies += 1,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+    healthy
+}
+
+#[cfg(test)]
+pub(super) fn relay_check_probe_pool_with<P>(
+    endpoints: &[String],
+    cancel: &Arc<AtomicBool>,
+    probe: P,
+) -> Vec<String>
+where
+    P: Fn(&str, &AtomicBool) -> (bool, Duration) + Send + Sync + Clone + 'static,
+{
+    let mut healthy: Vec<String> = relay_check_probe_pool_timed_with(endpoints, cancel, probe)
+        .into_keys()
+        .collect();
     healthy.sort_unstable();
     healthy
 }
 
-pub(super) fn relay_check_probe_pool(endpoints: &[String], cancel: &Arc<AtomicBool>) -> Vec<String> {
-    relay_check_probe_pool_with(endpoints, cancel, |endpoint, cancel| {
+pub(super) fn relay_check_probe_pool_timed(
+    endpoints: &[String],
+    cancel: &Arc<AtomicBool>,
+) -> std::collections::HashMap<String, u64> {
+    relay_check_probe_pool_timed_with(endpoints, cancel, |endpoint, cancel| {
         relay_check_probe_endpoint(endpoint, cancel)
     })
 }
@@ -656,18 +721,24 @@ pub fn check_public_croc_relays() -> mpsc::Receiver<Vec<PublicRelayStatus>> {
             .collect();
         let mut endpoints = relays.clone();
         endpoints.extend(esm_relays.iter().cloned());
-        let healthy = relay_check_probe_pool(&endpoints, &Arc::new(AtomicBool::new(false)));
+        let healthy = relay_check_probe_pool_timed(&endpoints, &Arc::new(AtomicBool::new(false)));
         let mut results: Vec<PublicRelayStatus> = relays
             .into_iter()
-            .map(|endpoint| PublicRelayStatus {
-                reachable: healthy.contains(&endpoint),
-                endpoint,
-                is_esm: false,
+            .map(|endpoint| {
+                let elapsed_ms = healthy.get(&endpoint).copied();
+                PublicRelayStatus {
+                    reachable: elapsed_ms.is_some(),
+                    elapsed_ms,
+                    endpoint,
+                    is_esm: false,
+                }
             })
             .collect();
         for endpoint in esm_relays {
+            let elapsed_ms = healthy.get(&endpoint).copied();
             results.push(PublicRelayStatus {
-                reachable: healthy.contains(&endpoint),
+                reachable: elapsed_ms.is_some(),
+                elapsed_ms,
                 endpoint,
                 is_esm: true,
             });
@@ -677,14 +748,14 @@ pub fn check_public_croc_relays() -> mpsc::Receiver<Vec<PublicRelayStatus>> {
     rx
 }
 
-pub fn check_custom_croc_relay(endpoint: String) -> mpsc::Receiver<Result<bool, String>> {
+pub fn check_custom_croc_relay(endpoint: String) -> mpsc::Receiver<Result<Option<u64>, String>> {
     let (tx, rx) = mpsc::channel();
     spawn_worker(move || {
         let result = match crate::croc_relays::validate_custom_relay_endpoint(&endpoint) {
             Ok(normalized) => {
-                let (reachable, _) =
+                let (reachable, elapsed) =
                     relay_check_probe_endpoint(&normalized, &AtomicBool::new(false));
-                Ok(reachable)
+                Ok(reachable.then(|| elapsed.as_millis().min(u64::MAX as u128) as u64))
             }
             Err(error) => Err(error),
         };
@@ -1018,7 +1089,7 @@ pub(crate) fn resolve_sendme_relay_mode(
     Ok(NativeRelayModeOption::Custom(parsed))
 }
 
-pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>> {
+pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<(Vec<String>, Option<u64>), String>> {
     let (tx, rx) = mpsc::channel();
     spawn_worker(move || {
         let result = shared_tokio_runtime()
@@ -1028,7 +1099,7 @@ pub fn check_public_sendme_relay() -> mpsc::Receiver<Result<Vec<String>, String>
     rx
 }
 
-pub fn check_custom_sendme_relay(url: String) -> mpsc::Receiver<Result<String, String>> {
+pub fn check_custom_sendme_relay(url: String) -> mpsc::Receiver<Result<(String, Option<u64>), String>> {
     let (tx, rx) = mpsc::channel();
     spawn_worker(move || {
         let result = shared_tokio_runtime()

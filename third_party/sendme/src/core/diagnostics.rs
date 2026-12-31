@@ -74,36 +74,128 @@ pub fn parse_custom_relay_url(raw: &str) -> anyhow::Result<iroh::RelayUrl> {
     Ok(parsed)
 }
 
-/// Establish the same Iroh public-relay connection used by ordinary transfers.
-/// The result describes this endpoint's selected relay, not global service health.
-pub async fn check_public_relay() -> anyhow::Result<Vec<String>> {
-    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
-        .dns_resolver(super::network::build_resilient_dns_resolver())
-        .bind()
-        .await?;
-    let connected = tokio::time::timeout(Duration::from_secs(20), endpoint.online()).await;
-    let relays = endpoint.addr().relay_urls().map(ToString::to_string).collect::<Vec<_>>();
-    endpoint.close().await;
-    anyhow::ensure!(connected.is_ok() && !relays.is_empty(), "No Sendme public relay connection established within 20 seconds from this device");
-    Ok(relays)
+async fn connect_relay_once(
+    url: iroh::RelayUrl,
+    secret_key: iroh::SecretKey,
+    dns_resolver: iroh::dns::DnsResolver,
+    connect_deadline: tokio::time::Instant,
+) -> anyhow::Result<(String, Option<u64>)> {
+    use n0_future::{SinkExt, StreamExt};
+
+    let tls_config = iroh_relay::tls::CaTlsConfig::default()
+        .client_config(iroh_relay::tls::default_provider())
+        .map_err(|err| anyhow::anyhow!("Could not initialize TLS for Iroh relay check: {err}"))?;
+    let builder = iroh_relay::client::ClientBuilder::new(url.clone(), secret_key, dns_resolver)
+        .tls_client_config(tls_config);
+    let mut client = match tokio::time::timeout_at(connect_deadline, builder.connect()).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(err)) => anyhow::bail!("Could not connect to Iroh relay ({url}): {err}"),
+        Err(elapsed) => return Err(elapsed.into()),
+    };
+    let ping_budget = connect_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_secs(2));
+    let rtt_ms = if ping_budget.is_zero() {
+        None
+    } else {
+        let ping: [u8; 8] = rand::random();
+        tokio::time::timeout(ping_budget, async {
+            let started = std::time::Instant::now();
+            client
+                .send(iroh_relay::protos::relay::ClientToRelayMsg::Ping(ping))
+                .await
+                .ok()?;
+            while let Some(msg) = client.next().await {
+                match msg {
+                    Ok(iroh_relay::protos::relay::RelayToClientMsg::Pong(data)) if data == ping => {
+                        return Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let close_budget = connect_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_secs(1));
+    if !close_budget.is_zero() {
+        let _ = tokio::time::timeout(close_budget, client.close()).await;
+    }
+    Ok((url.to_string(), rtt_ms))
 }
 
-/// Establish a connection strictly to the configured custom Iroh relay without n0 DNS/pkarr.
-pub async fn check_custom_relay(raw: &str) -> anyhow::Result<String> {
-    let parsed = parse_custom_relay_url(raw)?;
-    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .dns_resolver(super::network::build_resilient_dns_resolver())
-        .relay_mode(iroh::RelayMode::Custom(parsed.clone().into()))
-        .bind()
-        .await?;
-    let connected = tokio::time::timeout(Duration::from_secs(15), endpoint.online()).await;
-    let relays = endpoint.addr().relay_urls().map(ToString::to_string).collect::<Vec<_>>();
-    endpoint.close().await;
+/// Race direct relay handshakes across the default public n0 relays without binding
+/// an endpoint or running `net_report`/pkarr setup. Returns the first reachable relay
+/// and its application-level ping/pong RTT in milliseconds (when answered).
+pub async fn check_public_relay() -> anyhow::Result<(Vec<String>, Option<u64>)> {
+    let urls: Vec<iroh::RelayUrl> = iroh::endpoint::default_relay_mode()
+        .relay_map()
+        .urls();
     anyhow::ensure!(
-        connected.is_ok() && !relays.is_empty(),
-        "Could not connect to custom Iroh relay ({parsed}) within 15 seconds."
+        !urls.is_empty(),
+        "No Sendme public relay URLs are configured."
     );
-    Ok(parsed.to_string())
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let dns_resolver = super::network::build_resilient_dns_resolver();
+    let secret_key = iroh::SecretKey::generate();
+    let mut tasks = tokio::task::JoinSet::new();
+    for url in urls {
+        let dns_resolver = dns_resolver.clone();
+        let secret_key = secret_key.clone();
+        tasks.spawn(async move {
+            connect_relay_once(url, secret_key, dns_resolver, deadline).await
+        });
+    }
+    let mut last_err = None;
+    let mut timed_out = false;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok((url, rtt_ms))) => {
+                drop(tasks);
+                return Ok((vec![url], rtt_ms));
+            }
+            Ok(Err(err)) => {
+                if err.is::<tokio::time::error::Elapsed>() {
+                    timed_out = true;
+                } else {
+                    last_err = Some(err);
+                }
+            }
+            Err(err) => last_err = Some(anyhow::anyhow!("Sendme relay check task failed: {err}")),
+        }
+    }
+    if let Some(err) = last_err {
+        if !timed_out {
+            return Err(err);
+        }
+    }
+    anyhow::bail!("No Sendme public relay connection established within 20 seconds from this device")
+}
+
+/// Establish a single-attempt connection strictly to the configured custom Iroh relay
+/// without n0 DNS/pkarr, failing fast on refused ports, DNS errors, TLS errors,
+/// non-relay HTTP responses, auth denials, or protocol mismatches.
+/// Returns `(normalized_url, rtt_ms)` where `rtt_ms` is the relay ping/pong latency.
+pub async fn check_custom_relay(raw: &str) -> anyhow::Result<(String, Option<u64>)> {
+    let parsed = parse_custom_relay_url(raw)?;
+    let dns_resolver = super::network::build_resilient_dns_resolver();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    match connect_relay_once(parsed.clone(), iroh::SecretKey::generate(), dns_resolver, deadline).await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if err.is::<tokio::time::error::Elapsed>() => {
+            anyhow::bail!("Could not connect to custom Iroh relay ({parsed}) within 15 seconds.");
+        }
+        Err(err) => anyhow::bail!(
+            "{}",
+            err.to_string()
+                .replacen("Iroh relay", "custom Iroh relay", 1)
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -140,5 +232,56 @@ mod tests {
         ] {
             assert!(parse_custom_relay_url(bad).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn check_custom_relay_fails_fast_on_refused_port() {
+        let started = std::time::Instant::now();
+        let err = check_custom_relay("https://127.0.0.1:1/")
+            .await
+            .expect_err("closed port must fail");
+        let elapsed = started.elapsed();
+        let msg = err.to_string();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected fast failure on refused port, took {elapsed:?}: {msg}"
+        );
+        assert!(
+            !msg.contains("within 15 seconds"),
+            "expected real connection error instead of 15s timeout: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_custom_relay_fails_fast_on_non_relay_http_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let err = check_custom_relay(&format!("http://{addr}"))
+            .await
+            .expect_err("404 HTTP server must fail");
+        let elapsed = started.elapsed();
+        let msg = err.to_string();
+        server.abort();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected fast failure on 404 HTTP server, took {elapsed:?}: {msg}"
+        );
+        assert!(
+            !msg.contains("within 15 seconds"),
+            "expected HTTP/upgrade error instead of 15s timeout: {msg}"
+        );
     }
 }

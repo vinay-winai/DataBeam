@@ -160,8 +160,8 @@ object CustomIrohRelayRegression {
                     }
                     if (checkText.isNotEmpty()) break
                 }
-                check(checkText == "Reachable") {
-                    "UI Check did not report Reachable: '$checkText'"
+                check(checkText.matches(Regex("^Reachable · \\d+ms$"))) {
+                    "UI Check did not report Reachable with latency: '$checkText'"
                 }
                 if (args.getString("capture_screenshot") == "true") {
                     main {

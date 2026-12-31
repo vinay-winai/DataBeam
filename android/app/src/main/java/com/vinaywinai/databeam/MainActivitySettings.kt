@@ -528,9 +528,9 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 statusLabel.text="Checking ${entry.endpoint}…"
             } else customRelayHealth[entry.id]?.let{health->
                 statusLabel.visibility=View.VISIBLE
-                health.onSuccess{ok->
-                    statusLabel.text=if(ok)"Reachable" else "Unreachable"
-                    statusLabel.setTextColor(if(ok)ThemeTokens.successText else ThemeTokens.warningText)
+                health.onSuccess{ms->
+                    statusLabel.text=if(ms!=null)"Reachable · ${ms}ms" else "Unreachable"
+                    statusLabel.setTextColor(if(ms!=null)ThemeTokens.successText else ThemeTokens.warningText)
                 }.onFailure{err->
                     statusLabel.text=err.message ?: "Check failed"
                     statusLabel.setTextColor(ThemeTokens.warningText)
@@ -545,7 +545,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 customRelayHealth.remove(entry.id)
                 renderCustomRelaysList()
                 Thread{
-                    val res=RelayRecovery.checkCustomRelayForSettings(entry.endpoint,stopped={isDestroyed})
+                    val res=RelayRecovery.checkCustomRelayForSettingsTimed(entry.endpoint,stopped={isDestroyed})
                     runOnUiThread{
                         if(isFinishing || isDestroyed)return@runOnUiThread
                         if(checkingCustomRelayId==entry.id)checkingCustomRelayId=null
@@ -586,7 +586,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     }
     var customIrohCheckGen=0
     var customIrohChecking=false
-    var customIrohHealth:Result<Pair<Boolean,String>>?=null
+    var customIrohHealth:Result<Triple<Boolean,String,Long?>>?=null
     val dynamicIrohSettingsViews=mutableListOf<View>()
     lateinit var renderCustomIrohRelay:()->Unit
     fun openCustomIrohRelayEditor(existingUrl:String){
@@ -719,8 +719,8 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 statusLabel.text="Checking $saved…"
             } else customIrohHealth?.let{health->
                 statusLabel.visibility=View.VISIBLE
-                health.onSuccess{(ok,msg)->
-                    statusLabel.text=if(ok)"Reachable" else "Unreachable · $msg"
+                health.onSuccess{(ok,msg,ms)->
+                    statusLabel.text=if(ok){if(ms!=null)"Reachable · ${ms}ms" else "Reachable"} else "Unreachable · $msg"
                     statusLabel.setTextColor(if(ok)ThemeTokens.successText else ThemeTokens.warningText)
                 }.onFailure{err->
                     statusLabel.text="Check failed: ${err.message}"
@@ -741,7 +741,8 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                         if(isFinishing || isDestroyed || gen!=customIrohCheckGen)return@runOnUiThread
                         customIrohChecking=false
                         customIrohHealth=outcome.map{result->
-                            (result.optBoolean("reachable")==true) to result.optString("message","Could not connect to custom Iroh relay.")
+                            val ms=if(result.has("elapsedMs") && !result.isNull("elapsedMs"))result.optLong("elapsedMs") else null
+                            Triple(result.optBoolean("reachable")==true,result.optString("message","Could not connect to custom Iroh relay."),ms)
                         }
                         renderCustomIrohRelay()
                     }
@@ -788,8 +789,8 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             val outcome=runCatching{
                 val publicSnapshot=RelayRecovery.relays
                 val esmSnapshot=RelayRecovery.esmRelays.filter{it !in publicSnapshot}
-                val healthyPublic=RelayRecovery.healthyForCheck(stopped={isDestroyed})
-                val healthyEsm=RelayRecovery.healthyEsmForCheck(esmSnapshot,stopped={isDestroyed})
+                val healthyPublic=RelayRecovery.healthyForCheckTimed(stopped={isDestroyed})
+                val healthyEsm=RelayRecovery.healthyEsmForCheckTimed(esmSnapshot,stopped={isDestroyed})
                 Triple(publicSnapshot to esmSnapshot,healthyPublic,healthyEsm)
             }
             runOnUiThread{
@@ -797,8 +798,14 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 check.isEnabled=true
                 results.text=outcome.fold({(pools,healthyPublic,healthyEsm)->
                     val (publicList,esmList)=pools
-                    val publicLines=publicList.map{"$it · ${if(it in healthyPublic)"Reachable" else "Unreachable"}"}
-                    val esmLines=esmList.map{"$it (ESM) · ${if(it in healthyEsm)"Reachable" else "Unreachable"}"}
+                    val publicLines=publicList.map{ep->
+                        val ms=healthyPublic[ep]
+                        if(ms!=null)"$ep · Reachable · ${ms}ms" else "$ep · Unreachable"
+                    }
+                    val esmLines=esmList.map{ep->
+                        val ms=healthyEsm[ep]
+                        if(ms!=null)"$ep (ESM) · Reachable · ${ms}ms" else "$ep (ESM) · Unreachable"
+                    }
                     val allLines=publicLines+esmLines
                     allLines.joinToString("\n")+"\n\n"+
                     if(healthyPublic.isEmpty() && healthyEsm.isEmpty())"No public relay reachable. Use Sendme instead." else "Reachability from this device; a transfer may still fail later."
@@ -818,7 +825,11 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
                 if(isDestroyed)return@runOnUiThread
                 checkSendme.isEnabled=true
                 sendmeResults.text=outcome.fold({result->
-                    if(result.optBoolean("reachable"))"Reachable · ${result.getJSONArray("relays").let{a->(0 until a.length()).joinToString(", "){a.getString(it)}}}\nIroh relay connection established. Transfers may use Direct or Relay."
+                    if(result.optBoolean("reachable")){
+                        val relaysText=result.getJSONArray("relays").let{a->(0 until a.length()).joinToString(", "){a.getString(it)}}
+                        val ms=if(result.has("elapsedMs") && !result.isNull("elapsedMs"))" · ${result.optLong("elapsedMs")}ms" else ""
+                        "Reachable · $relaysText$ms\nIroh relay connection established. Transfers may use Direct or Relay."
+                    }
                     else "Unreachable · "+result.optString("message","Sendme relay could not be reached.")
                 },{"Check failed: ${it.message}"})
                 sendmeResults.setTextColor(if(outcome.getOrNull()?.optBoolean("reachable")==true)ThemeTokens.successText else ThemeTokens.warningText)

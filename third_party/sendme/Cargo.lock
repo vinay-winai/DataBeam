@@ -3388,6 +3388,7 @@ dependencies = [
  "indicatif",
  "iroh",
  "iroh-blobs",
+ "iroh-relay",
  "irpc",
  "libc",
  "n0-future 0.1.3",

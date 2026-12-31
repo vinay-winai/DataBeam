@@ -699,4 +699,45 @@ class RelayRecoveryTest {
         assertEquals("Sending 'text' (37 B)", RelayRecovery.redactCrocPassFlag("Sending 'text' (37 B)"))
         assertEquals("croc --pass", RelayRecovery.redactCrocPassFlag("croc --pass"))
     }
+
+    @Test fun quickProbeEsmRelayAcceptsOpenRejectsClosedAndCapsBlackhole() {
+        val server = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val ep = "127.0.0.1:${server.localPort}"
+        try {
+            assertTrue(
+                RelayRecovery.quickProbeEsmRelay(
+                    ep,
+                    stopped = { false },
+                    deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2),
+                ),
+            )
+        } finally {
+            server.close()
+        }
+        assertFalse(
+            RelayRecovery.quickProbeEsmRelay(
+                ep,
+                stopped = { false },
+                deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2),
+            ),
+        )
+        val started = System.nanoTime()
+        assertFalse(
+            RelayRecovery.quickProbeEsmRelay(
+                "192.0.2.1:9009",
+                stopped = { false },
+                deadlineNs = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(600),
+            ),
+        )
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("quickProbeEsmRelay exceeded deadline: ${elapsedMs}ms", elapsedMs < 2_000)
+        // Already-expired deadline returns false immediately.
+        assertFalse(
+            RelayRecovery.quickProbeEsmRelay(
+                "127.0.0.1:9",
+                stopped = { false },
+                deadlineNs = System.nanoTime() - 1L,
+            ),
+        )
+    }
 }

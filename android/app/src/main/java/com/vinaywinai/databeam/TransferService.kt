@@ -1367,6 +1367,9 @@ class TransferService : Service() {
         lastResolved:String?=null,
         candidatesFailed:Int=0,
         esmSendIndex:Int=0,
+        failedResolved:Set<String> = emptySet(),
+        eofRetries:Int=0,
+        esmPreChecked:Boolean=false,
     ):String {
         val isEasyMode=c.optString("mode")=="EasySendMe"
         val isEasyCrocLookup=action=="receive" && isEasyMode
@@ -1452,10 +1455,37 @@ class TransferService : Service() {
                 listOf(publicHint)+baseCandidates.filterNot{it.equals(publicHint,ignoreCase=true)}
             } else baseCandidates
         } else emptyList()
+        var activeCandidateIndex=candidateIndex
+        var activeEsmSendIndex=esmSendIndex
+        if(!esmPreChecked && !isLocalOnly && isEasyMode && customRelayInput.isEmpty() && !stopping.get()){
+            val esmRelaysSnapshot=RelayRecovery.esmRelays.toSet()
+            val probeDeadlineNs=System.nanoTime()+java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(RelayRecovery.ESM_QUICK_PROBE_TIMEOUT_MS)
+            if(action=="receive" && receiveCandidates.size>1){
+                while(activeCandidateIndex+1<receiveCandidates.size && receiveCandidates[activeCandidateIndex] in esmRelaysSnapshot){
+                    check(!stopping.get()){"Stopped"}
+                    if(System.nanoTime()>=probeDeadlineNs)break
+                    if(RelayRecovery.quickProbeEsmRelay(receiveCandidates[activeCandidateIndex],stopped={stopping.get()},deadlineNs=probeDeadlineNs))break
+                    val prev=receiveCandidates[activeCandidateIndex]
+                    activeCandidateIndex++
+                    val next=receiveCandidates[activeCandidateIndex]
+                    log("EasySendMe relay $prev did not respond quickly; checking $next…")
+                }
+            } else if(action=="send" && esmSendCandidates.size>1){
+                while(activeEsmSendIndex+1<esmSendCandidates.size && esmSendCandidates[activeEsmSendIndex] in esmRelaysSnapshot){
+                    check(!stopping.get()){"Stopped"}
+                    if(System.nanoTime()>=probeDeadlineNs)break
+                    if(RelayRecovery.quickProbeEsmRelay(esmSendCandidates[activeEsmSendIndex],stopped={stopping.get()},deadlineNs=probeDeadlineNs))break
+                    val prev=esmSendCandidates[activeEsmSendIndex]
+                    activeEsmSendIndex++
+                    val next=esmSendCandidates[activeEsmSendIndex]
+                    log("EasySendMe relay $prev did not respond quickly; trying $next…")
+                }
+            }
+        }
         val relay=if(isLocalOnly) "" else customRelayInput.ifEmpty {
             directPeerRelay ?: when {
-                action=="receive" -> receiveCandidates.getOrElse(candidateIndex){ RelayRecovery.relay(code) }
-                esmSendCandidates.isNotEmpty() -> esmSendCandidates.getOrElse(esmSendIndex){ RelayRecovery.relay(code) }
+                action=="receive" -> receiveCandidates.getOrElse(activeCandidateIndex){ RelayRecovery.relay(code) }
+                esmSendCandidates.isNotEmpty() -> esmSendCandidates.getOrElse(activeEsmSendIndex){ RelayRecovery.relay(code) }
                 else -> RelayRecovery.relay(code)
             }
         }
@@ -1722,6 +1752,7 @@ class TransferService : Service() {
                 candidateIndex=newIdx,rotationHops=rotationHops+1,
                 preResolvedRelay=newResolved,triedResolved=triedResolved,
                 lastResolved=resolvedRelay,candidatesFailed=0,
+                failedResolved=failedResolved,eofRetries=eofRetries,esmPreChecked=true,
             )
         }
         fun abortOffer() {
@@ -1740,13 +1771,15 @@ class TransferService : Service() {
                     CrocResumeTimeout.relaySwitchDelayMs(connectionWaitMs,remaining)?.let{switchDelay->
                         val targetElapsedMs=SystemClock.elapsedRealtime()+switchDelay
                         val triedSnapshot=triedResolved.toSet()
+                        val failedSnapshot=failedResolved
                         Thread({
                             val target=CrocResumeTimeout.nextDistinctRelayCandidate(
                                 candidates=receiveCandidates,
-                                currentIndex=candidateIndex,
+                                currentIndex=activeCandidateIndex,
                                 triedResolved=triedSnapshot,
                                 lastResolved=resolvedRelay,
-                                resolve={endpoint->RelayDns.resolveEndpoint(endpoint,stopped={stopping.get() || peerJoined.get() || !p.isAlive})}
+                                resolve={endpoint->RelayDns.resolveEndpoint(endpoint,stopped={stopping.get() || peerJoined.get() || !p.isAlive})},
+                                failedResolved=failedSnapshot,
                             )
                             if(target!=null && !peerJoined.get() && !stopping.get() && p.isAlive){
                                 nextRotationTarget.set(target)
@@ -2082,7 +2115,11 @@ class TransferService : Service() {
             val target=nextRotationTarget.get()
             val curDeadline=effectiveDeadlineRef.get()
             if(target!=null && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && (curDeadline==null || SystemClock.elapsedRealtime()<curDeadline)){
-                return crocAttempt(c,action,text,allowRecovery,curDeadline,target.first,rotationHops+1,target.second,triedResolved,resolvedRelay,candidatesFailed)
+                return crocAttempt(
+                    c,action,text,allowRecovery,curDeadline,target.first,rotationHops+1,target.second,
+                    triedResolved,resolvedRelay,candidatesFailed,
+                    failedResolved=failedResolved,eofRetries=eofRetries,esmPreChecked=true,
+                )
             }
             resumeTimedOut.set(true)
         }
@@ -2115,26 +2152,30 @@ class TransferService : Service() {
                 action!="send" &&
                 customRelayInput.isEmpty() &&
                 receiveCandidates.size>1 &&
-                candidatesFailed+1<receiveCandidates.size &&
                 rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS &&
                 !peerJoined.get() &&
                 !stopping.get() &&
                 !resumeTimedOut.get() &&
                 (RelayRecovery.transportError(rawErrors) || RelayRecovery.isDnsFailure(rawErrors))
             ) {
-                val target=CrocResumeTimeout.nextDistinctRelayCandidate(
-                    candidates=receiveCandidates,
-                    currentIndex=candidateIndex,
-                    triedResolved=triedResolved,
-                    lastResolved=resolvedRelay,
-                    resolve={endpoint->RelayDns.resolveEndpoint(endpoint,stopped={stopping.get()})}
-                )
-                if(target!=null){
-                    log("Could not reach $relay; checking compatible relay ${receiveCandidates[target.first]}…")
-                    return crocAttempt(
-                        c,action,text,allowRecovery,effectiveDeadlineRef.get(),
-                        target.first,rotationHops+1,target.second,triedResolved,resolvedRelay,candidatesFailed+1
+                val nextFailed=failedResolved+resolvedRelay
+                if(nextFailed.size<receiveCandidates.size){
+                    val target=CrocResumeTimeout.nextDistinctRelayCandidate(
+                        candidates=receiveCandidates,
+                        currentIndex=activeCandidateIndex,
+                        triedResolved=triedResolved,
+                        lastResolved=resolvedRelay,
+                        resolve={endpoint->RelayDns.resolveEndpoint(endpoint,stopped={stopping.get()})},
+                        failedResolved=nextFailed,
                     )
+                    if(target!=null){
+                        log("Could not reach $relay; checking compatible relay ${receiveCandidates[target.first]}…")
+                        return crocAttempt(
+                            c,action,text,allowRecovery,effectiveDeadlineRef.get(),
+                            target.first,rotationHops+1,target.second,triedResolved,resolvedRelay,nextFailed.size,
+                            failedResolved=nextFailed,eofRetries=eofRetries,esmPreChecked=true,
+                        )
+                    }
                 }
             }
             if(!resumeTimedOut.get() && RelayRecovery.isReceiveMismatchOrNotFoundFailure(rawErrors)) {
@@ -2144,18 +2185,36 @@ class TransferService : Service() {
                 action=="send" &&
                 isEasyMode &&
                 customRelayInput.isEmpty() &&
-                esmSendIndex+1<esmSendCandidates.size &&
+                activeEsmSendIndex+1<esmSendCandidates.size &&
                 !peerJoined.get() &&
                 !stopping.get() &&
                 !sendNativeFailed &&
                 !resumeTimedOut.get() &&
                 (RelayRecovery.transportError(rawErrors) || RelayRecovery.isDnsFailure(rawErrors))
             ) {
-                val nextIdx=esmSendIndex+1
+                val nextIdx=activeEsmSendIndex+1
                 log("Dedicated EasySendMe relay $relay unavailable; falling back to public Croc relay ${esmSendCandidates[nextIdx]}…")
                 return crocAttempt(
                     c,action,text,allowRecovery,effectiveDeadlineRef.get(),
                     esmSendIndex=nextIdx,
+                    failedResolved=failedResolved,eofRetries=eofRetries,esmPreChecked=true,
+                )
+            }
+            if(!payloadStarted.get() &&
+                action=="send" &&
+                customRelayInput.isEmpty() &&
+                !peerJoined.get() &&
+                !stopping.get() &&
+                !sendNativeFailed &&
+                !resumeTimedOut.get() &&
+                eofRetries<2 &&
+                rawErrors.lineSequence().any{it.trim().equals("EOF",ignoreCase=true)}
+            ) {
+                log("Peer disconnected before handshake; reopening room…")
+                return crocAttempt(
+                    c,action,text,allowRecovery,effectiveDeadlineRef.get(),
+                    esmSendIndex=activeEsmSendIndex,
+                    failedResolved=failedResolved,eofRetries=eofRetries+1,esmPreChecked=true,
                 )
             }
             if(allowRecovery && !resumeTimedOut.get() && !retainedCrocResumeTimedOut && customRelayInput.isEmpty() && directPeerRelay==null && !isLocalOnly && !payloadStarted.get() && !stopping.get() && !sendNativeFailed && RelayRecovery.transportError(rawErrors)) {
@@ -2188,7 +2247,7 @@ class TransferService : Service() {
                 NativeBridge.setLocalVpn(liveVpn)
                 synchronized(this){state.put("vpnDetected",liveVpn).put("connectionWaitMs",maxOf(state.optLong("connectionWaitMs",liveWaitMs),liveWaitMs)).remove("route");state.put("code",replacement).put("codeRevision",replacement).put("randomCode",true).put("relayNotice",notice)}
                 log("Generated replacement Croc code for $endpoint");update("running","Retrying with replacement code…")
-                return crocAttempt(c,action,text,false,null)
+                return crocAttempt(c,action,text,false,null,esmPreChecked=true)
             }
             if(isEasyCrocLookup && !payloadStarted.get()){
                 error("$failure\n$TICKET_VERIFICATION_GUIDANCE")
