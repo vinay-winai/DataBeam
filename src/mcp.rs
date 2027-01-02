@@ -33,9 +33,10 @@ pub const MAX_MCP_FILES: usize = 500;
 pub const MAX_WAIT_SECS: u64 = 120;
 pub const DEFAULT_WAIT_SECS: u64 = 60;
 const MAX_PEER_HINTS: usize = 32;
-const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DESCENDANT_ENTRIES: usize = 20_000;
 const MAX_CONCURRENT_IPC: usize = 8;
+const MAX_WAIT_WORKERS: usize = 4;
 const IPC_READ_DEADLINE: Duration = Duration::from_secs(5);
 const IPC_READ_SLICE: Duration = Duration::from_millis(200);
 const SLOW_RELAY_BPS_THRESHOLD: f64 = 500.0 * 1024.0;
@@ -133,11 +134,17 @@ pub fn pick_best_engine(ctx: &EngineContext<'_>) -> Result<EngineDecision, Strin
         );
     }
 
-    // 2. Receive code sniffing (also validate effective engine when caller passes an explicit override).
+    // 2. Receive code sniffing: normalize wrapped commands (e.g. `croc <code>`) BEFORE
+    // checking -esm / Sendme ticket formats so wrapped and bare codes get the exact same privacy pin decision.
     if let Some(raw_code) = ctx.receive_code.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = normalize_croc_command_code(raw_code);
+        let candidate = normalized.as_deref().unwrap_or(raw_code);
         let is_sendme_ticket = backend::native_ticket_to_hex_hash(raw_code).is_some()
-            || normalize_sendme_ticket(raw_code).is_some();
-        let is_esm_code = easy_sendme_code(raw_code).is_some();
+            || normalize_sendme_ticket(raw_code).is_some()
+            || backend::native_ticket_to_hex_hash(candidate).is_some()
+            || normalize_sendme_ticket(candidate).is_some();
+        let is_esm_code = easy_sendme_code(raw_code).is_some()
+            || easy_sendme_code(candidate).is_some();
         let pin_blocks_implicit_sendme = ctx.custom_croc_relay_pinned
             && !ctx.custom_croc_relay_is_loopback
             && !ctx.custom_iroh_relay_pinned;
@@ -181,8 +188,6 @@ pub fn pick_best_engine(ctx: &EngineContext<'_>) -> Result<EngineDecision, Strin
                 notice: None,
             });
         }
-        let normalized = normalize_croc_command_code(raw_code);
-        let candidate = normalized.as_deref().unwrap_or(raw_code);
         let public_override = browser_public_relay_override(candidate);
         let is_browser_link = parse_croc_receive_input(candidate).browser_link;
         let notice = if public_override.is_some() && ctx.custom_croc_relay_pinned {
@@ -434,7 +439,15 @@ impl PeerHintStore {
 
 // ── Allowlist Path Guard (Fail-Closed + Symlink Safe) ───────────────
 
+#[cfg(test)]
 pub fn validate_allowed_paths(raw_paths: &[String], allowed_roots: &[String]) -> Result<Vec<PathBuf>, String> {
+    validate_allowed_paths_with_size(raw_paths, allowed_roots).map(|(paths, _)| paths)
+}
+
+pub fn validate_allowed_paths_with_size(
+    raw_paths: &[String],
+    allowed_roots: &[String],
+) -> Result<(Vec<PathBuf>, u64), String> {
     if raw_paths.is_empty() {
         return Err("At least one file or folder path is required.".into());
     }
@@ -461,6 +474,8 @@ pub fn validate_allowed_paths(raw_paths: &[String], allowed_roots: &[String]) ->
     }
 
     let mut out = Vec::with_capacity(raw_paths.len());
+    let mut seen_canon = std::collections::HashSet::new();
+    let mut payload_bytes = 0u64;
     for raw in raw_paths {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
@@ -473,16 +488,28 @@ pub fn validate_allowed_paths(raw_paths: &[String], allowed_roots: &[String]) ->
                 "Path '{trimmed}' is outside mcp_allowed_paths and was refused."
             ));
         }
+        if !seen_canon.insert(canon.clone()) {
+            continue;
+        }
         if canon.is_dir() {
             let mut visited = std::collections::HashSet::new();
             let mut seen_count = 0usize;
-            verify_descendants_allowed(&canon, &canon_roots, &mut visited, &mut seen_count)?;
+            verify_descendants_allowed(
+                &canon,
+                &canon_roots,
+                &mut visited,
+                &mut seen_count,
+                &mut payload_bytes,
+            )?;
+        } else if let Ok(meta) = fs::metadata(&canon) {
+            if meta.is_file() {
+                payload_bytes = payload_bytes.saturating_add(meta.len());
+            }
         }
         out.push(strip_windows_verbatim_prefix(canon));
     }
     out.sort();
-    out.dedup();
-    Ok(out)
+    Ok((out, payload_bytes))
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -505,6 +532,7 @@ fn verify_descendants_allowed(
     canon_roots: &[PathBuf],
     visited: &mut std::collections::HashSet<PathBuf>,
     seen_count: &mut usize,
+    payload_bytes: &mut u64,
 ) -> Result<(), String> {
     if !visited.insert(dir.to_path_buf()) {
         return Ok(());
@@ -536,10 +564,16 @@ fn verify_descendants_allowed(
                 ));
             }
             if target.is_dir() {
-                verify_descendants_allowed(&target, canon_roots, visited, seen_count)?;
+                verify_descendants_allowed(&target, canon_roots, visited, seen_count, payload_bytes)?;
+            } else if let Ok(tmeta) = fs::metadata(&target) {
+                if tmeta.is_file() {
+                    *payload_bytes = payload_bytes.saturating_add(tmeta.len());
+                }
             }
         } else if meta.is_dir() {
-            verify_descendants_allowed(&path, canon_roots, visited, seen_count)?;
+            verify_descendants_allowed(&path, canon_roots, visited, seen_count, payload_bytes)?;
+        } else if meta.is_file() {
+            *payload_bytes = payload_bytes.saturating_add(meta.len());
         }
     }
     Ok(())
@@ -640,7 +674,7 @@ pub(crate) struct IpcReply {
 pub struct McpRequest {
     pub method: String,
     pub params: Value,
-    pub(crate) validated_paths: Option<Vec<PathBuf>>,
+    pub(crate) validated_paths: Option<(Vec<PathBuf>, u64)>,
     pub(crate) reply_tx: mpsc::SyncSender<IpcReply>,
     expired: Arc<AtomicBool>,
 }
@@ -1028,8 +1062,8 @@ fn handle_ipc_rw<R: std::io::Read, W: Write>(
             }
         };
         let allowed_snapshot = allowed_paths.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        match validate_allowed_paths(&raw_paths, &allowed_snapshot) {
-            Ok(p) => Some(p),
+        match validate_allowed_paths_with_size(&raw_paths, &allowed_snapshot) {
+            Ok(pair) => Some(pair),
             Err(err) => {
                 return write_reply(&mut writer, IpcReply {
                     ok: false,
@@ -1108,7 +1142,7 @@ fn load_bridge_info(settings_dir: &Path) -> Result<BridgeInfo, String> {
         BRIDGE_CONTEXT,
     )
     .map(|(info, _)| info)
-    .map_err(|_| "DataBeam Desktop is not running. Launch DataBeam first.".to_string())
+    .map_err(|_| "DataBeam Desktop MCP bridge is not running. Enable \"mcp_enabled\": true in settings.json, or quit DataBeam and relaunch with --enable-mcp.".to_string())
 }
 
 fn send_ipc_call_cached(
@@ -1307,7 +1341,9 @@ impl DataBeamApp {
             "direct_link_kind": self.active_transfer_direct_kind,
             "code": if is_send && !self.croc_browser_send { self.transfer_code.clone() } else { None },
             "browser_link": browser_link,
-            "broadcast": is_send && self.selected_tool == SelectedTool::Sendme && !self.sendme_one_shot,
+            "broadcast": is_send
+                && self.selected_tool == SelectedTool::Sendme
+                && !self.active_send_one_shot.unwrap_or_else(|| self.effective_send_one_shot()),
             "error": error,
             "slow_relay_hint": slow_hint,
             "needs_user_action": self.active_transfer_needs_user_action(),
@@ -1321,6 +1357,7 @@ impl DataBeamApp {
         params: &Value,
         is_text: bool,
         receive_code: Option<&str>,
+        payload_bytes: u64,
         peer_id: Option<&str>,
     ) -> Result<(EngineDecision, bool), String> {
         let explicit = parse_engine_opt(params.get("engine").and_then(Value::as_str))?;
@@ -1355,7 +1392,7 @@ impl DataBeamApp {
             custom_croc_relay_pinned: croc_pinned,
             custom_croc_relay_is_loopback: croc_loopback,
             custom_iroh_relay_pinned: iroh_pinned,
-            payload_bytes: 0,
+            payload_bytes,
             free_space_bytes: free_space,
             same_volume_staging: same_vol,
             prefer_low_disk,
@@ -1478,7 +1515,7 @@ impl DataBeamApp {
         ctx: &egui::Context,
         method: &str,
         params: &Value,
-        validated_paths: Option<Vec<PathBuf>>,
+        validated_paths: Option<(Vec<PathBuf>, u64)>,
     ) -> Result<Value, String> {
         match method {
             "get_status" => Ok(json!({
@@ -1524,7 +1561,7 @@ impl DataBeamApp {
             "pick_engine" => {
                 let is_text = params.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
                 let recv = params.get("code").and_then(Value::as_str);
-                let (decision, _) = self.resolve_engine_for_params(params, is_text, recv, None)?;
+                let (decision, _) = self.resolve_engine_for_params(params, is_text, recv, 0, None)?;
                 Ok(json!({
                     "engine": engine_wire_name(decision.engine),
                     "reason": decision.reason,
@@ -1633,9 +1670,9 @@ impl DataBeamApp {
                     return Err("Text payload cannot be empty.".into());
                 }
                 if text.len() > MAX_TEXT_BYTES {
-                    return Err("Text payload exceeds 8 MiB limit. Send as a file instead.".into());
+                    return Err("Text payload exceeds 2 MiB limit. Send as a file instead.".into());
                 }
-                let (decision, _) = self.resolve_engine_for_params(params, true, None, None)?;
+                let (decision, _) = self.resolve_engine_for_params(params, true, None, 0, None)?;
                 self.execute_mcp_send(decision.engine, true, Some(text), None, false, false, None)?;
                 Ok(json!({
                     "engine": engine_wire_name(decision.engine),
@@ -1645,14 +1682,14 @@ impl DataBeamApp {
             }
             "share_files" => {
                 self.ensure_transfer_slot_free()?;
-                let paths = match validated_paths {
-                    Some(p) => p,
+                let (paths, payload_bytes) = match validated_paths {
+                    Some(pair) => pair,
                     None => {
                         let raw_paths = parse_string_array_param(params, "paths")?;
-                        validate_allowed_paths(&raw_paths, &self.mcp_allowed_paths)?
+                        validate_allowed_paths_with_size(&raw_paths, &self.mcp_allowed_paths)?
                     }
                 };
-                let (decision, browser) = self.resolve_engine_for_params(params, false, None, None)?;
+                let (decision, browser) = self.resolve_engine_for_params(params, false, None, payload_bytes, None)?;
                 let broadcast = params.get("broadcast").and_then(Value::as_bool).unwrap_or(false);
                 self.execute_mcp_send(decision.engine, false, None, Some(paths), browser, broadcast, None)?;
                 Ok(json!({
@@ -1677,19 +1714,19 @@ impl DataBeamApp {
                         return Err("Text payload cannot be empty.".into());
                     }
                     if txt.len() > MAX_TEXT_BYTES {
-                        return Err("Text payload exceeds 8 MiB limit.".into());
+                        return Err("Text payload exceeds 2 MiB limit.".into());
                     }
-                    let (dec, _) = self.resolve_engine_for_params(params, true, None, Some(&peer.id))?;
+                    let (dec, _) = self.resolve_engine_for_params(params, true, None, 0, Some(&peer.id))?;
                     (dec, true, Some(txt), None)
                 } else {
-                    let paths = match validated_paths {
-                        Some(p) => p,
+                    let (paths, payload_bytes) = match validated_paths {
+                        Some(pair) => pair,
                         None => {
                             let raw_paths = parse_string_array_param(params, "paths")?;
-                            validate_allowed_paths(&raw_paths, &self.mcp_allowed_paths)?
+                            validate_allowed_paths_with_size(&raw_paths, &self.mcp_allowed_paths)?
                         }
                     };
-                    let (dec, _) = self.resolve_engine_for_params(params, false, None, Some(&peer.id))?;
+                    let (dec, _) = self.resolve_engine_for_params(params, false, None, payload_bytes, Some(&peer.id))?;
                     (dec, false, None, Some(paths))
                 };
                 self.execute_mcp_send(decision.engine, is_text, text_val, paths_val, false, false, Some(&peer))?;
@@ -1704,7 +1741,20 @@ impl DataBeamApp {
                 self.ensure_transfer_slot_free()?;
                 let raw_code = params.get("code").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                     .ok_or("Missing code or ticket")?;
-                let (decision, _) = self.resolve_engine_for_params(params, false, Some(raw_code), None)?;
+                let (decision, _) = self.resolve_engine_for_params(params, false, Some(raw_code), 0, None)?;
+                let (croc_pinned, croc_loopback) = self.custom_croc_relay_flags();
+                let normalized = normalize_croc_command_code(raw_code);
+                let candidate = normalized.as_deref().unwrap_or(raw_code);
+                if decision.engine == SelectedTool::Croc
+                    && self.is_basic_mode()
+                    && croc_pinned
+                    && !croc_loopback
+                    && browser_public_relay_override(candidate).is_none()
+                {
+                    return Err(
+                        "A custom Croc relay is saved, but Basic mode ignores custom relays. Switch to Advanced mode (or disable the custom relay in Settings -> Relays) before receiving via MCP.".into(),
+                    );
+                }
                 let prev_tool = self.selected_tool;
                 let prev_code = self.receive_code.clone();
                 let prev_view = self.view;
@@ -1810,7 +1860,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "send_text",
-            "description": "Send UTF-8 text (<= 8 MiB) via Croc.",
+            "description": "Send UTF-8 text (<= 2 MiB) via Croc.",
             "inputSchema": {
                 "type": "object",
                 "required": ["text"],
@@ -1884,6 +1934,7 @@ pub fn run_stdio_server() -> i32 {
     {
         eprintln!("Usage: databeam mcp");
         eprintln!("Serves DataBeam MCP over stdio by bridging to the running DataBeam Desktop app.");
+        eprintln!("Enable the Desktop bridge with \"mcp_enabled\": true in settings.json, or quit Desktop and relaunch with --enable-mcp.");
         eprintln!("Configure allowed send folders via \"mcp_allowed_paths\" in settings.json.");
         return 0;
     }
@@ -1895,6 +1946,7 @@ pub fn run_stdio_server() -> i32 {
     let stdout = Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let mut reader = BufReader::new(stdin.lock());
     let mut bridge_cache: Option<BridgeInfo> = None;
+    let active_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let write_json = |out_arc: &Arc<std::sync::Mutex<std::io::Stdout>>, resp: &Value| -> bool {
         let mut encoded = serde_json::to_vec(resp).unwrap_or_default();
@@ -1940,27 +1992,62 @@ pub fn run_stdio_server() -> i32 {
                         .and_then(|p| p.get("arguments"))
                         .cloned()
                         .unwrap_or_else(|| json!({}));
+                    let cur = active_waits.fetch_add(1, Ordering::AcqRel);
+                    if cur >= MAX_WAIT_WORKERS {
+                        active_waits.fetch_sub(1, Ordering::Release);
+                        let err_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": "Too many concurrent wait_for_transfer calls (max 4)." }],
+                                "isError": true
+                            }
+                        });
+                        if !write_json(&stdout, &err_resp) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let wait_counter = Arc::clone(&active_waits);
                     let dir_c = settings_dir.clone();
                     let mut cache_c = bridge_cache.clone();
                     let out_c = Arc::clone(&stdout);
-                    thread::spawn(move || {
-                        let res = handle_wait_for_transfer(&dir_c, &args, &mut cache_c);
-                        let reply = match res {
-                            Ok(val) => json!({
-                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
-                                "isError": false
-                            }),
-                            Err(err) => json!({
-                                "content": [{ "type": "text", "text": err }],
+                    let id_c = id.clone();
+                    let spawned = thread::Builder::new()
+                        .name("databeam-mcp-wait".into())
+                        .spawn(move || {
+                            let _guard = ActiveHandlerGuard(wait_counter);
+                            let res = handle_wait_for_transfer(&dir_c, &args, &mut cache_c);
+                            let reply = match res {
+                                Ok(val) => json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
+                                    "isError": false
+                                }),
+                                Err(err) => json!({
+                                    "content": [{ "type": "text", "text": err }],
+                                    "isError": true
+                                }),
+                            };
+                            let resp = json!({ "jsonrpc": "2.0", "id": id_c, "result": reply });
+                            let mut encoded = serde_json::to_vec(&resp).unwrap_or_default();
+                            encoded.push(b'\n');
+                            let mut out = out_c.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = out.write_all(&encoded).and_then(|()| out.flush());
+                        });
+                    if let Err(e) = spawned {
+                        active_waits.fetch_sub(1, Ordering::Release);
+                        let err_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("Could not start wait worker: {e}") }],
                                 "isError": true
-                            }),
-                        };
-                        let resp = json!({ "jsonrpc": "2.0", "id": id, "result": reply });
-                        let mut encoded = serde_json::to_vec(&resp).unwrap_or_default();
-                        encoded.push(b'\n');
-                        let mut out = out_c.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = out.write_all(&encoded).and_then(|()| out.flush());
-                    });
+                            }
+                        });
+                        if !write_json(&stdout, &err_resp) {
+                            break;
+                        }
+                    }
                     continue;
                 }
             }
@@ -2155,6 +2242,14 @@ mod tests {
         // Explicit engine="croc" with an -esm suffix must also be rejected.
         esm_pinned.explicit_engine = Some(SelectedTool::Croc);
         assert!(pick_best_engine(&esm_pinned).is_err());
+
+        // Wrapped croc command carrying an -esm suffix must hit the same pin guard.
+        let mut wrapped_esm = base_ctx();
+        wrapped_esm.receive_code = Some("croc blue-river-oak-esm");
+        wrapped_esm.custom_croc_relay_pinned = true;
+        wrapped_esm.custom_croc_relay_is_loopback = false;
+        wrapped_esm.custom_iroh_relay_pinned = false;
+        assert!(pick_best_engine(&wrapped_esm).is_err());
     }
 
     #[test]

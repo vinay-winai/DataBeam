@@ -788,6 +788,7 @@ impl DataBeamApp {
 
         // NOTE: selected_tool is intentionally NOT persisted — startup resolves `default_engine`.
         self.default_engine = settings.default_engine;
+        self.mcp_enabled = settings.mcp_enabled;
         self.mcp_allowed_paths = settings.mcp_allowed_paths;
         self.receive_output_dir = settings
             .receive_output_dir
@@ -1217,6 +1218,7 @@ impl DataBeamApp {
             send_thirty_sec_transfers_remaining: self.send_thirty_sec_transfers_remaining.min(3),
             default_engine: self.default_engine,
             window_inner_size: sanitize_window_inner_size(self.last_good_inner),
+            mcp_enabled: self.mcp_enabled,
             mcp_allowed_paths: self.mcp_allowed_paths.clone(),
         };
         if let Some(parent) = path.parent() {

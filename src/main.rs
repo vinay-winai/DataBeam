@@ -460,6 +460,9 @@ struct UserSettings {
     /// DataBeam instead of eframe so tray/iconic exits never corrupt startup geometry.
     #[serde(default)]
     window_inner_size: Option<[f32; 2]>,
+    /// Opt-in flag to start the local authenticated MCP IPC bridge (default false = zero overhead).
+    #[serde(default)]
+    mcp_enabled: bool,
     /// Canonical folders MCP clients are allowed to send/share files from (empty = fail closed).
     #[serde(default)]
     mcp_allowed_paths: Vec<String>,
@@ -899,6 +902,7 @@ struct DataBeamApp {
     settings_dirty_at: Option<Instant>,
     updater_manual_click: bool,
     pairing: pairing_ui::PairingUiState,
+    mcp_enabled: bool,
     mcp_allowed_paths: Vec<String>,
     mcp_bridge: Option<mcp::McpBridgeServer>,
     mcp_peer_hints: mcp::PeerHintStore,
@@ -1512,6 +1516,7 @@ impl Default for DataBeamApp {
             settings_dirty_at: None,
             updater_manual_click: false,
             pairing: pairing_ui::PairingUiState::default(),
+            mcp_enabled: false,
             mcp_allowed_paths: Vec::new(),
             mcp_bridge: None,
             mcp_peer_hints: mcp::PeerHintStore::default(),
@@ -1612,7 +1617,9 @@ impl DataBeamApp {
         }
         #[cfg(target_os = "windows")]
         self.poll_shell_send_paths(ctx);
-        self.poll_mcp_bridge(ctx);
+        if self.mcp_bridge.is_some() {
+            self.poll_mcp_bridge(ctx);
+        }
         self.poll_relay_checks();
         if self.sendme_diff_job.is_some() || self.sendme_replace_delete_job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -2050,6 +2057,7 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    let cli_enable_mcp = std::env::args().any(|a| a == "--enable-mcp");
     #[cfg(target_os = "windows")]
     let cli_send_paths = activation::parse_send_args(std::env::args_os().skip(1));
     #[cfg(all(
@@ -2096,7 +2104,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = DataBeamApp::new(cc);
-            app.start_mcp_bridge(cc.egui_ctx.clone());
+            if app.mcp_enabled || cli_enable_mcp {
+                app.start_mcp_bridge(cc.egui_ctx.clone());
+            }
             app_update::kick_online_refresh();
             #[cfg(target_os = "windows")]
             {
