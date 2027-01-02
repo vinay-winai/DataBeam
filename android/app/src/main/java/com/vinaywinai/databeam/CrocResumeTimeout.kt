@@ -12,7 +12,37 @@ internal object CrocResumeTimeout {
     const val RELAY_SWITCH_DELAY_MS = 6_000L
     const val VPN_RELAY_SWITCH_DELAY_MS = 10_000L
     const val MAX_RELAY_ROTATION_HOPS = 12
+    const val ESM_FALLBACK_PROBE_CONNECT_MS = 2_500L
+    const val ESM_FALLBACK_PROBE_WAIT_MS = 1_200L
+    const val ESM_FALLBACK_PROBE_PEER_TIMEOUT_MS = 10_000L
+    const val ESM_FALLBACK_PROBE_MAX_CHARS = 65_536
     private const val MIN_FINAL_RELAY_HOP_MS = 2_000L
+
+    fun canProbeEsmFallbackCode(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.codePointCount(0, trimmed.length) < 7) return false
+        if (trimmed.any { it.isWhitespace() || it == '\u0000' }) return false
+        if (trimmed.contains("://")) return false
+        if (trimmed.endsWith("-esm", ignoreCase = true)) return false
+        if (isSendmeTicketToken(trimmed)) return false
+        return true
+    }
+
+    fun canProbeEsmFallback(code: String, esmRelays: List<String>): Boolean =
+        esmRelays.isNotEmpty() && canProbeEsmFallbackCode(code)
+
+    private fun isSendmeTicketToken(candidate: String): Boolean =
+        candidate.startsWith("blob") &&
+            candidate.length > 20 &&
+            candidate.all { (it in 'a'..'z') || (it in '0'..'9') }
+
+    fun extractSendmeTicketFromEsmProbe(stdout: String): String? {
+        for (token in stdout.split(Regex("\\s+"))) {
+            val candidate = token.trim('"', '\'', ',', ';')
+            if (isSendmeTicketToken(candidate)) return candidate
+        }
+        return null
+    }
 
     fun relaySwitchDelayMs(connectionWaitMs: Long, remainingDeadlineMs: Long?): Long? {
         val preferred = if (connectionWaitMs >= VPN_TIMEOUT_MS) VPN_RELAY_SWITCH_DELAY_MS else RELAY_SWITCH_DELAY_MS

@@ -184,4 +184,59 @@ class TransferLabelsTest {
         assertTrue(TransferLabels.shouldAutoHideQr(state("send", "running", "Transferring").put("mode", "Sendme").put("broadcast", false)))
         assertFalse(TransferLabels.shouldAutoHideQr(state("send", "running", "Transferring").put("mode", "Sendme").put("broadcast", true).put("done", 4096)))
     }
+    @Test fun basicErrorTextCoversCrocConnectAndMissingSenderErrors() {
+        assertEquals(
+            "Code not found or expired. Check it and try again.",
+            TransferLabels.basicErrorText(state("receive", "interrupted").put("message", "could not authenticate a sender")),
+        )
+        assertEquals(
+            "Code not found or expired. Check it and try again.",
+            TransferLabels.basicErrorText(state("receive", "interrupted").put("message", "No sender waiting on relay")),
+        )
+        assertEquals(
+            "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared.",
+            TransferLabels.basicErrorText(state("receive", "interrupted").put("message", "could not connect to relay")),
+        )
+        assertEquals(
+            "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared.",
+            TransferLabels.basicErrorText(state("receive", "interrupted").put("message", "Croc public relay for this code is temporarily failing")),
+        )
+        assertEquals(
+            "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared.",
+            TransferLabels.basicErrorText(state("receive", "interrupted").put("message", "Croc public relays could not be reached")),
+        )
+    }
+
+    @Test
+    fun canOfferTryWithEsmRespectsPrivacyPinAndErrorGuards() {
+        val failed = state("receive", "interrupted").put("mode", "Croc").put("message", "Timed out waiting for sender")
+        assertTrue(TransferLabels.canOfferTryWithEsm(failed, isBasic = true, hasCustomRelay = false, enteredCode = "alpha-bravo-charlie"))
+        assertTrue(TransferLabels.canOfferTryWithEsm(failed, isBasic = true, hasCustomRelay = true, enteredCode = "alpha-bravo-charlie"))
+        assertTrue(TransferLabels.canOfferTryWithEsm(failed, isBasic = false, hasCustomRelay = false, enteredCode = "alpha-bravo-charlie"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(failed, isBasic = false, hasCustomRelay = true, enteredCode = "alpha-bravo-charlie"))
+
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("send", "interrupted").put("mode", "Croc"), false, false, "alpha-bravo-charlie"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(failed.put("localOnly", true), false, false, "alpha-bravo-charlie"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("receive", "interrupted").put("mode", "Croc").put("directLinkKind", "hotspot"), false, false, "alpha-bravo-charlie"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("receive", "interrupted").put("mode", "Croc").put("message", "Not enough storage space"), false, false, "alpha-bravo-charlie"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("receive", "interrupted").put("mode", "Croc").put("message", "Transfer cancelled"), false, false, "alpha-bravo-charlie"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("receive", "interrupted").put("mode", "Croc").put("message", "Sender sent different files"), false, false, "alpha-bravo-charlie"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("receive", "interrupted").put("mode", "Croc").put("message", "Another receiver already joined"), false, false, "alpha-bravo-charlie"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("receive", "interrupted").put("mode", "Croc"), false, false, "alpha-bravo-esm"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("receive", "interrupted").put("mode", "Croc"), false, false, "short"))
+        assertFalse(TransferLabels.canOfferTryWithEsm(state("receive", "interrupted").put("mode", "Croc"), false, false, "https://getcroc.com/?code=alpha-bravo"))
+
+        assertEquals(
+            null,
+            TransferLabels.esmFallbackNotice(state("receive", "complete")),
+        )
+        assertEquals(
+            null,
+            TransferLabels.esmFallbackNotice(state("receive", "running").put("esmFallbackWaitSeconds", 7)),
+        )
+        assertEquals(
+            "Tip: You left out -esm, which added ~7s of waiting. Include the full code (ending in -esm) next time to connect right away.",
+            TransferLabels.esmFallbackNotice(state("receive", "complete").put("esmFallbackWaitSeconds", 7)),
+        )
+    }
 }

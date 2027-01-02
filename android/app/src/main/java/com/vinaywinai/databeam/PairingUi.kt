@@ -447,15 +447,23 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             pairingState.hostDialog?.dismiss()
             pairingState.joinDialog?.dismiss()
             pairingState.joinConfirmDialog?.dismiss()
+            val existingPeers = PairingStore.load(this).peers
+            val peerId = peer.optString("id")
+            val originalName = peer.optString("name", "Device")
+            val hasDuplicate = (0 until existingPeers.length()).any { i ->
+                val p = existingPeers.optJSONObject(i) ?: return@any false
+                p.optString("id") != peerId &&
+                    PairingStore.peerDisplayName(p).trim().lowercase() == originalName.trim().lowercase()
+            }
             if (!PairingStore.upsertPeer(this, peer)) {
-                NativeBridge.pairingRevokePeer(peer.optString("id"))
+                NativeBridge.pairingRevokePeer(peerId)
                 alert("Could not save paired device because pairing storage could not be decrypted.")
                 return
             }
             syncPairingConfig(forceRediscover = true)
             performHaptic(confirm = true)
-            showTopToast("Paired with ${peer.optString("name")}", 3_500L)
             if (tab == "settings") showSettings("pairing")
+            openPeerSaveAsDialog(peerId, originalName, hasDuplicate)
         }
         "pairing_cancelled" -> {
             pairingState.hostDialog?.dismiss()
@@ -520,6 +528,14 @@ private fun MainActivity.handlePairingEvent(ev: JSONObject) {
             )
         }
         "incoming_offer" -> {
+            val incomingPeerId = ev.optPresentString("peer_id")
+            if (incomingPeerId != null) {
+                val peers = PairingStore.load(this).peers
+                val matched = (0 until peers.length()).asSequence().mapNotNull { peers.optJSONObject(it) }.firstOrNull { it.optString("id") == incomingPeerId }
+                if (matched != null) {
+                    ev.put("peer_name", PairingStore.peerDisplayName(matched))
+                }
+            }
             val nowMs = SystemClock.elapsedRealtime()
             val localWifi = if (ev.optString("engine") == "croc") LocalWifiHandoff.fromOfferJson(ev.optJSONObject("local_wifi")) else null
             val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
@@ -1018,7 +1034,8 @@ internal fun MainActivity.showPairedSheet(
 private fun peerNameCounts(peers: JSONArray): Map<String, Int> {
     val counts = mutableMapOf<String, Int>()
     for (i in 0 until peers.length()) {
-        val name = peers.optJSONObject(i)?.optString("name", "Device")?.trim()?.lowercase() ?: continue
+        val peer = peers.optJSONObject(i) ?: continue
+        val name = PairingStore.peerDisplayName(peer).trim().lowercase()
         counts[name] = (counts[name] ?: 0) + 1
     }
     return counts
@@ -1370,7 +1387,9 @@ private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<T
         val pid = lp.optString("paired_peer_id").takeIf { it.isNotEmpty() && it != "null" }
         if (pid != null) {
             if (!shown.add(pid)) continue
-            val name = disambiguatedPeerName(lp.optString("display_name"), pid, nameCounts)
+            val matched = (0 until cfg.peers.length()).asSequence().mapNotNull { cfg.peers.optJSONObject(it) }.firstOrNull { it.optString("id") == pid }
+            val resolved = matched?.let { PairingStore.peerDisplayName(it) } ?: lp.optString("display_name")
+            val name = disambiguatedPeerName(resolved, pid, nameCounts)
             items.add(Triple("paired", pid, if (isBasic) name else "$name (LAN)"))
         } else {
             val name = lp.optString("display_name")
@@ -1382,7 +1401,7 @@ private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<T
             val peer = cfg.peers.optJSONObject(i) ?: continue
             val pid = peer.optString("id")
             if (pid !in shown) {
-                val name = disambiguatedPeerName(peer.optString("name"), pid, nameCounts)
+                val name = disambiguatedPeerName(PairingStore.peerDisplayName(peer), pid, nameCounts)
                 items.add(Triple("paired", pid, if (isBasic) name else "$name (Remote)"))
             }
         }
@@ -1731,6 +1750,139 @@ private fun MainActivity.stylePeerStatusBadge(badge: TextView, onLan: Boolean, o
     }
 }
 
+internal fun MainActivity.openPeerSaveAsDialog(peerId: String, originalName: String, hasDuplicate: Boolean) {
+    if (isFinishing || isDestroyed) return
+    val body = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(12), dp(20), dp(4))
+    }
+    label(body, "Original name: $originalName", size = 12f).setTextColor(ThemeTokens.textMuted)
+    if (hasDuplicate) {
+        label(body, "Another paired device already uses this name — add a nickname to tell them apart.", size = 12f)
+            .setTextColor(ThemeTokens.warningText)
+    }
+    val input = EditText(this).apply {
+        setSingleLine()
+        hint = originalName
+        setTextColor(ink)
+        setHintTextColor(ThemeTokens.textMuted)
+        background = cardSurface(ThemeTokens.bgInput, radiusDp = ThemeTokens.INPUT_RADIUS_DP)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        body.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+    }
+    val errView = label(body, "", size = 12f).apply {
+        setTextColor(ThemeTokens.warningText)
+        visibility = View.GONE
+    }
+    val dialog = AlertDialog.Builder(this)
+        .setTitle("Paired — save as")
+        .setView(body)
+        .setPositiveButton("Save", null)
+        .setNegativeButton("Keep original") { _, _ ->
+            showTopToast("Paired with $originalName", 3_000L)
+        }
+        .create()
+    dialog.setOnShowListener {
+        val saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        fun update() {
+            val peers = PairingStore.load(this).peers
+            val (_, err) = PairingStore.validateNickname(peers, peerId, input.text.toString())
+            errView.text = err.orEmpty()
+            errView.visibility = if (err != null) View.VISIBLE else View.GONE
+            saveBtn.isEnabled = err == null
+        }
+        input.watchText { update() }
+        update()
+        saveBtn.setOnClickListener {
+            val err = PairingStore.setPeerNickname(this, peerId, input.text.toString())
+            if (err != null) {
+                errView.text = err
+                errView.visibility = View.VISIBLE
+            } else {
+                syncPairingConfig(forceRediscover = true)
+                if (tab == "settings") showSettings("pairing")
+                val saved = PairingStore.sanitizeText(input.text.toString(), 48).ifEmpty { originalName }
+                showTopToast("Paired — saved as $saved", 3_000L)
+                dialog.dismiss()
+            }
+        }
+    }
+    dialog.show()
+}
+
+internal fun MainActivity.openPeerRenameDialog(peerId: String, originalName: String, currentNickname: String) {
+    if (isFinishing || isDestroyed) return
+    val body = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(12), dp(20), dp(4))
+    }
+    label(body, "Original name: $originalName", size = 12f).setTextColor(ThemeTokens.textMuted)
+    val input = EditText(this).apply {
+        setSingleLine()
+        hint = originalName
+        setText(currentNickname)
+        setSelection(text.length)
+        setTextColor(ink)
+        setHintTextColor(ThemeTokens.textMuted)
+        background = cardSurface(ThemeTokens.bgInput, radiusDp = ThemeTokens.INPUT_RADIUS_DP)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        body.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+    }
+    val errView = label(body, "", size = 12f).apply {
+        setTextColor(ThemeTokens.warningText)
+        visibility = View.GONE
+    }
+    val builder = AlertDialog.Builder(this)
+        .setTitle("Rename device")
+        .setView(body)
+        .setPositiveButton("Save", null)
+        .setNegativeButton("Cancel", null)
+    if (currentNickname.isNotEmpty()) {
+        builder.setNeutralButton("Reset", null)
+    }
+    val dialog = builder.create()
+    dialog.setOnShowListener {
+        val saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        if (currentNickname.isNotEmpty()) {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                val err = PairingStore.setPeerNickname(this, peerId, "")
+                if (err != null) {
+                    errView.text = err
+                    errView.visibility = View.VISIBLE
+                } else {
+                    syncPairingConfig(forceRediscover = true)
+                    showTopToast("Reset to $originalName", 2_500L)
+                    if (tab == "settings") showSettings("pairing")
+                    dialog.dismiss()
+                }
+            }
+        }
+        fun update() {
+            val peers = PairingStore.load(this).peers
+            val (_, err) = PairingStore.validateNickname(peers, peerId, input.text.toString())
+            errView.text = err.orEmpty()
+            errView.visibility = if (err != null) View.VISIBLE else View.GONE
+            saveBtn.isEnabled = err == null
+        }
+        input.watchText { update() }
+        update()
+        saveBtn.setOnClickListener {
+            val err = PairingStore.setPeerNickname(this, peerId, input.text.toString())
+            if (err != null) {
+                errView.text = err
+                errView.visibility = View.VISIBLE
+            } else {
+                syncPairingConfig(forceRediscover = true)
+                val saved = PairingStore.sanitizeText(input.text.toString(), 48).ifEmpty { originalName }
+                showTopToast("Saved as $saved", 2_500L)
+                if (tab == "settings") showSettings("pairing")
+                dialog.dismiss()
+            }
+        }
+    }
+    dialog.show()
+}
+
 internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) {
     initPairing()
     val cfg = PairingStore.load(this)
@@ -1819,6 +1971,21 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             size = 12f,
         ).setTextColor(ThemeTokens.textMuted)
     }
+    if (isBasic) {
+        val isEveryone = cfg.discoveryMode == PairingStore.DiscoveryMode.EVERYONE_ON_LAN
+        actionButton(
+            container,
+            "Visible to nearby · ${cfg.discoveryMode.label}",
+            if (isEveryone) MainActivity.ButtonTone.WARNING else MainActivity.ButtonTone.SECONDARY,
+            MainActivity.ButtonSize.STANDARD,
+            iconRes = if (isEveryone) R.drawable.ic_radar else R.drawable.ic_devices,
+            singleLine = false,
+        ) {
+            showDiscoveryModePicker { showSettings("pairing") }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(4) }
+        }
+    }
     actionButton(container, if (isBasic) "Add a device (show QR)" else "Pair new device (show QR)", MainActivity.ButtonTone.INFO, MainActivity.ButtonSize.STANDARD, iconRes = R.drawable.ic_qr, singleLine = false) { openPairHostDialog() }.apply {
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }
     }
@@ -1842,8 +2009,10 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
     for (i in 0 until peerCount) {
         val peer = cfg.peers.optJSONObject(i) ?: continue
         val pid = peer.optString("id")
-        val rawName = peer.optString("name", "Device")
-        val displayName = disambiguatedPeerName(rawName, pid, nameCounts)
+        val origName = peer.optString("name", "Device")
+        val rawNick = PairingStore.sanitizeText(peer.optString("nickname"), 48)
+        val hasNickname = rawNick.isNotEmpty() && rawNick != origName
+        val displayName = disambiguatedPeerName(PairingStore.peerDisplayName(peer), pid, nameCounts)
         val policy = peer.optString("policy", "ask")
         val isAuto = policy == "auto_accept"
         val pinned = peer.optBoolean("pinned")
@@ -1890,6 +2059,12 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
+        if (hasNickname) {
+            label(cardBox, "Original: $origName", size = 11.5f).apply {
+                setTextColor(ThemeTokens.textMuted)
+                setPadding(dp(16), 0, 0, dp(2))
+            }
+        }
         val controlsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1912,6 +2087,9 @@ internal fun MainActivity.renderPairingSettingsSection(container: LinearLayout) 
             }
         }, LinearLayout.LayoutParams(-2, -2))
         controlsRow.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
+        actionButton(controlsRow, "Rename", MainActivity.ButtonTone.GHOST, MainActivity.ButtonSize.SMALL) {
+            openPeerRenameDialog(pid, origName, rawNick)
+        }
         if (!isBasic && cfg.wanEnabled) {
             actionButton(
                 controlsRow,
@@ -2219,7 +2397,7 @@ internal fun MainActivity.refreshPairingSettingsPeerStatuses() {
     for (i in 0 until cfg.peers.length()) {
         val p = cfg.peers.optJSONObject(i) ?: continue
         val pid = p.optString("id")
-        names[pid] = disambiguatedPeerName(p.optString("name", "Device"), pid, nameCounts)
+        names[pid] = disambiguatedPeerName(PairingStore.peerDisplayName(p), pid, nameCounts)
     }
     val isBasic = AppSettings.isBasicProfile(this)
     for ((pid, badgeView, dotView) in pairingState.settingsPeerStatusViews) {

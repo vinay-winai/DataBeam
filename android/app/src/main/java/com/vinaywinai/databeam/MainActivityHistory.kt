@@ -147,6 +147,7 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
             isClickable=true;isFocusable=true
             addView(TextView(this@refreshHistoryPanel).apply{
                 text=titleText;textSize=15f;setTextColor(ink)
+                maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END
                 setTypeface(typeface,android.graphics.Typeface.BOLD)
             })
             addView(TextView(this@refreshHistoryPanel).apply{
@@ -185,14 +186,10 @@ internal fun MainActivity.refreshHistoryPanel(force:Boolean=false){
                 }else{
                     actionButton(actionsRow,if(isBasic)"Remove" else "Clear",MainActivity.ButtonTone.DESTRUCTIVE,MainActivity.ButtonSize.SMALL,iconRes=R.drawable.ic_trash){confirmRemoveCrocHistory(entry,complete){refreshHistoryPanel(true)}}.apply{isEnabled=!busy}
                 }
-                addView(TextView(this@refreshHistoryPanel).apply{
-                    text="Tap for more";textSize=12f;setTextColor(ThemeTokens.textMuted)
-                    setPadding(0,dp(4),0,0)
-                })
             }else{
                 addView(TextView(this@refreshHistoryPanel).apply{
-                    text="Tap for more";textSize=12f;setTextColor(ThemeTokens.textMuted)
-                    gravity=Gravity.END;setPadding(0,dp(6),0,0)
+                    text="In progress";textSize=12f;setTextColor(ThemeTokens.textMuted)
+                    gravity=Gravity.END;setPadding(0,dp(4),0,0)
                 })
             }
             setOnClickListener{

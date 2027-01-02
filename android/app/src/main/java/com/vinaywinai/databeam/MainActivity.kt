@@ -153,6 +153,7 @@ class MainActivity:ComponentActivity() {
     private lateinit var receiveInputTitle:TextView
     private lateinit var sendCode:EditText
     private lateinit var sendCodeRow:LinearLayout
+    private lateinit var sendCodeEsmChip:TextView
     private lateinit var clearSendCode:ImageButton
     private lateinit var sendCodeActions:LinearLayout
     private lateinit var basicCustomCodeToggle:Button
@@ -160,16 +161,23 @@ class MainActivity:ComponentActivity() {
     private lateinit var sendRecent:Button
     private lateinit var receiveRecent:Button
     private var codeMode=""
+    private var explicitCrocInputCode=""
     internal lateinit var message:EditText
     private lateinit var messageRow:LinearLayout
     private lateinit var clearText:ImageButton
     private lateinit var saveLocation:TextView
     internal lateinit var status:TextView
     internal lateinit var ticket:TextView
+    private lateinit var ticketCard:LinearLayout
+    private lateinit var ticketCaption:TextView
     private lateinit var esmCodeNote:TextView
+    private lateinit var copyCode:Button
+    private lateinit var shareCode:Button
     private lateinit var relayNotice:TextView
     private lateinit var sendmeFallback:Button
     private lateinit var crocFallback:Button
+    private lateinit var tryWithEsmHint:TextView
+    private lateinit var tryWithEsmButton:Button
     private lateinit var freeSpaceButton:Button
     private lateinit var notificationGate:LinearLayout
     private var lastReplacement=""
@@ -369,7 +377,7 @@ class MainActivity:ComponentActivity() {
     private val brandAccent=ThemeTokens.brandAccent
     internal var accent=brandAccent
     private var appliedAccent:Int?=null
-    private var transferAccent=brandAccent
+    private var transferAccent:Int?=null
     private lateinit var sendPanel:LinearLayout
     private lateinit var receivePanel:LinearLayout
     private lateinit var primary:Button
@@ -416,7 +424,6 @@ class MainActivity:ComponentActivity() {
         }
     }
     internal lateinit var sharing:LinearLayout
-    private lateinit var copyCode:Button
     private lateinit var copyBrowserLink:Button
     private lateinit var sendToPairedDevice:Button
     private lateinit var bar:ProgressBar
@@ -572,7 +579,7 @@ class MainActivity:ComponentActivity() {
                     titleLine.addView(TextView(this).apply{
                         text="Active"
                         textSize=10.5f
-                        setTextColor(accent)
+                        setTextColor(ThemeTokens.accentText(accent))
                         setTypeface(typeface,android.graphics.Typeface.BOLD)
                         setPadding(dp(7),dp(2),dp(7),dp(2))
                         background=android.graphics.drawable.GradientDrawable().apply{
@@ -972,6 +979,7 @@ class MainActivity:ComponentActivity() {
         activeSendSasToken=savedInstanceState?.getString("activeSendSasToken").orEmpty()
         capturedSendSasSession=savedInstanceState?.getString("capturedSendSasSession").orEmpty()
         answeredCrocSasKey=savedInstanceState?.getString("answeredCrocSasKey").orEmpty()
+        explicitCrocInputCode=savedInstanceState?.getString("explicitCrocInputCode").orEmpty()
         qrAutoHiddenSession=savedInstanceState?.getString("qrAutoHiddenSession").orEmpty()
         browserSend=savedInstanceState?.getBoolean("browserSend") ?: (current.optString("action")=="send" && current.optBoolean("browserSend"))
         basicCustomCodeExpanded=savedInstanceState?.getBoolean("basicCustomCodeExpanded") ?: false
@@ -1356,6 +1364,23 @@ class MainActivity:ComponentActivity() {
             clearSendSasToken();sendCode.setText("");AppSettings.setCode(this,selectedMode(),"")
         }
         sendCodeRow=sendCodeBox;sendCode=sendCodeInput;clearSendCode=sendCodeClear
+        sendCode.inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        sendCodeEsmChip=TextView(this).apply{
+            text="-esm"
+            typeface=android.graphics.Typeface.MONOSPACE
+            textSize=12f
+            setTextColor(ThemeTokens.textMuted)
+            setPadding(dp(6),dp(2),dp(6),dp(2))
+            background=android.graphics.drawable.GradientDrawable().apply{
+                setColor(ThemeTokens.bgCardHover)
+                cornerRadius=dp(6).toFloat()
+                setStroke(dp(1),ThemeTokens.borderSubtle)
+            }
+            visibility=View.GONE
+        }
+        sendCodeBox.addView(sendCodeEsmChip,sendCodeBox.indexOfChild(sendCodeClear),LinearLayout.LayoutParams(-2,-2).apply{
+            marginStart=dp(4);marginEnd=dp(4)
+        })
         sendCodeHint=label(sendPanel,"",12f).apply{
             setTextColor(ThemeTokens.warningText);visibility=View.GONE
         }
@@ -1368,6 +1393,7 @@ class MainActivity:ComponentActivity() {
             }
         }){s->
             clearSendCode.visibility=if(sendCodeRow.visibility==View.VISIBLE && !s.isNullOrEmpty())View.VISIBLE else View.GONE
+            updateSendCodeEsmChip()
             updateValidationAndPrimary()
         }
         sendCodeActions=row(sendPanel).apply{gravity=Gravity.CENTER_VERTICAL;(layoutParams as LinearLayout.LayoutParams).topMargin=dp(4);(layoutParams as LinearLayout.LayoutParams).bottomMargin=dp(2)}
@@ -1393,6 +1419,14 @@ class MainActivity:ComponentActivity() {
         receiveInputTitle=label(receivePanel,"Enter the sender’s code",17f)
         val (receiveBox,receiveInput,receiveClear)=fieldWithClear(receivePanel,"Paste a code or Sendme ticket","Clear receive code"){code.setText("")}
         receiveCodeRow=receiveBox;code=receiveInput;clearReceiveCode=receiveClear
+        code.inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        code.imeOptions=android.view.inputmethod.EditorInfo.IME_ACTION_GO
+        code.setOnEditorActionListener{_,actionId,_->
+            if(actionId==android.view.inputmethod.EditorInfo.IME_ACTION_GO || actionId==android.view.inputmethod.EditorInfo.IME_ACTION_DONE){
+                if(tab=="receive" && primary.isEnabled)primary.performClick()
+                true
+            } else false
+        }
         receiveCodeHint=label(receivePanel,"",12f).apply{
             setTextColor(ThemeTokens.warningText);visibility=View.GONE
         }
@@ -1407,8 +1441,13 @@ class MainActivity:ComponentActivity() {
         actionButton(receiveActions,"Paste",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){
             val clipboard=getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             val clip=clipboard.primaryClip
-            code.setText(if(clip!=null && clip.itemCount>0)clip.getItemAt(0).coerceToText(this) else "")
-            normalizeInput()
+            val pasted=if(clip!=null && clip.itemCount>0)clip.getItemAt(0).coerceToText(this)?.toString().orEmpty() else ""
+            if(pasted.isBlank()){
+                showTopToast("Clipboard is empty",2_200L)
+            } else {
+                code.setText(pasted)
+                normalizeInput()
+            }
         }
         actionButton(receiveActions,"Scan QR",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_scan){scan()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         receiveRecent=actionButton(receivePanel,"Recent codes",ButtonTone.GHOST,ButtonSize.SMALL,iconRes=R.drawable.ic_history){showRecent("receive",code)}
@@ -1437,18 +1476,76 @@ class MainActivity:ComponentActivity() {
         peerVpnBadge=label(transfer,"",12f).apply{
             setTextColor(ThemeTokens.warningText);visibility=View.GONE
         }
-        detail=label(transfer,"").apply{setTextColor(ThemeTokens.textSecondary)}
-        bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
-        ticket=label(transfer,"").apply{setTextIsSelectable(true);setTextColor(accent)}
-        esmCodeNote=label(transfer,"Only works with DataBeam apps.",11.5f).apply{
+        ticketCard=LinearLayout(this).apply{
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(16),dp(12),dp(16),dp(12))
+            background=android.graphics.drawable.GradientDrawable().apply{
+                setColor(ThemeTokens.bgInput)
+                cornerRadius=dp(12).toFloat()
+                setStroke(dp(1.5f.toInt().coerceAtLeast(2)),accent)
+            }
+            visibility=View.GONE
+            isClickable=true;isFocusable=true
+            setSafeClick("Sharing has ended"){
+                val s=TransferService.state(this@MainActivity)
+                val browser=s.optString("mode")=="Croc" && s.optBoolean("browserSend")
+                val value=if(browser)browserShareUrl(s) else shareValue(s)
+                if(value.isNotEmpty()){
+                    performHaptic(confirm=true)
+                    val isLong=value.length>64 && !browser
+                    val toastMsg=if(browser)"Link copied" else if(isLong && !AppSettings.isBasicProfile(this@MainActivity))"Ticket copied" else "Code copied"
+                    copyTextToClipboard("DataBeam",value,toastMsg)
+                }
+            }
+            transfer.addView(this,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(8);bottomMargin=dp(4)})
+        }
+        ticketCaption=label(ticketCard,"Share this code",12f).apply{
+            setTypeface(typeface,android.graphics.Typeface.BOLD)
+            setTextColor(ThemeTokens.accentText(accent))
+        }
+        ticket=label(ticketCard,"").apply{
+            setTextIsSelectable(false)
+            typeface=android.graphics.Typeface.MONOSPACE
+            textSize=22f
+            letterSpacing=0.04f
+            gravity=Gravity.CENTER_HORIZONTAL
+            setTextColor(ink)
+            setPadding(0,dp(6),0,dp(4))
+        }
+        esmCodeNote=label(ticketCard,"Only works with DataBeam apps · tap to copy",11.5f).apply{
+            gravity=Gravity.CENTER_HORIZONTAL
             setTextColor(ThemeTokens.textMuted);visibility=View.GONE
         }
-        relayNotice=label(transfer,"").apply{setTextColor(ThemeTokens.warningText)}
         sharing=wrappingActionRow(transfer)
-        copyCode=actionButton(sharing,"Copy code",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){copyTextToClipboard("DataBeam",shareValue(),"Copied")}
-        copyBrowserLink=actionButton(sharing,"Copy link",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){copyTextToClipboard("DataBeam link",browserShareUrl(),"Browser link copied")}.apply{visibility=View.GONE}
-        actionButton(sharing,"Show QR",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_qr){showQr()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
+        copyCode=actionButton(sharing,"Copy code",ButtonTone.PRIMARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_copy){
+            val value=shareValue()
+            if(value.isNotEmpty()){
+                performHaptic(confirm=true)
+                val isLong=value.length>64 && !value.startsWith("http")
+                copyTextToClipboard("DataBeam",value,if(isLong && !AppSettings.isBasicProfile(this))"Ticket copied" else "Code copied")
+            }
+        }
+        copyBrowserLink=actionButton(sharing,"Copy link",ButtonTone.PRIMARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_globe){
+            performHaptic(confirm=true)
+            copyTextToClipboard("DataBeam link",browserShareUrl(),"Browser link copied")
+        }.apply{visibility=View.GONE}
+        shareCode=actionButton(sharing,"Share",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_send){
+            val s=TransferService.state(this)
+            val browser=s.optString("mode")=="Croc" && s.optBoolean("browserSend")
+            val value=if(browser)browserShareUrl(s) else shareValue(s)
+            if(value.isNotEmpty()){
+                val sendIntent=Intent(Intent.ACTION_SEND).apply{
+                    type="text/plain"
+                    putExtra(Intent.EXTRA_TEXT,value)
+                }
+                startActivity(Intent.createChooser(sendIntent,if(browser)"Share browser link" else "Share transfer code"))
+            }
+        }
+        actionButton(sharing,"Show QR",ButtonTone.SECONDARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_qr){showQr()}.apply{(layoutParams as LinearLayout.LayoutParams).marginEnd=0}
         sendToPairedDevice=actionButton(transfer,"Send to device",ButtonTone.INFO,ButtonSize.STANDARD,iconRes=R.drawable.ic_devices){openActiveOfferPeerPicker()}.apply{visibility=View.GONE}
+        detail=label(transfer,"").apply{setTextColor(ThemeTokens.textSecondary)}
+        bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=1000;transfer.addView(this,LinearLayout.LayoutParams(-1,dp(8)))}
+        relayNotice=label(transfer,"").apply{setTextColor(ThemeTokens.warningText)}
         pause=actionButton(transfer,"Pause",ButtonTone.WARNING,ButtonSize.STANDARD,iconRes=R.drawable.ic_stop){pendingBasicCrocSwitch=null;pendingBasicCrocSwitchToast="Trying backup route…";startService(Intent(this,TransferService::class.java).setAction(if(TransferService.state(this).optString("action")=="receive")"pause" else "stop"))}
         resumeButton=actionButton(transfer,"Resume",ButtonTone.PRIMARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_receive){showResume()}
         resend=actionButton(transfer,"Resend",ButtonTone.PRIMARY,ButtonSize.STANDARD,iconRes=R.drawable.ic_send){restoreSendPayload()}
@@ -1463,6 +1560,18 @@ class MainActivity:ComponentActivity() {
         }
         sendmeFallback=actionButton(transfer,"Use Sendme instead",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_globe){selectMode("Sendme");code.setText("");alert("Sendme selected. Ask the sender for its ticket, or select files and tap Share files.")}
         crocFallback=actionButton(transfer,"Use Croc instead",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_send){selectMode("Croc");code.setText("");alert("Croc selected. Ask the sender for a Croc code and enter it to receive.")}
+        tryWithEsmHint=label(transfer,"If the sender used DataBeam Basic, try adding -esm.",12f).apply{
+            setTextColor(ThemeTokens.textMuted);visibility=View.GONE
+        }
+        tryWithEsmButton=actionButton(transfer,"Try with -esm",ButtonTone.INFO,ButtonSize.SMALL,iconRes=R.drawable.ic_receive){
+            val raw=TransferService.state(this).optString("code").ifEmpty{code.text.toString().trim()}
+            if(raw.isNotEmpty()){
+                val nextCode=QrSharing.newEasySendMeCode(raw)
+                selectMode("EasySendMe")
+                setCodePreservingMeta(nextCode)
+                launch("receive",bypassEasyCache=true)
+            }
+        }.apply{visibility=View.GONE}
         freeSpaceButton=actionButton(transfer,"Free up space",ButtonTone.WARNING,ButtonSize.SMALL,iconRes=R.drawable.ic_trash){showStorageCleanup(true)}.apply{visibility=View.GONE}
         slowRelayCard=LinearLayout(this).apply{
             orientation=LinearLayout.VERTICAL
@@ -1491,8 +1600,8 @@ class MainActivity:ComponentActivity() {
         }
         historyPanel=card(layout).apply{visibility=View.GONE}
         val historyTabsRow=row(historyPanel)
-        historyReceiveTab=button(historyTabsRow,"Incoming"){historyDirection="receive";renderedHistorySignature="";refreshHistoryPanel(true)}
-        historySendTab=button(historyTabsRow,"Outgoing"){historyDirection="send";renderedHistorySignature="";refreshHistoryPanel(true)}
+        historyReceiveTab=button(historyTabsRow,"Receive"){historyDirection="receive";renderedHistorySignature="";refreshHistoryPanel(true)}
+        historySendTab=button(historyTabsRow,"Send"){historyDirection="send";renderedHistorySignature="";refreshHistoryPanel(true)}
         val historyFiltersRow=row(historyPanel).apply{(layoutParams as LinearLayout.LayoutParams).topMargin=dp(8)}
         this.historyFiltersRow=historyFiltersRow
         fun filterSpinner(labels:List<String>,onSelect:(Int)->Unit)=Spinner(this).apply{
@@ -1631,7 +1740,7 @@ class MainActivity:ComponentActivity() {
         if(raw.isEmpty())return null
         return if(selected=="Croc") {
             when {
-                isSend && raw.endsWith("esm",ignoreCase=true)->if(basic)"Choose a code that doesn't end with esm." else "Choose a Croc code that ends with something other than esm."
+                isSend && raw.endsWith("-esm",ignoreCase=true)->if(basic)"Choose a code that doesn't end with -esm." else "Choose a Croc code that ends with something other than -esm."
                 raw.codePointCount(0,raw.length)<7->if(basic)"Use at least 7 characters." else if(isSend)"Custom Croc code must be at least 7 characters." else "Croc code must be at least 7 characters."
                 else->null
             }
@@ -1670,6 +1779,15 @@ class MainActivity:ComponentActivity() {
         if(selectedMode()=="Croc" && sendKind=="text") message.text.isNotBlank() else sources.isNotEmpty()
     internal fun isSendReady():Boolean =
         sendCodeValidationError()==null && sendPayloadReady()
+    private fun updateSendCodeEsmChip(){
+        if(!::sendCodeEsmChip.isInitialized || !::sendCodeRow.isInitialized)return
+        val raw=sendCode.text.toString().trim()
+        val show=sendCodeRow.visibility==View.VISIBLE &&
+            selectedMode()=="EasySendMe" &&
+            raw.isNotEmpty() &&
+            !raw.endsWith("-esm",ignoreCase=true)
+        sendCodeEsmChip.visibility=if(show)View.VISIBLE else View.GONE
+    }
     private fun updateValidationAndPrimary(state:JSONObject?=null){
         if(!::primary.isInitialized)return
         val sendErr=sendCodeValidationError()
@@ -1783,7 +1901,7 @@ class MainActivity:ComponentActivity() {
         if(::selectionHeader.isInitialized)selectionHeader.visibility=if(empty)View.GONE else View.VISIBLE
         selectionList.visibility=if(empty)View.GONE else View.VISIBLE
         clearFiles.visibility=if(empty)View.GONE else View.VISIBLE
-        selection.text=if(empty)"No files selected" else "${sources.size} item(s) selected"
+        selection.text=if(empty)"No files selected" else "${sources.size} ${if(sources.size==1)"item" else "items"} selected"
         selectionList.removeAllViews()
         sources.forEach{uri->
             val name=sourceName(uri)
@@ -1983,6 +2101,7 @@ class MainActivity:ComponentActivity() {
         try{code.setText(value)}finally{applyingNormalizedInput=false}
     }
     private fun clearScannedLinkMeta(){
+        explicitCrocInputCode=""
         scannedPeerVpnCode=""
         scannedPakeCode="";scannedPakeMode=""
         scannedRelayCode="";scannedRelay="";scannedRelayFromBrowser=false
@@ -2046,7 +2165,7 @@ class MainActivity:ComponentActivity() {
         tone: ButtonTone,
         iconRes: Int?,
         external: Boolean,
-        accentColor: Int = transferAccent,
+        accentColor: Int = transferAccent ?: accent,
     ) {
         val heightDp = if (external) 48 else if (tone == ButtonTone.LINK) 36 else 40
         val radiusDp = if (external) ThemeTokens.BUTTON_RADIUS_DP + 2 else if (tone == ButtonTone.LINK) 0 else ThemeTokens.BUTTON_RADIUS_DP
@@ -2083,16 +2202,22 @@ class MainActivity:ComponentActivity() {
         if (external) {
             buttons.forEach { basicTransferActions.addView(it) }
             basicTransferActions.visibility = View.VISIBLE
-            styleTransferActionButton(pause, ButtonTone.WARNING, R.drawable.ic_stop, true)
+            styleTransferActionButton(pause, ButtonTone.GHOST, R.drawable.ic_stop, true)
             styleTransferActionButton(resumeButton, ButtonTone.PRIMARY, R.drawable.ic_receive, true)
             styleTransferActionButton(resend, ButtonTone.PRIMARY, R.drawable.ic_send, true)
             styleTransferActionButton(openReceived, ButtonTone.SUCCESS, R.drawable.ic_folder, true)
             styleTransferActionButton(endPaused, ButtonTone.DESTRUCTIVE, R.drawable.ic_stop, true)
         } else {
             basicTransferActions.visibility = View.GONE
-            val insertAt = transferCard.indexOfChild(clearTransferNote).coerceAtLeast(0)
-            buttons.forEachIndexed { idx, btn -> transferCard.addView(btn, insertAt + idx) }
-            styleTransferActionButton(pause, ButtonTone.WARNING, R.drawable.ic_stop, false)
+            val recoveryAnchor = listOf(sendmeFallback, crocFallback, tryWithEsmHint, tryWithEsmButton, freeSpaceButton)
+                .map { transferCard.indexOfChild(it) }
+                .filter { it >= 0 }
+                .minOrNull() ?: transferCard.indexOfChild(clearTransferNote).coerceAtLeast(0)
+            val primaryActions = listOf(pause, resumeButton, resend, openReceived, endPaused)
+            primaryActions.forEachIndexed { idx, btn -> transferCard.addView(btn, recoveryAnchor + idx) }
+            val clearAt = transferCard.indexOfChild(clearTransferNote).coerceAtLeast(0)
+            transferCard.addView(newTransfer, clearAt)
+            styleTransferActionButton(pause, ButtonTone.GHOST, R.drawable.ic_stop, false)
             styleTransferActionButton(resumeButton, ButtonTone.PRIMARY, R.drawable.ic_receive, false)
             styleTransferActionButton(resend, ButtonTone.PRIMARY, R.drawable.ic_send, false)
             styleTransferActionButton(openReceived, ButtonTone.SUCCESS, R.drawable.ic_folder, false)
@@ -2107,7 +2232,17 @@ class MainActivity:ComponentActivity() {
         transferAccent=color
         val textAccent=ThemeTokens.accentText(color)
         route.setTextColor(textAccent)
-        ticket.setTextColor(textAccent)
+        ticket.setTextColor(ink)
+        if(::ticketCaption.isInitialized)ticketCaption.setTextColor(textAccent)
+        if(::ticketCard.isInitialized){
+            ticketCard.background=android.graphics.drawable.GradientDrawable().apply{
+                setColor(ThemeTokens.bgInput)
+                cornerRadius=dp(12).toFloat()
+                setStroke(dp(2),color)
+            }
+        }
+        if(::copyCode.isInitialized)copyCode.applyTone(ButtonTone.PRIMARY,accentColor=color,iconRes=R.drawable.ic_copy,iconSizeDp=18)
+        if(::copyBrowserLink.isInitialized)copyBrowserLink.applyTone(ButtonTone.PRIMARY,accentColor=color,iconRes=R.drawable.ic_globe,iconSizeDp=18)
         val tint=tintOf(color)
         bar.progressTintList=tint
         bar.indeterminateTintList=tint
@@ -2232,12 +2367,13 @@ class MainActivity:ComponentActivity() {
         sendCodeRow.visibility=if(hideSendCode)View.GONE else View.VISIBLE
         sendCode.visibility=sendCodeRow.visibility
         clearSendCode.visibility=if(!hideSendCode && sendCode.text.isNotEmpty())View.VISIBLE else View.GONE
+        updateSendCodeEsmChip()
         clearReceiveCode.visibility=if(code.text.isNotEmpty())View.VISIBLE else View.GONE
         sendCodeActions.visibility=if(isBasic || hideSendCode)View.GONE else View.VISIBLE
         if(isBasic){
             sendRecent.visibility=View.GONE
             receiveRecent.visibility=View.GONE
-            saveLocation.visibility=View.GONE
+            saveLocation.visibility=View.VISIBLE
         }else{
             saveLocation.visibility=View.VISIBLE
             updateRecentVisibility(selected,hideSendCode)
@@ -2356,7 +2492,7 @@ class MainActivity:ComponentActivity() {
         val value=code.text.toString().trim()
         if(NativeBridge.hash(value).isNotEmpty()){clearScannedLinkMeta();selectMode("Sendme");code.setText(value);return}
         QrSharing.sendmeCommandTicket(value)?.let{ticket->clearScannedLinkMeta();selectMode("Sendme");code.setText(ticket);return}
-        QrSharing.crocCommandCode(value)?.let{crocCode->clearScannedLinkMeta();selectMode("Croc");code.setText(crocCode);return}
+        QrSharing.crocCommandCode(value)?.let{crocCode->clearScannedLinkMeta();explicitCrocInputCode=crocCode;selectMode("Croc");setCodePreservingMeta(crocCode);return}
         QrSharing.easySendMeCode(value)?.let{wireCode->clearScannedLinkMeta();selectMode("EasySendMe");code.setText(wireCode);return}
         if(QrSharing.looksLikeLink(value)){
             val parsed=QrSharing.parse(value,basic=AppSettings.isBasicProfile(this))
@@ -2398,7 +2534,7 @@ class MainActivity:ComponentActivity() {
         return QrSharing.shareQrValue(rawValue,saved.optString("mode"),saved.optBoolean("browserSend"),publicRelay,localVpn)
             .also{cachedBrowserUrlKey=key;cachedBrowserUrl=it}
     }
-    override fun onSaveInstanceState(out:Bundle){out.putString("autoCrocFallbackSession",autoCrocFallbackSession);out.putString("quickActionTargetTab",quickActionTargetTab);out.putString("historyDirection",historyDirection);out.putString("historyStatusFilter",historyStatusFilter.name);out.putString("historyEngineFilter",historyEngineFilter.name);out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putString("qrAutoHiddenSession",qrAutoHiddenSession);out.putBoolean("browserSend",browserSend);out.putBoolean("basicCustomCodeExpanded",basicCustomCodeExpanded);out.putString("inlineTransferDismissedSession",inlineTransferDismissedSession);pendingBasicCrocSwitch?.let{out.putString("pendingBasicCrocSwitch",it.toString());out.putString("pendingBasicCrocSwitchToast",pendingBasicCrocSwitchToast)};pairingState.saveReplacementState(out);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimeKeys",ArrayList(shareAttachmentMimes.keys));out.putStringArrayList("shareAttachmentMimeValues",ArrayList(shareAttachmentMimes.values.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("scannedPakeCode",scannedPakeCode);out.putString("scannedPakeMode",scannedPakeMode);out.putString("scannedRelayCode",scannedRelayCode);out.putString("scannedRelay",scannedRelay);out.putBoolean("scannedRelayFromBrowser",scannedRelayFromBrowser);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("openStorageCleanupWhenIdle",openStorageCleanupWhenIdle);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
+    override fun onSaveInstanceState(out:Bundle){out.putString("autoCrocFallbackSession",autoCrocFallbackSession);out.putString("quickActionTargetTab",quickActionTargetTab);out.putString("historyDirection",historyDirection);out.putString("historyStatusFilter",historyStatusFilter.name);out.putString("historyEngineFilter",historyEngineFilter.name);out.putString("clearedPayloadSession",clearedPayloadSession);out.putString("retainedCodeSession",retainedCodeSession);out.putString("activeSendSasToken",activeSendSasToken);out.putString("capturedSendSasSession",capturedSendSasSession);out.putString("answeredCrocSasKey",answeredCrocSasKey);out.putString("explicitCrocInputCode",explicitCrocInputCode);out.putString("qrAutoHiddenSession",qrAutoHiddenSession);out.putBoolean("browserSend",browserSend);out.putBoolean("basicCustomCodeExpanded",basicCustomCodeExpanded);out.putString("inlineTransferDismissedSession",inlineTransferDismissedSession);pendingBasicCrocSwitch?.let{out.putString("pendingBasicCrocSwitch",it.toString());out.putString("pendingBasicCrocSwitchToast",pendingBasicCrocSwitchToast)};pairingState.saveReplacementState(out);out.putBoolean("quickCrocRelayKeepLan",quickCrocRelayKeepLan);out.putString("shownSlowRelayPromptId",shownSlowRelayPromptId);quickActionReturn?.let{out.putString("quickActionReturn",it.toString())};out.putBoolean("broadcast",broadcastChoice.isChecked);out.putString("sendKind",sendKind);out.putBoolean("shareHasAlternate",shareHasAlternate);out.putString("shareAlternateText",shareAlternateText);out.putStringArrayList("shareAttachmentMimeKeys",ArrayList(shareAttachmentMimes.keys));out.putStringArrayList("shareAttachmentMimeValues",ArrayList(shareAttachmentMimes.values.map{it.orEmpty()}));out.putString("tab",tab);out.putString("modeName",selectedMode());out.putString("message",message.text.toString());out.putString("code",code.text.toString());out.putString("scannedPeerVpnCode",scannedPeerVpnCode);out.putString("scannedPakeCode",scannedPakeCode);out.putString("scannedPakeMode",scannedPakeMode);out.putString("scannedRelayCode",scannedRelayCode);out.putString("scannedRelay",scannedRelay);out.putBoolean("scannedRelayFromBrowser",scannedRelayFromBrowser);out.putString("pendingCrocRestartId",pendingCrocRestartId);out.putBoolean("openStorageCleanupWhenIdle",openStorageCleanupWhenIdle);out.putBoolean("reconnectDialogOpen",reconnectDialog?.isShowing==true);out.putBoolean("reconnectTicketMode",reconnectTicketMode);out.putString("reconnectInputText",reconnectInput?.text?.toString());out.putStringArrayList("sources",ArrayList(sources.map{it.toString()}));out.putString("crocHistoryId",crocHistoryId);out.putString("crocHistoryCode",crocHistoryInput?.text?.toString());super.onSaveInstanceState(out)}
     internal fun launch(
         action:String,
         overrideCode:String?=null,
@@ -2414,6 +2550,7 @@ class MainActivity:ComponentActivity() {
     ) {
         val state=TransferService.state(this)
         require(!configurationLocked(state)){"Stop or pause the active transfer first"}
+        val rawEnteredBeforeNormalize=if(action=="receive")code.text.toString().trim() else ""
         if(action=="receive")normalizeInput()
         val isBasic=AppSettings.isBasicProfile(this)
         val isBroadcastSend=selectedMode()=="Sendme" && broadcastChoice.isChecked
@@ -2440,7 +2577,7 @@ class MainActivity:ComponentActivity() {
         if(action=="send"){
             require(if(sendingText)message.text.isNotBlank() else sources.isNotEmpty()){if(sendingText)"Enter text to send" else "Select files or a folder"}
             if(effectiveMode=="Croc"){
-                require(!rawOutgoing.endsWith("esm",true)){if(isBasic)"Choose a code that doesn't end with esm." else "Choose a Croc code that ends with something other than esm."}
+                require(!rawOutgoing.endsWith("-esm",true)){if(isBasic)"Choose a code that doesn't end with -esm." else "Choose a Croc code that ends with something other than -esm."}
                 if(rawOutgoing.isNotEmpty())require(rawOutgoing.codePointCount(0,rawOutgoing.length)>=7){if(isBasic)"Use at least 7 characters." else "Custom Croc code must be at least 7 characters."}
             }
             if(effectiveMode=="EasySendMe" && rawOutgoing.isNotEmpty()){
@@ -2597,6 +2734,19 @@ class MainActivity:ComponentActivity() {
             else -> customRelayConfig?.second.orEmpty()
         }
         val c=JSONObject().put("id",UUID.randomUUID().toString()).put("mode",effectiveMode).put("action",action).put("code",if(effectiveMode=="Sendme") "" else if(action=="send")outgoingCode else entered).put("ticket",if(effectiveMode=="Sendme")entered else "").put("text",if(sendingText)message.text.toString() else "").put("uris",JSONArray(if(action=="send" && !sendingText)sources.map{it.toString()} else emptyList<String>())).put("payloadNames",JSONArray(if(action!="send")emptyList<String>() else if(sendingText)listOf("Text") else sources.map{sourceName(it)})).put("relay",effectiveRelay).put("relayPassword",effectiveRelayPassword).put("directWifiUsesCustomRelay",directHotspotUsesCustomRelay).put("localOnly",localOnly && !hasDirectLanIp).put("broadcast",action=="send" && effectiveMode=="Sendme" && broadcastChoice.isChecked).put("confirmSas",confirmSas)
+        val allowEsmProbe=action=="receive" &&
+            effectiveMode=="Croc" &&
+            !localOnly &&
+            !hasDirectLanIp &&
+            !directHotspotJoin &&
+            browserPublicRelay==null &&
+            effectiveRelay.isEmpty() &&
+            !(scannedRelay.isNotEmpty() && scannedRelayCode==entered) &&
+            explicitCrocInputCode!=entered &&
+            rawEnteredBeforeNormalize==entered &&
+            QrSharing.crocCommandCode(rawEnteredBeforeNormalize)==null &&
+            CrocResumeTimeout.canProbeEsmFallback(entered,RelayRecovery.esmRelays)
+        if(allowEsmProbe)c.put("allowEsmProbe",true)
         if(hasDirectLanIp)c.put("directLanIp",directLanIp)
         if(action=="send" && effectiveMode=="Croc" && !browserSend && !localOnly && confirmSas && activeSendSasToken.isNotEmpty()){
             c.put("crocSasResumeToken",activeSendSasToken)
@@ -3056,10 +3206,16 @@ class MainActivity:ComponentActivity() {
         val progress=if(m.total>0 || s.optInt("filesTotal")>0)"${m.percentText} · ${ProgressEvents.size(m.done)} of ${ProgressEvents.size(m.total)}" else if(s.has("percent"))"${m.percentText} · ${s.optString("progress")}" else s.optString("progress")
         val rate=if(running && m.speed>0)"${ProgressEvents.size(m.speed.toLong())}/s"+ (ProgressEvents.eta(m.done,m.total,m.speed)?.let{" · $it left"} ?: "") else ""
         val files=if(s.optInt("filesTotal")>0)"${s.optInt("filesDone")} / ${s.optInt("filesTotal")} files" else ""
+        val waitingForReceiver=running && !receiving && s.optString("phase")=="Waiting for receiver" && !s.optBoolean("troubleshooting")
         // A13: bound the detail text (was every payload name, unbounded).
         val names=s.optJSONArray("payloadNames")?.let{a->
-            val shown=(0 until minOf(a.length(),6)).joinToString("\n"){a.optString(it)}
-            if(a.length()>6)"$shown\n… and ${a.length()-6} more" else shown
+            if(waitingForReceiver && a.length()>1){
+                val first=a.optString(0)
+                if(m.total>0)"$first + ${a.length()-1} more · ${ProgressEvents.size(m.total)}" else "$first + ${a.length()-1} more"
+            } else {
+                val shown=(0 until minOf(a.length(),6)).joinToString("\n"){a.optString(it)}
+                if(a.length()>6)"$shown\n… and ${a.length()-6} more" else shown
+            }
         }.orEmpty()
         val skipped=if(isBasic)"" else s.optInt("skippedDuplicateFiles").takeIf{it>0}?.let{if(it==1)"Skipped 1 identical file" else "Skipped $it identical files"}.orEmpty()
         val batteryHint=if(
@@ -3070,18 +3226,22 @@ class MainActivity:ComponentActivity() {
             s.optString("phase") in listOf("Waiting for receiver","Waiting for sender","Finding sender") &&
             !unrestricted()
         )"If the screen turned off, open Settings → Battery and choose Unrestricted." else ""
+        val esmFallbackTip=TransferLabels.esmFallbackNotice(s).orEmpty()
         setTextIfChanged(detail,if(isBasic){
-            if(s.optString("status")=="complete")listOf(names,TransferLabels.basicMessage(s),TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n")
+            if(s.optString("status")=="complete")listOf(names,TransferLabels.basicMessage(s),esmFallbackTip,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n")
+            else if(waitingForReceiver)listOf(TransferLabels.basicMessage(s),names).filter{it.isNotEmpty()}.joinToString("\n")
             else listOf(TransferLabels.basicMessage(s),names,progress,rate).filter{it.isNotEmpty()}.joinToString("\n")
-        }else if(s.optString("status")=="complete")listOf(names,skipped,TransferLabels.message(s),TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n")
+        }else if(s.optString("status")=="complete")listOf(names,skipped,TransferLabels.message(s),esmFallbackTip,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n")
+            else if(waitingForReceiver)listOf(TransferLabels.message(s,showedRetainedSelection),names,skipped).filter{it.isNotEmpty()}.joinToString("\n")
             else listOf(TransferLabels.message(s,showedRetainedSelection),batteryHint,names,skipped,progress,files,rate,TransferTiming.elapsedText(s),TransferTiming.averageText(s)).filter{it.isNotEmpty()}.joinToString("\n"))
         bar.isIndeterminate=running && m.total==0L && !s.has("percent") && s.optInt("filesTotal")==0
         bar.progress=m.permille
-        bar.visibility=if(running || paused || stopping || s.optString("status")=="stopped")View.VISIBLE else View.GONE
+        bar.visibility=if(!waitingForReceiver && (running || paused || stopping || s.optString("status")=="stopped"))View.VISIBLE else View.GONE
         val locked=configurationLocked(s)
         lockConfiguration(locked,s)
         layoutTransferActions(isBasic)
-        pause.visibility=if(running || stopping)View.VISIBLE else View.GONE;pause.isEnabled=!stopping;pause.text=if(receiving)"Pause" else if(isBasic)"Cancel" else "Stop sharing"
+        pause.visibility=if(running || stopping)View.VISIBLE else View.GONE;pause.isEnabled=!stopping
+        pause.text=if(stopping){if(receiving)"Pausing…" else if(isBasic)"Cancelling…" else "Stopping…"} else {if(receiving)"Pause" else if(isBasic)"Cancel" else "Stop sharing"}
         resumeButton.visibility=if(paused && receiving && (!isBasic || s.optString("status")=="paused" || TransferLabels.isResumableBasicError(s)))View.VISIBLE else View.GONE
         resumeButton.text=if(isBasic)"Continue" else "Resume"
         resend.visibility=if(TransferLabels.canResend(s))View.VISIBLE else View.GONE
@@ -3093,25 +3253,57 @@ class MainActivity:ComponentActivity() {
         clearTransferNote.visibility=if(isBasic)View.GONE else newTransfer.visibility
         clearTransferNote.text="Clears this card. Saved files and history remain."
         val browserSendActive=running && !receiving && s.optString("mode")=="Croc" && s.optBoolean("browserSend")
-        setTextIfChanged(ticket,if(running && !receiving && !s.optBoolean("troubleshooting")) {
+        val showShareHero=running && !receiving && !s.optBoolean("troubleshooting") && (waitingForReceiver || TransferLabels.broadcast(s) || browserSendActive)
+        val rawShareValue=if(showShareHero) {
             if(browserSendActive) s.optString("code").takeIf{it.isNotEmpty()}?.let{browserShareUrl(s)}.orEmpty()
             else s.optString(if(s.optString("mode")=="Sendme")"ticket" else "code")
-        } else "")
-        ticket.visibility=if(ticket.text.isNotEmpty())View.VISIBLE else View.GONE
-        esmCodeNote.visibility=if(ticket.text.isNotEmpty() && s.optString("mode")=="EasySendMe")View.VISIBLE else View.GONE
-        sharing.visibility=if(running && !receiving && ticket.text.isNotEmpty())View.VISIBLE else View.GONE
-        sendToPairedDevice.visibility=if(running && !receiving && !browserSendActive && ticket.text.isNotEmpty() && !s.optBoolean("troubleshooting") && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF)View.VISIBLE else View.GONE
+        } else ""
+        val isLongShare=rawShareValue.length>64 && !browserSendActive
+        setTextIfChanged(ticket,if(isLongShare)rawShareValue.take(28)+"…"+rawShareValue.takeLast(14) else rawShareValue)
+        if(rawShareValue.isNotEmpty()){
+            ticket.typeface=android.graphics.Typeface.MONOSPACE
+            ticket.textSize=when{
+                browserSendActive -> 13f
+                isLongShare -> 13f
+                rawShareValue.length<=22 -> 22f
+                rawShareValue.length<=30 -> 18f
+                else -> 15f
+            }
+            ticket.letterSpacing=if(browserSendActive || isLongShare)0f else 0.04f
+            ticket.gravity=if(browserSendActive || isLongShare)Gravity.START else Gravity.CENTER_HORIZONTAL
+            ticketCaption.text=when{
+                browserSendActive -> "Share this link"
+                isLongShare && !isBasic -> "Share this ticket"
+                isLongShare -> "Share this code (long — tap Copy or QR)"
+                else -> "Share this code"
+            }
+        }
+        ticketCard.visibility=if(rawShareValue.isNotEmpty())View.VISIBLE else View.GONE
+        ticket.visibility=ticketCard.visibility
+        esmCodeNote.text=if(s.optString("mode")=="EasySendMe")"Only works with DataBeam apps · tap to copy" else "Tap to copy"
+        esmCodeNote.visibility=if(rawShareValue.isNotEmpty() && !browserSendActive)View.VISIBLE else View.GONE
+        sharing.visibility=if(rawShareValue.isNotEmpty())View.VISIBLE else View.GONE
+        sendToPairedDevice.visibility=if(rawShareValue.isNotEmpty() && !browserSendActive && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF)View.VISIBLE else View.GONE
         copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE
-        copyBrowserLink.visibility=if(browserSendActive && !s.optBoolean("troubleshooting"))View.VISIBLE else View.GONE
-        if(!running || receiving || ticket.text.isEmpty() || s.optBoolean("troubleshooting")){
+        copyBrowserLink.visibility=if(browserSendActive)View.VISIBLE else View.GONE
+        shareCode.visibility=if(rawShareValue.isNotEmpty())View.VISIBLE else View.GONE
+        if(!running || receiving || rawShareValue.isEmpty() || s.optBoolean("troubleshooting")){
             qrDialog?.dismiss();qrDialog=null
         } else if(TransferLabels.shouldAutoHideQr(s) && qrAutoHiddenSession!=s.optString("id")){
             qrAutoHiddenSession=s.optString("id")
             qrDialog?.dismiss();qrDialog=null
         }
-        relayNotice.text=if(isBasic)"" else s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
+        relayNotice.text=if(isBasic || esmFallbackTip.isNotEmpty())"" else s.optString("relayNotice");relayNotice.visibility=if(relayNotice.text.isEmpty())View.GONE else View.VISIBLE
         sendmeFallback.visibility=if(!isBasic && s.optBoolean("suggestSendme"))View.VISIBLE else View.GONE;sendmeFallback.isEnabled=!locked
         crocFallback.visibility=if(!isBasic && s.optBoolean("suggestCroc"))View.VISIBLE else View.GONE;crocFallback.isEnabled=!locked
+        val hasCustomRelay=AppSettings.relay(this).isNotEmpty()
+        val enteredForEsm=s.optString("code").ifEmpty{code.text.toString().trim()}
+        val showTryWithEsm=!running && !stopping && !s.optBoolean("connectionRetained") &&
+            TransferLabels.canOfferTryWithEsm(s,isBasic,hasCustomRelay,enteredForEsm) &&
+            QrSharing.crocCommandCode(enteredForEsm)==null
+        tryWithEsmHint.visibility=if(showTryWithEsm)View.VISIBLE else View.GONE
+        tryWithEsmButton.visibility=if(showTryWithEsm)View.VISIBLE else View.GONE
+        tryWithEsmButton.isEnabled=!locked
         val showLowSpace=!running && !stopping && isLowStorageError(s.optString("message"))
         freeSpaceButton.visibility=if(showLowSpace)View.VISIBLE else View.GONE;freeSpaceButton.isEnabled=!locked
         val showBasicSlow=isBasic && running && !s.optBoolean("broadcast") && s.optBoolean("slowRelayCrocHint") && !SlowRelayAdvisor.isHighProgress(s)
@@ -3142,7 +3334,7 @@ class MainActivity:ComponentActivity() {
         }
         val replacement=s.optString("codeRevision");if(replacement.isNotEmpty() && replacement!=lastReplacement){qrDialog?.dismiss();qrDialog=null;lastReplacement=replacement}
         openReceived.visibility=if(receiving && s.optString("status")=="complete" && ((s.optJSONObject("published")?.length() ?: 0)>0 || (s.optJSONObject("publishedDirectories")?.length() ?: 0)>0))View.VISIBLE else View.GONE
-        openReceived.text=if(isBasic)"Open" else "Open folder"
+        openReceived.text="Open folder"
         if(isBasic){
             val newPrimary=openReceived.visibility!=View.VISIBLE && resumeButton.visibility!=View.VISIBLE && resend.visibility!=View.VISIBLE && endPaused.visibility!=View.VISIBLE
             val toneKey="$newPrimary|$transferAccent"
@@ -3159,7 +3351,7 @@ class MainActivity:ComponentActivity() {
             receivedTextValue.splitToSequence(whitespaceRegex).map{it.trim('"','\'','`')}.firstOrNull{it.startsWith("blob") && NativeBridge.hash(it).isNotEmpty()}.orEmpty()
         } else if(receiving)detectedTextTicket else {lastScannedReceivedText="";""}
         receiveTextTicket.visibility=if(detectedTextTicket.isNotEmpty() && !running && !stopping)View.VISIBLE else View.GONE
-        receiveTextTicket.text=if(isBasic)"Receive" else "Receive with Sendme"
+        receiveTextTicket.text=if(isBasic)"Download files" else "Receive with Sendme"
         if(isBasic){
             val panelsKey="$tab|${s.optString("id")}|${s.optString("status")}|${isInlineTransferVisible()}"
             if(panelsKey!=lastBasicPanelsKey){

@@ -26,13 +26,13 @@ impl DataBeamApp {
                             UiMode::Basic,
                             "Basic",
                             &[("Recommended default", EAZYSENDME_COLOR)][..],
-                            "Send and receive files or text in a few clicks with opinionated defaults. Uses DataBeam codes for sending files, and Croc codes for sending text.",
+                            "Send and receive files or text in a few clicks with smart defaults. Uses simple codes for sending files and text.",
                             true,
                         ),
                         (
                             UiMode::Advanced,
                             "Advanced",
-                            &[("Croc", CROC_COLOR), ("Iroh Sendme", SENDME_COLOR)][..],
+                            &[("Croc", CROC_COLOR), ("Sendme", SENDME_COLOR)][..],
                             "Exposes all engines (Croc, Sendme, EasySendMe) and options including routing, custom relays, 2FA code words, and diagnostics.",
                             false,
                         ),
@@ -1061,7 +1061,7 @@ impl DataBeamApp {
                         }
 
                         ui.label(
-                            RichText::new("At least 7 characters; cannot end with esm.")
+                            RichText::new("At least 7 characters; cannot end with -esm.")
                                 .size(10.0)
                                 .color(p.text_muted),
                         );
@@ -1269,6 +1269,24 @@ impl DataBeamApp {
             ui.add_space(8.0);
         }
         section_header_icon(ui, UiIcon::Send, "Send");
+        if self.transfer_state == TransferState::Running {
+            ui.add_space(4.0);
+            self.show_transfer_status(ui);
+            ui.add_space(6.0);
+            let croc_text_mode = self.selected_tool == SelectedTool::Croc && self.croc_text_mode;
+            card_frame(ui, |ui| {
+                if croc_text_mode {
+                    ui.label(RichText::new("Text message").size(12.0).color(p.text_secondary));
+                } else {
+                    let count = self.send_items.len();
+                    let word = if count == 1 { "item" } else { "items" };
+                    let total = self.total_size();
+                    let size_txt = if total > 0 { format!(" · {}", format_file_size(total)) } else { String::new() };
+                    ui.label(RichText::new(format!("{count} {word}{size_txt}")).size(12.0).color(p.text_secondary));
+                }
+            });
+            return;
+        }
         if is_basic {
             if self.transfer_state == TransferState::Idle
                 && !self.croc_text_mode
@@ -1313,7 +1331,7 @@ impl DataBeamApp {
                             self.selected_tool = if group_share { SelectedTool::Sendme } else { SelectedTool::EazySendme };
                         }
                         if self.basic_broadcast_mode {
-                            ui.label(RichText::new("Anyone with this code can download until you tap Cancel.").size(11.0).color(p.text_muted));
+                            ui.label(RichText::new("Anyone with this code can download until you click Cancel.").size(11.0).color(p.text_muted));
                         }
                     }
                 });
@@ -1380,7 +1398,8 @@ impl DataBeamApp {
                 }
                 if self.basic_custom_code_expanded {
                     ui.add_space(4.0);
-                    let code_buf = if self.selected_tool == SelectedTool::Croc {
+                    let is_croc = self.selected_tool == SelectedTool::Croc;
+                    let code_buf = if is_croc {
                         &mut self.croc_custom_code
                     } else {
                         &mut self.eazysendme_custom_code
@@ -1393,6 +1412,25 @@ impl DataBeamApp {
                                 .desired_width(220.0)
                                 .hint_text("Custom code (optional)"),
                         ).changed();
+                        let trimmed = code_buf.trim();
+                        if !is_croc
+                            && !trimmed.is_empty()
+                            && !crate::backend::has_easy_sendme_wire_suffix(trimmed)
+                        {
+                            egui::Frame::new()
+                                .fill(p.bg_button_muted)
+                                .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(3.0)
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("-esm")
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                });
+                        }
                         if !code_buf.is_empty()
                             && accent_icon_button(ui, UiIcon::Close, p.bg_clear_btn, Vec2::new(24.0, 22.0), "Clear code").clicked()
                         {
@@ -1400,6 +1438,25 @@ impl DataBeamApp {
                             changed = true;
                         }
                     });
+                    let trimmed = code_buf.trim();
+                    if !trimmed.is_empty() {
+                        let err = if is_croc {
+                            if trimmed.to_ascii_lowercase().ends_with("-esm") {
+                                Some("Choose a code that doesn't end with -esm.")
+                            } else if trimmed.chars().count() < 7 {
+                                Some("Use at least 7 characters.")
+                            } else {
+                                None
+                            }
+                        } else if easy_sendme_code(&new_easy_sendme_code(trimmed)).is_none() {
+                            Some("Use at least 7 characters with no spaces.")
+                        } else {
+                            None
+                        };
+                        if let Some(msg) = err {
+                            ui.label(RichText::new(msg).size(10.0).color(p.warning_text));
+                        }
+                    }
                     if changed {
                         self.mark_settings_dirty();
                     }
@@ -1543,7 +1600,7 @@ impl DataBeamApp {
                         if !send_locked
                             && accent_button_sized(
                                 ui,
-                                "Clear All",
+                                "Clear all",
                                 p.bg_clear_btn,
                                 Vec2::new(70.0, 24.0),
                             )
@@ -1797,7 +1854,7 @@ impl DataBeamApp {
                         SelectedTool::EazySendme => (
                             EAZYSENDME_COLOR,
                             format!(
-                                "EasySendMe{}",
+                                "Send{}",
                                 if self.send_items.len() > 1 {
                                     format!(" {} items", self.send_items.len())
                                 } else {
@@ -1820,13 +1877,6 @@ impl DataBeamApp {
                         self.start_send(false);
                     }
                 });
-                if !code_valid && (is_basic || self.selected_tool == SelectedTool::EazySendme) {
-                    ui.label(
-                        RichText::new(if is_basic { "Use at least 7 characters." } else { "Code too short (min 7 chars)" })
-                            .color(p.error_text)
-                            .size(10.0),
-                    );
-                }
             }
             TransferState::Running => {
                 self.show_transfer_status(ui);
@@ -1837,7 +1887,7 @@ impl DataBeamApp {
                 let accent = self.engine_color();
                 if accent_button_sized(
                     ui,
-                    if is_basic { "New transfer" } else { "New Transfer" },
+                    "New transfer",
                     accent,
                     Vec2::new(130.0, 32.0),
                 )
@@ -1866,11 +1916,12 @@ impl DataBeamApp {
                     {
                         self.retry_send(false);
                     }
-                    if accent_button_sized(
+                    if tone_button(
                         ui,
                         if is_basic { "New transfer" } else { "New" },
-                        accent,
-                        Vec2::new(if is_basic { 120.0 } else { 86.0 }, 32.0),
+                        None,
+                        SemanticTone::Ghost,
+                        ButtonSize::Standard,
                     )
                     .clicked()
                     {
@@ -1979,23 +2030,32 @@ impl DataBeamApp {
                             self.easy_receive_attempt = EasyReceiveAttempt::New;
                         }
                     }
-                    if ui
-                        .add_enabled(
-                            !running,
-                            egui::TextEdit::singleline(&mut self.receive_code)
-                                .id(egui::Id::new("receive_code_input"))
-                                .hint_text(hint)
-                                .desired_width(ui.available_width())
-                                .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
-                        )
-                        .changed()
-                    {
+                    let code_resp = ui.add_enabled(
+                        !running,
+                        egui::TextEdit::singleline(&mut self.receive_code)
+                            .id(egui::Id::new("receive_code_input"))
+                            .hint_text(hint)
+                            .desired_width(ui.available_width())
+                            .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
+                    );
+                    if code_resp.changed() {
                         if matches!(self.transfer_state, TransferState::Failed(_)) {
-                            self.eazy_next_retry_time = None;
-                            self.eazy_retry_count = 0;
+                            self.reset_transfer();
                         }
                         if matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_)) {
                             self.easy_receive_attempt = EasyReceiveAttempt::New;
+                        }
+                    }
+                    if !running
+                        && !self.receive_code.trim().is_empty()
+                        && code_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                        if matches!(self.transfer_state, TransferState::Failed(_)) {
+                            self.retry_receive(false);
+                        } else {
+                            self.start_receive(false);
                         }
                     }
                 });
@@ -2026,8 +2086,7 @@ impl DataBeamApp {
                             if code != self.receive_code {
                                 self.receive_code = code;
                                 if matches!(self.transfer_state, TransferState::Failed(_)) {
-                                    self.eazy_next_retry_time = None;
-                                    self.eazy_retry_count = 0;
+                                    self.reset_transfer();
                                 }
                                 if matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_)) {
                                     self.easy_receive_attempt = EasyReceiveAttempt::New;
@@ -2315,37 +2374,73 @@ impl DataBeamApp {
             }
             TransferState::Failed(_) => {
                 self.show_transfer_status(ui);
+                let offer_try_esm = self.can_offer_try_with_esm(is_basic);
+                if offer_try_esm {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("If the sender used DataBeam Basic, try adding -esm.")
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
+                }
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let accent = if is_basic { EAZYSENDME_COLOR } else { self.engine_color() };
                     if matches!(&self.transfer_state, TransferState::Failed(msg) if Self::is_low_storage_error(msg)) {
                         if tone_button(ui, "Free up space", Some(UiIcon::Trash), SemanticTone::Warning, ButtonSize::Small).clicked() {
                             self.start_manual_storage_cleanup(ui.ctx());
                         }
                     }
+                    if offer_try_esm
+                        && accent_button_sized(
+                            ui,
+                            "Try with -esm",
+                            accent,
+                            Vec2::new(112.0, 32.0),
+                        )
+                        .clicked()
+                    {
+                        let next_code = new_easy_sendme_code(self.receive_code.trim());
+                        self.reset_transfer();
+                        self.receive_code = next_code;
+                        self.start_receive(false);
+                    }
                     if accent_button_sized(
                         ui,
-                        if is_basic { "New transfer" } else { "New" },
+                        if is_basic {
+                            "Try again"
+                        } else if matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_)) {
+                            "Get fresh ticket"
+                        } else {
+                            "Retry"
+                        },
                         accent,
-                        Vec2::new(if is_basic { 120.0 } else { 86.0 }, 32.0),
+                        Vec2::new(
+                            if is_basic {
+                                96.0
+                            } else if matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_)) {
+                                130.0
+                            } else {
+                                92.0
+                            },
+                            32.0,
+                        ),
+                    )
+                    .clicked()
+                    {
+                        self.retry_receive(false);
+                    }
+                    if tone_button(
+                        ui,
+                        if is_basic { "New transfer" } else { "New" },
+                        None,
+                        SemanticTone::Ghost,
+                        ButtonSize::Standard,
                     )
                     .clicked()
                     {
                         self.reset_transfer();
                         self.receive_code.clear();
-                    }
-                    if self.selected_tool != SelectedTool::Croc {
-                        let fresh_ticket = matches!(self.easy_receive_attempt, EasyReceiveAttempt::NeedsFreshTicket(_));
-                        let (label, width) = if is_basic {
-                            ("Try again", 96.0)
-                        } else if fresh_ticket {
-                            ("Get fresh ticket", 130.0)
-                        } else {
-                            ("Retry", 92.0)
-                        };
-                        if accent_button_sized(ui, label, accent, Vec2::new(width, 32.0)).clicked() {
-                            self.retry_receive(false);
-                        }
                     }
                 });
             }
@@ -2450,12 +2545,7 @@ impl DataBeamApp {
                             TransferPhase::EazyWaitingForPeer => "Waiting for peer (Sendme)…",
                         };
                         ui.horizontal_wrapped(|ui| {
-                            let phase = (self.animation_time * 3.0) as usize % 4;
-                            ui.label(
-                                RichText::new(["◐", "◓", "◑", "◒"][phase])
-                                    .color(text_accent)
-                                    .monospace(),
-                            );
+                            widgets::busy_arc(ui, self.animation_time, text_accent);
                             ui.label(RichText::new(status_text).color(text_accent).strong().size(13.0));
 
                             if let Some(start) = self.transfer_start_time {
@@ -2521,10 +2611,6 @@ impl DataBeamApp {
                             croc_progress_panel(ui, &panel, accent);
                         } else if self.transfer_phase == TransferPhase::Transferring {
                             animated_progress_bar(ui, effective_progress, accent);
-                        } else {
-                            // Keep a static track while waiting/preparing; at ~3 Hz
-                            // repaints a sliding bar looks choppy.
-                            animated_progress_bar(ui, 0.0, accent);
                         }
                         let pct_text = format!("{:>5.1}%", effective_progress * 100.0);
                         if !panel_active {
@@ -2555,10 +2641,9 @@ impl DataBeamApp {
                                 }
                                 if total > 0 {
                                     ui.label(
-                                        RichText::new(format!("Total: {:>9}", format_file_size(total)))
+                                        RichText::new(format!("Total: {}", format_file_size(total)))
                                             .size(10.0)
-                                            .color(p.text_muted)
-                                            .monospace(),
+                                            .color(p.text_muted),
                                     );
                                 }
                             }
@@ -2607,19 +2692,21 @@ impl DataBeamApp {
                         let transfer_word = if active == 1 { "person" } else { "people" };
                         let status_line = if is_basic {
                             match self.transfer_phase {
-                                TransferPhase::Preparing => "Preparing...",
+                                TransferPhase::Preparing => "Preparing…",
                                 TransferPhase::Transferring if active > 0 => "Sharing with multiple people",
-                                _ => "Anyone with this code can download until you tap Cancel.",
+                                _ => "Anyone with this code can download until you click Cancel.",
                             }
                         } else {
                             match self.transfer_phase {
-                                TransferPhase::Preparing => "Preparing broadcast session...",
+                                TransferPhase::Preparing => "Preparing broadcast session…",
                                 TransferPhase::Transferring if active > 0 => "Broadcast mode active",
-                                _ => "Broadcast mode waiting for receivers...",
+                                _ => "",
                             }
                         };
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(status_line).size(10.0).color(p.text_secondary));
+                            if !status_line.is_empty() {
+                                ui.label(RichText::new(status_line).size(10.0).color(p.text_secondary));
+                            }
                             ui.label(
                                 RichText::new(if is_basic {
                                     format!("{active} {transfer_word} downloading")
@@ -2699,6 +2786,16 @@ impl DataBeamApp {
                             }
                         }
                     });
+                    if let Some(wait_secs) = self.esm_fallback_wait_secs {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Tip: You left out -esm, which added ~{wait_secs}s of waiting. Include -esm next time to connect right away."
+                            ))
+                            .size(11.0)
+                            .color(p.warning_text),
+                        );
+                    }
                 }
                 TransferState::Failed(e) => {
                     ui.horizontal_wrapped(|ui| {
@@ -2767,7 +2864,7 @@ impl DataBeamApp {
                     let msg = if slow_done > 0 {
                         "Transfer is slow on this connection. Switching restarts from the beginning — ask the sender only if you want to start over."
                     } else {
-                        "Transfer is slow on this connection. Ask the sender to tap Try faster route and share the new code."
+                        "Transfer is slow on this connection. Ask the sender to click Try faster route and share the new code."
                     };
                     ui.label(RichText::new(msg).color(p.warning_text).size(12.0));
                 }
@@ -2795,28 +2892,35 @@ impl DataBeamApp {
             }
             }
             // Code/ticket — only an active sender shares a code. Receiving already knows it,
-            // dead/completed/cancelled sends cannot accept connections, and a Croc sender only
-            // shows it once past the Preparing phase.
+            // dead/completed/cancelled sends cannot accept connections, and a Croc/EasySendMe
+            // sender only shows it once past the preparing/ticket-publish phase.
             let show_code = self.transfer_code.is_some()
                 && self.transfer_state == TransferState::Running
                 && self.active_transfer_is_send()
-                && !(self.selected_tool == SelectedTool::Croc
-                    && self.transfer_phase == TransferPhase::Preparing);
+                && !matches!(
+                    (self.selected_tool, self.transfer_phase),
+                    (SelectedTool::Croc, TransferPhase::Preparing)
+                        | (SelectedTool::EazySendme, TransferPhase::EazySharingTicket)
+                );
             if show_code {
                 if let Some(code) = &self.transfer_code.clone() {
                     ui.add_space(6.0);
-                        let (label, color) = if is_basic {
-                            ("Share this code:", EAZYSENDME_COLOR)
-                        } else {
-                            match self.selected_tool {
-                                SelectedTool::Croc => ("Share this code:", CROC_COLOR),
-                                SelectedTool::Sendme => ("Share this ticket:", SENDME_COLOR),
-                                SelectedTool::EazySendme => ("EasySendMe code:", EAZYSENDME_COLOR),
-                            }
-                        };
                     let browser_send = self.selected_tool == SelectedTool::Croc
                         && self.croc_browser_send
                         && self.active_transfer_is_send();
+                    let is_long_ticket = !browser_send && code.chars().count() > 64;
+                    let (label, color) = if is_basic {
+                        (
+                            if is_long_ticket { "Share this ticket:" } else { "Share this code:" },
+                            EAZYSENDME_COLOR,
+                        )
+                    } else {
+                        match self.selected_tool {
+                            SelectedTool::Croc => ("Share this code:", CROC_COLOR),
+                            SelectedTool::Sendme => ("Share this ticket:", SENDME_COLOR),
+                            SelectedTool::EazySendme => ("EasySendMe code:", EAZYSENDME_COLOR),
+                        }
+                    };
                     let browser_link = browser_send.then(|| {
                         qr_payload_for_transfer(
                             self.selected_tool,
@@ -2836,10 +2940,31 @@ impl DataBeamApp {
                         display_value,
                         color,
                         !is_basic && self.selected_tool == SelectedTool::EazySendme && self.active_transfer_is_send(),
-                        !browser_send,
+                        true,
                     ) {
-                        self.show_toast("Code copied".to_string(), SUCCESS);
+                        self.show_toast(
+                            if browser_send {
+                                "Link copied"
+                            } else if is_long_ticket {
+                                "Ticket copied"
+                            } else {
+                                "Code copied"
+                            }
+                            .to_string(),
+                            SUCCESS,
+                        );
                     }
+                    ui.add_space(4.0);
+                    let guidance = if browser_send {
+                        "Open this link in any web browser on the other device."
+                    } else if is_long_ticket {
+                        "Copy or scan QR — too long to read aloud."
+                    } else if is_basic {
+                        "Read this code aloud, click Copy, or scan QR in DataBeam -> Receive."
+                    } else {
+                        "Enter this code in DataBeam -> Receive on the other device, or scan QR."
+                    };
+                    ui.label(RichText::new(guidance).size(11.0).color(p.text_secondary));
                     if self.selected_tool == SelectedTool::EazySendme {
                         ui.label(
                             RichText::new("Only works with DataBeam apps.")
@@ -2849,13 +2974,10 @@ impl DataBeamApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if tone_button(ui, "Show QR", Some(UiIcon::Qr), SemanticTone::Info, ButtonSize::Small)
+                        if tone_button(ui, "Show QR", Some(UiIcon::Qr), SemanticTone::Secondary, ButtonSize::Small)
                             .clicked()
                         {
                             wants_show_qr = true;
-                        }
-                        if let Some(link) = &browser_link {
-                            self.copy_browser_link_button(ui, link, color);
                         }
                     });
                     if self.active_transfer_is_send() && !browser_send {

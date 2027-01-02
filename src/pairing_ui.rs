@@ -177,6 +177,13 @@ pub(crate) enum PairingModalState {
     HostConfirm { session_id: String, peer_name: String, confirm_code: String },
     JoinEntry { code_input: String, error: Option<String>, connecting: bool },
     JoinConfirm { peer_name: String, confirm_code: String },
+    SaveAs {
+        peer_id: String,
+        original_name: String,
+        nickname_input: String,
+        error: Option<String>,
+        duplicate_hint: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -195,6 +202,9 @@ pub(crate) struct PairingUiState {
     pub(crate) last_snapshot_at: Option<Instant>,
     pub(crate) modal: Option<PairingModalState>,
     pub(crate) reset_confirm_open: bool,
+    pub(crate) rename_peer_id: Option<String>,
+    pub(crate) rename_input: String,
+    pub(crate) rename_error: Option<String>,
     pub(crate) incoming_queue: VecDeque<IncomingOfferPrompt>,
     pub(crate) accepted_offer_keys: VecDeque<(String, String, Instant)>,
     pub(crate) pending_offer_target: Option<PendingOfferTarget>,
@@ -401,7 +411,7 @@ fn free_space_ok_for_receive(dest: &Path, total_bytes: u64) -> bool {
 fn peer_name_counts(peers: &[crate::pairing::identity::PairedPeer]) -> std::collections::HashMap<String, usize> {
     let mut counts = std::collections::HashMap::new();
     for peer in peers {
-        *counts.entry(peer.name.trim().to_ascii_lowercase()).or_insert(0) += 1;
+        *counts.entry(peer.display_name().trim().to_ascii_lowercase()).or_insert(0) += 1;
     }
     counts
 }
@@ -442,10 +452,10 @@ fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &Pa
             if shown.contains(peer.id.as_str()) {
                 continue;
             }
-            let name = disambiguated_peer_name(&peer.name, &peer.id, &counts);
+            let name = disambiguated_peer_name(peer.display_name(), &peer.id, &counts);
             let label = if is_basic { name } else { format!("{name} (Remote)") };
             if ui.add_enabled(enabled, egui::Button::new(label).small()).clicked() {
-                clicked = Some(PendingOfferTarget::PairedPeer { peer_id: peer.id.clone(), name: peer.name.clone() });
+                clicked = Some(PendingOfferTarget::PairedPeer { peer_id: peer.id.clone(), name: peer.display_name().to_owned() });
             }
         }
     }
@@ -482,10 +492,11 @@ impl DataBeamApp {
         }
     }
 
-    fn persist_pairing_store(&self) {
-        if !self.pairing.load_blocked {
-            let _ = save_paired_store(&self.pairing.store);
+    fn persist_pairing_store(&self) -> Result<(), String> {
+        if self.pairing.load_blocked {
+            return Err("Paired devices storage could not be decrypted.".to_string());
         }
+        save_paired_store(&self.pairing.store).map_err(|e| e.to_string())
     }
 
     fn sync_pairing_manager(&mut self) {
@@ -551,7 +562,7 @@ impl DataBeamApp {
                         Err(err) => {
                             if still_valid {
                                 let fallback_btn = if self.is_basic_mode() { "Use regular internet" } else { "Accept without hotspot" };
-                                self.show_toast(format!("{err} You can still tap {fallback_btn}."), WARNING);
+                                self.show_toast(format!("{err} You can still click {fallback_btn}."), WARNING);
                             }
                         }
                     }
@@ -560,7 +571,7 @@ impl DataBeamApp {
                     self.pairing.local_wifi_rx = None;
                     self.pairing.local_wifi_connecting = false;
                     let fallback_btn = if self.is_basic_mode() { "Use regular internet" } else { "Accept without hotspot" };
-                    self.show_toast(format!("Direct Wi-Fi connection helper stopped unexpectedly. You can still tap {fallback_btn}."), WARNING);
+                    self.show_toast(format!("Direct Wi-Fi connection helper stopped unexpectedly. You can still click {fallback_btn}."), WARNING);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(200));
@@ -653,13 +664,24 @@ impl DataBeamApp {
                 self.pairing.modal = Some(PairingModalState::JoinConfirm { peer_name, confirm_code });
             }
             PairingEvent::PairingCompleted { peer } => {
-                let name = peer.name.clone();
+                let peer_id = peer.id.clone();
+                let original_name = peer.name.clone();
+                let duplicate_hint = self.pairing.store.peers.iter().any(|existing| {
+                    existing.id != peer_id
+                        && existing.display_name().trim().to_lowercase()
+                            == original_name.trim().to_lowercase()
+                });
                 self.pairing.store.peers.retain(|p| p.id != peer.id);
                 self.pairing.store.peers.push(peer);
-                self.persist_pairing_store();
-                self.pairing.modal = None;
+                let _ = self.persist_pairing_store();
                 self.sync_pairing_manager();
-                self.show_toast(format!("Paired with {name}"), SUCCESS);
+                self.pairing.modal = Some(PairingModalState::SaveAs {
+                    peer_id,
+                    original_name,
+                    nickname_input: String::new(),
+                    error: None,
+                    duplicate_hint,
+                });
             }
             PairingEvent::PairingCancelled { reason } => {
                 if let Some(PairingModalState::JoinEntry { code_input, .. }) = self.pairing.modal.take() {
@@ -684,7 +706,7 @@ impl DataBeamApp {
                 if let Some(p) = self.pairing.store.peers.iter_mut().find(|p| p.id == peer_id) {
                     if last_wan_used_secs > p.last_wan_used_secs {
                         p.last_wan_used_secs = last_wan_used_secs;
-                        self.persist_pairing_store();
+                        let _ = self.persist_pairing_store();
                     }
                 }
                 self.refresh_pairing_snapshot();
@@ -693,7 +715,7 @@ impl DataBeamApp {
                 if let Some(p) = self.pairing.store.peers.iter_mut().find(|p| p.id == peer_id) {
                     if last_rx_counter > p.last_rx_counter {
                         p.last_rx_counter = last_rx_counter;
-                        self.persist_pairing_store();
+                        let _ = self.persist_pairing_store();
                     }
                 }
             }
@@ -701,7 +723,7 @@ impl DataBeamApp {
                 if let Some(p) = self.pairing.store.peers.iter_mut().find(|p| p.id == peer_id) {
                     if last_tx_counter > p.last_tx_counter {
                         p.last_tx_counter = last_tx_counter;
-                        self.persist_pairing_store();
+                        let _ = self.persist_pairing_store();
                     }
                 }
             }
@@ -724,7 +746,7 @@ impl DataBeamApp {
             PairingEvent::DiscoveryAutoReverted => {
                 self.pairing.store.discovery_mode = DiscoveryMode::PairedOnly;
                 self.pairing.store.everyone_until_secs = None;
-                self.persist_pairing_store();
+                let _ = self.persist_pairing_store();
                 self.sync_pairing_manager();
                 let msg = if self.is_basic_mode() {
                     "Nearby visibility reverted to My devices only."
@@ -1143,7 +1165,7 @@ impl DataBeamApp {
         if prev_mode != self.pairing.store.discovery_mode {
             self.pairing.store.everyone_until_secs = (self.pairing.store.discovery_mode == DiscoveryMode::EveryoneOnLan)
                 .then(|| unix_now_secs().saturating_add(EVERYONE_ON_LAN_TTL_SECS));
-            self.persist_pairing_store();
+            let _ = self.persist_pairing_store();
             self.sync_pairing_manager();
         }
     }
@@ -1268,7 +1290,7 @@ impl DataBeamApp {
                 }
                 ui.label(RichText::new("Find paired devices over the internet (pinned + most recently used). No global device ID is stored.").size(10.5).color(p.text_muted));
                 if changed {
-                    self.persist_pairing_store();
+                    let _ = self.persist_pairing_store();
                     self.sync_pairing_manager();
                 }
             }
@@ -1306,12 +1328,16 @@ impl DataBeamApp {
                     ui.add_space(2.0);
                 }
                 let name_counts = peer_name_counts(&self.pairing.store.peers);
+                let peer_snapshot_for_validation: Vec<crate::pairing::identity::PairedPeer> = self.pairing.store.peers.clone();
+                let mut saved_nickname = None;
+                let mut prev_nickname: Option<(String, Option<String>)> = None;
                 for peer in &mut self.pairing.store.peers {
                     let on_lan = self.pairing.snapshot.as_ref().is_some_and(|s| {
                         s.lan_peers.iter().any(|lp| lp.paired_peer_id.as_deref() == Some(peer.id.as_str()))
                     });
                     let on_wan_slot = self.pairing.store.wan_enabled && wan_slot_ids.contains(&peer.id);
-                    let display_name = disambiguated_peer_name(&peer.name, &peer.id, &name_counts);
+                    let display_name = disambiguated_peer_name(peer.display_name(), &peer.id, &name_counts);
+                    let has_nickname = peer.nickname.as_deref().is_some_and(|n| !n.trim().is_empty() && n != peer.name);
                     let (badge_label, badge_tone) = if on_lan {
                         ("LAN", theme::SemanticTone::Success)
                     } else if on_wan_slot {
@@ -1339,8 +1365,70 @@ impl DataBeamApp {
                                 if widgets::tone_button(ui, if is_basic { "Remove" } else { "Unpair" }, Some(widgets::UiIcon::Trash), theme::SemanticTone::Destructive, widgets::ButtonSize::Small).clicked() {
                                     revoke_id = Some(peer.id.clone());
                                 }
+                                if widgets::tone_button(ui, "Rename", None, theme::SemanticTone::Ghost, widgets::ButtonSize::Small).clicked() {
+                                    if self.pairing.rename_peer_id.as_deref() == Some(peer.id.as_str()) {
+                                        self.pairing.rename_peer_id = None;
+                                        self.pairing.rename_error = None;
+                                    } else {
+                                        self.pairing.rename_peer_id = Some(peer.id.clone());
+                                        self.pairing.rename_input = peer.nickname.clone().unwrap_or_default();
+                                        self.pairing.rename_error = None;
+                                    }
+                                }
                             });
                         });
+                        if has_nickname {
+                            ui.label(RichText::new(format!("Original: {}", peer.name)).size(10.5).color(p.text_muted));
+                        }
+                        if self.pairing.rename_peer_id.as_deref() == Some(peer.id.as_str()) {
+                            ui.add_space(4.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.pairing.rename_input)
+                                    .hint_text(format!("Nickname (original: {})", peer.name))
+                                    .desired_width(ui.available_width().min(260.0)),
+                            );
+                            let live = crate::pairing::identity::validate_peer_nickname(
+                                &peer_snapshot_for_validation,
+                                &peer.id,
+                                &self.pairing.rename_input,
+                            );
+                            if let Err(err) = &live {
+                                ui.label(RichText::new(err).size(10.5).color(p.warning_text));
+                            } else if let Some(err) = &self.pairing.rename_error {
+                                ui.label(RichText::new(err).size(10.5).color(p.warning_text));
+                            }
+                            let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled_ui(live.is_ok(), |ui| {
+                                        widgets::tone_button(ui, "Save", Some(widgets::UiIcon::Check), theme::SemanticTone::Primary, widgets::ButtonSize::Small)
+                                    })
+                                    .inner
+                                    .clicked()
+                                    || (enter_pressed && live.is_ok())
+                                {
+                                    match live {
+                                        Ok(next_nick) => {
+                                            prev_nickname = Some((peer.id.clone(), peer.nickname.clone()));
+                                            peer.nickname = next_nick.clone();
+                                            saved_nickname = Some(next_nick.unwrap_or_else(|| peer.name.clone()));
+                                            peer_changed = true;
+                                        }
+                                        Err(err) => self.pairing.rename_error = Some(err),
+                                    }
+                                }
+                                if has_nickname && widgets::tone_button(ui, "Reset", None, theme::SemanticTone::Ghost, widgets::ButtonSize::Small).clicked() {
+                                    prev_nickname = Some((peer.id.clone(), peer.nickname.clone()));
+                                    peer.nickname = None;
+                                    saved_nickname = Some(peer.name.clone());
+                                    peer_changed = true;
+                                }
+                                if widgets::tone_button(ui, "Cancel", None, theme::SemanticTone::Ghost, widgets::ButtonSize::Small).clicked() {
+                                    self.pairing.rename_peer_id = None;
+                                    self.pairing.rename_error = None;
+                                }
+                            });
+                        }
                         ui.add_space(4.0);
                         widgets::horizontal_center_row(ui, 27.0, |ui| {
                             let is_auto = peer.policy == PeerPolicy::AutoAccept;
@@ -1369,14 +1457,37 @@ impl DataBeamApp {
                     });
                 }
                 if let Some(id) = revoke_id {
+                    if self.pairing.rename_peer_id.as_deref() == Some(id.as_str()) {
+                        self.pairing.rename_peer_id = None;
+                        self.pairing.rename_error = None;
+                    }
                     self.pairing.store.peers.retain(|peer| peer.id != id);
-                    self.persist_pairing_store();
+                    let _ = self.persist_pairing_store();
                     if let Some(mgr) = self.pairing.manager.clone() { mgr.revoke_peer(&id); }
                     self.refresh_pairing_snapshot();
                     self.show_toast(if is_basic { "Device removed.".into() } else { "Device unpaired and key revoked.".into() }, WARNING);
                 } else if peer_changed {
-                    self.persist_pairing_store();
-                    self.sync_pairing_manager();
+                    match self.persist_pairing_store() {
+                        Ok(()) => {
+                            self.sync_pairing_manager();
+                            if let Some(display) = saved_nickname {
+                                self.pairing.rename_peer_id = None;
+                                self.pairing.rename_error = None;
+                                self.show_toast(format!("Saved as {display}"), SUCCESS);
+                            }
+                        }
+                        Err(err) => {
+                            if let Some((pid, old_nick)) = prev_nickname {
+                                if let Some(p) = self.pairing.store.peers.iter_mut().find(|p| p.id == pid) {
+                                    p.nickname = old_nick;
+                                }
+                            }
+                            if saved_nickname.is_some() {
+                                self.pairing.rename_error = Some(err.clone());
+                            }
+                            self.show_toast(err, ERROR);
+                        }
+                    }
                 }
             }
             if !is_basic || self.pairing.status_note_is_error {
@@ -1391,6 +1502,14 @@ impl DataBeamApp {
     // ── Send Screen Peer Picker ──────────────────────────────────────
 
     pub(crate) fn send_code_valid(&self) -> bool {
+        let croc_ok = |s: &str| {
+            let t = s.trim();
+            t.is_empty() || (t.chars().count() >= 7 && !t.to_ascii_lowercase().ends_with("-esm"))
+        };
+        let esm_ok = |s: &str| {
+            let t = s.trim();
+            t.is_empty() || easy_sendme_code(&new_easy_sendme_code(t)).is_some()
+        };
         if self.is_basic_mode() {
             if !self.basic_custom_code_expanded
                 || self.croc_browser_send
@@ -1398,19 +1517,14 @@ impl DataBeamApp {
             {
                 true
             } else if self.selected_tool == SelectedTool::Croc {
-                self.croc_custom_code.trim().is_empty()
-                    || self.croc_custom_code.trim().chars().count() >= 7
+                croc_ok(&self.croc_custom_code)
             } else {
-                self.eazysendme_custom_code.trim().is_empty()
-                    || self.eazysendme_custom_code.trim().chars().count() >= 7
+                esm_ok(&self.eazysendme_custom_code)
             }
         } else if self.selected_tool == SelectedTool::EazySendme {
-            self.eazysendme_random_code
-                || self.eazysendme_custom_code.trim().is_empty()
-                || self.eazysendme_custom_code.trim().chars().count() >= 7
+            self.eazysendme_random_code || esm_ok(&self.eazysendme_custom_code)
         } else if self.selected_tool == SelectedTool::Croc && !self.croc_browser_send && self.croc_use_custom_code {
-            self.croc_custom_code.trim().is_empty()
-                || self.croc_custom_code.trim().chars().count() >= 7
+            croc_ok(&self.croc_custom_code)
         } else {
             true
         }
@@ -1501,7 +1615,7 @@ impl DataBeamApp {
         let mut clicked = None;
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Offer to:").size(11.0).color(Palette::for_ui(ui).text_muted));
+            ui.label(RichText::new(if self.is_basic_mode() { "Also send to:" } else { "Offer to:" }).size(11.0).color(Palette::for_ui(ui).text_muted));
             clicked = render_peer_buttons(ui, snapshot, &self.pairing.store, true, self.is_basic_mode());
         });
         if let Some(target) = clicked {
@@ -1524,92 +1638,174 @@ impl DataBeamApp {
         let mut switch_to_join = false;
         let mut confirm_decision = None;
         let mut start_join = None;
+        let mut save_as_action: Option<(String, String, Option<String>)> = None;
+        let mut copy_pairing_code: Option<String> = None;
         let p = Palette::for_ctx(ctx);
+        let max_modal_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 380.0);
+        let max_modal_h = (ctx.screen_rect().height() - 48.0).max(220.0);
+        let qr_size = ((ctx.screen_rect().height() - 180.0).max(160.0)).min(260.0).min(max_modal_w - 32.0);
+        let window_title = if matches!(modal, PairingModalState::SaveAs { .. }) { "Device paired" } else { "Pair device" };
+        let peers_snapshot = self.pairing.store.peers.clone();
 
-        egui::Window::new("Pair device")
+        egui::Window::new(window_title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(360.0)
-            .show(ctx, |ui| match &mut modal {
-                PairingModalState::HostWaiting { qr_code, expires_at_secs, .. } => {
-                    let rem = expires_at_secs.saturating_sub(unix_now_secs());
-                    ui.label(RichText::new("Scan this QR on your other device, or copy the pairing code.").size(12.0).color(p.text_secondary));
-                    ui.label(RichText::new(format!("Expires in {}:{:02} (single use)", rem / 60, rem % 60)).size(11.0).color(p.text_muted));
-                    ui.add_space(6.0);
-                    if let Some(code) = qr_code.as_deref() {
-                        render_qr_blocks(ui, code, 260.0);
+            .default_width(max_modal_w.min(360.0))
+            .max_width(max_modal_w)
+            .max_height(max_modal_h)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| match &mut modal {
+                    PairingModalState::HostWaiting { qr_code, expires_at_secs, .. } => {
+                        let rem = expires_at_secs.saturating_sub(unix_now_secs());
+                        ui.label(RichText::new("Scan this QR on your other device, or copy the pairing code.").size(12.0).color(p.text_secondary));
+                        ui.label(RichText::new(format!("Expires in {}:{:02} (single use)", rem / 60, rem % 60)).size(11.0).color(p.text_muted));
                         ui.add_space(6.0);
-                        if ui.button("Copy pairing code").clicked() { ctx.copy_text(code.to_string()); }
-                    } else {
-                        ui.horizontal(|ui| { ui.spinner(); ui.label("Preparing one-time pairing QR..."); });
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Enter pairing code").clicked() { switch_to_join = true; }
-                        if widgets::ghost_button(ui, "Cancel").clicked() { close_and_cancel = true; }
-                    });
-                }
-                PairingModalState::HostConfirm { session_id, peer_name, confirm_code } => {
-                    ui.label(format!("Pair with {peer_name}?"));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Verify this 6-digit code matches the other device:").size(11.5).color(p.text_secondary));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(confirm_code.as_str()).monospace().size(24.0).strong());
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if widgets::accent_button_sized(ui, "Confirm pairing", SENDME_COLOR, Vec2::new(148.0, 32.0)).clicked() { confirm_decision = Some((session_id.clone(), true)); }
-                        if widgets::ghost_button(ui, "Decline").clicked() { confirm_decision = Some((session_id.clone(), false)); }
-                    });
-                }
-                PairingModalState::JoinEntry { code_input, error, connecting } => {
-                    let hint = if self.is_basic_mode() { "Paste pairing code" } else { "dbpair1:..." };
-                    ui.label("Paste the pairing code shown on the other device:");
-                    ui.add(egui::TextEdit::multiline(code_input).desired_rows(3).desired_width(f32::INFINITY).hint_text(hint));
-                    if let Some(err) = error.as_deref() {
-                        ui.label(RichText::new(err).size(11.0).color(p.warning_text));
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let can_connect = !*connecting && !code_input.trim().is_empty();
-                        if ui.add_enabled_ui(can_connect, |ui| widgets::accent_button_sized(ui, "Connect", SENDME_COLOR, Vec2::new(108.0, 32.0))).inner.clicked() {
-                            start_join = Some(code_input.trim().to_string());
-                            *connecting = true;
-                            *error = None;
+                        if let Some(code) = qr_code.as_deref() {
+                            render_qr_blocks(ui, code, qr_size);
+                            ui.add_space(6.0);
+                            if ui.button("Copy pairing code").clicked() {
+                                copy_pairing_code = Some(code.to_string());
+                            }
+                        } else {
+                            ui.horizontal(|ui| { ui.spinner(); ui.label("Preparing one-time pairing QR…"); });
                         }
-                        if *connecting { ui.spinner(); }
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Enter pairing code").clicked() { switch_to_join = true; }
+                            if widgets::ghost_button(ui, "Cancel").clicked() { close_and_cancel = true; }
+                        });
+                    }
+                    PairingModalState::HostConfirm { session_id, peer_name, confirm_code } => {
+                        ui.label(format!("Pair with {peer_name}?"));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Verify this 6-digit code matches the other device:").size(11.5).color(p.text_secondary));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(confirm_code.as_str()).monospace().size(24.0).strong());
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if widgets::accent_button_sized(ui, "Confirm pairing", SENDME_COLOR, Vec2::new(148.0, 32.0)).clicked() { confirm_decision = Some((session_id.clone(), true)); }
+                            if widgets::ghost_button(ui, "Decline").clicked() { confirm_decision = Some((session_id.clone(), false)); }
+                        });
+                    }
+                    PairingModalState::JoinEntry { code_input, error, connecting } => {
+                        let hint = if self.is_basic_mode() { "Paste pairing code" } else { "dbpair1:..." };
+                        ui.label("Paste the pairing code shown on the other device:");
+                        ui.add(egui::TextEdit::multiline(code_input).desired_rows(3).desired_width(f32::INFINITY).hint_text(hint));
+                        if let Some(err) = error.as_deref() {
+                            ui.label(RichText::new(err).size(11.0).color(p.warning_text));
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let can_connect = !*connecting && !code_input.trim().is_empty();
+                            if ui.add_enabled_ui(can_connect, |ui| widgets::accent_button_sized(ui, "Connect", SENDME_COLOR, Vec2::new(108.0, 32.0))).inner.clicked() {
+                                start_join = Some(code_input.trim().to_string());
+                                *connecting = true;
+                                *error = None;
+                            }
+                            if *connecting { ui.spinner(); }
+                            if widgets::ghost_button(ui, "Cancel").clicked() { close_and_cancel = true; }
+                        });
+                    }
+                    PairingModalState::JoinConfirm { peer_name, confirm_code } => {
+                        ui.label(format!("Waiting for {peer_name} to confirm pairing…"));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Verify this 6-digit code matches the other device:").size(11.5).color(p.text_secondary));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(confirm_code.as_str()).monospace().size(24.0).strong());
+                        ui.add_space(8.0);
                         if widgets::ghost_button(ui, "Cancel").clicked() { close_and_cancel = true; }
-                    });
-                }
-                PairingModalState::JoinConfirm { peer_name, confirm_code } => {
-                    ui.label(format!("Waiting for {peer_name} to confirm pairing..."));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Verify this 6-digit code matches the other device:").size(11.5).color(p.text_secondary));
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(confirm_code.as_str()).monospace().size(24.0).strong());
-                    ui.add_space(8.0);
-                    if widgets::ghost_button(ui, "Cancel").clicked() { close_and_cancel = true; }
-                }
+                    }
+                    PairingModalState::SaveAs { peer_id, original_name, nickname_input, error, duplicate_hint } => {
+                        ui.label(RichText::new(format!("Paired with {original_name}")).strong().size(13.5).color(p.text_primary));
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(format!("Original name: {original_name}")).size(11.0).color(p.text_muted));
+                        if *duplicate_hint {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Another paired device already uses this name — add a nickname to tell them apart.").size(11.0).color(p.warning_text));
+                        }
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Save as (optional nickname):").size(12.0).color(p.text_secondary));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(nickname_input)
+                                .hint_text(original_name.as_str())
+                                .desired_width(f32::INFINITY),
+                        );
+                        let live = crate::pairing::identity::validate_peer_nickname(
+                            &peers_snapshot,
+                            peer_id,
+                            nickname_input,
+                        );
+                        if let Err(err) = &live {
+                            ui.label(RichText::new(err).size(11.0).color(p.warning_text));
+                        } else if let Some(err) = error.as_deref() {
+                            ui.label(RichText::new(err).size(11.0).color(p.warning_text));
+                        }
+                        let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled_ui(live.is_ok(), |ui| {
+                                    widgets::accent_button_sized(ui, "Save", SENDME_COLOR, Vec2::new(88.0, 32.0))
+                                })
+                                .inner
+                                .clicked()
+                                || (enter_pressed && live.is_ok())
+                            {
+                                match live {
+                                    Ok(nick) => save_as_action = Some((peer_id.clone(), original_name.clone(), nick)),
+                                    Err(err) => *error = Some(err),
+                                }
+                            }
+                            if widgets::ghost_button(ui, "Keep original").clicked() {
+                                save_as_action = Some((peer_id.clone(), original_name.clone(), None));
+                            }
+                        });
+                    }
+                });
             });
 
         self.pairing.modal = Some(modal);
-        if let Some(code) = start_join {
+        if let Some(code) = copy_pairing_code {
+            self.copy_with_toast(ctx, code, "Pairing code copied");
+        }
+        if let Some((pid, orig, nick)) = save_as_action {
+            let prev = self.pairing.store.peers.iter().find(|p| p.id == pid).and_then(|p| p.nickname.clone());
+            if let Some(peer) = self.pairing.store.peers.iter_mut().find(|p| p.id == pid) {
+                peer.nickname = nick.clone();
+            }
+            match self.persist_pairing_store() {
+                Ok(()) => {
+                    self.sync_pairing_manager();
+                    self.pairing.modal = None;
+                    let shown = nick.unwrap_or(orig);
+                    self.show_toast(format!("Paired — saved as {shown}"), SUCCESS);
+                }
+                Err(err) => {
+                    if let Some(peer) = self.pairing.store.peers.iter_mut().find(|p| p.id == pid) {
+                        peer.nickname = prev;
+                    }
+                    if let Some(PairingModalState::SaveAs { error, .. }) = &mut self.pairing.modal {
+                        *error = Some(err.clone());
+                    }
+                    self.show_toast(err, ERROR);
+                }
+            }
+        } else if let Some(code) = start_join {
             if let Some(mgr) = self.pairing.manager.clone() {
                 if let Err(err) = mgr.join_pairing(code.clone()) {
                     self.pairing.modal = Some(PairingModalState::JoinEntry { code_input: code, error: Some(err), connecting: false });
                 }
             }
-        }
-        if let Some((sid, approved)) = confirm_decision {
+        } else if let Some((sid, approved)) = confirm_decision {
             if let Some(mgr) = self.pairing.manager.clone() {
                 mgr.respond_pairing_confirm(&sid, approved);
             }
             if !approved {
                 self.pairing.modal = None;
             }
-        }
-        if switch_to_join {
+        } else if switch_to_join {
             if let Some(mgr) = self.pairing.manager.clone() {
                 mgr.cancel_pairing();
             }
@@ -1619,10 +1815,14 @@ impl DataBeamApp {
                 connecting: false,
             });
         } else if !open || close_and_cancel {
-            if let Some(mgr) = self.pairing.manager.clone() {
-                mgr.cancel_pairing();
+            if matches!(self.pairing.modal, Some(PairingModalState::SaveAs { .. })) {
+                self.pairing.modal = None;
+            } else {
+                if let Some(mgr) = self.pairing.manager.clone() {
+                    mgr.cancel_pairing();
+                }
+                self.pairing.modal = None;
             }
-            self.pairing.modal = None;
         }
     }
 
@@ -1649,7 +1849,7 @@ impl DataBeamApp {
             });
         if confirm {
             self.pairing.store.peers.clear();
-            self.persist_pairing_store();
+            let _ = self.persist_pairing_store();
             if let Some(mgr) = self.pairing.manager.clone() { mgr.reset_all_pairings(); }
             self.refresh_pairing_snapshot();
             self.pairing.reset_confirm_open = false;
@@ -1705,6 +1905,7 @@ impl DataBeamApp {
                 color: Color32::from_rgba_unmultiplied(0, 0, 0, if p.dark { 140 } else { 45 }),
             });
         let modal_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 392.0);
+        let modal_h = (ctx.screen_rect().height() - 48.0).max(220.0);
         egui::Window::new(title)
             .id(egui::Id::new("incoming_offer_modal"))
             .title_bar(false)
@@ -1714,8 +1915,10 @@ impl DataBeamApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .min_width(modal_w)
             .max_width(modal_w)
+            .max_height(modal_h)
             .frame(modal_frame)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
                 let full_w = ui.available_width();
                 let rem = INCOMING_OFFER_TTL.saturating_sub(prompt.received_at.elapsed()).as_secs();
                 ui.horizontal_wrapped(|ui| {
@@ -1969,6 +2172,7 @@ impl DataBeamApp {
                             .color(p.text_muted),
                     );
                 }
+                });
             });
         if join_wifi {
             if let Some(item) = self.pairing.incoming_queue.front().cloned() {
@@ -2018,6 +2222,7 @@ mod tests {
         store.peers.push(PairedPeer {
             id: "peer-1".into(),
             name: "My Phone".into(),
+            nickname: None,
             pair_psk: Zeroizing::new([0x42u8; 32]),
             role: PairRole::Initiator,
             policy: PeerPolicy::Ask,

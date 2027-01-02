@@ -21,12 +21,12 @@ impl DataBeamApp {
                 ui.selectable_value(
                     &mut self.history_tab,
                     croc_history::HistoryDirection::Receive,
-                    if is_basic { "Incoming" } else { "Receive" },
+                    "Receive",
                 );
                 ui.selectable_value(
                     &mut self.history_tab,
                     croc_history::HistoryDirection::Send,
-                    if is_basic { "Outgoing" } else { "Send" },
+                    "Send",
                 );
             });
             if !is_basic {
@@ -675,7 +675,9 @@ impl DataBeamApp {
             let resume_w = (ctx.screen_rect().width() - 32.0).clamp(260.0, 420.0);
             let is_basic = self.is_basic_mode();
             let resume_title = if is_basic { "Resume download" } else { "Resume Croc receive" };
+            let mut resume_open = true;
             egui::Window::new(resume_title)
+                .open(&mut resume_open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -917,6 +919,16 @@ impl DataBeamApp {
                     }
                 });
             });
+            if !resume_open {
+                if matches!(
+                    &self.pending_after_aged_cleanup,
+                    Some(PendingAfterAgedCleanup::ResumeCrocHistory(req)) if req.entry_id == entry.id
+                ) {
+                    self.pending_after_aged_cleanup = None;
+                }
+                self.history_resume = None;
+                self.cached_resume_can_change_code = None;
+            }
         }
         if let Some(entry) = self.history_discard.clone() {
             let prompt = if entry.complete && entry.is_text {
@@ -1131,7 +1143,7 @@ impl DataBeamApp {
                 if ui.button("Cancel").clicked() {
                     choice = Some(false);
                 }
-                if ui.add_enabled(!busy, egui::Button::new(confirm_label)).clicked() {
+                if widgets::destructive_button(ui, confirm_label, busy).clicked() {
                     choice = Some(true);
                 }
             });

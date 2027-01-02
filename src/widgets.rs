@@ -578,7 +578,8 @@ pub fn checkbox(
     let gap = 8.0;
     let font = FontId::new(12.5, FontFamily::Proportional);
     let text_color = if enabled { p.text_primary } else { p.text_muted };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, text_color);
+    let wrap_width = (ui.available_width() - box_size - gap).max(80.0);
+    let galley = ui.painter().layout(label.to_owned(), font, text_color, wrap_width);
     let desired = Vec2::new(box_size + gap + galley.size().x, galley.size().y.max(box_size) + 2.0);
     let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
     if enabled {
@@ -1407,6 +1408,27 @@ pub fn log_area(ui: &mut egui::Ui, lines: &[String], max_height: f32, stick_bott
 
 // ── Code/Ticket Display ────────────────────────────────────────────
 
+/// Small painted busy arc driven by `time` (no font glyph, no per-frame repaint request).
+pub fn busy_arc(ui: &mut egui::Ui, time: f64, color: Color32) {
+    let size = 13.0_f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let center = rect.center();
+    let radius = size * 0.42;
+    let start = (time * 4.5) as f32;
+    let sweep = std::f32::consts::PI * 1.35;
+    let steps = 12;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = start + sweep * (i as f32 / steps as f32);
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8_f32, color)));
+}
+
 /// Display a code/ticket with an optional copy button. Long tickets are truncated.
 pub fn code_display_with_copy(
     ui: &mut egui::Ui,
@@ -1417,38 +1439,41 @@ pub fn code_display_with_copy(
     show_copy: bool,
 ) -> bool {
     let p = Palette::for_ui(ui);
+    let is_browser_url = code.starts_with("https://") || code.starts_with("http://");
     let mut copied = false;
     let id = ui.id().with(code);
-    let mut btn_text = "Copy";
+    let mut btn_text = if is_browser_url { "Copy link" } else { "Copy" };
     if show_copy {
         if let Some(time) = ui.data(|d| d.get_temp::<f64>(id)) {
-            if ui.input(|i| i.time) - time < 2.0 {
+            let elapsed = ui.input(|i| i.time) - time;
+            if elapsed < 2.0 {
                 btn_text = "Copied";
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((2.0 - elapsed).max(0.05)));
             }
         }
     }
+    let text_accent = p.engine_text_color(color);
+    let copy_bg = if show_copy { lighten(color, 10) } else { p.bg_button_muted };
+    let copy_fg = contrast_text_color(copy_bg);
 
     egui::Frame::NONE
-        .fill(color)
+        .fill(p.bg_input)
         .corner_radius(CARD_ROUNDING)
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(0, 0, 0, if p.dark { 70 } else { 45 }),
-        ))
-        .inner_margin(egui::Margin::same(10))
+        .stroke(Stroke::new(1.5_f32, color))
+        .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            horizontal_center_row(ui, 24.0, |ui| {
-                ui.label(RichText::new(label).size(11.0).color(Color32::BLACK));
+            horizontal_center_row(ui, 26.0, |ui| {
+                ui.label(RichText::new(label).size(11.5).strong().color(text_accent));
                 if show_copy {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let copy_bg = lighten(color, 28);
-                        let (rect, response) = ui.allocate_exact_size(Vec2::new(72.0, 24.0), Sense::click());
+                        let btn_w = if is_browser_url { 88.0 } else { 78.0 };
+                        let (rect, response) = ui.allocate_exact_size(Vec2::new(btn_w, 26.0), Sense::click());
                         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                         if ui.is_rect_visible(rect) {
                             let bg = if response.is_pointer_button_down_on() {
-                                color
+                                darken(copy_bg, 14)
                             } else if response.hovered() {
-                                lighten(copy_bg, 16)
+                                lighten(copy_bg, 14)
                             } else {
                                 copy_bg
                             };
@@ -1458,7 +1483,7 @@ pub fn code_display_with_copy(
                                 egui::Align2::CENTER_CENTER,
                                 btn_text,
                                 FontId::new(12.0, FontFamily::Proportional),
-                                Color32::BLACK,
+                                copy_fg,
                             );
                         }
                         if response.clicked() {
@@ -1470,31 +1495,89 @@ pub fn code_display_with_copy(
                     });
                 }
             });
-            ui.add_space(2.0);
+            ui.add_space(6.0);
 
-            // Truncate code based on available width so small windows stay usable,
-            // except browser share URLs which wrap so both code and relay stay visible.
             let width = ui.available_width().max(120.0);
-            let budget = ((width / 8.0) as usize).clamp(20, 72);
-            let is_browser_url = !show_copy && (code.starts_with("https://") || code.starts_with("http://"));
+            let is_long_ticket = code.chars().count() > 64;
             if is_browser_url {
-                ui.add(
-                    egui::Label::new(RichText::new(code).monospace().size(12.0).color(Color32::BLACK))
-                        .wrap(),
-                );
-            } else {
+                let resp = ui.add(
+                    egui::Label::new(RichText::new(code).monospace().size(12.5).color(p.text_primary))
+                        .wrap()
+                        .sense(Sense::click()),
+                ).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to copy link");
+                if resp.clicked() {
+                    let current_time = ui.input(|i| i.time);
+                    ui.ctx().copy_text(code.to_string());
+                    ui.data_mut(|d| d.insert_temp(id, current_time));
+                    copied = true;
+                }
+            } else if is_long_ticket {
+                let budget = ((width / 7.8) as usize).clamp(24, 96);
                 let display_code = truncate_middle(code, budget);
-                let base = if marked { display_code.strip_suffix("esm") } else { None };
-                if let Some(base) = base {
-                    let font_id = egui::FontId::monospace(13.0);
-                    let mut text = egui::text::LayoutJob::default();
-                    text.append(base, 0.0, egui::TextFormat::simple(font_id.clone(), Color32::BLACK));
-                    text.append("esm", 0.0, egui::TextFormat {
-                        font_id, color: Color32::BLACK, background: lighten(color, 38), ..Default::default()
-                    });
-                    ui.label(text);
+                let resp = ui.add(
+                    egui::Label::new(RichText::new(&display_code).monospace().size(13.0).color(p.text_primary))
+                        .wrap()
+                        .sense(Sense::click()),
+                ).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(code);
+                if resp.clicked() {
+                    let current_time = ui.input(|i| i.time);
+                    ui.ctx().copy_text(code.to_string());
+                    ui.data_mut(|d| d.insert_temp(id, current_time));
+                    copied = true;
+                }
+            } else {
+                let len = code.chars().count();
+                let font_size = if len <= 22 && width >= 300.0 {
+                    22.0
+                } else if len <= 30 && width >= 240.0 {
+                    18.0
                 } else {
-                    ui.label(RichText::new(&display_code).monospace().size(13.0).color(Color32::BLACK));
+                    15.0
+                };
+                let font_id = egui::FontId::monospace(font_size);
+                let base_opt = if marked {
+                    code.len().checked_sub(4).and_then(|start| {
+                        let suffix = code.get(start..)?;
+                        suffix.eq_ignore_ascii_case("-esm").then_some((&code[..start], suffix))
+                    })
+                } else {
+                    None
+                };
+                let resp = if let Some((base, suffix)) = base_opt {
+                    let mut text = egui::text::LayoutJob::default();
+                    text.append(
+                        base,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_id.clone(),
+                            color: p.text_primary,
+                            ..Default::default()
+                        },
+                    );
+                    text.append(
+                        suffix,
+                        0.0,
+                        egui::TextFormat {
+                            font_id,
+                            color: text_accent,
+                            background: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if p.dark { 42 } else { 32 }),
+                            ..Default::default()
+                        },
+                    );
+                    ui.add(egui::Label::new(text).wrap().sense(Sense::click()))
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(code).monospace().strong().size(font_size).color(p.text_primary))
+                            .wrap()
+                            .sense(Sense::click()),
+                    )
+                };
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to copy");
+                if resp.clicked() {
+                    let current_time = ui.input(|i| i.time);
+                    ui.ctx().copy_text(code.to_string());
+                    ui.data_mut(|d| d.insert_temp(id, current_time));
+                    copied = true;
                 }
             }
         });
@@ -1556,6 +1639,7 @@ mod tests {
         for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Original] {
             let ctx = egui::Context::default();
             apply_theme_mode(&ctx, mode);
+            let p = Palette::for_ctx(&ctx);
             let mut rect_fills = Vec::new();
             let mut label_colors = Vec::new();
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 240.0));
@@ -1592,12 +1676,12 @@ mod tests {
                 collect(&ps.shape, &mut rect_fills, &mut label_colors);
             }
             assert!(
-                rect_fills.contains(&EAZYSENDME_COLOR),
-                "{mode:?} expected solid engine-accent card fill, got {rect_fills:?}"
+                rect_fills.contains(&p.bg_input),
+                "{mode:?} expected hero card bg_input fill, got {rect_fills:?}"
             );
             assert!(
-                rect_fills.contains(&lighten(EAZYSENDME_COLOR, 28)),
-                "{mode:?} expected distinct lightened Copy button fill, got {rect_fills:?}"
+                rect_fills.contains(&lighten(EAZYSENDME_COLOR, 10)),
+                "{mode:?} expected engine-accent Copy button fill, got {rect_fills:?}"
             );
             for fill in &rect_fills {
                 let lin = egui::Rgba::from(*fill);
@@ -1607,16 +1691,16 @@ mod tests {
                 );
             }
             assert!(
-                label_colors.iter().any(|(s, c)| s == "EasySendMe code:" && *c == Color32::BLACK),
+                label_colors.iter().any(|(s, c)| s == "EasySendMe code:" && *c == p.engine_text_color(EAZYSENDME_COLOR)),
                 "{mode:?} label color mismatch: {label_colors:?}"
             );
             assert!(
-                label_colors.iter().any(|(s, c)| s == "ruin-kung-islam-" && *c == Color32::BLACK),
+                label_colors.iter().any(|(s, c)| s == "ruin-kung-islam" && *c == p.text_primary),
                 "{mode:?} code text color mismatch: {label_colors:?}"
             );
             assert!(
-                label_colors.iter().any(|(s, c)| s == "esm" && *c == Color32::BLACK),
-                "{mode:?} esm badge text color mismatch: {label_colors:?}"
+                label_colors.iter().any(|(s, c)| s == "-esm" && *c == p.engine_text_color(EAZYSENDME_COLOR)),
+                "{mode:?} -esm badge text color mismatch: {label_colors:?}"
             );
         }
     }

@@ -186,6 +186,34 @@ fn croc_alternate_relay_wait_scales_for_vpn_and_easysendme() {
 }
 
 #[test]
+fn receive_rotation_budget_bounds_normal_and_vpn_waits() {
+    assert_eq!(
+        super::receive_rotation_budget(Some(Duration::from_secs(7)), Duration::from_secs(6), 2),
+        Duration::from_secs(14)
+    );
+    assert_eq!(
+        super::receive_rotation_budget(Some(Duration::from_secs(7)), Duration::from_secs(6), 3),
+        Duration::from_secs(20)
+    );
+    assert_eq!(
+        super::receive_rotation_budget(Some(Duration::from_secs(7)), Duration::from_secs(6), 10),
+        Duration::from_secs(26)
+    );
+    assert_eq!(
+        super::receive_rotation_budget(Some(Duration::from_secs(7)), Duration::from_millis(3500), 3),
+        Duration::from_millis(12_500)
+    );
+    assert_eq!(
+        super::receive_rotation_budget(Some(Duration::from_secs(30)), Duration::from_secs(10), 3),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        super::receive_rotation_budget(None, Duration::from_secs(6), 2),
+        Duration::from_secs(14)
+    );
+}
+
+#[test]
 fn croc_receive_skips_duplicate_resolved_relay_ips() {
     let mut tried = std::collections::HashSet::from(["144.225.80.238:9009".to_string()]);
     let same_ip = vec![
@@ -3645,4 +3673,29 @@ fn quick_probe_esm_relay_accepts_open_rejects_closed_and_caps_blackhole() {
         "blackhole quick probe exceeded deadline: {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn esm_fallback_probe_guards_and_ticket_extraction() {
+    let relays = vec!["129.225.84.238:9009".to_owned()];
+    assert!(super::croc::can_probe_esm_fallback("alpha-bravo-charlie", &relays));
+    assert!(!super::croc::can_probe_esm_fallback("alpha-bravo-charlie", &[]));
+    assert!(!super::croc::can_probe_esm_fallback("short", &relays));
+    assert!(!super::croc::can_probe_esm_fallback("alpha bravo", &relays));
+    assert!(!super::croc::can_probe_esm_fallback("https://getcroc.com/?code=abc1234", &relays));
+    assert!(!super::croc::can_probe_esm_fallback("alpha-bravo-esm", &relays));
+    assert!(!super::croc::can_probe_esm_fallback("ALPHA-BRAVO-ESM", &relays));
+
+    let valid_ticket = format!("blob{}", "a1b2c3".repeat(6));
+    assert_eq!(
+        super::croc::extract_sendme_ticket_from_esm_probe(&valid_ticket),
+        Some(valid_ticket.clone())
+    );
+    assert_eq!(
+        super::croc::extract_sendme_ticket_from_esm_probe(&format!("sendme receive \"{valid_ticket}\";")),
+        Some(valid_ticket)
+    );
+    assert_eq!(super::croc::extract_sendme_ticket_from_esm_probe("hello plain text"), None);
+    assert_eq!(super::croc::extract_sendme_ticket_from_esm_probe("blobshort"), None);
+    assert_eq!(super::croc::extract_sendme_ticket_from_esm_probe(&format!("blob{}", "ABC123".repeat(6))), None);
 }

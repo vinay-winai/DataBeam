@@ -725,7 +725,7 @@ impl PairingManager {
                     let candidate = DiscoveredLanPeer {
                         key: key.clone(),
                         paired_peer_id: Some(peer.id.clone()),
-                        display_name: peer.name.clone(),
+                        display_name: peer.display_name().to_owned(),
                         endpoint_id_hex: hex_encode(entry.endpoint_id.as_bytes()),
                         addrs: entry.addrs.iter().map(|a| a.to_string()).collect(),
                         unpaired_accepting: false,
@@ -1400,7 +1400,7 @@ impl PairingManager {
             let offer = match draft_to_offer(draft, &sender_name, counter) {
                 Ok(o) => o,
                 Err(err) => {
-                    mgr.emit(make_offer_result(rid, peer.name, false, String::new(), false, Some(err)));
+                    mgr.emit(make_offer_result(rid, peer.display_name().to_owned(), false, String::new(), false, Some(err)));
                     return;
                 }
             };
@@ -1416,7 +1416,7 @@ impl PairingManager {
                     Ok(ack) => {
                         mgr.emit(make_offer_result(
                             rid,
-                            peer.name,
+                            peer.display_name().to_owned(),
                             ack.accepted,
                             ack.reason.clone(),
                             false,
@@ -1443,7 +1443,7 @@ impl PairingManager {
                                 last_wan_used_secs: now_secs,
                             });
                             inner
-                                .push_event(make_offer_result(rid, peer.name, true, ack.reason, true, None))
+                                .push_event(make_offer_result(rid, peer.display_name().to_owned(), true, ack.reason, true, None))
                                 .or(w)
                         } else {
                             mgr.inner
@@ -1451,7 +1451,7 @@ impl PairingManager {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .push_event(make_offer_result(
                                     rid,
-                                    peer.name,
+                                    peer.display_name().to_owned(),
                                     false,
                                     ack.reason.clone(),
                                     true,
@@ -1474,7 +1474,7 @@ impl PairingManager {
             };
             mgr.emit(make_offer_result(
                 rid,
-                peer.name,
+                peer.display_name().to_owned(),
                 false,
                 String::new(),
                 wan_enabled,
@@ -1681,6 +1681,7 @@ async fn handle_incoming_offer(
             call_wake(wake);
             let offer_id = offer.offer_id.clone();
             let offer_nonce = offer.nonce.clone();
+            let peer_display = peer.display_name().to_owned();
             let auto_rx = if auto_accept {
                 let (tx, rx) = oneshot::channel();
                 let wake = {
@@ -1690,7 +1691,7 @@ async fn handle_incoming_offer(
                         peer_id: peer.id.clone(),
                         last_rx_counter: counter_val,
                     });
-                    let w2 = inner.push_event(make_incoming_offer(offer, Some(peer.id), peer.name, true, true));
+                    let w2 = inner.push_event(make_incoming_offer(offer, Some(peer.id), peer_display, true, true));
                     w1.or(w2)
                 };
                 call_wake(wake);
@@ -1702,7 +1703,7 @@ async fn handle_incoming_offer(
                         peer_id: peer.id.clone(),
                         last_rx_counter: counter_val,
                     });
-                    let w2 = inner.push_event(make_incoming_offer(offer, Some(peer.id), peer.name, true, false));
+                    let w2 = inner.push_event(make_incoming_offer(offer, Some(peer.id), peer_display, true, false));
                     w1.or(w2)
                 };
                 call_wake(wake);
@@ -1883,6 +1884,7 @@ async fn handle_pair_host(
             peer: PairedPeer {
                 id: generate_random_id_hex(),
                 name: peer_name,
+                nickname: None,
                 pair_psk: psk,
                 role: PairRole::Initiator,
                 policy: PeerPolicy::Ask,
@@ -2003,6 +2005,7 @@ async fn run_pairing_join(
         Ok(PairedPeer {
             id: generate_random_id_hex(),
             name: host_name,
+            nickname: None,
             pair_psk: Zeroizing::new(decoded.pair_psk),
             role: PairRole::Responder,
             policy: PeerPolicy::Ask,
@@ -2209,6 +2212,7 @@ mod tests {
         PairedPeer {
             id: id.into(),
             name: id.into(),
+            nickname: None,
             pair_psk: Zeroizing::new(psk),
             role,
             policy,

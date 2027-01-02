@@ -108,6 +108,18 @@ enum SelectedTool {
     EazySendme,
 }
 
+impl SelectedTool {
+    const ALL: [Self; 3] = [Self::EazySendme, Self::Croc, Self::Sendme];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::EazySendme => "EasySendMe",
+            Self::Croc => "Croc",
+            Self::Sendme => "Sendme",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum TransferState {
     Idle,
@@ -441,6 +453,8 @@ struct UserSettings {
     receive_thirty_sec_transfers_remaining: u8,
     #[serde(default)]
     send_thirty_sec_transfers_remaining: u8,
+    #[serde(default = "default_engine_value")]
+    default_engine: SelectedTool,
     /// Last healthy non-iconic window inner size (logical points), saved by
     /// DataBeam instead of eframe so tray/iconic exits never corrupt startup geometry.
     #[serde(default)]
@@ -452,6 +466,10 @@ const CURRENT_STORAGE_COMPAT_EPOCH: u32 = 2;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_engine_value() -> SelectedTool {
+    SelectedTool::EazySendme
 }
 
 fn default_transfer_cleanup_days() -> u32 {
@@ -723,6 +741,7 @@ struct DataBeamApp {
     tray_debug_log: bool,
 
     // EazySendme
+    default_engine: SelectedTool,
     ui_mode: UiMode,
     onboarding_done: bool,
     basic_custom_code_expanded: bool,
@@ -740,6 +759,7 @@ struct DataBeamApp {
     last_transfer_cleanup: Option<std::time::Instant>,
     eazysendme_recent_codes: Vec<String>,
     eazysendme_ticket: Option<String>,
+    esm_fallback_wait_secs: Option<u64>,
     eazysendme_croc_handle: Option<ProcessHandle>,
     eazysendme_croc_rx: Option<mpsc::Receiver<TransferMsg>>,
 
@@ -1170,15 +1190,27 @@ impl Drop for DataBeamApp {
     }
 }
 
-/// Selects the initial transfer engine, preferring EasySendMe when both engines exist.
-fn default_startup_tool(statuses: &[ToolStatus]) -> SelectedTool {
+/// Selects the initial transfer engine, honoring the user's preferred default when available.
+fn resolve_startup_tool(statuses: &[ToolStatus], preferred: SelectedTool) -> SelectedTool {
     let available = |tool| statuses.iter().any(|s| s.tool == tool && s.available);
-    match (available(Tool::Sendme), available(Tool::Croc)) {
-        (true, true) => SelectedTool::EazySendme,
-        (true, false) => SelectedTool::Sendme,
-        (false, true) => SelectedTool::Croc,
-        (false, false) => SelectedTool::EazySendme,
+    match (preferred, available(Tool::Sendme), available(Tool::Croc)) {
+        (SelectedTool::Croc, _, true) => SelectedTool::Croc,
+        (SelectedTool::Croc, true, false) => SelectedTool::Sendme,
+        (SelectedTool::Croc, false, false) => SelectedTool::Croc,
+        (SelectedTool::Sendme, true, _) => SelectedTool::Sendme,
+        (SelectedTool::Sendme, false, true) => SelectedTool::Croc,
+        (SelectedTool::Sendme, false, false) => SelectedTool::Sendme,
+        (SelectedTool::EazySendme, true, true) => SelectedTool::EazySendme,
+        (SelectedTool::EazySendme, true, false) => SelectedTool::Sendme,
+        (SelectedTool::EazySendme, false, true) => SelectedTool::Croc,
+        (SelectedTool::EazySendme, false, false) => SelectedTool::EazySendme,
     }
+}
+
+/// Selects the initial transfer engine, preferring EasySendMe when both engines exist.
+#[cfg(test)]
+fn default_startup_tool(statuses: &[ToolStatus]) -> SelectedTool {
+    resolve_startup_tool(statuses, SelectedTool::EazySendme)
 }
 
 impl Default for DataBeamApp {
@@ -1346,6 +1378,7 @@ impl Default for DataBeamApp {
             sendme_sender_payload_complete: false,
             last_done_speed_sample: None,
             initialized_once: false,
+            default_engine: SelectedTool::EazySendme,
             ui_mode: UiMode::Advanced,
             onboarding_done: true,
             basic_custom_code_expanded: false,
@@ -1363,6 +1396,7 @@ impl Default for DataBeamApp {
             last_transfer_cleanup: None,
             eazysendme_recent_codes: Vec::new(),
             eazysendme_ticket: None,
+            esm_fallback_wait_secs: None,
             eazysendme_croc_handle: None,
             eazysendme_croc_rx: None,
             croc_receive_recent_codes: Vec::new(),
@@ -1625,7 +1659,7 @@ impl DataBeamApp {
         self.poll_transfer();
         if let Some(code) = self.pending_croc_clipboard_code.take() {
             if self.effective_croc_copy_to_clipboard() {
-                ctx.copy_text(code);
+                self.copy_with_toast(ctx, code, "Code copied");
             }
         }
         if self.transfer_state == TransferState::Running {
@@ -1840,12 +1874,7 @@ impl DataBeamApp {
                 .show(ctx, |ui| {
                     let accent = self.engine_color();
                     horizontal_center_row(ui, 24.0, |ui| {
-                        let phase = (self.animation_time * 3.0) as usize % 4;
-                        ui.label(
-                            RichText::new(["◐", "◓", "◑", "◒"][phase])
-                                .color(accent)
-                                .monospace(),
-                        );
+                        widgets::busy_arc(ui, self.animation_time, accent);
 
                         if let Some(start) = self.transfer_start_time {
                             let e = self.animation_time - start;

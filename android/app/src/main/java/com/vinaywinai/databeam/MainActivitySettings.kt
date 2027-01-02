@@ -65,27 +65,30 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
         setPadding(0,dp(6),0,dp(2))
         profileCard.addView(this)
     }
-    val modeTextAccent=ThemeTokens.accentText(accent)
-    val casualLabel=TextView(this).apply{
-        text="Basic";textSize=15f;setTextColor(if(!isPro)modeTextAccent else ThemeTokens.textMuted)
-        minHeight=dp(48);gravity=Gravity.CENTER_VERTICAL
-        setPadding(0,dp(6),dp(12),dp(6))
-        profileRow.addView(this)
+    val casualLabel=Button(this).apply{
+        text="Basic";isAllCaps=false;textSize=14f;stateListAnimator=null;elevation=0f;translationZ=0f
+        setTypeface(typeface,if(!isPro)android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        setTextColor(if(!isPro)contrastInk(accent) else ThemeTokens.textSecondary)
+        background=rippleRounded(if(!isPro)accent else ThemeTokens.bgInput,radiusDp=ThemeTokens.PILL_RADIUS_DP,strokeColor=if(!isPro)null else ThemeTokens.borderSubtle)
+        minHeight=dp(42)
+        profileRow.addView(this,LinearLayout.LayoutParams(0,dp(42),1f).apply{marginEnd=dp(6)})
+    }
+    val proLabel=Button(this).apply{
+        text="Advanced";isAllCaps=false;textSize=14f;stateListAnimator=null;elevation=0f;translationZ=0f
+        setTypeface(typeface,if(isPro)android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        setTextColor(if(isPro)contrastInk(accent) else ThemeTokens.textSecondary)
+        background=rippleRounded(if(isPro)accent else ThemeTokens.bgInput,radiusDp=ThemeTokens.PILL_RADIUS_DP,strokeColor=if(isPro)null else ThemeTokens.borderSubtle)
+        minHeight=dp(42)
+        profileRow.addView(this,LinearLayout.LayoutParams(0,dp(42),1f))
     }
     var updatingProfile=false
     val profileSwitch=Switch(this).apply{
         isChecked=isPro
-        minHeight=dp(48)
+        visibility=View.GONE
         contentDescription="App mode"
         profileRow.addView(this)
     }
     settingsProfileSwitch=profileSwitch
-    val proLabel=TextView(this).apply{
-        text="Advanced";textSize=15f;setTextColor(if(isPro)modeTextAccent else ThemeTokens.textMuted)
-        minHeight=dp(48);gravity=Gravity.CENTER_VERTICAL
-        setPadding(dp(12),dp(6),0,dp(6))
-        profileRow.addView(this)
-    }
     casualLabel.setOnClickListener{if(profileSwitch.isEnabled && profileSwitch.isChecked)profileSwitch.isChecked=false}
     proLabel.setOnClickListener{if(profileSwitch.isEnabled && !profileSwitch.isChecked)profileSwitch.isChecked=true}
     profileSwitch.setOnCheckedChangeListener{_,pro->
@@ -114,6 +117,12 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
     settingsConfiguration.add(profileRow)
     var hasExpandedLowerSection=false
     val sectionTogglers=mutableListOf<Pair<String,(Boolean)->Unit>>()
+    fun scrollHeaderIntoView(target:View){
+        target.post{
+            val y=(target.top + panel.top - dp(12)).coerceAtLeast(0)
+            screenScroll.smoothScrollTo(0,y)
+        }
+    }
     fun scrollToBottom(){
         screenScroll.doOnPreDraw{screenScroll.scrollTo(0,screenLayout.height)}
         screenLayout.doOnNextLayout{screenScroll.post{screenScroll.scrollTo(0,screenLayout.height)}}
@@ -149,7 +158,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             }
             expand(expanded)
             AppSettings.setSettingsSectionExpanded(this,id,expanded)
-            if(id!="pairing" && expanded)scrollToBottom()
+            if(expanded)scrollHeaderIntoView(header)
         }
         return body
     }
@@ -370,7 +379,7 @@ internal fun MainActivity.showSettings(focusSection:String?=null){
             setOnClickListener{
                 AlertDialog.Builder(this@showSettings)
                     .setTitle("Custom relay address")
-                    .setMessage("Enter the relay as host:port. The port is required; IPv6 addresses must be in brackets. Private/LAN addresses are allowed — no https://, paths, or spaces.\n\nValid examples:\n✓ relay.example.com:9009\n✓ 192.168.1.50:9009\n✓ myrelay:9009\n✓ [2001:db8::1]:9009\n✓ localhost:9009")
+                    .setMessage("Enter the relay as host:port. The port is required; IPv6 addresses must be in brackets. Private/LAN addresses are allowed — no https://, paths, or spaces.\n\nValid examples:\n- relay.example.com:9009\n- 192.168.1.50:9009\n- myrelay:9009\n- [2001:db8::1]:9009\n- localhost:9009")
                     .setPositiveButton("OK",null)
                     .show()
             }

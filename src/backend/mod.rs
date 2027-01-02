@@ -371,6 +371,11 @@ pub enum TransferMsg {
         session: String,
         responder: Arc<std::sync::Mutex<Option<mpsc::Sender<bool>>>>,
     },
+    /// Withdraws an abandoned SAS prompt matching `session` (e.g. when a
+    /// fallback probe loses a race to the main transfer).
+    CrocSasWithdraw {
+        session: String,
+    },
     CrocSasResumeToken(String),
     CrocPartialPrompt {
         summary: String,
@@ -414,6 +419,12 @@ pub enum TransferMsg {
     /// this attempt was configured with an explicit relay (attempt-local,
     /// immune to later Settings changes).
     CrocRelayJoined(String, bool),
+    /// Sequential fallback probe found an EasySendMe ticket under `<code>-esm`.
+    EasySendMeFallback {
+        esm_code: String,
+        ticket: String,
+        peer_vpn: bool,
+    },
     PeerVpn(bool),
 }
 
@@ -547,6 +558,7 @@ pub struct CrocReceiveOptions {
     pub sas_resume_token: Option<String>,
     pub local_vpn: bool,
     pub allow_peer_vpn_wait: bool,
+    pub allow_esm_probe: bool,
     pub relay_password: Option<String>,
     pub easy_sendme: bool,
     pub relay: Option<String>,

@@ -99,6 +99,18 @@ impl DataBeamApp {
                             {
                                 self.launch_picker(ctx, PickerRequest::ReceiveFolder);
                             }
+                            if self.receive_output_dir.is_some()
+                                && ui
+                                    .add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                                        tone_button(ui, "Reset", None, SemanticTone::Ghost, ButtonSize::Small)
+                                    })
+                                    .inner
+                                    .clicked()
+                            {
+                                self.native_receive_draft = None;
+                                self.receive_output_dir = None;
+                                self.mark_settings_dirty();
+                            }
                         });
                     });
                     egui::CollapsingHeader::new("Storage").show(ui, |ui| {
@@ -137,7 +149,7 @@ impl DataBeamApp {
                                 || self.croc_update_phase != CrocUpdatePhase::Idle;
                             let update_label = if self.app_updater.installing { "Updating…" }
                                 else if self.app_updater.busy() { "Checking…" }
-                                else if self.app_updater.available.is_some() { "Update available" }
+                                else if self.app_updater.available.is_some() { "Install update" }
                                 else { "Check for updates" };
                             let update_tone = if self.app_updater.available.is_some() {
                                 SemanticTone::Warning
@@ -183,7 +195,7 @@ impl DataBeamApp {
                             self.mark_settings_dirty();
                         }
                         let previous = self.transfer_cleanup_days;
-                        horizontal_center_row(ui, 30.0, |ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Auto-clear transfer history and partials");
                             egui::ComboBox::from_id_salt("transfer_cleanup_age")
                                 .selected_text(match self.transfer_cleanup_days {
@@ -270,6 +282,35 @@ impl DataBeamApp {
                 ui.label(RichText::new("ADVANCED").size(10.5).strong().color(p.text_muted));
                 egui::CollapsingHeader::new("Transfers").default_open(false).show(ui, |ui| {
                     ui.add_enabled_ui(self.transfer_state != TransferState::Running, |ui| {
+                        let croc_available = self.tool_statuses.iter().any(|s| s.tool == Tool::Croc && s.available);
+                        let sendme_available = self.tool_statuses.iter().any(|s| s.tool == Tool::Sendme && s.available);
+                        let previous_default = self.default_engine;
+                        horizontal_center_row(ui, 28.0, |ui| {
+                            egui::ComboBox::from_id_salt("default_engine_combo")
+                                .selected_text(self.default_engine.label())
+                                .show_ui(ui, |ui| {
+                                    for engine in SelectedTool::ALL {
+                                        let available = match engine {
+                                            SelectedTool::EazySendme => croc_available && sendme_available,
+                                            SelectedTool::Croc => croc_available,
+                                            SelectedTool::Sendme => sendme_available,
+                                        };
+                                        ui.add_enabled_ui(available, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.default_engine,
+                                                engine,
+                                                engine.label(),
+                                            )
+                                            .on_disabled_hover_text("Engine is not available on this device.");
+                                        });
+                                    }
+                                });
+                            ui.label("Default engine")
+                                .on_hover_text("Engine selected when DataBeam opens in Advanced mode. Temporary switches (QR codes, links, Broadcast, or -esm auto-detection) never change this default.");
+                        });
+                        if self.default_engine != previous_default {
+                            self.mark_settings_dirty();
+                        }
                         if Self::settings_enum_combo(
                             ui,
                             "Croc file routing",
@@ -1006,6 +1047,8 @@ impl DataBeamApp {
             }
         };
         let max_qr_w = (ctx.screen_rect().width() - 32.0).max(240.0);
+        let max_qr_h = (ctx.screen_rect().height() - 180.0).max(160.0);
+        let qr_side = qr_side.min(max_qr_w - 24.0).min(max_qr_h).max(160.0);
         egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
@@ -1013,6 +1056,7 @@ impl DataBeamApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .min_width((qr_side + 16.0).min(max_qr_w))
             .max_width(max_qr_w)
+            .max_height((ctx.screen_rect().height() - 28.0).max(260.0))
             .show(ctx, |ui| {
                 let Some(code) = code_opt.as_ref() else {
                     ui.label("Waiting for code...");
@@ -1025,24 +1069,29 @@ impl DataBeamApp {
                     code,
                     self.vpn_detected,
                 );
-                ui.label(RichText::new(share_label).color(p.text_secondary));
-                ui.horizontal(|ui| {
-                    if browser_send {
-                        self.copy_browser_link_button(ui, &qr_payload, accent);
-                    } else if accent_button_sized(ui, "Copy Code", accent, Vec2::new(96.0, 26.0))
-                        .clicked()
-                    {
-                        self.copy_with_toast(ui.ctx(), code.clone(), "Code copied");
-                    }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.label(RichText::new(share_label).color(p.text_secondary));
+                    ui.horizontal(|ui| {
+                        if browser_send {
+                            self.copy_browser_link_button(ui, &qr_payload, accent);
+                        } else if accent_button_sized(ui, "Copy Code", accent, Vec2::new(96.0, 26.0))
+                            .clicked()
+                        {
+                            self.copy_with_toast(ui.ctx(), code.clone(), "Code copied");
+                        }
+                    });
+                    ui.add_space(4.0);
+                    render_qr_blocks(ui, &qr_payload, qr_side);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&qr_payload)
+                                .monospace()
+                                .size(11.0)
+                                .color(p.text_primary),
+                        )
+                        .wrap(),
+                    );
                 });
-                ui.add_space(4.0);
-                render_qr_blocks(ui, &qr_payload, qr_side);
-                ui.label(
-                    RichText::new(&qr_payload)
-                        .monospace()
-                        .size(11.0)
-                        .color(p.text_primary),
-                );
             });
         self.croc_qr_popup_open = open;
     }

@@ -3,6 +3,7 @@
 //! No global persistent `iroh` `SecretKey` or `EndpointId` is ever stored here. Each paired
 //! peer gets an independent 32-byte `pair_psk` stored encrypted at rest by the host platform.
 
+use crate::pairing::protocol::{sanitize_display_text, MAX_NAME_CHARS};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -113,6 +114,8 @@ mod psk_serde {
 pub struct PairedPeer {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
     #[serde(with = "psk_serde")]
     pub pair_psk: Zeroizing<[u8; 32]>,
     pub role: PairRole,
@@ -134,6 +137,7 @@ impl fmt::Debug for PairedPeer {
         f.debug_struct("PairedPeer")
             .field("id", &self.id)
             .field("name", &self.name)
+            .field("nickname", &self.nickname)
             .field("pair_psk", &"[redacted]")
             .field("role", &self.role)
             .field("policy", &self.policy)
@@ -147,6 +151,14 @@ impl fmt::Debug for PairedPeer {
 }
 
 impl PairedPeer {
+    /// Display label: local nickname if set, otherwise the peer's original device name.
+    pub fn display_name(&self) -> &str {
+        self.nickname
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+
     pub fn effective_mru_secs(&self) -> u64 {
         self.last_wan_used_secs.max(self.paired_at_secs)
     }
@@ -156,6 +168,36 @@ impl PairedPeer {
         self.last_tx_counter = next;
         next
     }
+}
+
+/// Validate a local nickname for `peer_id` against all other paired peers' effective
+/// display names (case-insensitive). Blank input clears the nickname (`Ok(None)`).
+/// Matching this peer's own original name also normalizes to `Ok(None)`.
+pub fn validate_peer_nickname(
+    peers: &[PairedPeer],
+    peer_id: &str,
+    raw: &str,
+) -> Result<Option<String>, String> {
+    let cleaned = sanitize_display_text(raw, MAX_NAME_CHARS);
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    let cleaned_lower = cleaned.to_lowercase();
+    if let Some(self_peer) = peers.iter().find(|p| p.id == peer_id) {
+        if self_peer.name.trim().to_lowercase() == cleaned_lower {
+            return Ok(None);
+        }
+    }
+    if peers.iter().any(|p| {
+        p.id != peer_id
+            && (p.display_name().trim().to_lowercase() == cleaned_lower
+                || p.nickname
+                    .as_deref()
+                    .is_some_and(|n| n.trim().to_lowercase() == cleaned_lower))
+    }) {
+        return Err("Another paired device already uses that name.".to_string());
+    }
+    Ok(Some(cleaned))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +464,7 @@ mod tests {
         PairedPeer {
             id: id.into(),
             name: format!("Peer {id}"),
+            nickname: None,
             pair_psk: Zeroizing::new([psk_byte; 32]),
             role,
             policy: PeerPolicy::Ask,
@@ -486,5 +529,23 @@ mod tests {
             hex_encode(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn peer_nickname_validation_rejects_duplicates_and_normalizes_original() {
+        let mut p1 = mk_peer("1", 1, PairRole::Initiator, false, 1, 1);
+        p1.name = "Pixel 8".into();
+        let mut p2 = mk_peer("2", 2, PairRole::Initiator, false, 2, 2);
+        p2.name = "Work Laptop".into();
+        p2.nickname = Some("Desk".into());
+        let peers = vec![p1, p2];
+
+        assert_eq!(validate_peer_nickname(&peers, "1", "   ").unwrap(), None);
+        assert_eq!(validate_peer_nickname(&peers, "1", "pixel 8").unwrap(), None);
+        assert_eq!(validate_peer_nickname(&peers, "1", "Home Phone").unwrap(), Some("Home Phone".into()));
+        assert!(validate_peer_nickname(&peers, "1", "desk").is_err());
+        assert!(validate_peer_nickname(&peers, "2", "PIXEL 8").is_err());
+        assert_eq!(peers[0].display_name(), "Pixel 8");
+        assert_eq!(peers[1].display_name(), "Desk");
     }
 }

@@ -4765,8 +4765,8 @@ fn croc_browser_send_shows_only_copy_link_without_copy_code() {
         "browser Croc send card must hide standalone raw Croc code: {labels:?}"
     );
     assert!(
-        labels.iter().any(|(text, _)| text.contains("Copy Link")),
-        "expected Copy Link button in Croc browser transfer card: {labels:?}"
+        labels.iter().any(|(text, _)| text.contains("Copy link")),
+        "expected Copy link button in Croc browser transfer card: {labels:?}"
     );
     assert!(
         labels.iter().any(|(text, _)| text.contains("Show QR")),
@@ -4941,6 +4941,7 @@ fn non_running_send_hides_share_code_qr_offer_and_closes_qr_popup() {
         app.pairing.store.peers.push(crate::pairing::identity::PairedPeer {
             id: "peer-1".into(),
             name: "SM-M336BU".into(),
+            nickname: None,
             pair_psk: zeroize::Zeroizing::new([0u8; 32]),
             role: crate::pairing::identity::PairRole::Initiator,
             policy: crate::pairing::identity::PeerPolicy::Ask,
@@ -5418,13 +5419,14 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
         egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
     });
     assert!(!has(&browser_labels, "Turn off custom relay"));
-    // Mid-transfer guard: Turn off custom relay stays disabled while running.
+    // Mid-transfer guard: setup form (including Turn off custom relay) is collapsed while Running.
     app.croc_browser_send = false;
     app.transfer_state = TransferState::Running;
-    click_label_in_ui(&ctx, size, "Turn off custom relay", |ui_ctx| {
+    let running_labels = render_themed_labels(size, |ui_ctx| {
         egui::CentralPanel::default().show(ui_ctx, |ui| app.show_send(ui));
     });
-    assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.5:9109"), "Turn off custom relay must be blocked while Running");
+    assert!(!has(&running_labels, "Turn off custom relay"), "Turn off custom relay must be hidden while Running");
+    assert_eq!(app.custom_croc_relay().as_deref(), Some("10.0.0.5:9109"), "custom relay must stay pinned while Running");
     // Idle click turns custom relay off without deleting saved entry.
     app.transfer_state = TransferState::Idle;
     click_label_in_ui(&ctx, size, "Turn off custom relay", |ui_ctx| {
@@ -5618,7 +5620,17 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
     app.start_send(false);
     assert_eq!(
         app.toast_msg.as_ref().map(|t| t.0.as_str()),
-        Some("Choose a Croc code that ends with something other than esm.")
+        Some("Choose a Croc code that ends with something other than -esm.")
+    );
+    app.croc_custom_code = "mycodeesm".into();
+    app.croc_text_value = "hello".into();
+    app.toast_msg = None;
+    app.tool_statuses.retain(|s| s.tool != Tool::Croc);
+    app.start_send(false);
+    assert_eq!(
+        app.toast_msg.as_ref().map(|t| t.0.as_str()),
+        Some("Croc not found"),
+        "expected non-hyphenated mycodeesm to pass -esm suffix check"
     );
 
     app.selected_tool = SelectedTool::EazySendme;
@@ -5792,8 +5804,14 @@ fn basic_error_texts_map_cleanly_without_engine_jargon() {
         ("Room already claimed by another receiver", "This code is already being used by another device. Ask for a new code."),
         ("Relay DNS lookup failed", "No internet connection. Connect and try again."),
         ("wrong password", "Code not found or expired. Check it and try again."),
+        ("could not authenticate a sender on known relays", "Code not found or expired. Check it and try again."),
+        ("no sender waiting on relay", "Code not found or expired. Check it and try again."),
         ("EOF connection reset", "Connection dropped. Try again."),
         ("timed out waiting for peer", "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."),
+        ("could not connect to relay", "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."),
+        ("Croc public relay for this code is temporarily failing", "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."),
+        ("Croc public relays could not be reached", "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."),
+        ("connection refused", "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."),
         ("mystery failure", "Something went wrong. Please try again."),
     ];
     for (raw, expected) in cases {
@@ -5823,6 +5841,91 @@ fn basic_error_texts_map_cleanly_without_engine_jargon() {
     }
     assert!(crate::easy_sendme_code("1234-ocean-monkey").is_none());
     assert!(crate::normalize_sendme_ticket("1234-ocean-monkey").is_none());
+}
+
+#[test]
+fn receive_failed_edit_resets_to_idle_and_try_with_esm_respects_custom_relay_pin() {
+    let _env = TestSettingsEnv::new();
+    let mut app = DataBeamApp::default();
+    app.ui_mode = crate::UiMode::Basic;
+    app.onboarding_done = true;
+    app.view = AppView::Receive;
+    app.selected_tool = SelectedTool::Croc;
+    app.transfer_is_send = Some(false);
+    app.receive_code = "alpha-bravo-charlie".to_string();
+    app.transfer_state = TransferState::Failed("Timed out waiting for the sender to join.".to_string());
+
+    // Plain public Croc failure offers Try with -esm in Basic mode.
+    assert!(app.can_offer_try_with_esm(true));
+    assert!(app.can_offer_try_with_esm(false));
+
+    // Privacy pin: Advanced with a non-loopback custom Croc relay hides Try with -esm.
+    app.croc_saved_relays.push(crate::SavedCustomCrocRelay {
+        id: "r1".to_string(),
+        endpoint: "relay.example.com:9009".to_string(),
+        password: String::new(),
+    });
+    app.croc_active_relay_id = Some("r1".to_string());
+    app.ui_mode = crate::UiMode::Advanced;
+    assert!(!app.can_offer_try_with_esm(false));
+    app.ui_mode = crate::UiMode::Basic;
+    assert!(app.can_offer_try_with_esm(true));
+    app.croc_active_relay_id = None;
+    app.croc_saved_relays.clear();
+
+    // Already -esm or low storage must not offer Try with -esm.
+    app.receive_code = "alpha-bravo-charlie-esm".to_string();
+    assert!(!app.can_offer_try_with_esm(true));
+    app.receive_code = "alpha-bravo-charlie".to_string();
+    app.transfer_state = TransferState::Failed("Not enough disk space".to_string());
+    assert!(!app.can_offer_try_with_esm(true));
+
+    // Editing the Receive box while Failed resets to Idle, keeps text, and shows Receive.
+    app.transfer_state = TransferState::Failed("Timed out waiting for the sender to join.".to_string());
+    let context = egui::Context::default();
+    crate::theme::apply_theme(&context);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 680.0));
+    let render = |app: &mut DataBeamApp, events: Vec<egui::Event>| {
+        context.run(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.show_receive(ui);
+                });
+            },
+        )
+    };
+    let failed_out = render(&mut app, Vec::new());
+    let failed_labels = extract_test_labels(&failed_out);
+    assert!(failed_labels.iter().any(|(t, _)| t == "Try with -esm"), "{failed_labels:?}");
+    assert!(failed_labels.iter().any(|(t, _)| t == "New transfer"), "{failed_labels:?}");
+
+    // Focus the input box and type a character -> resets Failed -> Idle, preserves code, shows Receive.
+    let (_, box_rect) = failed_labels
+        .iter()
+        .find(|(t, _)| t.contains("alpha-bravo-charlie"))
+        .expect("receive code box");
+    let mut events = pointer_click_events(box_rect.center());
+    events.push(egui::Event::Text("x".to_string()));
+    let edited_out = render(&mut app, events);
+    assert_eq!(app.transfer_state, TransferState::Idle);
+    assert!(app.receive_code.contains('x') && app.receive_code.len() == "alpha-bravo-charlie".len() + 1, "{}", app.receive_code);
+    let edited_labels = extract_test_labels(&edited_out);
+    assert!(edited_labels.iter().any(|(t, _)| t == "Receive"), "{edited_labels:?}");
+    assert!(!edited_labels.iter().any(|(t, _)| t == "New transfer"), "{edited_labels:?}");
+
+    // Pressing Enter inside receive_code_input consumes Enter and attempts Receive without wiping the code.
+    app.receive_code = "alpha-bravo-charlie".to_string();
+    app.online_check = || false;
+    let _ = render(&mut app, vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: Some(egui::Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert_eq!(app.receive_code, "alpha-bravo-charlie");
+    assert!(app.pending_offline_lan.is_some());
 }
 
 #[test]
@@ -5975,7 +6078,7 @@ fn basic_mode_ui_renders_clean_copy_without_engine_jargon() {
         app.view = AppView::History;
         egui::CentralPanel::default().show(c, |ui| app.show_history_page(ui));
     });
-    assert!(history.contains("Incoming") && history.contains("Outgoing"));
+    assert!(history.contains("Receive") && history.contains("Send"));
     check_clean("History", &history, false);
 
     let settings = capture(&mut |c| {
@@ -6448,9 +6551,9 @@ fn onboarding_esm_hint_and_basic_quick_actions_render() {
     let mut app = DataBeamApp::default();
     let onboarding = capture(&mut |c| app.show_onboarding_chooser(c));
     assert!(onboarding.contains("Recommended default"), "{onboarding}");
-    assert!(onboarding.contains("opinionated defaults"), "{onboarding}");
-    assert!(onboarding.contains("Uses DataBeam codes for sending files, and Croc codes for sending text."), "{onboarding}");
-    assert!(onboarding.contains("Croc") && onboarding.contains("Iroh Sendme"), "{onboarding}");
+    assert!(onboarding.contains("smart defaults"), "{onboarding}");
+    assert!(onboarding.contains("Uses simple codes for sending files and text."), "{onboarding}");
+    assert!(onboarding.contains("Croc") && onboarding.contains("Sendme"), "{onboarding}");
     assert!(onboarding.contains("Exposes all engines (Croc, Sendme, EasySendMe)"), "{onboarding}");
 
     app.apply_ui_mode(UiMode::Basic);
@@ -7320,4 +7423,30 @@ fn sendme_review_live_disk_guards_recheck_and_free_up_space() {
         "EasySendMe must retain warning toast in Basic mode: {:?}",
         app.toast_msg
     );
+}
+
+#[test]
+fn default_engine_resolves_startup_tool_and_round_trips_settings() {
+    use super::{resolve_startup_tool, SelectedTool, Tool, ToolStatus, UserSettings};
+    let status = |tool, available| ToolStatus { tool, available, path: None, version: None };
+    let both = [status(Tool::Sendme, true), status(Tool::Croc, true)];
+    let croc_only = [status(Tool::Sendme, false), status(Tool::Croc, true)];
+    let sendme_only = [status(Tool::Sendme, true), status(Tool::Croc, false)];
+
+    assert_eq!(resolve_startup_tool(&both, SelectedTool::EazySendme), SelectedTool::EazySendme);
+    assert_eq!(resolve_startup_tool(&both, SelectedTool::Croc), SelectedTool::Croc);
+    assert_eq!(resolve_startup_tool(&both, SelectedTool::Sendme), SelectedTool::Sendme);
+    assert_eq!(resolve_startup_tool(&croc_only, SelectedTool::Sendme), SelectedTool::Croc);
+    assert_eq!(resolve_startup_tool(&croc_only, SelectedTool::EazySendme), SelectedTool::Croc);
+    assert_eq!(resolve_startup_tool(&sendme_only, SelectedTool::Croc), SelectedTool::Sendme);
+    assert_eq!(resolve_startup_tool(&sendme_only, SelectedTool::EazySendme), SelectedTool::Sendme);
+
+    let legacy: UserSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.default_engine, SelectedTool::EazySendme);
+
+    let mut settings: UserSettings = serde_json::from_str("{}").unwrap();
+    settings.default_engine = SelectedTool::Croc;
+    let json = serde_json::to_string(&settings).unwrap();
+    let parsed: UserSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.default_engine, SelectedTool::Croc);
 }

@@ -2,6 +2,7 @@ package com.vinaywinai.databeam
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -177,5 +178,25 @@ class CrocResumeTimeoutTest {
                 failedResolved = setOf("127.0.0.1:60000", "1.2.3.4:9009", "5.6.7.8:9009"),
             ),
         )
+    }
+
+    @Test
+    fun esmFallbackProbeGuardsAndTicketExtraction() {
+        val relays = listOf("129.225.84.238:9009")
+        assertTrue(CrocResumeTimeout.canProbeEsmFallback("alpha-bravo-charlie", relays))
+        assertFalse(CrocResumeTimeout.canProbeEsmFallback("alpha-bravo-charlie", emptyList()))
+        assertFalse(CrocResumeTimeout.canProbeEsmFallback("short", relays))
+        assertFalse(CrocResumeTimeout.canProbeEsmFallback("alpha bravo", relays))
+        assertFalse(CrocResumeTimeout.canProbeEsmFallback("https://getcroc.com/?code=abc1234", relays))
+        assertFalse(CrocResumeTimeout.canProbeEsmFallback("alpha-bravo-esm", relays))
+        assertFalse(CrocResumeTimeout.canProbeEsmFallback("ALPHA-BRAVO-ESM", relays))
+
+        val ticket = "blob" + "a1b2c3".repeat(6)
+        assertFalse(CrocResumeTimeout.canProbeEsmFallback(ticket, relays))
+        assertEquals(ticket, CrocResumeTimeout.extractSendmeTicketFromEsmProbe(ticket))
+        assertEquals(ticket, CrocResumeTimeout.extractSendmeTicketFromEsmProbe("sendme receive \"$ticket\";"))
+        assertNull(CrocResumeTimeout.extractSendmeTicketFromEsmProbe("hello plain text"))
+        assertNull(CrocResumeTimeout.extractSendmeTicketFromEsmProbe("blobshort"))
+        assertNull(CrocResumeTimeout.extractSendmeTicketFromEsmProbe("blob" + "ABC123".repeat(6)))
     }
 }

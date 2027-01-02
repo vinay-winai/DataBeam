@@ -237,7 +237,7 @@ object TransferLabels {
                 s.optString("phase") in listOf("Verifying files","Verifying and saving","Saving files")->"Saving files…"
                 else->"Connecting…"
             }
-            "paused"->"Transfer paused"
+            "paused"->if(receiving)"Transfer paused" else "Sharing stopped"
             "interrupted"->if(receiving) {
                 if(isResumableBasicError(s))"Transfer paused" else "Couldn't finish"
             } else "Sharing stopped"
@@ -266,7 +266,7 @@ object TransferLabels {
                     else if(broadcast(s))
                         "Anyone with this code can download until you tap Cancel."
                     else
-                        "Open DataBeam on the other device, tap Receive, and enter this code."
+                        "Read this code aloud, tap Copy, or show the QR. On the other device, open DataBeam → Receive."
                 s.optString("phase") in listOf("Verifying files","Verifying and saving","Saving files")->"Almost done — saving your files."
                 s.optString("phase")=="Transferring"->""
                 else->"Connecting…"
@@ -312,7 +312,8 @@ object TransferLabels {
                 lower.contains("code mismatch") || lower.contains("encryption verification") ||
                 lower.contains("invalid ticket") || lower.contains("room not found") ||
                 lower.contains("not found") || lower.contains("expired") ||
-                lower.contains("did not supply")->
+                lower.contains("did not supply") || lower.contains("could not authenticate a sender") ||
+                lower.contains("no sender")->
                 "Code not found or expired. Check it and try again."
             lower.contains("app closed") || lower.contains("app restarted") ||
                 lower.contains("stopped by android") || lower.contains("network changed") ||
@@ -322,12 +323,49 @@ object TransferLabels {
                 if(receiving)"Transfer paused. Tap Continue to finish." else "Sharing stopped. Tap Send again to restart."
             lower.contains("timed out") || lower.contains("timeout") ||
                 lower.contains("did not join") || lower.contains("no response") ||
-                lower.contains("could not reach") || lower.contains("connection refused") ||
-                lower.contains("stopped sharing")->
+                lower.contains("could not reach") || lower.contains("could not be reached") ||
+                lower.contains("could not connect") || lower.contains("connection refused") ||
+                lower.contains("temporarily failing") || lower.contains("stopped sharing")->
                 if(receiving)"Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."
                 else "Couldn't connect. Make sure both devices are online and try again."
             else->if(receiving)"Something went wrong. Please try again." else "Something went wrong. Tap Send again to retry."
         }
+    }
+
+    /** True when a failed Croc receive can safely offer a 1-click retry with `-esm`. */
+    fun canOfferTryWithEsm(
+        s: JSONObject,
+        isBasic: Boolean,
+        hasCustomRelay: Boolean,
+        enteredCode: String,
+    ): Boolean {
+        if (s.optString("mode") != "Croc" ||
+            s.optString("action") != "receive" ||
+            s.optString("status") != "interrupted" ||
+            s.optBoolean("localOnly") ||
+            s.optString("directLinkKind").isNotEmpty()
+        ) {
+            return false
+        }
+        val lower = s.optString("message").lowercase()
+        if ((lower.contains("not enough") && lower.contains("space")) ||
+            lower.contains("cancelled") ||
+            lower.contains("canceled") ||
+            lower.contains("different files") ||
+            lower.contains("another receiver")
+        ) {
+            return false
+        }
+        if (!isBasic && hasCustomRelay) return false
+        return CrocResumeTimeout.canProbeEsmFallbackCode(enteredCode)
+    }
+
+    /** Post-transfer notice shown only when sequential `-esm` auto-fallback rescued a receive. */
+    fun esmFallbackNotice(s: JSONObject): String? {
+        if (s.optString("status") != "complete" || s.optString("action") != "receive") return null
+        val secs = s.optInt("esmFallbackWaitSeconds", 0)
+        if (secs <= 0) return null
+        return "Tip: You left out -esm, which added ~${secs}s of waiting. Include the full code (ending in -esm) next time to connect right away."
     }
 
     /** True when a Sendme/EasySendMe failure indicates unreachable or down public relays. */

@@ -1606,6 +1606,15 @@ impl DataBeamApp {
                             } => {
                                 self.handle_croc_sas_prompt(words, session, responder);
                             }
+                            TransferMsg::CrocSasWithdraw { session } => {
+                                if self
+                                    .croc_sas_prompt
+                                    .as_ref()
+                                    .is_some_and(|prompt| prompt.session == session)
+                                {
+                                    self.croc_sas_prompt = None;
+                                }
+                            }
                             TransferMsg::CrocSasResumeToken(token) => {
                                 if self.active_transfer_is_send()
                                     && self.selected_tool == SelectedTool::Croc
@@ -1713,6 +1722,54 @@ impl DataBeamApp {
                                     }
                                     self.croc_custom_relay_notice = Some(message);
                                 }
+                            }
+                            TransferMsg::EasySendMeFallback { esm_code, ticket, peer_vpn } => {
+                                let is_basic = self.is_basic_mode();
+                                let extra_wait_secs = self
+                                    .transfer_start_time
+                                    .map(|start| ((self.animation_time - start).round() as u64).max(1))
+                                    .unwrap_or(7);
+                                self.selected_tool = SelectedTool::EazySendme;
+                                self.receive_code = esm_code.clone();
+                                self.transfer_code = Some(esm_code.clone());
+                                self.croc_custom_relay_notice = None;
+                                self.croc_route = None;
+                                self.croc_status_detail = "";
+                                if peer_vpn {
+                                    self.peer_vpn_detected = true;
+                                }
+                                if Self::record_recent_custom_code(
+                                    &mut self.eazysendme_receive_recent_codes,
+                                    &esm_code,
+                                ) {
+                                    self.mark_settings_dirty();
+                                }
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                self.eazysendme_code_ticket_map.insert(
+                                    esm_code.clone(),
+                                    EazyCacheEntry {
+                                        ticket: ticket.clone(),
+                                        timestamp: now,
+                                    },
+                                );
+                                Self::trim_eazy_ticket_map(&mut self.eazysendme_code_ticket_map);
+                                self.mark_settings_dirty();
+                                if !is_basic {
+                                    self.transfer_log.push(format!(
+                                        "Found EasySendMe transfer — switching to {esm_code} (omitting -esm added ~{extra_wait_secs}s)."
+                                    ));
+                                }
+                                self.start_easy_sendme_download(ticket, EasyReceiveAttempt::New);
+                                self.esm_fallback_wait_secs = Some(extra_wait_secs);
+                                self.ticket_verification_status = if is_basic {
+                                    "Found transfer — connecting…"
+                                } else {
+                                    "Found EasySendMe transfer — connecting…"
+                                };
+                                return;
                             }
                             TransferMsg::PeerVpn(active) => {
                                 self.peer_vpn_detected = active;
@@ -2566,6 +2623,15 @@ impl DataBeamApp {
                             } => {
                                 self.handle_croc_sas_prompt(words, session, responder);
                             }
+                            TransferMsg::CrocSasWithdraw { session } => {
+                                if self
+                                    .croc_sas_prompt
+                                    .as_ref()
+                                    .is_some_and(|prompt| prompt.session == session)
+                                {
+                                    self.croc_sas_prompt = None;
+                                }
+                            }
                             TransferMsg::CrocSasResumeToken(_) => {}
                             TransferMsg::Output(line) => {
                                 let skip = self.update_croc_received_text_from_output(&line);
@@ -2937,11 +3003,11 @@ impl DataBeamApp {
                     None
                 };
                 if let Some(code) = &custom_code {
-                    if code.to_ascii_lowercase().ends_with("esm") {
+                    if code.to_ascii_lowercase().ends_with("-esm") {
                         self.show_toast(if is_basic {
-                            "Choose a code that doesn't end with esm.".into()
+                            "Choose a code that doesn't end with -esm.".into()
                         } else {
-                            "Choose a Croc code that ends with something other than esm.".into()
+                            "Choose a Croc code that ends with something other than -esm.".into()
                         }, WARNING);
                         return;
                     }
@@ -3264,6 +3330,7 @@ impl DataBeamApp {
             self.eazy_retry_count = 0;
             self.eazy_next_retry_time = None;
         }
+        let croc_cmd_code_present = croc_cmd_code.is_some();
         if self.selected_tool == SelectedTool::Sendme {
             if let Some(ticket) = normalize_sendme_ticket(&self.receive_code) {
                 self.receive_code = ticket;
@@ -3392,6 +3459,19 @@ impl DataBeamApp {
         match self.selected_tool {
             SelectedTool::Croc => {
                 let parsed = croc_input.unwrap_or_else(|| parse_croc_receive_input(&self.receive_code));
+                let allow_esm_probe = !local_only
+                    && direct_lan_ip.is_none()
+                    && self.pairing.active_local_wifi.is_none()
+                    && croc_relay_config.is_none()
+                    && browser_public_relay.is_none()
+                    && parsed.relay.is_none()
+                    && !croc_cmd_code_present
+                    && easy_code.is_none()
+                    && !raw_code.contains("://")
+                    && !raw_code.chars().any(char::is_whitespace)
+                    && !has_easy_sendme_wire_suffix(&raw_code)
+                    && raw_code.chars().count() >= 7
+                    && normalize_sendme_ticket(&raw_code).is_none();
                 let hotspot_relay = self
                     .pairing
                     .active_local_wifi
@@ -3448,6 +3528,7 @@ impl DataBeamApp {
                                 confirm_sas: verify_sas,
                                 local_vpn: self.vpn_detected,
                                 allow_peer_vpn_wait,
+                                allow_esm_probe,
                                 relay,
                                 relay_password,
                                 no_local,

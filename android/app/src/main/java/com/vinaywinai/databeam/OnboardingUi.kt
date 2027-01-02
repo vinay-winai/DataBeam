@@ -122,13 +122,13 @@ internal fun MainActivity.buildOnboardingGate(): LinearLayout {
     optionCard(
         title = "Basic",
         badges = listOf("Recommended default" to ThemeTokens.brandAccent),
-        body = "Send and receive files or text in a tap with opinionated defaults. Uses DataBeam codes for sending files, and Croc codes for sending text.",
+        body = "Send and receive files or text in a tap with smart defaults. Uses simple codes for sending files and text.",
         emphasized = true,
         profile = SettingsProfile.CASUAL,
     )
     optionCard(
         title = "Advanced",
-        badges = listOf("Croc" to ThemeTokens.crocAccent, "Iroh Sendme" to ThemeTokens.sendmeAccent),
+        badges = listOf("Croc" to ThemeTokens.crocAccent, "Sendme" to ThemeTokens.sendmeAccent),
         body = "Exposes all engines (Croc, Sendme, EasySendMe) and options including routing, custom relays, 2FA code words, and diagnostics.",
         emphasized = false,
         profile = SettingsProfile.PRO,

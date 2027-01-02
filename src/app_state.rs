@@ -105,8 +105,13 @@ impl DataBeamApp {
                 .map_err(|error| eprintln!("Could not enable window activation: {error}")).ok();
         }
 
-        // Start with EasySendMe when both engines are available.
-        app.selected_tool = default_startup_tool(&app.tool_statuses);
+        // Respect the user's Advanced default engine (Basic always starts with EasySendMe).
+        let preferred = if app.is_basic_mode() {
+            SelectedTool::EazySendme
+        } else {
+            app.default_engine
+        };
+        app.selected_tool = resolve_startup_tool(&app.tool_statuses, preferred);
         app.start_vpn_check(&cc.egui_ctx);
         app.load_interrupted_send();
         #[cfg(not(test))]
@@ -747,7 +752,8 @@ impl DataBeamApp {
             self.eazysendme_receive_recent_codes = dedup_codes(settings.eazysendme_receive_recent_codes);
         }
 
-        // NOTE: selected_tool is intentionally NOT loaded — always starts as EazySendme.
+        // NOTE: selected_tool is intentionally NOT persisted — startup resolves `default_engine`.
+        self.default_engine = settings.default_engine;
         self.receive_output_dir = settings
             .receive_output_dir
             .as_ref()
@@ -1017,11 +1023,30 @@ impl DataBeamApp {
             "This code is already being used by another device. Ask for a new code."
         } else if lower.contains("dns") || lower.contains("resolve") || lower.contains("offline") || lower.contains("no internet") || lower.contains("network is unreachable") {
             "No internet connection. Connect and try again."
-        } else if lower.contains("wrong password") || lower.contains("not found") || lower.contains("expired") || lower.contains("invalid ticket") || lower.contains("bad code") || lower.contains("mismatch") || lower.contains("encryption verification") {
+        } else if lower.contains("wrong password")
+            || lower.contains("not found")
+            || lower.contains("expired")
+            || lower.contains("invalid ticket")
+            || lower.contains("bad code")
+            || lower.contains("mismatch")
+            || lower.contains("encryption verification")
+            || lower.contains("could not authenticate a sender")
+            || lower.contains("no sender")
+        {
             "Code not found or expired. Check it and try again."
         } else if lower.contains("eof") || lower.contains("connection reset") || lower.contains("network changed") {
             "Connection dropped. Try again."
-        } else if lower.contains("timed out") || lower.contains("timeout") {
+        } else if lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("did not join")
+            || lower.contains("no response")
+            || lower.contains("could not reach")
+            || lower.contains("could not be reached")
+            || lower.contains("could not connect")
+            || lower.contains("connection refused")
+            || lower.contains("temporarily failing")
+            || lower.contains("stopped sharing")
+        {
             if receiving {
                 "Couldn't connect. Make sure both devices are online and that you entered the full code exactly as shared."
             } else {
@@ -1030,6 +1055,39 @@ impl DataBeamApp {
         } else {
             "Something went wrong. Please try again."
         }
+    }
+
+    pub(crate) fn can_offer_try_with_esm(&self, is_basic: bool) -> bool {
+        if self.selected_tool != SelectedTool::Croc
+            || self.active_transfer_is_send()
+            || self.active_transfer_local_only
+            || self.pairing.active_local_wifi.is_some()
+        {
+            return false;
+        }
+        let TransferState::Failed(msg) = &self.transfer_state else {
+            return false;
+        };
+        let lower = msg.to_ascii_lowercase();
+        if Self::is_low_storage_error(msg)
+            || lower.contains("cancelled")
+            || lower.contains("canceled")
+            || lower.contains("different files")
+            || lower.contains("another receiver")
+        {
+            return false;
+        }
+        if !is_basic && self.custom_croc_relay().is_some() {
+            return false;
+        }
+        let raw = self.receive_code.trim();
+        raw.chars().count() >= 7
+            && !raw.chars().any(char::is_whitespace)
+            && !raw.contains("://")
+            && easy_sendme_code(raw).is_none()
+            && !has_easy_sendme_wire_suffix(raw)
+            && normalize_sendme_ticket(raw).is_none()
+            && normalize_croc_command_code(raw).is_none()
     }
 
     pub(crate) fn trim_eazy_ticket_map(map: &mut HashMap<String, EazyCacheEntry>) {
@@ -1122,6 +1180,7 @@ impl DataBeamApp {
             connection_delay_mode: self.connection_delay_mode,
             receive_thirty_sec_transfers_remaining: self.receive_thirty_sec_transfers_remaining.min(3),
             send_thirty_sec_transfers_remaining: self.send_thirty_sec_transfers_remaining.min(3),
+            default_engine: self.default_engine,
             window_inner_size: sanitize_window_inner_size(self.last_good_inner),
         };
         if let Some(parent) = path.parent() {
@@ -2214,6 +2273,7 @@ impl DataBeamApp {
         self.croc_status_detail = "";
         self.easy_receive_attempt = EasyReceiveAttempt::New;
         self.eazysendme_ticket = None;
+        self.esm_fallback_wait_secs = None;
         self.eazysendme_croc_handle = None;
         self.eazysendme_croc_rx = None;
         self.croc_text_popup_open = false;

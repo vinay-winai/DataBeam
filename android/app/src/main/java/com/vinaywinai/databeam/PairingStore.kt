@@ -190,6 +190,49 @@ object PairingStore {
         mutatePeer(ctx, peerId) { it.put("policy", policy) }
     }
 
+    fun peerDisplayName(peer: JSONObject): String {
+        val nick = sanitizeText(peer.optString("nickname"), 48)
+        if (nick.isNotEmpty()) return nick
+        return sanitizeText(peer.optString("name", "Device"), 48).ifEmpty { "Device" }
+    }
+
+    fun validateNickname(peers: JSONArray, peerId: String, raw: String): Pair<String?, String?> {
+        val cleaned = sanitizeText(raw, 48)
+        if (cleaned.isEmpty()) return null to null
+        val lower = cleaned.lowercase()
+        for (i in 0 until peers.length()) {
+            val p = peers.optJSONObject(i) ?: continue
+            if (p.optString("id") == peerId) {
+                if (p.optString("name").trim().lowercase() == lower) return null to null
+                continue
+            }
+            val otherDisplay = peerDisplayName(p).trim().lowercase()
+            val otherNick = p.optString("nickname").trim().lowercase()
+            if (otherDisplay == lower || (otherNick.isNotEmpty() && otherNick == lower)) {
+                return null to "Another paired device already uses that name."
+            }
+        }
+        return cleaned to null
+    }
+
+    @Synchronized
+    fun setPeerNickname(ctx: Context, peerId: String, rawNickname: String): String? {
+        val (obj, blocked) = readState(ctx)
+        if (blocked) return "Paired devices storage could not be decrypted."
+        val arr = obj.optJSONArray("peers") ?: return "Device not found."
+        val (normalized, err) = validateNickname(arr, peerId, rawNickname)
+        if (err != null) return err
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (item.optString("id") == peerId) {
+                if (normalized == null) item.remove("nickname") else item.put("nickname", normalized)
+                obj.put("peers", arr)
+                return if (writeRaw(ctx, obj)) null else "Could not save nickname."
+            }
+        }
+        return "Device not found."
+    }
+
     @Synchronized
     fun setPeerPinned(ctx: Context, peerId: String, pinned: Boolean): Boolean {
         val (obj, blocked) = readState(ctx)

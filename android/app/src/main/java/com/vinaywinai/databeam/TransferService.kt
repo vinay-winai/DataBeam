@@ -73,7 +73,7 @@ class TransferService : Service() {
         private val TRANSIENT_START_KEYS=listOf(
             "reviewCrocChanges","resumingCroc","crocReview","sendmeReview","crocPartialPrompt","crocSasPrompt",
             "route","senderRoutes","timingConcurrent","firstPayloadDone",
-            "phase","relayNotice","suggestSendme","suggestCroc","slowRelayCrocHint","troubleshooting","codeRevision","randomCode","ticketAdvertised",
+            "phase","relayNotice","suggestSendme","suggestCroc","slowRelayCrocHint","troubleshooting","codeRevision","randomCode","ticketAdvertised","esmFallbackWaitSeconds",
             "cacheInfo","awaitingCacheChoice","cachedReceiveBytes","crocExit",
         )
         private fun isDirectCrocEligible(c:JSONObject,output:File)=
@@ -298,6 +298,12 @@ class TransferService : Service() {
     }
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var process: java.lang.Process? = null
+    @Volatile private var activeProbeProcess: java.lang.Process? = null
+    @Volatile private var activeProbeCancel: AtomicBoolean? = null
+    @Volatile private var activeProbePeerJoined: AtomicBoolean? = null
+    @Volatile private var activeProbeInSas: AtomicBoolean? = null
+    @Volatile private var activeProbeSasLatch: java.util.concurrent.CountDownLatch? = null
+    @Volatile private var esmFallbackMatch: Pair<String, String>? = null
     @Volatile private var crocPid:Int?=null
     private val stopping = AtomicBoolean(false)
     private val sentSuccessfully=AtomicBoolean(false)
@@ -502,6 +508,9 @@ class TransferService : Service() {
                 } else false
             }
             if(paused) {
+                activeProbeCancel?.set(true)
+                activeProbeProcess?.destroy()
+                activeProbeSasLatch?.countDown()
                 retainedCrocResumeWatchdog?.let(main::removeCallbacks)
                 activeCrocWatchdog?.let(main::removeCallbacks)
                 activeSwitchRelayRunnable?.let(main::removeCallbacks)
@@ -702,15 +711,53 @@ class TransferService : Service() {
                 }
                 persist()
                 check(!stopping.get()) {"Stopped"}
-                val mode=config.getString("mode")
+                var mode=config.getString("mode")
                 if(mode!="Croc" && config.optString("action")=="receive" && config.optBoolean("nativeReadyToSave")){
                     val staging=TransferCleanup.target(filesDir,"received/${config.getString("id")}")
                     check(staging.isDirectory){"The files waiting to be saved are missing"}
                     synchronized(this){state.put("output",staging.absolutePath)}
                 } else if(mode=="Croc") {
                     if(!config.optBoolean("crocReadyToSave") || config.getString("action")!="receive"){
+                        esmFallbackMatch=null
+                        val crocAttemptStartedMs=SystemClock.elapsedRealtime()
                         val out=croc(config,config.getString("action"),null,null)
-                        if(config.getString("action")=="receive" && !crocReceipt(config).isFile) synchronized(this) {state.put("text",out)}
+                        val fallback=esmFallbackMatch
+                        esmFallbackMatch=null
+                        if(fallback!=null && config.getString("action")=="receive"){
+                            val (esmCode,ticket)=fallback
+                            val extraWaitSecs=(((SystemClock.elapsedRealtime()-crocAttemptStartedMs)+500L)/1000L).toInt().coerceAtLeast(1)
+                            mode="EasySendMe"
+                            config.put("mode","EasySendMe")
+                                .put("code",esmCode)
+                                .put("ticket",ticket)
+                                .put("ticketCode",esmCode)
+                                .remove("allowEsmProbe")
+                            config.remove("receiveCode")
+                            EasyReceive.accept(config,ticket,NativeBridge::hash)
+                            val isBasic=AppSettings.isBasicProfile(this)
+                            val unwrapSendme=AppSettings.unwrapSendme(this)
+                            config.put("unwrapSendme",unwrapSendme)
+                            synchronized(this){
+                                state.put("mode","EasySendMe")
+                                    .put("code",esmCode)
+                                    .put("ticket",ticket)
+                                    .put("ticketCode",esmCode)
+                                    .put("unwrapSendme",unwrapSendme)
+                                    .put("esmFallbackWaitSeconds",extraWaitSecs)
+                                    .put("phase","Starting receiver")
+                                    .put("message",if(isBasic)"Found transfer — connecting…" else "Found EasySendMe transfer — connecting…")
+                                if(!isBasic){
+                                    state.put("relayNotice","Found EasySendMe transfer — switching to $esmCode.")
+                                }
+                                state.remove("receiveCode")
+                                clearRelayTrackingLocked()
+                            }
+                            log("Found EasySendMe transfer — switching to EasySendMe (omitting -esm added ~${extraWaitSecs}s).")
+                            persist()
+                            runNative(config,SystemClock.elapsedRealtime()+connectionTimeoutMs())
+                        } else if(config.getString("action")=="receive" && !crocReceipt(config).isFile) {
+                            synchronized(this) {state.put("text",out)}
+                        }
                     }
                 } else if(mode=="EasySendMe") {
                     if(config.getString("action")=="send") {
@@ -1481,6 +1528,249 @@ class TransferService : Service() {
         val waitSeconds=(state.optLong("connectionWaitMs",7_000L)/1_000L).coerceAtLeast(1L)
         return TransferLabels.receiveTimeoutReason(mode,phase,stageDetail,retained,relayHost,crocLookup,TICKET_VERIFICATION_GUIDANCE,CROC_RESUME_GUIDANCE,waitSeconds)
     }
+    private sealed class EsmProbeResult {
+        object Miss : EsmProbeResult()
+        data class Found(val esmCode: String, val ticket: String) : EsmProbeResult()
+        data class SasRejected(val message: String) : EsmProbeResult()
+    }
+
+    private fun probeEsmFallbackTicket(
+        c: JSONObject,
+        code: String,
+        crocPeerJoined: AtomicBoolean,
+        probeCancel: AtomicBoolean,
+        isMainAlive: () -> Boolean,
+    ): EsmProbeResult {
+        val esmRelaysSnapshot = RelayRecovery.esmRelays
+        val probePeerJoined = AtomicBoolean(false)
+        fun shouldAbort(): Boolean =
+            stopping.get() ||
+                probeCancel.get() ||
+                crocPeerJoined.get() ||
+                (!isMainAlive() && !probePeerJoined.get()) ||
+                synchronized(this) { state.optBoolean("connectionRetained") && state.optString("status") == "paused" }
+        if (!CrocResumeTimeout.canProbeEsmFallback(code, esmRelaysSnapshot) || shouldAbort()) {
+            return EsmProbeResult.Miss
+        }
+        activeProbeCancel = probeCancel
+        activeProbePeerJoined = probePeerJoined
+        val esmCode = QrSharing.newEasySendMeCode(code)
+        val esmSet = esmRelaysSnapshot.toSet()
+        val orderedRelays = RelayRecovery.easySendMeSendCandidates(esmCode).filter { it in esmSet }
+        if (orderedRelays.isEmpty()) return EsmProbeResult.Miss
+        log("Checking EasySendMe fallback on ${orderedRelays.joinToString()}…")
+        val probeDir = File(cacheDir, "esm-probe-${c.optString("id")}").apply { mkdirs() }
+        try {
+            val localVpnEnv = if (synchronized(this) { state.optBoolean("vpnDetected") }) "1" else "0"
+            val allowPeerVpnEnv = if (AppSettings.connectionDelayMode(this) != ConnectionDelayMode.SEVEN_SEC) "1" else "0"
+            val confirmSas = c.optBoolean("confirmSas")
+            for (endpoint in orderedRelays) {
+                if (shouldAbort()) return EsmProbeResult.Miss
+                val resolved = runCatching {
+                    RelayDns.resolveEndpoint(
+                        endpoint,
+                        stopped = { shouldAbort() },
+                    ).trim()
+                }.getOrDefault("").ifEmpty { endpoint }
+                val args = CrocCommand.baseArgs(
+                    File(applicationInfo.nativeLibraryDir, "libcroc.so").absolutePath,
+                    resolved,
+                    "",
+                    localOnly = false,
+                )
+                if (confirmSas) args.add("--confirm")
+                args.add("--no-local")
+                val command = listOf("/system/bin/sh", "-c", "echo DATABEAM_CHILD_PID=$$; exec \"$@\"", "databeam-croc") + args
+                val builder = ProcessBuilder(command).directory(probeDir)
+                CrocCommand.applyBaseEnvironment(builder.environment(), esmCode, "", filesDir, cacheDir)
+                builder.environment().putAll(
+                    mapOf(
+                        "DATABEAM_CROC_SAS_GATE" to "1",
+                        "DATABEAM_CROC_RECONNECT_TIMEOUT_MS" to CrocResumeTimeout.ESM_FALLBACK_PROBE_PEER_TIMEOUT_MS.toString(),
+                        "DATABEAM_LOCAL_VPN" to localVpnEnv,
+                        "DATABEAM_ALLOW_PEER_VPN_WAIT" to allowPeerVpnEnv,
+                    ),
+                )
+                val probeProc = try {
+                    builder.start()
+                } catch (_: Throwable) {
+                    continue
+                }
+                activeProbeProcess = probeProc
+                probePeerJoined.set(false)
+                val probeWaiting = AtomicBoolean(false)
+                val probeInSas = AtomicBoolean(false)
+                activeProbeInSas = probeInSas
+                val probeSasResetTimer = AtomicBoolean(false)
+                val probeSasRejected = AtomicBoolean(false)
+                val probeSasError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+                val probeNonText = AtomicBoolean(false)
+                val stdoutOverflow = AtomicBoolean(false)
+                val stdoutBuf = StringBuilder()
+                val errThread = Thread {
+                    runCatching {
+                        probeProc.errorStream.bufferedReader().useLines { lines ->
+                            lines.forEach { line ->
+                                val trimmed = line.trim()
+                                if (trimmed.startsWith("DATABEAM_OFFER_V1 ") ||
+                                    (trimmed.startsWith("Receiving ") &&
+                                        !trimmed.startsWith("Receiving (") &&
+                                        !trimmed.startsWith("Receiving text message ("))
+                                ) {
+                                    probeNonText.set(true)
+                                    probeProc.destroyForcibly()
+                                    return@forEach
+                                }
+                                val parsedPhase = ProgressEvents.crocPhase(line)
+                                if (!probePeerJoined.get()) {
+                                    if (CrocResumeTimeout.isPeerJoinedSignal(line, parsedPhase)) {
+                                        probePeerJoined.set(true)
+                                        probeWaiting.set(false)
+                                    } else if (CrocResumeTimeout.isWaitingForSenderPhase(parsedPhase)) {
+                                        probeWaiting.set(true)
+                                    }
+                                }
+                                if (RelayRecovery.isSasFailure(line)) {
+                                    probeSasError.compareAndSet(null, line.trim())
+                                }
+                                if (line.startsWith("DATABEAM_SAS_V1 ")) {
+                                    if (shouldAbort()) return@forEach
+                                    val event = runCatching { JSONObject(line.substringAfter(' ').trim()) }.getOrNull() ?: return@forEach
+                                    val words = event.optJSONArray("words") ?: return@forEach
+                                    if (words.length() < 2) return@forEach
+                                    val prompt = JSONObject()
+                                        .put("w0", words.optString(0))
+                                        .put("w1", words.optString(1))
+                                        .put("session", event.optString("session"))
+                                    val latch = java.util.concurrent.CountDownLatch(1)
+                                    val claimed = synchronized(this@TransferService) {
+                                        if (shouldAbort()) false else {
+                                            sasDecision = null
+                                            sasLatch = latch
+                                            activeProbeSasLatch = latch
+                                            true
+                                        }
+                                    }
+                                    if (!claimed) return@forEach
+                                    probeInSas.set(true)
+                                    try {
+                                        awaitPromptDecision(probeProc, "crocSasPrompt", prompt, "Verify 2FA code words", "Compare the two code words on both devices", latch) {
+                                            synchronized(this@TransferService) {
+                                                if (sasLatch === latch) sasLatch = null
+                                                if (activeProbeSasLatch === latch) activeProbeSasLatch = null
+                                            }
+                                        }
+                                    } finally {
+                                        probeSasResetTimer.set(true)
+                                        probeInSas.set(false)
+                                    }
+                                    if (shouldAbort()) {
+                                        probeProc.destroy()
+                                        return@forEach
+                                    }
+                                    if (!probeProc.isAlive && !stopping.get()) return@forEach
+                                    val approved = !stopping.get() && sasDecision == "approve"
+                                    if (approved) {
+                                        runCatching {
+                                            probeProc.outputStream.write("y\n".toByteArray(Charsets.UTF_8))
+                                            probeProc.outputStream.flush()
+                                        }
+                                    } else {
+                                        probeSasRejected.set(true)
+                                        runCatching {
+                                            probeProc.outputStream.write("n\n".toByteArray(Charsets.UTF_8))
+                                            probeProc.outputStream.flush()
+                                        }
+                                        if (stopping.get()) probeProc.destroy()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                val outThread = Thread {
+                    runCatching {
+                        probeProc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                            val first = reader.readLine()
+                            if (first != null && !first.startsWith("DATABEAM_CHILD_PID=")) {
+                                return@use
+                            }
+                            val chunk = CharArray(4096)
+                            while (!shouldAbort()) {
+                                val count = reader.read(chunk)
+                                if (count < 0) break
+                                if (stdoutBuf.length + count > CrocResumeTimeout.ESM_FALLBACK_PROBE_MAX_CHARS) {
+                                    stdoutOverflow.set(true)
+                                    probeProc.destroyForcibly()
+                                    break
+                                }
+                                stdoutBuf.append(chunk, 0, count)
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                val spawnedAt = SystemClock.elapsedRealtime()
+                var waitingSince = 0L
+                var peerJoinedAt = 0L
+                val exit = try {
+                    while (probeProc.isAlive) {
+                        if (stdoutOverflow.get() || probeNonText.get() || shouldAbort()) {
+                            log("ESM probe aborted: overflow=${stdoutOverflow.get()} nonText=${probeNonText.get()} stopping=${stopping.get()} cancel=${probeCancel.get()} mainPeer=${crocPeerJoined.get()} mainAlive=${isMainAlive()}")
+                            probeProc.destroyForcibly()
+                            break
+                        }
+                        val now = SystemClock.elapsedRealtime()
+                        if (probeSasResetTimer.getAndSet(false)) {
+                            peerJoinedAt = now
+                        }
+                        if (probePeerJoined.get()) {
+                            if (peerJoinedAt == 0L) peerJoinedAt = now
+                            if (!probeInSas.get() && now - peerJoinedAt >= CrocResumeTimeout.ESM_FALLBACK_PROBE_PEER_TIMEOUT_MS) {
+                                probeProc.destroyForcibly()
+                                break
+                            }
+                        } else if (probeWaiting.get()) {
+                            if (waitingSince == 0L) waitingSince = now
+                            if (now - waitingSince >= CrocResumeTimeout.ESM_FALLBACK_PROBE_WAIT_MS) {
+                                probeProc.destroyForcibly()
+                                break
+                            }
+                        } else if (now - spawnedAt >= CrocResumeTimeout.ESM_FALLBACK_PROBE_CONNECT_MS) {
+                            probeProc.destroyForcibly()
+                            break
+                        }
+                        Thread.sleep(30L)
+                    }
+                    probeProc.waitFor()
+                } finally {
+                    if (activeProbeProcess === probeProc) activeProbeProcess = null
+                    if (activeProbeInSas === probeInSas) activeProbeInSas = null
+                    runCatching { probeProc.outputStream.close() }
+                    errThread.join(1_000L)
+                    outThread.join(1_000L)
+                }
+                log("ESM probe finished on $endpoint: exit=$exit peerJoined=${probePeerJoined.get()} waiting=${probeWaiting.get()} outLen=${stdoutBuf.length} abort=${shouldAbort()}")
+                if (shouldAbort()) return EsmProbeResult.Miss
+                if (probeSasRejected.get() || probeSasError.get() != null) {
+                    return EsmProbeResult.SasRejected(probeSasError.get() ?: "SAS verification refused")
+                }
+                if (exit == 0 && !probeNonText.get() && !stdoutOverflow.get() && !shouldAbort()) {
+                    val ticket = CrocResumeTimeout.extractSendmeTicketFromEsmProbe(stdoutBuf.toString())
+                    if (ticket != null && NativeBridge.hash(ticket).isNotEmpty()) {
+                        log("ESM probe matched valid ticket on $endpoint")
+                        return EsmProbeResult.Found(esmCode, ticket)
+                    }
+                    log("ESM probe returned non-ticket text (hasTicket=${ticket != null})")
+                }
+            }
+            return EsmProbeResult.Miss
+        } finally {
+            if (activeProbeCancel === probeCancel) activeProbeCancel = null
+            if (activeProbePeerJoined === probePeerJoined) activeProbePeerJoined = null
+            runCatching { probeDir.deleteRecursively() }
+        }
+    }
+
     private fun crocAttempt(
         c:JSONObject,
         action:String,
@@ -1497,6 +1787,7 @@ class TransferService : Service() {
         failedResolved:Set<String> = emptySet(),
         eofRetries:Int=0,
         esmPreChecked:Boolean=false,
+        esmFallbackTried:Boolean=false,
     ):String {
         val isEasyMode=c.optString("mode")=="EasySendMe"
         val isEasyCrocLookup=action=="receive" && isEasyMode
@@ -1785,12 +2076,33 @@ class TransferService : Service() {
                 p.destroy()
             }
         }
+        val esmProbeEligible = action == "receive" &&
+            c.optString("mode") == "Croc" &&
+            c.optBoolean("allowEsmProbe") &&
+            !resumingCroc &&
+            !isLocalOnly &&
+            directPeerRelay == null &&
+            customRelayInput.isEmpty() &&
+            !crocReceipt(c).isFile &&
+            synchronized(this) { state.optLong("done") == 0L } &&
+            CrocResumeTimeout.canProbeEsmFallback(code, RelayRecovery.esmRelays)
+        val waitOwner = java.util.concurrent.atomic.AtomicReference("waiting")
+        val esmProbeAttempted = AtomicBoolean(esmFallbackTried)
+        val esmProbeCancel = AtomicBoolean(false)
+        val switchingForEsmFallback = AtomicBoolean(false)
+        val esmProbeSasError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val esmProbeThreadRef = java.util.concurrent.atomic.AtomicReference<Thread?>(null)
         val nextRotationTarget=java.util.concurrent.atomic.AtomicReference<Pair<Int,String>?>(null)
+        fun cancelActiveEsmProbe(){
+            esmProbeCancel.set(true)
+            activeProbeProcess?.destroy()
+            activeProbeSasLatch?.countDown()
+        }
         val switchRelayRunnable=Runnable{
             val retainedPaused=synchronized(this){state.optBoolean("connectionRetained") && state.optString("status")=="paused"}
             val target=nextRotationTarget.get()
             val curDeadline=effectiveDeadlineRef.get()
-            if(!retainedPaused && target!=null && !peerJoined.get() && !stopping.get() && p.isAlive && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && (curDeadline==null || SystemClock.elapsedRealtime()<curDeadline) && switchingRelay.compareAndSet(false,true)){
+            if(!retainedPaused && target!=null && !peerJoined.get() && !stopping.get() && p.isAlive && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && (curDeadline==null || SystemClock.elapsedRealtime()<curDeadline) && waitOwner.compareAndSet("waiting","rotate") && switchingRelay.compareAndSet(false,true)){
                 waitingForSender.set(false)
                 main.removeCallbacks(watchdog)
                 log("No sender waiting on $relay yet; checking compatible relay ${receiveCandidates[target.first]}…")
@@ -1891,29 +2203,94 @@ class TransferService : Service() {
             val parsedPhase=ProgressEvents.crocPhase(line)
             if(!peerJoined.get()) {
                 if(CrocResumeTimeout.isPeerJoinedSignal(line,parsedPhase)){
+                    waitOwner.compareAndSet("waiting","peer")
                     peerJoined.set(true)
+                    cancelActiveEsmProbe()
                     main.removeCallbacks(switchRelayRunnable)
-                } else if(CrocResumeTimeout.isWaitingForSenderPhase(parsedPhase) && receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS && switchScheduled.compareAndSet(false,true)){
+                } else if(CrocResumeTimeout.isWaitingForSenderPhase(parsedPhase) &&
+                    ((receiveCandidates.size>1 && rotationHops<CrocResumeTimeout.MAX_RELAY_ROTATION_HOPS) ||
+                        (esmProbeEligible && !esmProbeAttempted.get() && activeCandidateIndex==0)) &&
+                    switchScheduled.compareAndSet(false,true)
+                ){
                     val remaining=effectiveDeadlineRef.get()?.let{it-SystemClock.elapsedRealtime()}
-                    CrocResumeTimeout.relaySwitchDelayMs(connectionWaitMs,remaining)?.let{switchDelay->
+                    val fallbackDelay=if(connectionWaitMs>=CrocResumeTimeout.VPN_TIMEOUT_MS)
+                        CrocResumeTimeout.VPN_RELAY_SWITCH_DELAY_MS
+                    else minOf(CrocResumeTimeout.RELAY_SWITCH_DELAY_MS,(connectionWaitMs-1_000L).coerceAtLeast(1_000L))
+                    val switchDelay=if(receiveCandidates.size>1)
+                        CrocResumeTimeout.relaySwitchDelayMs(connectionWaitMs,remaining)
+                    else fallbackDelay
+                    if(switchDelay!=null){
                         val targetElapsedMs=SystemClock.elapsedRealtime()+switchDelay
                         val triedSnapshot=triedResolved.toSet()
                         val failedSnapshot=failedResolved
-                        Thread({
-                            val target=CrocResumeTimeout.nextDistinctRelayCandidate(
-                                candidates=receiveCandidates,
-                                currentIndex=activeCandidateIndex,
-                                triedResolved=triedSnapshot,
-                                lastResolved=resolvedRelay,
-                                resolve={endpoint->RelayDns.resolveEndpoint(endpoint,stopped={stopping.get() || peerJoined.get() || !p.isAlive})},
-                                failedResolved=failedSnapshot,
-                            )
-                            if(target!=null && !peerJoined.get() && !stopping.get() && p.isAlive){
+                        val shouldProbeHere=esmProbeEligible && !esmProbeAttempted.get() && activeCandidateIndex==0
+                        val checker=Thread({
+                            val target=if(receiveCandidates.size>1){
+                                CrocResumeTimeout.nextDistinctRelayCandidate(
+                                    candidates=receiveCandidates,
+                                    currentIndex=activeCandidateIndex,
+                                    triedResolved=triedSnapshot,
+                                    lastResolved=resolvedRelay,
+                                    resolve={endpoint->RelayDns.resolveEndpoint(endpoint,stopped={stopping.get() || peerJoined.get() || !p.isAlive})},
+                                    failedResolved=failedSnapshot,
+                                )
+                            } else null
+                            if(target!=null){
                                 nextRotationTarget.set(target)
-                                val delay=(targetElapsedMs-SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-                                main.postDelayed(switchRelayRunnable,delay)
                             }
-                        },"croc-relay-candidate-check").apply{isDaemon=true}.start()
+                            val waitMs=(targetElapsedMs-SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                            if(shouldProbeHere){
+                                var slept=0L
+                                while(slept<waitMs && !stopping.get() && !peerJoined.get() && !esmProbeCancel.get() && p.isAlive){
+                                    val step=minOf(50L,waitMs-slept)
+                                    Thread.sleep(step)
+                                    slept+=step
+                                }
+                                val retainedPausedBefore=synchronized(this){state.optBoolean("connectionRetained") && state.optString("status")=="paused"}
+                                if(!retainedPausedBefore && !stopping.get() && !peerJoined.get() && !esmProbeCancel.get() && waitOwner.get()=="waiting" && p.isAlive && esmProbeAttempted.compareAndSet(false,true)){
+                                    main.removeCallbacks(watchdog)
+                                    val probeStarted=SystemClock.elapsedRealtime()
+                                    val outcome=probeEsmFallbackTicket(c,code,peerJoined,esmProbeCancel){p.isAlive}
+                                    val retainedPausedAfter=synchronized(this){state.optBoolean("connectionRetained") && state.optString("status")=="paused"}
+                                    when(outcome){
+                                        is EsmProbeResult.Found->{
+                                            val canTake = !retainedPausedAfter && !stopping.get() && waitOwner.compareAndSet("waiting","esm")
+                                            if(canTake){
+                                                esmFallbackMatch=outcome.esmCode to outcome.ticket
+                                                switchingForEsmFallback.set(true)
+                                                main.removeCallbacks(watchdog)
+                                                if(p.isAlive) p.destroyForcibly()
+                                                return@Thread
+                                            }
+                                        }
+                                        is EsmProbeResult.SasRejected->{
+                                            val canTake = !retainedPausedAfter && !stopping.get() && waitOwner.compareAndSet("waiting","esm_sas")
+                                            if(canTake){
+                                                esmProbeSasError.set(outcome.message)
+                                                main.removeCallbacks(watchdog)
+                                                if(p.isAlive) p.destroyForcibly()
+                                                return@Thread
+                                            }
+                                        }
+                                        EsmProbeResult.Miss->{
+                                            val probeElapsed=(SystemClock.elapsedRealtime()-probeStarted).coerceAtLeast(0L)
+                                            val extended=effectiveDeadlineRef.updateAndGet{cur->cur?.plus(probeElapsed)}
+                                            attemptDeadline=attemptDeadline?.plus(probeElapsed) ?: extended
+                                            if(!retainedPausedAfter && !stopping.get() && waitOwner.get()=="waiting" && p.isAlive){
+                                                (attemptDeadline ?: extended)?.let{rescheduleWatchdog(it,reconnectingMidTransfer)}
+                                            }
+                                        }
+                                    }
+                                }
+                                val retainedPausedFinal=synchronized(this){state.optBoolean("connectionRetained") && state.optString("status")=="paused"}
+                                if(target!=null && !retainedPausedFinal && !peerJoined.get() && !stopping.get() && waitOwner.get()=="waiting" && p.isAlive){
+                                    main.post(switchRelayRunnable)
+                                }
+                            } else if(target!=null && !peerJoined.get() && !stopping.get() && p.isAlive){
+                                main.postDelayed(switchRelayRunnable,waitMs)
+                            }
+                        },"croc-relay-candidate-check").apply{isDaemon=true;start()}
+                        esmProbeThreadRef.set(checker)
                     }
                 }
             }
@@ -1971,6 +2348,8 @@ class TransferService : Service() {
                 return
             }
             if(line.startsWith("DATABEAM_SAS_V1 ")){
+                cancelActiveEsmProbe()
+                esmProbeThreadRef.get()?.join(5_000L)
                 val event=runCatching{JSONObject(line.substringAfter(' ').trim())}.getOrNull() ?: return
                 val words=event.optJSONArray("words") ?: return
                 if(words.length()<2)return
@@ -2225,6 +2604,28 @@ class TransferService : Service() {
         }}
         catch(error:Exception){if(!stopping.get())readFailure.compareAndSet(null,error);p.destroy()}
         val exit=try{p.waitFor()}finally{
+            val retainedPausedExit=synchronized(this){state.optBoolean("connectionRetained") && state.optString("status")=="paused"}
+            val letProbeFinish = !stopping.get() && !peerJoined.get() && !retainedPausedExit && (activeProbePeerJoined?.get() == true)
+            if (!letProbeFinish) {
+                cancelActiveEsmProbe()
+                esmProbeThreadRef.get()?.join(1_500L)
+            } else {
+                val probeThread = esmProbeThreadRef.get()
+                if (probeThread != null) {
+                    var nonSasDeadline = SystemClock.elapsedRealtime() + CrocResumeTimeout.ESM_FALLBACK_PROBE_PEER_TIMEOUT_MS + 1_000L
+                    while (probeThread.isAlive && !stopping.get() && !peerJoined.get()) {
+                        val pausedNow = synchronized(this) { state.optBoolean("connectionRetained") && state.optString("status") == "paused" }
+                        if (pausedNow) break
+                        if (activeProbeInSas?.get() == true) {
+                            nonSasDeadline = SystemClock.elapsedRealtime() + CrocResumeTimeout.ESM_FALLBACK_PROBE_PEER_TIMEOUT_MS + 1_000L
+                        } else if (SystemClock.elapsedRealtime() >= nonSasDeadline) {
+                            break
+                        }
+                        probeThread.join(250L)
+                    }
+                }
+            }
+            cancelActiveEsmProbe()
             if(action=="send"){lastCrocRoomCode=code;lastCrocRoomStoppedAtMs=SystemClock.elapsedRealtime()}
             waitingForSender.set(false);main.removeCallbacks(watchdog);main.removeCallbacks(switchRelayRunnable);main.removeCallbacks(networkWatchRunnable)
             if(activeCrocWatchdog===watchdog)activeCrocWatchdog=null
@@ -2238,6 +2639,11 @@ class TransferService : Service() {
         if(pausedNetworkLost) error(CrocResumeTimeout.PAUSED_NETWORK_LOST_MESSAGE)
         if(networkFastFailed.get()) error(CrocResumeTimeout.NETWORK_CHANGE_FAST_FAIL_MESSAGE)
         check(!stopping.get()){"Stopped"}
+        if(switchingForEsmFallback.get()){
+            esmProbeThreadRef.get()?.join(1_000L)
+            return ""
+        }
+        esmProbeSasError.get()?.let{error(it)}
         if(switchingRelay.get() && !peerJoined.get() && !payloadStarted.get()){
             val target=nextRotationTarget.get()
             val curDeadline=effectiveDeadlineRef.get()
@@ -2246,6 +2652,7 @@ class TransferService : Service() {
                     c,action,text,allowRecovery,curDeadline,target.first,rotationHops+1,target.second,
                     triedResolved,resolvedRelay,candidatesFailed,
                     failedResolved=failedResolved,eofRetries=eofRetries,esmPreChecked=true,
+                    esmFallbackTried=esmProbeAttempted.get(),
                 )
             }
             resumeTimedOut.set(true)
@@ -2272,9 +2679,32 @@ class TransferService : Service() {
             val rawErrors=errors.toString()
             val failure=RelayRecovery.failureMessage(rawErrors,exit,directHotspot=directHotspotRelay!=null,basicProfile=AppSettings.isBasicProfile(this))
             synchronized(this){state.put("crocExit",exit).put("crocFailure",failure).put("crocStdoutLength",result.length)}
-            log("Croc failure: $failure")
+            log("Croc failure on $relay (exit=$exit): $failure")
             val sasFailure=sasRejected.get() || RelayRecovery.isSasFailure(rawErrors)
             if(sasFailure)error(if(sasRejected.get())"SAS verification refused" else failure)
+            if(!payloadStarted.get() &&
+                esmProbeEligible &&
+                activeCandidateIndex==0 &&
+                !peerJoined.get() &&
+                !stopping.get() &&
+                !resumeTimedOut.get() &&
+                (RelayRecovery.transportError(rawErrors) || RelayRecovery.isDnsFailure(rawErrors)) &&
+                esmProbeAttempted.compareAndSet(false,true)
+            ) {
+                val probeStarted=SystemClock.elapsedRealtime()
+                val postExitProbeCancel=AtomicBoolean(false)
+                when(val outcome=probeEsmFallbackTicket(c,code,peerJoined,postExitProbeCancel){!stopping.get()}){
+                    is EsmProbeResult.Found->{
+                        esmFallbackMatch=outcome.esmCode to outcome.ticket
+                        return ""
+                    }
+                    is EsmProbeResult.SasRejected->error(outcome.message)
+                    EsmProbeResult.Miss->{
+                        val probeElapsed=(SystemClock.elapsedRealtime()-probeStarted).coerceAtLeast(0L)
+                        effectiveDeadlineRef.updateAndGet{cur->cur?.plus(probeElapsed)}
+                    }
+                }
+            }
             if(!payloadStarted.get() &&
                 action!="send" &&
                 customRelayInput.isEmpty() &&
@@ -2301,6 +2731,7 @@ class TransferService : Service() {
                             c,action,text,allowRecovery,effectiveDeadlineRef.get(),
                             target.first,rotationHops+1,target.second,triedResolved,resolvedRelay,nextFailed.size,
                             failedResolved=nextFailed,eofRetries=eofRetries,esmPreChecked=true,
+                            esmFallbackTried=esmProbeAttempted.get(),
                         )
                     }
                 }
@@ -2431,12 +2862,22 @@ class TransferService : Service() {
         val m=ProgressEvents.metrics(snapshot)
         val isBasicNotif=AppSettings.isBasicProfile(this)
         val phase=if(isBasicNotif)TransferLabels.basicTitle(snapshot) else TransferLabels.title(snapshot)
-        val summary=if(message.isNotEmpty()){
-            (if(isBasicNotif)TransferLabels.basicMessage(snapshot) else TransferLabels.message(snapshot)).ifEmpty{phase}
-        } else listOf(phase,
+        val waitingForReceiver=snapshot.optString("status")=="running" &&
+            snapshot.optString("action")=="send" &&
+            snapshot.optString("phase")=="Waiting for receiver" &&
+            !snapshot.optBoolean("troubleshooting")
+        val summary=when{
+            waitingForReceiver && snapshot.optString("mode")=="Croc" && snapshot.optBoolean("browserSend")->
+                "Waiting for receiver — tap to view link or QR."
+            waitingForReceiver->
+                "Waiting for receiver — tap to view code or QR."
+            message.isNotEmpty()->
+                (if(isBasicNotif)TransferLabels.basicMessage(snapshot) else TransferLabels.message(snapshot)).ifEmpty{phase}
+            else->listOf(phase,
             if(m.total>0)"${m.percentText} · ${ProgressEvents.size(m.done)} / ${ProgressEvents.size(m.total)}" else if(snapshot.has("percent"))m.percentText else "",
             if(snapshot.optInt("filesTotal")>0)"${snapshot.optInt("filesDone")} / ${snapshot.optInt("filesTotal")} files" else "",
             if(m.speed>0 && snapshot.optString("status")=="running")"${ProgressEvents.size(m.speed.toLong())}/s"+(ProgressEvents.eta(m.done,m.total,m.speed)?.let{" · $it left"} ?: "") else "").filter{it.isNotEmpty()}.joinToString(" · ")
+        }
         val content=listOf(summary,TransferTiming.elapsedText(snapshot),TransferTiming.averageText(snapshot)).filter{it.isNotEmpty()}.joinToString(" · ")
         val subText=if(isBasicNotif){
             if(snapshot.optString("action")=="receive")"Receiving" else "Sending"
@@ -2468,7 +2909,9 @@ class TransferService : Service() {
         try {
             while(!stopping.get() && p.isAlive && !latch.await(150,java.util.concurrent.TimeUnit.MILLISECONDS)){}
         } finally {
-            synchronized(this){state.remove(key)}
+            synchronized(this){
+                if(state.optJSONObject(key)===prompt)state.remove(key)
+            }
             clearLatch()
             persist()
         }
@@ -2479,6 +2922,9 @@ class TransferService : Service() {
         partialDecision="cancel";partialLatch?.countDown()
         sendmeReviewDecision="keep";sendmeReviewLatch?.countDown()
         runCatching{NativeBridge.cancel()}
+        activeProbeCancel?.set(true)
+        activeProbeProcess?.destroy()
+        activeProbeSasLatch?.countDown()
         val child=process
         val pid=crocPid
         if(pid!=null){

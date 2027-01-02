@@ -55,6 +55,7 @@ object CleanupRegression {
             TransferService.saveState(fake,pausedState,sync=true)
             val expired=directory("blobs","expired");File(expired,"data").writeBytes(ByteArray(8192){3});record("expired")
             check(AppSettings.cleanupDays(fake)==7){"Auto-clear should default to one week"}
+            AppSettings.applySettingsProfile(fake,SettingsProfile.PRO)
             AppSettings.setCleanupDays(fake,0)
             TransferCleanup.clearAgedTransfers(fake);check(expired.isDirectory){"Auto-clear ignored the saved Off setting"}
             AppSettings.setCleanupDays(fake,30)

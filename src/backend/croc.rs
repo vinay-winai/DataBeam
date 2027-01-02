@@ -575,6 +575,349 @@ pub(super) fn croc_gate_path_arg(path: &Path) -> Result<String, String> {
 pub(super) type CodePicker = Box<dyn FnOnce(&mpsc::Sender<TransferMsg>, &Arc<AtomicBool>) -> Option<String> + Send>;
 pub(super) type EarlyRefreshCandidatesFn = Box<dyn Fn(&str) -> Option<Vec<String>> + Send>;
 
+pub(super) struct EsmFallbackProbeConfig {
+    pub(super) binary: String,
+    pub(super) confirm_sas: bool,
+    pub(super) local_vpn: bool,
+    pub(super) allow_peer_vpn_wait: bool,
+}
+
+enum EsmFallbackOutcome {
+    Miss,
+    Found { esm_code: String, ticket: String, peer_vpn: bool },
+    SasRejected(String),
+}
+
+const ESM_FALLBACK_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+const ESM_FALLBACK_PROBE_WAIT_TIMEOUT: Duration = Duration::from_millis(1200);
+const ESM_FALLBACK_PROBE_MAX_BYTES: usize = 64 * 1024;
+const ESM_FALLBACK_PROBE_PEER_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) fn can_probe_esm_fallback(code: &str, esm_relays: &[String]) -> bool {
+    if esm_relays.is_empty() {
+        return false;
+    }
+    let trimmed = code.trim();
+    trimmed.chars().count() >= 7
+        && !trimmed.chars().any(char::is_whitespace)
+        && !trimmed.contains("://")
+        && !crate::backend::has_easy_sendme_wire_suffix(trimmed)
+}
+
+pub(super) fn extract_sendme_ticket_from_esm_probe(stdout: &str) -> Option<String> {
+    for token in stdout.split_whitespace() {
+        let candidate = token
+            .trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';')
+            .trim();
+        if candidate.starts_with("blob")
+            && candidate.len() > 20
+            && candidate
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn create_ticket_receive_temp_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    let parent = isolated_cache_dir()
+        .map(|cache| cache.join("ticket-receive"))
+        .unwrap_or_else(|| {
+            dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("databeam")
+                .join("ticket-receive")
+        });
+    fs::create_dir_all(&parent)
+        .map_err(|error| format!("Create ticket cache folder: {error}"))?;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .map_err(|error| format!("Create ticket receive folder: {error}"))
+}
+
+fn probe_esm_fallback_ticket(
+    code: &str,
+    esm_relays: &[String],
+    cfg: &EsmFallbackProbeConfig,
+    tx: &mpsc::Sender<TransferMsg>,
+    cancel: &Arc<AtomicBool>,
+    croc_peer_joined: &Arc<AtomicBool>,
+    resolve_relay: impl Fn(&str) -> Option<String>,
+) -> EsmFallbackOutcome {
+    if !can_probe_esm_fallback(code, esm_relays)
+        || cancel.load(Ordering::Relaxed)
+        || croc_peer_joined.load(Ordering::Acquire)
+    {
+        return EsmFallbackOutcome::Miss;
+    }
+    let Ok(temp_dir) = create_ticket_receive_temp_dir("databeam-esm-probe-") else {
+        return EsmFallbackOutcome::Miss;
+    };
+    let esm_code = format!("{}-esm", code.trim());
+    let start_idx = crate::croc_relays::CrocRelayPool::sha256_mod(&esm_code, esm_relays.len());
+    for offset in 0..esm_relays.len() {
+        if cancel.load(Ordering::Relaxed) || croc_peer_joined.load(Ordering::Acquire) {
+            return EsmFallbackOutcome::Miss;
+        }
+        let endpoint = &esm_relays[(start_idx + offset) % esm_relays.len()];
+        let resolved = resolve_relay(endpoint)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| endpoint.clone());
+        let mut cmd = croc_transfer_command(
+            &cfg.binary,
+            CrocCommandConfig {
+                code: Some(&esm_code),
+                relay: Some(&resolved),
+                relay_password: None,
+                confirm_sas: cfg.confirm_sas,
+                sas_resume_token: None,
+                reconnect_timeout: Some(ESM_FALLBACK_PROBE_PEER_TIMEOUT),
+                local_vpn: cfg.local_vpn,
+                allow_peer_vpn_wait: cfg.allow_peer_vpn_wait,
+                local_only: false,
+            },
+        );
+        cmd.arg("--no-local");
+        cmd.current_dir(temp_dir.path());
+        configure_child_death_signal(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(_) => continue,
+        };
+        assign_child_to_kill_job(&child);
+        let child_stdin = child.stdin.take().map(|s| Arc::new(std::sync::Mutex::new(s)));
+        let child_exited = Arc::new(AtomicBool::new(false));
+        let probe_peer_joined = Arc::new(AtomicBool::new(false));
+        let probe_waiting_for_sender = Arc::new(AtomicBool::new(false));
+        let probe_in_sas = Arc::new(AtomicBool::new(false));
+        let probe_sas_reset_timer = Arc::new(AtomicBool::new(false));
+        let probe_sas_rejected = Arc::new(AtomicBool::new(false));
+        let probe_non_text = Arc::new(AtomicBool::new(false));
+        let probe_peer_vpn = Arc::new(AtomicBool::new(false));
+        let probe_output = Arc::new(std::sync::Mutex::new(CrocAttemptOutput::default()));
+        let stdout_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stdout_overflow = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let buf_ref = Arc::clone(&stdout_buf);
+            let overflow_ref = Arc::clone(&stdout_overflow);
+            let cancel_ref = Arc::clone(cancel);
+            readers.push(thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match stdout.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut dst = buf_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if dst.len().saturating_add(n) > ESM_FALLBACK_PROBE_MAX_BYTES {
+                                overflow_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                            dst.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tx_err = tx.clone();
+            let cancel_err = Arc::clone(cancel);
+            let peer_err = Arc::clone(&probe_peer_joined);
+            let wait_err = Arc::clone(&probe_waiting_for_sender);
+            let sas_active_err = Arc::clone(&probe_in_sas);
+            let sas_reset_err = Arc::clone(&probe_sas_reset_timer);
+            let sas_rej_err = Arc::clone(&probe_sas_rejected);
+            let non_text_err = Arc::clone(&probe_non_text);
+            let peer_vpn_err = Arc::clone(&probe_peer_vpn);
+            let exited_err = Arc::clone(&child_exited);
+            let main_peer_err = Arc::clone(croc_peer_joined);
+            let output_err = Arc::clone(&probe_output);
+            let stdin_err = child_stdin.clone();
+            readers.push(thread::spawn(move || {
+                read_lines_cr_aware(
+                    stderr,
+                    tx_err,
+                    move |line, _newline, tx, cancel| {
+                        let cleaned = strip_ansi(line);
+                        let trimmed = cleaned.trim();
+                        if let Some(flag) = trimmed.strip_prefix("DATABEAM_PEER_VPN_V1 ") {
+                            match flag.trim() {
+                                "1" => peer_vpn_err.store(true, Ordering::Release),
+                                "0" => peer_vpn_err.store(false, Ordering::Release),
+                                _ => {}
+                            }
+                            return;
+                        }
+                        if trimmed.starts_with("DATABEAM_OFFER_V1 ")
+                            || (trimmed.starts_with("Receiving ")
+                                && !trimmed.starts_with("Receiving (")
+                                && !trimmed.starts_with("Receiving text message ("))
+                        {
+                            non_text_err.store(true, Ordering::Release);
+                            return;
+                        }
+                        if !peer_err.load(Ordering::Relaxed) {
+                            if croc_line_means_peer_joined(line) {
+                                peer_err.store(true, Ordering::Release);
+                                wait_err.store(false, Ordering::Release);
+                            } else if croc_line_means_waiting_for_sender(line) {
+                                wait_err.store(true, Ordering::Release);
+                            }
+                        }
+                        if let Some((words, session)) = parse_croc_sas_event(line) {
+                            if main_peer_err.load(Ordering::Acquire) {
+                                return;
+                            }
+                            sas_active_err.store(true, Ordering::Release);
+                            let (resp_tx, resp_rx) = mpsc::channel();
+                            let prompt_session = session.clone();
+                            let _ = tx.send(TransferMsg::CrocSasPrompt {
+                                words,
+                                session,
+                                responder: Arc::new(std::sync::Mutex::new(Some(resp_tx))),
+                            });
+                            let mut aborted_by_main_peer = false;
+                            let approved = loop {
+                                if cancel.load(Ordering::Relaxed)
+                                    || exited_err.load(Ordering::Relaxed)
+                                    || main_peer_err.load(Ordering::Acquire)
+                                {
+                                    aborted_by_main_peer = main_peer_err.load(Ordering::Acquire);
+                                    break false;
+                                }
+                                match resp_rx.recv_timeout(Duration::from_millis(100)) {
+                                    Ok(decision) => break decision,
+                                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                        aborted_by_main_peer = true;
+                                        break false;
+                                    }
+                                }
+                            };
+                            sas_reset_err.store(true, Ordering::Release);
+                            sas_active_err.store(false, Ordering::Release);
+                            if aborted_by_main_peer
+                                || main_peer_err.load(Ordering::Acquire)
+                                || cancel.load(Ordering::Relaxed)
+                                || exited_err.load(Ordering::Relaxed)
+                            {
+                                let _ = tx.send(TransferMsg::CrocSasWithdraw {
+                                    session: prompt_session,
+                                });
+                                return;
+                            }
+                            if !approved {
+                                sas_rej_err.store(true, Ordering::Release);
+                            }
+                            if let Some(stdin) = &stdin_err {
+                                if let Ok(mut guard) = stdin.lock() {
+                                    let reply = if approved { b"y\n" } else { b"n\n" };
+                                    let _ = guard.write_all(reply);
+                                    let _ = guard.flush();
+                                }
+                            }
+                            return;
+                        }
+                        if let Ok(mut out) = output_err.lock() {
+                            out.observe(line, false);
+                        }
+                    },
+                    cancel_err,
+                );
+            }));
+        }
+        let spawned_at = Instant::now();
+        let mut waiting_since: Option<Instant> = None;
+        let mut peer_joined_at: Option<Instant> = None;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if cancel.load(Ordering::Relaxed)
+                        || stdout_overflow.load(Ordering::Acquire)
+                        || probe_non_text.load(Ordering::Acquire)
+                        || croc_peer_joined.load(Ordering::Acquire)
+                    {
+                        let _ = child.kill();
+                        break child.wait().ok();
+                    }
+                    let now = Instant::now();
+                    if probe_sas_reset_timer.swap(false, Ordering::AcqRel) {
+                        peer_joined_at = Some(now);
+                    }
+                    if probe_peer_joined.load(Ordering::Acquire) {
+                        let joined_at = *peer_joined_at.get_or_insert(now);
+                        if !probe_in_sas.load(Ordering::Acquire)
+                            && now.saturating_duration_since(joined_at)
+                                >= ESM_FALLBACK_PROBE_PEER_TIMEOUT
+                        {
+                            let _ = child.kill();
+                            break child.wait().ok();
+                        }
+                    } else if probe_waiting_for_sender.load(Ordering::Acquire) {
+                        let start = *waiting_since.get_or_insert(now);
+                        if now.saturating_duration_since(start) >= ESM_FALLBACK_PROBE_WAIT_TIMEOUT {
+                            let _ = child.kill();
+                            break child.wait().ok();
+                        }
+                    } else if now.saturating_duration_since(spawned_at)
+                        >= ESM_FALLBACK_PROBE_CONNECT_TIMEOUT
+                    {
+                        let _ = child.kill();
+                        break child.wait().ok();
+                    }
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+            }
+        };
+        child_exited.store(true, Ordering::Release);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        if cancel.load(Ordering::Relaxed) || croc_peer_joined.load(Ordering::Acquire) {
+            return EsmFallbackOutcome::Miss;
+        }
+        let output = probe_output.lock().unwrap_or_else(|e| e.into_inner());
+        if probe_sas_rejected.load(Ordering::Acquire)
+            || output.error.as_deref().is_some_and(is_sas_failure_line)
+        {
+            let msg = output
+                .error
+                .clone()
+                .unwrap_or_else(|| "SAS verification refused".to_owned());
+            return EsmFallbackOutcome::SasRejected(msg);
+        }
+        if status.is_some_and(|s| s.success())
+            && output.receiving_text
+            && !probe_non_text.load(Ordering::Acquire)
+            && !stdout_overflow.load(Ordering::Acquire)
+            && !croc_peer_joined.load(Ordering::Acquire)
+        {
+            let bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if let Some(ticket) = extract_sendme_ticket_from_esm_probe(text) {
+                    return EsmFallbackOutcome::Found {
+                        esm_code,
+                        ticket,
+                        peer_vpn: probe_peer_vpn.load(Ordering::Acquire),
+                    };
+                }
+            }
+        }
+    }
+    EsmFallbackOutcome::Miss
+}
+
 pub(super) struct CrocSpawnConfig {
     pub(super) initial_code: Option<String>,
     pub(super) announce_code: bool,
@@ -582,9 +925,11 @@ pub(super) struct CrocSpawnConfig {
     pub(super) offer_gate: CrocOfferGate,
     pub(super) pick_code: Option<CodePicker>,
     pub(super) alternate_relay_wait: Duration,
+    pub(super) receive_wait_budget: Option<Duration>,
     pub(super) network_watch: Option<CrocNetworkWatch>,
     pub(super) easy_sendme: bool,
     pub(super) local_only: bool,
+    pub(super) esm_fallback_probe: Option<EsmFallbackProbeConfig>,
 }
 
 impl Default for CrocSpawnConfig {
@@ -596,9 +941,11 @@ impl Default for CrocSpawnConfig {
             offer_gate: None,
             pick_code: None,
             alternate_relay_wait: Duration::from_secs(6),
+            receive_wait_budget: None,
             network_watch: None,
             easy_sendme: false,
             local_only: false,
+            esm_fallback_probe: None,
         }
     }
 }
@@ -620,9 +967,11 @@ where
         offer_gate,
         pick_code,
         alternate_relay_wait,
+        receive_wait_budget,
         network_watch,
         easy_sendme,
         local_only,
+        esm_fallback_probe,
     } = cfg;
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -770,7 +1119,27 @@ where
                 *last = Some(resolved);
             }
         };
+        let mut esm_probe_attempted = false;
+        let esm_probe_eligible = !local_only
+            && !announce_code
+            && !custom_relay
+            && !easy_sendme
+            && relay_override.is_none()
+            && esm_fallback_probe.is_some()
+            && code
+                .as_deref()
+                .is_some_and(|c| can_probe_esm_fallback(c, &pool_snapshot.esm_relays));
         const MAX_ROTATION_HOPS: u32 = 12;
+        const MIN_FINAL_RELAY_HOP: Duration = Duration::from_secs(2);
+        let mut receive_deadline = (!local_only && !announce_code && !custom_relay && receive_candidates.len() > 1)
+            .then(|| {
+                Instant::now()
+                    + receive_rotation_budget(
+                        receive_wait_budget,
+                        alternate_relay_wait,
+                        receive_candidates.len(),
+                    )
+            });
         let mut announced_rotation = false;
         let _ = tx.send(TransferMsg::Started);
         if code.is_none() {
@@ -1071,13 +1440,18 @@ where
             let mut pending_next_rotation: Option<(usize, String)> = None;
             let mut checked_no_distinct_relay = false;
             let mut fast_failed_reason: Option<&'static str> = None;
+            let mut esm_fallback_outcome: Option<EsmFallbackOutcome> = None;
             let should_rotate_candidates = receive_candidates.len() > 1
                 && rotation_hops < MAX_ROTATION_HOPS
+                && relay_override.is_none();
+            let should_probe_esm = esm_probe_eligible
+                && !esm_probe_attempted
+                && candidate_index == 0
                 && relay_override.is_none();
             let watch_fast_fail = network_watch
                 .as_ref()
                 .is_some_and(|watch| watch.fast_fail_on_network_change);
-            let status = if should_rotate_candidates || watch_fast_fail {
+            let status = if should_rotate_candidates || should_probe_esm || watch_fast_fail {
                 let mut waiting_since: Option<Instant> = None;
                 loop {
                     if cancel2.load(Ordering::Relaxed) {
@@ -1118,37 +1492,112 @@ where
                                     break child.wait();
                                 }
                             }
-                            if should_rotate_candidates {
+                            if should_rotate_candidates || should_probe_esm {
                                 if peer_joined.load(Ordering::Acquire) {
                                     waiting_since = None;
-                                } else if !checked_no_distinct_relay && waiting_for_sender.load(Ordering::Acquire) {
-                                    let start = waiting_since.get_or_insert_with(Instant::now);
-                                    if start.elapsed() >= alternate_relay_wait
+                                } else if waiting_for_sender.load(Ordering::Acquire) {
+                                    let now = Instant::now();
+                                    if should_rotate_candidates
+                                        && !checked_no_distinct_relay
+                                        && receive_deadline.is_some_and(|deadline| now >= deadline)
+                                    {
+                                        fast_failed_reason =
+                                            Some("Timed out waiting for the sender to join.");
+                                        untrack_child_pid(child.id());
+                                        if let Ok(mut pid) = pid_handle.lock() {
+                                            *pid = None;
+                                        }
+                                        let _ = child.kill();
+                                        break child.wait();
+                                    }
+                                    let start = waiting_since.get_or_insert(now);
+                                    if should_probe_esm
+                                        && !esm_probe_attempted
+                                        && start.elapsed() >= alternate_relay_wait
                                         && !peer_joined.load(Ordering::Acquire)
                                     {
-                                        seed_current_relay(
-                                            &receive_candidates,
-                                            candidate_index,
-                                            &mut tried_resolved_relays,
-                                            &mut last_resolved_relay,
-                                        );
-                                        if let Some(target) = pick_next_candidate(
-                                            &receive_candidates,
-                                            candidate_index,
-                                            &tried_resolved_relays,
-                                            &failed_resolved_relays,
-                                            last_resolved_relay.as_deref(),
-                                        ) {
-                                            pending_next_rotation = Some(target);
-                                            rotated_this_attempt = true;
-                                            untrack_child_pid(child.id());
-                                            if let Ok(mut pid) = pid_handle.lock() {
-                                                *pid = None;
+                                        esm_probe_attempted = true;
+                                        if let (Some(probe_cfg), Some(probe_code)) =
+                                            (esm_fallback_probe.as_ref(), code.as_deref())
+                                        {
+                                            let probe_started = Instant::now();
+                                            let outcome = probe_esm_fallback_ticket(
+                                                probe_code,
+                                                &pool_snapshot.esm_relays,
+                                                probe_cfg,
+                                                &tx,
+                                                &cancel2,
+                                                &peer_joined,
+                                                &resolve_relay,
+                                            );
+                                            match outcome {
+                                                EsmFallbackOutcome::Found { .. }
+                                                | EsmFallbackOutcome::SasRejected(_)
+                                                    if !peer_joined.load(Ordering::Acquire) =>
+                                                {
+                                                    esm_fallback_outcome = Some(outcome);
+                                                    untrack_child_pid(child.id());
+                                                    if let Ok(mut pid) = pid_handle.lock() {
+                                                        *pid = None;
+                                                    }
+                                                    let _ = child.kill();
+                                                    break child.wait();
+                                                }
+                                                EsmFallbackOutcome::Found { .. }
+                                                | EsmFallbackOutcome::SasRejected(_)
+                                                | EsmFallbackOutcome::Miss => {
+                                                    if let Some(deadline) = &mut receive_deadline {
+                                                        *deadline += probe_started.elapsed();
+                                                    }
+                                                }
                                             }
-                                            let _ = child.kill();
-                                            break child.wait();
-                                        } else {
-                                            checked_no_distinct_relay = true;
+                                            if cancel2.load(Ordering::Relaxed) {
+                                                untrack_child_pid(child.id());
+                                                if let Ok(mut pid) = pid_handle.lock() {
+                                                    *pid = None;
+                                                }
+                                                let _ = child.kill();
+                                                break child.wait();
+                                            }
+                                        }
+                                    }
+                                    if should_rotate_candidates && !checked_no_distinct_relay {
+                                        let now_after_probe = Instant::now();
+                                        let min_remaining_for_hop =
+                                            alternate_relay_wait / 2 + MIN_FINAL_RELAY_HOP;
+                                        let can_rotate_within_deadline =
+                                            receive_deadline.is_none_or(|deadline| {
+                                                deadline.saturating_duration_since(now_after_probe)
+                                                    >= min_remaining_for_hop
+                                            });
+                                        if can_rotate_within_deadline
+                                            && start.elapsed() >= alternate_relay_wait
+                                            && !peer_joined.load(Ordering::Acquire)
+                                        {
+                                            seed_current_relay(
+                                                &receive_candidates,
+                                                candidate_index,
+                                                &mut tried_resolved_relays,
+                                                &mut last_resolved_relay,
+                                            );
+                                            if let Some(target) = pick_next_candidate(
+                                                &receive_candidates,
+                                                candidate_index,
+                                                &tried_resolved_relays,
+                                                &failed_resolved_relays,
+                                                last_resolved_relay.as_deref(),
+                                            ) {
+                                                pending_next_rotation = Some(target);
+                                                rotated_this_attempt = true;
+                                                untrack_child_pid(child.id());
+                                                if let Ok(mut pid) = pid_handle.lock() {
+                                                    *pid = None;
+                                                }
+                                                let _ = child.kill();
+                                                break child.wait();
+                                            } else {
+                                                checked_no_distinct_relay = true;
+                                            }
                                         }
                                     }
                                 }
@@ -1198,6 +1647,19 @@ where
             }
             if cancel2.load(Ordering::Relaxed) {
                 break;
+            }
+            if let Some(outcome) = esm_fallback_outcome {
+                match outcome {
+                    EsmFallbackOutcome::Found { esm_code, ticket, peer_vpn } => {
+                        let _ = tx.send(TransferMsg::EasySendMeFallback { esm_code, ticket, peer_vpn });
+                        return;
+                    }
+                    EsmFallbackOutcome::SasRejected(msg) => {
+                        let _ = tx.send(TransferMsg::Error(msg));
+                        return;
+                    }
+                    EsmFallbackOutcome::Miss => {}
+                }
             }
             if let Some(reason) = fast_failed_reason {
                 let _ = tx.send(TransferMsg::Error(reason.to_owned()));
@@ -1296,6 +1758,49 @@ where
                 ));
                 let _ = tx.send(TransferMsg::CrocRoute(None));
                 continue;
+            }
+            if !output.payload_started
+                && esm_probe_eligible
+                && !esm_probe_attempted
+                && candidate_index == 0
+                && !peer_joined.load(Ordering::Acquire)
+                && output
+                    .error
+                    .as_deref()
+                    .is_some_and(|err| public_relay_connection_error(err) || output.dns_relay().is_some())
+            {
+                esm_probe_attempted = true;
+                if let (Some(probe_cfg), Some(probe_code)) =
+                    (esm_fallback_probe.as_ref(), code.as_deref())
+                {
+                    let probe_started = Instant::now();
+                    match probe_esm_fallback_ticket(
+                        probe_code,
+                        &pool_snapshot.esm_relays,
+                        probe_cfg,
+                        &tx,
+                        &cancel2,
+                        &peer_joined,
+                        &resolve_relay,
+                    ) {
+                        EsmFallbackOutcome::Found { esm_code, ticket, peer_vpn } => {
+                            let _ = tx.send(TransferMsg::EasySendMeFallback { esm_code, ticket, peer_vpn });
+                            return;
+                        }
+                        EsmFallbackOutcome::SasRejected(msg) => {
+                            let _ = tx.send(TransferMsg::Error(msg));
+                            return;
+                        }
+                        EsmFallbackOutcome::Miss => {
+                            if let Some(deadline) = &mut receive_deadline {
+                                *deadline += probe_started.elapsed();
+                            }
+                        }
+                    }
+                    if cancel2.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
             }
             if !output.payload_started
                 && !announce_code
@@ -1789,6 +2294,20 @@ pub(crate) fn next_distinct_relay_candidate(
     fallback
 }
 
+pub(super) fn receive_rotation_budget(
+    wait_budget: Option<Duration>,
+    alternate_relay_wait: Duration,
+    candidate_count: usize,
+) -> Duration {
+    let base = wait_budget.unwrap_or(Duration::from_secs(7));
+    if base >= Duration::from_secs(30) {
+        return base;
+    }
+    let hops = candidate_count.clamp(2, 4) as u32;
+    let needed = alternate_relay_wait.saturating_mul(hops) + Duration::from_secs(2);
+    base.max(needed).min(Duration::from_secs(30))
+}
+
 pub fn croc_alternate_relay_wait(easy_sendme: bool, wait_duration: Duration) -> Duration {
     if wait_duration >= Duration::from_secs(30) {
         Duration::from_secs(10)
@@ -1814,24 +2333,12 @@ pub fn croc_receive_ticket(
     mut opts: CrocReceiveOptions,
     binary_path: &str,
 ) -> Result<(mpsc::Receiver<TransferMsg>, ProcessHandle), String> {
-    let parent = isolated_cache_dir()
-        .map(|cache| cache.join("ticket-receive"))
-        .unwrap_or_else(|| {
-            dirs::cache_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("databeam")
-                .join("ticket-receive")
-        });
-    fs::create_dir_all(&parent)
-        .map_err(|error| format!("Create ticket cache folder: {error}"))?;
-    let directory = tempfile::Builder::new()
-        .prefix("databeam-ticket-")
-        .tempdir_in(parent)
-        .map_err(|error| format!("Create ticket receive folder: {error}"))?;
+    let directory = create_ticket_receive_temp_dir("databeam-ticket-")?;
     opts.output_dir = None;
     opts.sas_resume_token = None;
     opts.relay_password = None;
     opts.easy_sendme = true;
+    opts.allow_esm_probe = false;
     opts.network_watch = None;
     Ok(spawn_croc_receive(opts, binary_path, Some(directory), None))
 }
@@ -1867,6 +2374,17 @@ pub(super) fn spawn_croc_receive(
         .unwrap_or_else(|| Duration::from_secs(6));
     let network_watch = if local_only { None } else { opts.network_watch.take() };
     let reconnect_timeout = opts.reconnect_timeout;
+    let esm_fallback_probe = (opts.allow_esm_probe
+        && !easy_sendme
+        && !local_only
+        && effective_relay.is_none()
+        && relay_password.is_none())
+    .then(|| EsmFallbackProbeConfig {
+        binary: binary.clone(),
+        confirm_sas: opts.confirm_sas,
+        local_vpn: opts.local_vpn,
+        allow_peer_vpn_wait: opts.allow_peer_vpn_wait,
+    });
     spawn_prepared_croc_transfer(
         CrocSpawnConfig {
             initial_code: Some(opts.code),
@@ -1875,9 +2393,11 @@ pub(super) fn spawn_croc_receive(
             offer_gate,
             pick_code: None,
             alternate_relay_wait,
+            receive_wait_budget: reconnect_timeout,
             network_watch,
             easy_sendme,
             local_only,
+            esm_fallback_probe,
         },
         move |_, _| Ok(move |code: Option<&str>, relay: Option<&str>| {
             let mut cmd = croc_transfer_command(

@@ -1426,6 +1426,9 @@ pub fn start(
         opts.sas_resume_token =
             effective_receive_sas_resume_token(opts.confirm_sas, &entry.sas_resume_token);
         opts.easy_sendme = false;
+        if !is_fresh || changed {
+            opts.allow_esm_probe = false;
+        }
         croc_receive_working(
             opts,
             binary,
@@ -1628,6 +1631,15 @@ pub fn start(
                                 entry.route = Some(route);
                             }
                             let _ = tx.send(event);
+                        }
+                        TransferMsg::EasySendMeFallback { .. } => {
+                            if is_fresh
+                                && !matches!(switched.get(), Some(SwitchedReceive::Resume(_)))
+                            {
+                                let _ = discard(&history, &entry);
+                            }
+                            let _ = tx.send(event);
+                            return Ok(());
                         }
                         _ => {
                             let _ = tx.send(event);
