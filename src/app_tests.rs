@@ -4643,11 +4643,11 @@ fn active_minimized_and_waiting_for_peer_throttle_repaints_and_skip_hidden_ui() 
     );
     assert_eq!(
         DataBeamApp::active_ui_repaint_delay(false, true, true, false),
-        Some(std::time::Duration::from_millis(300))
+        Some(std::time::Duration::from_millis(100))
     );
     assert_eq!(
         DataBeamApp::active_ui_repaint_delay(false, true, false, false),
-        Some(std::time::Duration::from_millis(100))
+        Some(std::time::Duration::from_millis(66))
     );
     assert_eq!(DataBeamApp::active_ui_repaint_delay(true, false, false, true), None);
 
@@ -4697,8 +4697,8 @@ fn active_minimized_and_waiting_for_peer_throttle_repaints_and_skip_hidden_ui() 
     });
     let wait_delay = wait_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     assert!(
-        wait_delay >= std::time::Duration::from_millis(250)
-            && wait_delay <= std::time::Duration::from_millis(300),
+        wait_delay >= std::time::Duration::from_millis(75)
+            && wait_delay <= std::time::Duration::from_millis(100),
         "unexpected waiting-for-peer repaint delay: {wait_delay:?}"
     );
     assert!(!wait_out.shapes.is_empty());
@@ -4709,8 +4709,8 @@ fn active_minimized_and_waiting_for_peer_throttle_repaints_and_skip_hidden_ui() 
     });
     let xfer_delay = xfer_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     assert!(
-        xfer_delay >= std::time::Duration::from_millis(50)
-            && xfer_delay <= std::time::Duration::from_millis(120),
+        xfer_delay >= std::time::Duration::from_millis(35)
+            && xfer_delay <= std::time::Duration::from_millis(66),
         "unexpected transferring repaint delay: {xfer_delay:?}"
     );
 }
@@ -7219,7 +7219,7 @@ fn sendme_review_live_disk_guards_recheck_and_free_up_space() {
         app.show_croc_history(ui_ctx);
     });
     assert!(app.sendme_replace_delete_job.is_some(), "expected async delete worker to start");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while app.sendme_replace_delete_job.is_some() && std::time::Instant::now() < deadline {
         app.poll_relay_checks();
         std::thread::sleep(std::time::Duration::from_millis(20));

@@ -58,7 +58,7 @@ const LAN_LOST_DEBOUNCE: Duration = Duration::from_secs(12);
 
 fn run_mdns_loop(
     manager: Arc<PairingManager>,
-    instance_id: String,
+    mut instance_id: String,
     cmd_rx: mpsc::Receiver<MdnsCmd>,
 ) {
     let mut daemon: Option<ServiceDaemon> = None;
@@ -70,7 +70,7 @@ fn run_mdns_loop(
     let mut waiting_for_bind = false;
     let mut known_peers: HashSet<String> = HashSet::new();
     let mut pending_removals: HashMap<String, Instant> = HashMap::new();
-    let own_prefix = format!("{instance_id}.");
+    let mut own_prefix = format!("{instance_id}.");
 
     loop {
         let wait = if browse_rx.is_some() {
@@ -91,13 +91,14 @@ fn run_mdns_loop(
             let mode_active = manager.discovery_mode() != DiscoveryMode::Off;
             if !mode_active {
                 if let Some(d) = daemon.take() {
-                    if let Some(prev) = registered_fullname.take() {
-                        let _ = d.unregister(&prev);
+                    let prev = registered_fullname.take();
+                    let had_prev = prev.is_some();
+                    shutdown_mdns_daemon(d, prev, browse_rx.take().is_some());
+                    if had_prev {
+                        // Match restart behavior so peers' stale-echo tombstones never hide a quick Off->On toggle.
+                        instance_id = hex_encode(&rand::random::<[u8; 4]>());
+                        own_prefix = format!("{instance_id}.");
                     }
-                    if browse_rx.take().is_some() {
-                        let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
-                    }
-                    let _ = d.shutdown();
                 }
                 last_signature.clear();
                 last_mode = DiscoveryMode::Off;
@@ -168,6 +169,8 @@ fn run_mdns_loop(
                 None => {
                     if let Some(prev) = registered_fullname.take() {
                         let _ = d.unregister(&prev);
+                        instance_id = hex_encode(&rand::random::<[u8; 4]>());
+                        own_prefix = format!("{instance_id}.");
                     }
                     last_signature.clear();
                 }
@@ -191,13 +194,34 @@ fn run_mdns_loop(
         }
     }
     if let Some(d) = daemon.take() {
-        if let Some(prev) = registered_fullname.take() {
-            let _ = d.unregister(&prev);
+        shutdown_mdns_daemon(d, registered_fullname.take(), browse_rx.is_some());
+    }
+}
+
+fn shutdown_mdns_daemon(
+    d: ServiceDaemon,
+    registered_fullname: Option<String>,
+    browsing: bool,
+) {
+    let mut sent_goodbye = false;
+    if let Some(prev) = registered_fullname {
+        if let Ok(rx) = d.unregister(&prev) {
+            sent_goodbye = matches!(
+                rx.recv_timeout(Duration::from_millis(250)),
+                Ok(mdns_sd::UnregisterStatus::OK)
+            );
         }
-        if browse_rx.is_some() {
-            let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
-        }
-        let _ = d.shutdown();
+    }
+    if browsing {
+        let _ = d.stop_browse(SERVICE_TYPE_LOCAL);
+    }
+    if sent_goodbye {
+        // mdns-sd schedules a 120 ms Command::UnregisterResend Goodbye after unregister().
+        // Wait for it to hit the wire before Command::Exit tears down the daemon thread.
+        thread::sleep(Duration::from_millis(180));
+    }
+    if let Ok(rx) = d.shutdown() {
+        let _ = rx.recv_timeout(Duration::from_millis(300));
     }
 }
 

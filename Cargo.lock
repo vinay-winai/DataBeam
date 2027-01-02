@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "databeam"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",

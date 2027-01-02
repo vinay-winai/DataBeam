@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -39,9 +40,13 @@ const MAX_CONCURRENT_IPC: usize = 8;
 const MAX_WAIT_WORKERS: usize = 4;
 const IPC_READ_DEADLINE: Duration = Duration::from_secs(5);
 const IPC_READ_SLICE: Duration = Duration::from_millis(200);
+const SNAPSHOT_FALLBACK_WAIT: Duration = Duration::from_millis(400);
+const SNAPSHOT_RUNNING_INTERVAL: Duration = Duration::from_millis(250);
+const SNAPSHOT_IDLE_INTERVAL: Duration = Duration::from_secs(1);
 const SLOW_RELAY_BPS_THRESHOLD: f64 = 500.0 * 1024.0;
 const BRIDGE_INFO_FILE: &str = "mcp-bridge.json";
 const BRIDGE_LOCK_FILE: &str = "mcp-bridge.lock";
+const BRIDGE_NOT_RUNNING_MSG: &str = "DataBeam Desktop MCP bridge is not running. Enable \"mcp_enabled\": true in settings.json, or quit DataBeam and relaunch with --enable-mcp.";
 #[cfg(unix)]
 const BRIDGE_SOCKET_FILE: &str = "mcp-bridge.sock";
 const PEER_HINTS_FILE: &str = "mcp-peer-hints.json";
@@ -686,10 +691,74 @@ impl Drop for ActiveHandlerGuard {
     }
 }
 
+#[derive(Clone)]
+struct McpReadOnlySnapshot {
+    get_status: Value,
+    transfer_status: Value,
+    list_devices: Value,
+}
+
+impl McpReadOnlySnapshot {
+    fn for_method(&self, method: &str) -> Option<Value> {
+        match method {
+            "get_status" => Some(self.get_status.clone()),
+            "transfer_status" => Some(self.transfer_status.clone()),
+            "list_devices" => Some(self.list_devices.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn is_snapshot_read_method(method: &str) -> bool {
+    matches!(method, "get_status" | "transfer_status" | "list_devices")
+}
+
+fn is_mutating_mcp_method(method: &str) -> bool {
+    matches!(
+        method,
+        "send_text"
+            | "share_files"
+            | "send_to_device"
+            | "receive_code"
+            | "accept_incoming"
+            | "decline_incoming"
+            | "cancel_transfer"
+    )
+}
+
+#[cfg(unix)]
+fn unix_socket_fallback_path(settings_dir: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let candidate = settings_dir.join(BRIDGE_SOCKET_FILE);
+    // macOS enforces a 104-byte sun_path limit (Linux is 108 bytes).
+    if candidate.as_os_str().as_bytes().len() < 100 {
+        return candidate;
+    }
+    let canon = fs::canonicalize(settings_dir).unwrap_or_else(|_| settings_dir.to_path_buf());
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in canon.as_os_str().as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let name = format!("db-mcp-{hash:016x}.sock");
+    let tmp_candidate = std::env::temp_dir().join(&name);
+    if tmp_candidate.as_os_str().as_bytes().len() < 100 {
+        tmp_candidate
+    } else {
+        PathBuf::from("/tmp").join(name)
+    }
+}
+
 pub struct McpBridgeServer {
     rx: mpsc::Receiver<McpRequest>,
     stop: Arc<AtomicBool>,
+    window_in_tray: Arc<AtomicBool>,
+    wake_requested: Arc<AtomicBool>,
+    restore_hwnd: Arc<std::sync::atomic::AtomicIsize>,
     allowed_paths: Arc<std::sync::Mutex<Vec<String>>>,
+    snapshot: Arc<std::sync::Mutex<Option<McpReadOnlySnapshot>>>,
+    last_snapshot_at: Option<Instant>,
+    last_snapshot_state_tag: Option<u8>,
     info_path: PathBuf,
     #[cfg(unix)]
     socket_path: PathBuf,
@@ -726,7 +795,12 @@ impl McpBridgeServer {
         let token = pairing::identity::hex_encode(&token_bytes);
         let info_path = settings_dir.join(BRIDGE_INFO_FILE);
         let stop = Arc::new(AtomicBool::new(false));
+        let window_in_tray = Arc::new(AtomicBool::new(false));
+        let wake_requested = Arc::new(AtomicBool::new(false));
+        let restore_hwnd = Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let allowed_paths = Arc::new(std::sync::Mutex::new(initial_allowed_paths));
+        let snapshot: Arc<std::sync::Mutex<Option<McpReadOnlySnapshot>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let (tx, rx) = mpsc::channel::<McpRequest>();
 
         #[cfg(windows)]
@@ -754,7 +828,7 @@ impl McpBridgeServer {
         let (listener, socket_path) = {
             use std::os::unix::fs::PermissionsExt;
             use std::os::unix::net::UnixListener;
-            let socket_path = settings_dir.join(BRIDGE_SOCKET_FILE);
+            let socket_path = unix_socket_fallback_path(&settings_dir);
             let _ = fs::remove_file(&socket_path);
             let listener = UnixListener::bind(&socket_path)?;
             let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
@@ -776,7 +850,11 @@ impl McpBridgeServer {
         };
 
         let stop_bg = Arc::clone(&stop);
+        let tray_bg = Arc::clone(&window_in_tray);
+        let wake_bg = Arc::clone(&wake_requested);
+        let hwnd_bg = Arc::clone(&restore_hwnd);
         let allowed_bg = Arc::clone(&allowed_paths);
+        let snapshot_bg = Arc::clone(&snapshot);
         let expected_token: Arc<[u8]> = Arc::from(token.into_bytes());
         let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let thread = thread::Builder::new()
@@ -809,7 +887,11 @@ impl McpBridgeServer {
                             let tx_c = tx.clone();
                             let ctx_c = ctx.clone();
                             let stop_c = Arc::clone(&stop_bg);
+                            let tray_c = Arc::clone(&tray_bg);
+                            let wake_c = Arc::clone(&wake_bg);
+                            let hwnd_c = Arc::clone(&hwnd_bg);
                             let allowed_c = Arc::clone(&allowed_bg);
+                            let snapshot_c = Arc::clone(&snapshot_bg);
                             let spawned = thread::Builder::new()
                                 .name("databeam-mcp-conn".into())
                                 .spawn(move || {
@@ -820,7 +902,11 @@ impl McpBridgeServer {
                                         &tx_c,
                                         &ctx_c,
                                         &stop_c,
+                                        &tray_c,
+                                        &wake_c,
+                                        &hwnd_c,
                                         &allowed_c,
+                                        &snapshot_c,
                                     );
                                 });
                             if spawned.is_err() {
@@ -841,7 +927,13 @@ impl McpBridgeServer {
         Ok(Self {
             rx,
             stop,
+            window_in_tray,
+            wake_requested,
+            restore_hwnd,
             allowed_paths,
+            snapshot,
+            last_snapshot_at: None,
+            last_snapshot_state_tag: None,
             info_path,
             #[cfg(unix)]
             socket_path,
@@ -850,6 +942,48 @@ impl McpBridgeServer {
             thread: Some(thread),
             _lock_file: lock_file,
         })
+    }
+
+    pub fn set_window_in_tray(&self, hidden: bool) {
+        self.window_in_tray.store(hidden, Ordering::Release);
+    }
+
+    pub fn set_restore_hwnd(&self, hwnd: Option<isize>) {
+        self.restore_hwnd.store(hwnd.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn take_wake_requested(&self) -> bool {
+        self.wake_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn should_refresh_snapshot(&self, state_tag: u8, running: bool) -> bool {
+        if self.last_snapshot_state_tag != Some(state_tag) {
+            return true;
+        }
+        let interval = if running {
+            SNAPSHOT_RUNNING_INTERVAL
+        } else {
+            SNAPSHOT_IDLE_INTERVAL
+        };
+        self.last_snapshot_at
+            .is_none_or(|t| t.elapsed() >= interval)
+    }
+
+    pub fn store_snapshot(
+        &mut self,
+        state_tag: u8,
+        get_status: Value,
+        transfer_status: Value,
+        list_devices: Value,
+    ) {
+        let mut guard = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(McpReadOnlySnapshot {
+            get_status,
+            transfer_status,
+            list_devices,
+        });
+        self.last_snapshot_at = Some(Instant::now());
+        self.last_snapshot_state_tag = Some(state_tag);
     }
 
     pub fn update_allowed_paths(&self, paths: &[String]) {
@@ -1003,7 +1137,11 @@ fn handle_ipc_stream(
     tx: &mpsc::Sender<McpRequest>,
     ctx: &egui::Context,
     stop: &AtomicBool,
+    window_in_tray: &AtomicBool,
+    wake_requested: &AtomicBool,
+    restore_hwnd: &std::sync::atomic::AtomicIsize,
     allowed_paths: &Arc<std::sync::Mutex<Vec<String>>>,
+    snapshot: &Arc<std::sync::Mutex<Option<McpReadOnlySnapshot>>>,
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(IPC_READ_SLICE));
     let _ = stream.set_write_timeout(Some(IPC_READ_DEADLINE));
@@ -1014,10 +1152,15 @@ fn handle_ipc_stream(
         tx,
         ctx,
         stop,
+        window_in_tray,
+        wake_requested,
+        restore_hwnd,
         allowed_paths,
+        snapshot,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_ipc_rw<R: std::io::Read, W: Write>(
     reader_src: R,
     mut writer: W,
@@ -1025,7 +1168,11 @@ fn handle_ipc_rw<R: std::io::Read, W: Write>(
     tx: &mpsc::Sender<McpRequest>,
     ctx: &egui::Context,
     stop: &AtomicBool,
+    window_in_tray: &AtomicBool,
+    wake_requested: &AtomicBool,
+    restore_hwnd: &std::sync::atomic::AtomicIsize,
     allowed_paths: &Arc<std::sync::Mutex<Vec<String>>>,
+    snapshot: &Arc<std::sync::Mutex<Option<McpReadOnlySnapshot>>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(reader_src);
     let deadline = Instant::now() + IPC_READ_DEADLINE;
@@ -1046,6 +1193,25 @@ fn handle_ipc_rw<R: std::io::Read, W: Write>(
             result: Value::Null,
             error: Some("Unauthorized IPC token.".into()),
         });
+    }
+    let snapshot_value = if is_snapshot_read_method(&env.method) {
+        snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|s| s.for_method(&env.method))
+    } else {
+        None
+    };
+    // Answer read-only status calls immediately while hidden in tray (zero wakeups).
+    if window_in_tray.load(Ordering::Acquire) {
+        if let Some(cached) = snapshot_value {
+            return write_reply(&mut writer, IpcReply {
+                ok: true,
+                result: cached,
+                error: None,
+            });
+        }
     }
     // Validate & walk allowlisted paths off the UI thread so large folders never stall frames.
     let needs_path_validation = env.method == "share_files"
@@ -1076,23 +1242,46 @@ fn handle_ipc_rw<R: std::io::Read, W: Write>(
         None
     };
 
+    // Set wake_requested before enqueueing so any consumer draining the request sees it immediately,
+    // and recheck after enqueueing in case the window hides concurrently between check and send.
+    let mutating = is_mutating_mcp_method(&env.method);
+    let should_wake_hidden = mutating && window_in_tray.load(Ordering::Acquire);
+    if should_wake_hidden {
+        wake_requested.store(true, Ordering::Release);
+    }
     let expired = Arc::new(AtomicBool::new(false));
     let (reply_tx, reply_rx) = mpsc::sync_channel::<IpcReply>(1);
     if tx.send(McpRequest {
-        method: env.method,
+        method: env.method.clone(),
         params: env.params,
         validated_paths,
         reply_tx,
         expired: Arc::clone(&expired),
     }).is_err() {
+        if should_wake_hidden {
+            wake_requested.store(false, Ordering::Release);
+        }
         return write_reply(&mut writer, IpcReply {
             ok: false,
             result: Value::Null,
             error: Some("DataBeam UI is shutting down.".into()),
         });
     }
+    // Wake a tray-hidden window only for validated mutating calls so hidden loops respond promptly.
+    if should_wake_hidden || (mutating && window_in_tray.load(Ordering::Acquire)) {
+        if !should_wake_hidden {
+            wake_requested.store(true, Ordering::Release);
+        }
+        let raw_hwnd = restore_hwnd.load(Ordering::Acquire);
+        tray::restore_window_now(ctx, (raw_hwnd != 0).then_some(raw_hwnd));
+    }
     ctx.request_repaint();
-    let reply_deadline = Instant::now() + IPC_READ_DEADLINE;
+    let wait_budget = if snapshot_value.is_some() {
+        SNAPSHOT_FALLBACK_WAIT
+    } else {
+        IPC_READ_DEADLINE
+    };
+    let reply_deadline = Instant::now() + wait_budget;
     let reply = loop {
         if stop.load(Ordering::Relaxed) {
             expired.store(true, Ordering::Release);
@@ -1105,6 +1294,13 @@ fn handle_ipc_rw<R: std::io::Read, W: Write>(
         let rem = reply_deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             expired.store(true, Ordering::Release);
+            if let Some(cached) = snapshot_value {
+                break IpcReply {
+                    ok: true,
+                    result: cached,
+                    error: None,
+                };
+            }
             break IpcReply {
                 ok: false,
                 result: Value::Null,
@@ -1142,7 +1338,7 @@ fn load_bridge_info(settings_dir: &Path) -> Result<BridgeInfo, String> {
         BRIDGE_CONTEXT,
     )
     .map(|(info, _)| info)
-    .map_err(|_| "DataBeam Desktop MCP bridge is not running. Enable \"mcp_enabled\": true in settings.json, or quit DataBeam and relaunch with --enable-mcp.".to_string())
+    .map_err(|_| BRIDGE_NOT_RUNNING_MSG.to_string())
 }
 
 fn send_ipc_call_cached(
@@ -1170,12 +1366,12 @@ fn send_ipc_call_cached(
         let connect_res: Result<(BufReader<IpcStream>, IpcStream), String> = (|| {
             #[cfg(windows)]
             let stream = TcpStream::connect(("127.0.0.1", info.port))
-                .map_err(|_| "DataBeam Desktop is not running (bridge port unreachable).".to_string())?;
+                .map_err(|_| BRIDGE_NOT_RUNNING_MSG.to_string())?;
             #[cfg(unix)]
             let stream = {
                 use std::os::unix::net::UnixStream;
                 UnixStream::connect(&info.socket)
-                    .map_err(|_| "DataBeam Desktop is not running (bridge socket unreachable).".to_string())?
+                    .map_err(|_| BRIDGE_NOT_RUNNING_MSG.to_string())?
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -1211,7 +1407,7 @@ fn send_ipc_call_cached(
         }
         return Err(reply.error.unwrap_or_else(|| "Unknown DataBeam error".into()));
     }
-    Err("DataBeam Desktop is not running. Launch DataBeam first.".to_string())
+    Err(BRIDGE_NOT_RUNNING_MSG.to_string())
 }
 
 fn mcp_settings_dir() -> Option<PathBuf> {
@@ -1236,24 +1432,98 @@ impl DataBeamApp {
         }
     }
 
+    pub(crate) fn sync_mcp_window_in_tray(&mut self) {
+        let hwnd = Self::pick_restore_hwnd(self.startup_hwnd, tray::tray_hwnd());
+        let Some(hidden) = self.mcp_bridge.as_ref().map(|bridge| {
+            bridge.set_restore_hwnd(hwnd);
+            bridge.set_window_in_tray(self.window_in_tray);
+            self.window_in_tray
+        }) else {
+            return;
+        };
+        if hidden {
+            self.refresh_mcp_snapshot(true);
+        }
+    }
+
+    pub(crate) fn refresh_mcp_snapshot(&mut self, force: bool) {
+        let state_tag = match self.transfer_state {
+            TransferState::Idle => 0,
+            TransferState::Running => 1,
+            TransferState::Completed => 2,
+            TransferState::Failed(_) => 3,
+        };
+        let needs_refresh = self.mcp_bridge.as_ref().is_some_and(|bridge| {
+            force || bridge.should_refresh_snapshot(state_tag, state_tag == 1)
+        });
+        if !needs_refresh {
+            return;
+        }
+        let transfer_status = self.transfer_status_json();
+        let get_status = self.mcp_status_json(transfer_status.clone());
+        let list_devices = self.mcp_devices_json();
+        if let Some(bridge) = self.mcp_bridge.as_mut() {
+            bridge.store_snapshot(state_tag, get_status, transfer_status, list_devices);
+        }
+    }
+
+    fn mcp_status_json(&self, transfer: Value) -> Value {
+        json!({
+            "app_mode": if self.is_basic_mode() { "basic" } else { "advanced" },
+            "window_in_tray": self.window_in_tray,
+            "mcp_allowed_paths_count": self.mcp_allowed_paths.len(),
+            "privacy_note": "Custom relay pins are strictly enforced for both GUI and MCP. Existing GUI guards/modals (low storage, 2FA SAS, review diff, overwrite safety) remain active.",
+            "transfer": transfer,
+        })
+    }
+
+    fn mcp_devices_json(&self) -> Value {
+        let snap = self.pairing.snapshot.as_ref();
+        let devices: Vec<Value> = self.pairing.store.peers.iter().map(|peer| {
+            let lan_online = snap.is_some_and(|s| {
+                s.lan_peers.iter().any(|lp| lp.paired_peer_id.as_deref() == Some(peer.id.as_str()))
+            });
+            let wan_online = snap.is_some_and(|s| s.active_wan_peer_ids.iter().any(|id| id == &peer.id));
+            json!({
+                "peer_id": peer.id,
+                "name": peer.display_name(),
+                "original_name": peer.name,
+                "online_lan": lan_online,
+                "online_remote": wan_online,
+                "pinned": peer.pinned,
+                "auto_accept": peer.policy == pairing::identity::PeerPolicy::AutoAccept,
+            })
+        }).collect();
+        json!({ "devices": devices })
+    }
+
     pub(crate) fn poll_mcp_bridge(&mut self, ctx: &egui::Context) {
-        let requests = match self.mcp_bridge.as_ref() {
+        let hwnd = Self::pick_restore_hwnd(self.startup_hwnd, tray::tray_hwnd());
+        let (requests, should_wake) = match self.mcp_bridge.as_ref() {
             Some(bridge) => {
+                bridge.set_restore_hwnd(hwnd);
+                bridge.set_window_in_tray(self.window_in_tray);
                 bridge.update_allowed_paths(&self.mcp_allowed_paths);
-                bridge.drain_requests()
+                (bridge.drain_requests(), bridge.take_wake_requested())
             }
             None => return,
         };
+        if should_wake && self.window_in_tray {
+            self.show_main_window(ctx);
+        }
+        let mut handled_any = false;
         for req in requests {
             if req.expired.load(Ordering::Acquire) {
                 continue;
             }
+            handled_any = true;
             let reply = match self.handle_mcp_command(ctx, &req.method, &req.params, req.validated_paths) {
                 Ok(result) => IpcReply { ok: true, result, error: None },
                 Err(error) => IpcReply { ok: false, result: Value::Null, error: Some(error) },
             };
             let _ = req.reply_tx.send(reply);
         }
+        self.refresh_mcp_snapshot(handled_any);
     }
 
     fn ensure_transfer_slot_free(&self) -> Result<(), String> {
@@ -1453,7 +1723,7 @@ impl DataBeamApp {
         let prev_esm_force_random = self.eazysendme_force_random_once;
         let prev_pending_offer = self.pairing.pending_offer_target.clone();
         let prev_dispatched = self.pairing.dispatched_offer_for_code.clone();
-        let prev_toast = self.toast_msg.as_ref().map(|(m, _, _)| m.clone());
+        let prev_toast_state = self.toast_msg.as_ref().map(|(m, t, _)| (m.clone(), t.to_bits()));
 
         self.selected_tool = engine;
         self.croc_text_mode = is_text;
@@ -1494,8 +1764,8 @@ impl DataBeamApp {
             let err_msg = self
                 .toast_msg
                 .as_ref()
+                .filter(|(m, t, _)| prev_toast_state.as_ref().map(|(pm, pt)| (pm.as_str(), *pt)) != Some((m.as_str(), t.to_bits())))
                 .map(|(m, _, _)| m.clone())
-                .filter(|m| Some(m) != prev_toast.as_ref())
                 .unwrap_or_else(|| "Transfer could not start. Check DataBeam Desktop.".to_owned());
             self.selected_tool = prev_tool;
             self.croc_text_mode = prev_text_mode;
@@ -1506,6 +1776,11 @@ impl DataBeamApp {
             self.pairing.pending_offer_target = prev_pending_offer;
             self.pairing.dispatched_offer_for_code = prev_dispatched;
             return Err(err_msg);
+        }
+        if self.toast_msg.as_ref().map(|(m, t, _)| (m.as_str(), t.to_bits()))
+            == prev_toast_state.as_ref().map(|(pm, pt)| (pm.as_str(), *pt))
+        {
+            self.show_toast("Started via MCP".to_owned(), ACCENT_BLUE);
         }
         Ok(())
     }
@@ -1518,31 +1793,8 @@ impl DataBeamApp {
         validated_paths: Option<(Vec<PathBuf>, u64)>,
     ) -> Result<Value, String> {
         match method {
-            "get_status" => Ok(json!({
-                "app_mode": if self.is_basic_mode() { "basic" } else { "advanced" },
-                "mcp_allowed_paths_count": self.mcp_allowed_paths.len(),
-                "privacy_note": "Custom relay pins are strictly enforced for both GUI and MCP. Existing GUI guards/modals (low storage, 2FA SAS, review diff, overwrite safety) remain active.",
-                "transfer": self.transfer_status_json(),
-            })),
-            "list_devices" => {
-                let snap = self.pairing.snapshot.as_ref();
-                let devices: Vec<Value> = self.pairing.store.peers.iter().map(|peer| {
-                    let lan_online = snap.is_some_and(|s| {
-                        s.lan_peers.iter().any(|lp| lp.paired_peer_id.as_deref() == Some(peer.id.as_str()))
-                    });
-                    let wan_online = snap.is_some_and(|s| s.active_wan_peer_ids.iter().any(|id| id == &peer.id));
-                    json!({
-                        "peer_id": peer.id,
-                        "name": peer.display_name(),
-                        "original_name": peer.name,
-                        "online_lan": lan_online,
-                        "online_remote": wan_online,
-                        "pinned": peer.pinned,
-                        "auto_accept": peer.policy == pairing::identity::PeerPolicy::AutoAccept,
-                    })
-                }).collect();
-                Ok(json!({ "devices": devices }))
-            }
+            "get_status" => Ok(self.mcp_status_json(self.transfer_status_json())),
+            "list_devices" => Ok(self.mcp_devices_json()),
             "list_nearby" => {
                 let nearby: Vec<Value> = self.pairing.snapshot.as_ref().map(|s| {
                     s.lan_peers.iter().map(|p| json!({
@@ -1758,7 +2010,7 @@ impl DataBeamApp {
                 let prev_tool = self.selected_tool;
                 let prev_code = self.receive_code.clone();
                 let prev_view = self.view;
-                let prev_toast = self.toast_msg.as_ref().map(|(m, _, _)| m.clone());
+                let prev_toast_state = self.toast_msg.as_ref().map(|(m, t, _)| (m.clone(), t.to_bits()));
                 self.selected_tool = decision.engine;
                 self.receive_code = raw_code.to_owned();
                 self.view = AppView::Receive;
@@ -1771,13 +2023,18 @@ impl DataBeamApp {
                     let err_msg = self
                         .toast_msg
                         .as_ref()
+                        .filter(|(m, t, _)| prev_toast_state.as_ref().map(|(pm, pt)| (pm.as_str(), *pt)) != Some((m.as_str(), t.to_bits())))
                         .map(|(m, _, _)| m.clone())
-                        .filter(|m| Some(m) != prev_toast.as_ref())
                         .unwrap_or_else(|| "Receive could not start. Check DataBeam Desktop.".to_owned());
                     self.selected_tool = prev_tool;
                     self.receive_code = prev_code;
                     self.view = prev_view;
                     return Err(err_msg);
+                }
+                if self.toast_msg.as_ref().map(|(m, t, _)| (m.as_str(), t.to_bits()))
+                    == prev_toast_state.as_ref().map(|(pm, pt)| (pm.as_str(), *pt))
+                {
+                    self.show_toast("Started via MCP".to_owned(), ACCENT_BLUE);
                 }
                 Ok(json!({
                     "engine": engine_wire_name(decision.engine),
@@ -2417,6 +2674,70 @@ mod tests {
         let err = resolve_paired_peer(&peers, "Laptop").unwrap_err();
         assert!(err.contains("peer_id"));
         assert_eq!(resolve_paired_peer(&peers, "id-2").unwrap().id, "id-2");
+    }
+
+    #[test]
+    fn tray_snapshot_answers_read_only_calls_and_stale_bridge_uses_clean_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut bridge = McpBridgeServer::start(dir.path().to_path_buf(), ctx, Vec::new()).unwrap();
+        bridge.store_snapshot(
+            0,
+            json!({ "app_mode": "advanced", "window_in_tray": true, "transfer": { "state": "idle" } }),
+            json!({ "state": "idle", "engine": "sendme" }),
+            json!({ "devices": [{ "peer_id": "p1", "name": "Phone" }] }),
+        );
+        assert!(!bridge.should_refresh_snapshot(0, false));
+        assert!(bridge.should_refresh_snapshot(2, false));
+        bridge.set_window_in_tray(true);
+
+        // No UI responder thread is running; tray-hidden read-only calls must return immediately.
+        let started = Instant::now();
+        let mut cache = None;
+        let status = send_ipc_call_cached(dir.path(), "get_status", json!({}), &mut cache).unwrap();
+        assert_eq!(status["window_in_tray"], true);
+        let xfer = send_ipc_call_cached(dir.path(), "transfer_status", json!({}), &mut cache).unwrap();
+        assert_eq!(xfer["engine"], "sendme");
+        let devices = send_ipc_call_cached(dir.path(), "list_devices", json!({}), &mut cache).unwrap();
+        assert_eq!(devices["devices"][0]["peer_id"], "p1");
+        assert!(started.elapsed() < Duration::from_secs(1), "snapshot should return immediately");
+        assert!(!bridge.take_wake_requested(), "read-only calls must not wake tray window");
+
+        // A mutating call while hidden marks wake_requested so the UI loop restores the window.
+        let mut wake_tx_holder = None;
+        let _wake_check = {
+            let dir_p = dir.path().to_path_buf();
+            let j = thread::spawn(move || {
+                send_ipc_call_cached(&dir_p, "cancel_transfer", json!({}), &mut None)
+            });
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl {
+                let reqs = bridge.drain_requests();
+                if let Some(req) = reqs.into_iter().next() {
+                    wake_tx_holder = Some(bridge.take_wake_requested());
+                    let _ = req.reply_tx.send(IpcReply { ok: true, result: json!({ "cancelled": false }), error: None });
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            j.join().unwrap().unwrap()
+        };
+        assert_eq!(wake_tx_holder, Some(true), "mutating call while hidden must request window wake");
+
+        // When not marked hidden, a paused UI loop falls back to the snapshot after ~400ms.
+        bridge.set_window_in_tray(false);
+        let fb_start = Instant::now();
+        let fb = send_ipc_call_cached(dir.path(), "transfer_status", json!({}), &mut cache).unwrap();
+        assert_eq!(fb["state"], "idle");
+        assert!(fb_start.elapsed() < Duration::from_secs(2), "fallback should not wait full 5s deadline");
+
+        // Simulate a hard kill leaving mcp-bridge.json behind while nothing listens.
+        let stale_path = dir.path().join("stale_info.json");
+        fs::copy(dir.path().join(BRIDGE_INFO_FILE), &stale_path).unwrap();
+        drop(bridge);
+        fs::copy(&stale_path, dir.path().join(BRIDGE_INFO_FILE)).unwrap();
+        let err = send_ipc_call_cached(dir.path(), "get_status", json!({}), &mut None).unwrap_err();
+        assert_eq!(err, BRIDGE_NOT_RUNNING_MSG);
     }
 
     #[test]

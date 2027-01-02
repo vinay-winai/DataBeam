@@ -2523,6 +2523,7 @@ impl DataBeamApp {
     /// race), force the last-known-good size instead.
     pub(crate) fn show_main_window(&mut self, ctx: &egui::Context) {
         self.window_in_tray = false;
+        self.sync_mcp_window_in_tray();
         #[cfg(any(target_os = "macos", test))]
         { self.macos_hide_pending = false; }
         tray::debug_log("tray action applied: Show");
@@ -2573,6 +2574,7 @@ impl DataBeamApp {
     /// with taskbar suppression; macOS keeps its existing minimize behavior.
     pub(crate) fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.window_in_tray = true;
+        self.sync_mcp_window_in_tray();
         #[cfg(any(target_os = "macos", test))]
         { self.macos_hide_pending = true; }
         tray::debug_log("window hidden to tray");
@@ -2741,9 +2743,9 @@ impl DataBeamApp {
             }
         } else if transfer_running || has_retry_timer {
             let interval_ms = if waiting_for_peer || !transfer_running {
-                300
-            } else {
                 100
+            } else {
+                66
             };
             Some(std::time::Duration::from_millis(interval_ms))
         } else {

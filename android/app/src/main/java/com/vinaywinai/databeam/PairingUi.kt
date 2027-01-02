@@ -1415,7 +1415,7 @@ private fun MainActivity.buildOfferTargetItems(cfg: PairingStore.Config): List<T
             val pid = peer.optString("id")
             if (pid !in shown) {
                 val name = disambiguatedPeerName(PairingStore.peerDisplayName(peer), pid, nameCounts)
-                items.add(Triple("paired", pid, if (isBasic) name else "$name (Remote)"))
+                items.add(Triple("paired", pid, if (isBasic) name else "$name (WAN ready)"))
             }
         }
     }
@@ -1486,7 +1486,7 @@ internal fun MainActivity.refreshPairingSendBar() {
         val (displayName, badgeText, badgeTone) = when {
             label.endsWith(" (LAN)") -> Triple(label.removeSuffix(" (LAN)"), "LAN", MainActivity.ButtonTone.SUCCESS)
             label.endsWith(" (Unpaired LAN)") -> Triple(label.removeSuffix(" (Unpaired LAN)"), "UNPAIRED", MainActivity.ButtonTone.WARNING)
-            label.endsWith(" (Remote)") -> Triple(label.removeSuffix(" (Remote)"), "Remote", MainActivity.ButtonTone.INFO)
+            label.endsWith(" (WAN ready)") -> Triple(label.removeSuffix(" (WAN ready)"), "WAN ready", MainActivity.ButtonTone.INFO)
             else -> Triple(label, "", MainActivity.ButtonTone.SECONDARY)
         }
         val row = LinearLayout(this).apply {
@@ -1750,7 +1750,7 @@ private fun MainActivity.statusDotDrawable(color: Int) = GradientDrawable().appl
 private fun MainActivity.stylePeerStatusBadge(badge: TextView, onLan: Boolean, onWan: Boolean) {
     val (labelText, tone) = when {
         onLan -> "LAN" to MainActivity.ButtonTone.SUCCESS
-        onWan -> "Remote" to MainActivity.ButtonTone.INFO
+        onWan -> "WAN ready" to MainActivity.ButtonTone.INFO
         else -> "Paired" to MainActivity.ButtonTone.SECONDARY
     }
     val st = ThemeTokens.tone(tone)

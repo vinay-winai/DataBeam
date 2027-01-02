@@ -453,7 +453,7 @@ fn render_peer_buttons(ui: &mut egui::Ui, snapshot: &PairingSnapshot, store: &Pa
                 continue;
             }
             let name = disambiguated_peer_name(peer.display_name(), &peer.id, &counts);
-            let label = if is_basic { name } else { format!("{name} (Remote)") };
+            let label = if is_basic { name } else { format!("{name} (WAN ready)") };
             if ui.add_enabled(enabled, egui::Button::new(label).small()).clicked() {
                 clicked = Some(PendingOfferTarget::PairedPeer { peer_id: peer.id.clone(), name: peer.display_name().to_owned() });
             }
@@ -1340,7 +1340,7 @@ impl DataBeamApp {
                     let (badge_label, badge_tone) = if on_lan {
                         ("LAN", theme::SemanticTone::Success)
                     } else if on_wan_slot {
-                        ("Remote", theme::SemanticTone::Info)
+                        ("WAN ready", theme::SemanticTone::Info)
                     } else {
                         ("Paired", theme::SemanticTone::Secondary)
                     };

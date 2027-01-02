@@ -33,6 +33,9 @@ class LanDiscovery(private val context: Context) {
     companion object {
         private const val SERVICE_TYPE = "_databeam._udp."
         private const val LOST_DEBOUNCE_MS = 12_000L
+        private const val LOST_ECHO_GUARD_MS = 15_000L
+        private const val MAX_LOST_TOMBSTONES = 64
+        private const val MAX_LAST_PEER_SIGS = 128
         private const val PERIODIC_REDISCOVER_MS = 45_000L
         private const val LOSS_REDISCOVER_COOLDOWN_MS = 25_000L
         private const val STATIC_PEER_REFRESH_MS = 300_000L
@@ -64,6 +67,8 @@ class LanDiscovery(private val context: Context) {
     private val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pendingRemovals = mutableMapOf<String, Runnable>()
+    private val lastPeerSig = LinkedHashMap<String, ResolvedLanPeer>()
+    private val lostPeerTombstones = LinkedHashMap<String, Pair<ResolvedLanPeer, Long>>()
     private val pendingRetries = mutableMapOf<String, Runnable>()
     private val resolveRetries = mutableMapOf<String, Int>()
     private val serviceInfoCallbacks = mutableMapOf<String, ServiceCallbackEntry>()
@@ -794,8 +799,16 @@ class LanDiscovery(private val context: Context) {
                         false
                     } else {
                         pendingRemovals.remove(name)
+                        val prevPayload = synchronized(serviceInfoCallbacks) {
+                            serviceInfoCallbacks[name]?.lastPayload
+                        }
+                        val removedSig = prevPayload ?: lastPeerSig[name]
+                        lastPeerSig.remove(name)
                         detachedCb = detachServiceInfoCallbackLocked(name)
                         if (active) {
+                            if (removedSig != null) {
+                                recordLostTombstoneLocked(name, removedSig, SystemClock.elapsedRealtime())
+                            }
                             NativeBridge.pairingRemoveLanPeer(name)
                         }
                         true
@@ -828,7 +841,37 @@ class LanDiscovery(private val context: Context) {
         synchronized(pendingRemovals) {
             pendingRemovals.values.forEach(mainHandler::removeCallbacks)
             pendingRemovals.clear()
+            lastPeerSig.clear()
+            lostPeerTombstones.clear()
         }
+    }
+
+    private fun pruneLostTombstonesLocked(nowMs: Long) {
+        val it = lostPeerTombstones.entries.iterator()
+        while (it.hasNext()) {
+            if (nowMs >= it.next().value.second) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun recordLostTombstoneLocked(name: String, payload: ResolvedLanPeer, nowMs: Long) {
+        pruneLostTombstonesLocked(nowMs)
+        lostPeerTombstones.remove(name)
+        while (lostPeerTombstones.size >= MAX_LOST_TOMBSTONES) {
+            val oldest = lostPeerTombstones.entries.iterator().next().key
+            lostPeerTombstones.remove(oldest)
+        }
+        lostPeerTombstones[name] = payload to (nowMs + LOST_ECHO_GUARD_MS)
+    }
+
+    private fun recordLastPeerSigLocked(name: String, payload: ResolvedLanPeer) {
+        lastPeerSig.remove(name)
+        while (lastPeerSig.size >= MAX_LAST_PEER_SIGS) {
+            val oldest = lastPeerSig.entries.iterator().next().key
+            lastPeerSig.remove(oldest)
+        }
+        lastPeerSig[name] = payload
     }
 
     private fun scheduleResolveRetry(serviceInfo: NsdServiceInfo) {
@@ -1041,17 +1084,39 @@ class LanDiscovery(private val context: Context) {
         }
         val ipsJson = ips.toString()
         val txtJson = txt.toString()
+        val payload = ResolvedLanPeer(ipsJson, port, txtJson)
         val nowMs = SystemClock.elapsedRealtime()
-        synchronized(pendingRemovals) {
+        var staleCbToUnregister: Any? = null
+        val dropped = synchronized(pendingRemovals) {
             if (!active) return
-            pendingRemovals.remove(name)?.let(mainHandler::removeCallbacks)
-            synchronized(serviceInfoCallbacks) {
-                serviceInfoCallbacks[name]?.let { entry ->
-                    entry.lastPayload = ResolvedLanPeer(ipsJson, port, txtJson)
-                    entry.lastUpdatedMs = nowMs
+            pruneLostTombstonesLocked(nowMs)
+            val tombstone = lostPeerTombstones[name]
+            if (tombstone != null) {
+                if (tombstone.first == payload) {
+                    staleCbToUnregister = detachServiceInfoCallbackLocked(name)
+                    true
+                } else {
+                    lostPeerTombstones.remove(name)
+                    false
+                }
+            } else {
+                false
+            }.also { isStale ->
+                if (!isStale) {
+                    pendingRemovals.remove(name)?.let(mainHandler::removeCallbacks)
+                    recordLastPeerSigLocked(name, payload)
+                    synchronized(serviceInfoCallbacks) {
+                        serviceInfoCallbacks[name]?.let { entry ->
+                            entry.lastPayload = payload
+                            entry.lastUpdatedMs = nowMs
+                        }
+                    }
+                    NativeBridge.pairingUpdateLanPeer(name, ipsJson, port, txtJson)
                 }
             }
-            NativeBridge.pairingUpdateLanPeer(name, ipsJson, port, txtJson)
+        }
+        if (dropped && Build.VERSION.SDK_INT >= 34 && staleCbToUnregister != null) {
+            runCatching { nsd?.unregisterServiceInfoCallback(staleCbToUnregister as NsdManager.ServiceInfoCallback) }
         }
     }
 

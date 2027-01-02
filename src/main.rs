@@ -1688,6 +1688,9 @@ impl DataBeamApp {
         }
         self.clear_aged_transfers(ctx);
         if was_running && self.transfer_state != TransferState::Running {
+            if self.mcp_bridge.is_some() {
+                self.refresh_mcp_snapshot(true);
+            }
             self.cached_blob_dir_size = None;
             if self.selected_tool == SelectedTool::Croc {
                 self.apply_transfer_history_cap();
