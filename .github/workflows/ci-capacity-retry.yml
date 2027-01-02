@@ -2,7 +2,7 @@ name: Retry CI after hosted runner capacity failure
 
 on:
   workflow_run:
-    workflows: [CI, Release, Upstream Croc Compatibility]
+    workflows: [CI, Release, Upstream Croc Compatibility, Upstream Sendme / Iroh Compatibility]
     types: [completed]
 
 concurrency:

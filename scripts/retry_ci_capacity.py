@@ -15,6 +15,7 @@ ALLOWED_WORKFLOWS = {
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
     ".github/workflows/upstream-croc-compat.yml",
+    ".github/workflows/upstream-sendme-compat.yml",
 }
 
 

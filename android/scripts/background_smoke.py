@@ -79,11 +79,39 @@ for mode,direction in checks:
     try:phone.wait(timeout=15)
     except subprocess.TimeoutExpired:pass
    final=stream_state(phone_log)
-  path=final.get('route',final.get('senderRoutes',{}))
+  path=final.get('route') or final.get('senderRoutes') or {}
   if not path:
    path=[json.loads(line.partition('send-route ')[2])['route'] for line in final.get('log','').splitlines() if line.startswith('send-route ')]
+  if not path and direction=='send' and mode!='Croc':
+   # Fast LAN sends can finish before the sender flushes senderRoutes; inspect PC peer route telemetry too.
+   recv_log=W/(token+'-receiver.log')
+   if recv_log.exists():
+    last_selected=None
+    last_any=None
+    for line in recv_log.read_text(encoding='utf-8',errors='replace').splitlines():
+     if line.startswith('receive-route '):
+      payload=line.partition('receive-route ')[2].strip()
+      if payload in ('direct','relay'):
+       last_selected=payload
+      else:
+       try:
+        val=json.loads(payload)
+        if isinstance(val,dict) and val.get('route') in ('direct','relay'):
+         last_selected=val['route']
+       except json.JSONDecodeError:pass
+     elif line.startswith('receive-paths '):
+      try:
+       val=json.loads(line.partition('receive-paths ')[2].strip())
+       if isinstance(val,list):
+        selected=[item.get('route') for item in val if isinstance(item,dict) and item.get('selected') and item.get('route') in ('direct','relay')]
+        any_routes=[item.get('route') for item in val if isinstance(item,dict) and item.get('route') in ('direct','relay')]
+        if selected:last_selected=selected[-1]
+        if any_routes:last_any=any_routes[-1]
+      except json.JSONDecodeError:pass
+    chosen=last_selected or last_any
+    if chosen:path=[chosen]
   values=list(path.values()) if isinstance(path,dict) else path if isinstance(path,list) else [path]
-  assert any(value in ['direct','relay'] for value in values),'No actual payload-route evidence was reported'
+  assert any(value in ['direct','relay'] for value in values),f'No actual payload-route evidence was reported (path={path!r}, route={final.get("route")!r}, senderRoutes={final.get("senderRoutes")!r})'
   (W/(token+'-verified.json')).write_text(json.dumps(dict(mode=mode,direction=direction,mib=test_mib,sha256=test_hash,route=path,status=final['status'],screen_off=True),indent=2))
   print('PASS',mode,direction,f'{test_mib} MiB; Home + screen locked; SHA256',test_hash,'route',path,flush=True)
  finally:

@@ -33,6 +33,7 @@ mod app_views;
 mod pairing;
 mod pairing_ui;
 mod local_wifi;
+mod mcp;
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod parse_tests;
@@ -459,6 +460,9 @@ struct UserSettings {
     /// DataBeam instead of eframe so tray/iconic exits never corrupt startup geometry.
     #[serde(default)]
     window_inner_size: Option<[f32; 2]>,
+    /// Canonical folders MCP clients are allowed to send/share files from (empty = fail closed).
+    #[serde(default)]
+    mcp_allowed_paths: Vec<String>,
 }
 
 const CURRENT_STORAGE_COMPAT_EPOCH: u32 = 2;
@@ -521,6 +525,7 @@ struct CrocSasPromptState {
     words: [String; 2],
     session: String,
     responder: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<bool>>>>,
+    is_probe: bool,
 }
 
 #[derive(Clone)]
@@ -753,6 +758,7 @@ struct DataBeamApp {
     basic_slow_route_confirm: bool,
     eazysendme_custom_code: String,
     eazysendme_random_code: bool,
+    eazysendme_force_random_once: bool,
     eazysendme_active_custom_code: Option<String>,
     transfer_cleanup_days: u32,
     transfer_history_cap: bool,
@@ -893,6 +899,9 @@ struct DataBeamApp {
     settings_dirty_at: Option<Instant>,
     updater_manual_click: bool,
     pairing: pairing_ui::PairingUiState,
+    mcp_allowed_paths: Vec<String>,
+    mcp_bridge: Option<mcp::McpBridgeServer>,
+    mcp_peer_hints: mcp::PeerHintStore,
 }
 
 struct VpnMonitorControl {
@@ -1390,6 +1399,7 @@ impl Default for DataBeamApp {
             basic_slow_route_confirm: false,
             eazysendme_custom_code: String::new(),
             eazysendme_random_code: true,
+            eazysendme_force_random_once: false,
             eazysendme_active_custom_code: None,
             transfer_cleanup_days: default_transfer_cleanup_days(),
             transfer_history_cap: true,
@@ -1502,6 +1512,9 @@ impl Default for DataBeamApp {
             settings_dirty_at: None,
             updater_manual_click: false,
             pairing: pairing_ui::PairingUiState::default(),
+            mcp_allowed_paths: Vec::new(),
+            mcp_bridge: None,
+            mcp_peer_hints: mcp::PeerHintStore::default(),
         }
     }
 }
@@ -1599,6 +1612,7 @@ impl DataBeamApp {
         }
         #[cfg(target_os = "windows")]
         self.poll_shell_send_paths(ctx);
+        self.poll_mcp_bridge(ctx);
         self.poll_relay_checks();
         if self.sendme_diff_job.is_some() || self.sendme_replace_delete_job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -2029,6 +2043,13 @@ fn enforce_single_instance_release(
 
 fn main() -> eframe::Result {
     if app_update::run_helper_if_requested() { return Ok(()); }
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        let code = mcp::run_stdio_server();
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     #[cfg(target_os = "windows")]
     let cli_send_paths = activation::parse_send_args(std::env::args_os().skip(1));
     #[cfg(all(
@@ -2075,6 +2096,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = DataBeamApp::new(cc);
+            app.start_mcp_bridge(cc.egui_ctx.clone());
             app_update::kick_online_refresh();
             #[cfg(target_os = "windows")]
             {

@@ -3235,6 +3235,7 @@ fn croc_sas_toggle_persists_until_completion_or_clear_all_and_pauses_deadlines()
         words: ["cedar".into(), "delta".into()],
         session: "abcdef123456".into(),
         responder: std::sync::Arc::new(std::sync::Mutex::new(Some(sas_tx))),
+        is_probe: false,
     }).unwrap();
     tx.send(TransferMsg::CrocPartialPrompt {
         summary: "file.zip".into(),
@@ -3851,6 +3852,7 @@ fn tray_hidden_prompts_auto_restore_and_utf8_sas_session_never_panics() {
         words: ["apple".into(), "zebra".into()],
         session: "αβγδεζηθικλμνξο".into(),
         responder: std::sync::Arc::new(std::sync::Mutex::new(Some(sas_tx))),
+        is_probe: false,
     });
 
     let ctx = egui::Context::default();
@@ -5445,6 +5447,7 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
         words: ["amber".into(), "falcon".into()],
         session: "abcdef1234567890".into(),
         responder: std::sync::Arc::new(std::sync::Mutex::new(Some(sas_tx))),
+        is_probe: false,
     });
     let (sas_labels, _) = click_label_in_ui(&ctx, size, "Words match — Continue", |ui_ctx| app.render_croc_sas_prompt(ui_ctx));
     for expected in ["Verify 2FA code words", "amber   falcon", "Session: abcdef123456", "Words match — Continue", "Do not match — Reject"] {
@@ -5622,15 +5625,14 @@ fn desktop_ui_gauntlet_exercises_views_settings_modals_and_toasts() {
         app.toast_msg.as_ref().map(|t| t.0.as_str()),
         Some("Choose a Croc code that ends with something other than -esm.")
     );
-    app.croc_custom_code = "mycodeesm".into();
+    app.croc_custom_code = "abesm".into();
     app.croc_text_value = "hello".into();
     app.toast_msg = None;
-    app.tool_statuses.retain(|s| s.tool != Tool::Croc);
     app.start_send(false);
     assert_eq!(
         app.toast_msg.as_ref().map(|t| t.0.as_str()),
-        Some("Croc not found"),
-        "expected non-hyphenated mycodeesm to pass -esm suffix check"
+        Some("Croc code should be more than 6 characters"),
+        "expected non-hyphenated abesm to pass -esm suffix check and hit length validation"
     );
 
     app.selected_tool = SelectedTool::EazySendme;
@@ -7449,4 +7451,52 @@ fn default_engine_resolves_startup_tool_and_round_trips_settings() {
     let json = serde_json::to_string(&settings).unwrap();
     let parsed: UserSettings = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.default_engine, SelectedTool::Croc);
+}
+
+#[test]
+fn history_confirm_modal_disables_confirm_when_busy() {
+    let ctx = egui::Context::default();
+    let size = egui::vec2(520.0, 420.0);
+    let mut busy_choice = None;
+    let _ = click_label_in_ui(&ctx, size, "Remove", |ui_ctx| {
+        if let Some(c) = DataBeamApp::show_history_confirm_modal(ui_ctx, "Remove transfer", "Delete?", "Remove", true) {
+            busy_choice = Some(c);
+        }
+    });
+    assert_ne!(busy_choice, Some(true), "busy confirm modal must not accept Remove");
+
+    let mut idle_choice = None;
+    let _ = click_label_in_ui(&ctx, size, "Remove", |ui_ctx| {
+        if let Some(c) = DataBeamApp::show_history_confirm_modal(ui_ctx, "Remove transfer", "Delete?", "Remove", false) {
+            idle_choice = Some(c);
+        }
+    });
+    assert_eq!(idle_choice, Some(true), "idle confirm modal should accept Remove");
+}
+
+#[test]
+fn probe_sas_prompt_cannot_replace_active_main_prompt() {
+    let mut app = DataBeamApp::default();
+    let (main_tx, main_rx) = mpsc::channel();
+    let (probe_tx, probe_rx) = mpsc::channel();
+
+    app.handle_croc_sas_prompt(
+        ["amber".into(), "cedar".into()],
+        "main-session".into(),
+        std::sync::Arc::new(std::sync::Mutex::new(Some(main_tx))),
+        false,
+    );
+    app.handle_croc_sas_prompt(
+        ["wrong".into(), "probe".into()],
+        "probe-session".into(),
+        std::sync::Arc::new(std::sync::Mutex::new(Some(probe_tx))),
+        true,
+    );
+
+    let active = app.croc_sas_prompt.as_ref().expect("main SAS prompt must remain active");
+    assert_eq!(active.session, "main-session");
+    assert_eq!(active.words, ["amber", "cedar"]);
+    assert!(!active.is_probe);
+    assert!(matches!(probe_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    assert!(matches!(main_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }

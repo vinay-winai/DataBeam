@@ -449,6 +449,20 @@ strong {
     padding: 24px 0 48px;
 }
 
+.preview-group + .preview-group {
+    margin-top: 28px;
+}
+
+.preview-label {
+    max-width: 780px;
+    margin: 0 auto 10px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+
 .preview-stage {
     position: relative;
     display: grid;

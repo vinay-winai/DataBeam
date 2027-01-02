@@ -781,6 +781,7 @@ fn probe_esm_fallback_ticket(
                                 words,
                                 session,
                                 responder: Arc::new(std::sync::Mutex::new(Some(resp_tx))),
+                                is_probe: true,
                             });
                             let mut aborted_by_main_peer = false;
                             let approved = loop {
@@ -1218,6 +1219,8 @@ where
             let sas_rejected = Arc::new(AtomicBool::new(false));
             let waiting_for_sender = Arc::new(AtomicBool::new(false));
             let peer_joined = Arc::new(AtomicBool::new(false));
+            // 0 = undecided, 1 = main attempt owns receive, 2 = -esm fallback probe won.
+            let attempt_winner = Arc::new(std::sync::atomic::AtomicU8::new(0));
             let gate_abort = Arc::new(std::sync::Mutex::new(None));
             let initial_epoch = network_watch
                 .as_ref()
@@ -1250,6 +1253,7 @@ where
                 let sas_rejected = sas_rejected.clone();
                 let waiting_for_sender = waiting_for_sender.clone();
                 let peer_joined = peer_joined.clone();
+                let attempt_winner = attempt_winner.clone();
                 let gate_abort = gate_abort.clone();
                 let child_stdin = child_stdin.clone();
                 let offer_gate = offer_gate.clone();
@@ -1286,8 +1290,16 @@ where
                             if !is_stdout {
                                 if !peer_joined.load(Ordering::Relaxed) {
                                     if croc_line_means_peer_joined(line) {
-                                        peer_joined.store(true, Ordering::Release);
-                                        waiting_for_sender.store(false, Ordering::Release);
+                                        let claim = attempt_winner.compare_exchange(
+                                            0,
+                                            1,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        );
+                                        if claim.is_ok() || claim == Err(1) {
+                                            peer_joined.store(true, Ordering::Release);
+                                            waiting_for_sender.store(false, Ordering::Release);
+                                        }
                                     } else if croc_line_means_waiting_for_sender(line) {
                                         waiting_for_sender.store(true, Ordering::Release);
                                     }
@@ -1308,15 +1320,36 @@ where
                                     return;
                                 }
                                 if let Some((words, session)) = parse_croc_sas_event(line) {
+                                    // Claim main-Croc ownership so the background -esm probe cannot
+                                    // win CAS(0->2) and kill main while the user answers SAS.
+                                    let _ = attempt_winner.compare_exchange(
+                                        0,
+                                        1,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    );
+                                    if attempt_winner.load(Ordering::Acquire) == 2
+                                        || cancel.load(Ordering::Relaxed)
+                                    {
+                                        return;
+                                    }
                                     transfer_watch.lock().unwrap_or_else(|e| e.into_inner()).enter_gate();
                                     let (resp_tx, resp_rx) = mpsc::channel();
+                                    let prompt_session = session.clone();
                                     let _ = tx.send(TransferMsg::CrocSasPrompt {
                                         words,
                                         session,
                                         responder: Arc::new(std::sync::Mutex::new(Some(resp_tx))),
+                                        is_probe: false,
                                     });
                                     let approved = loop {
-                                        if cancel.load(Ordering::Relaxed) || child_exited.load(Ordering::Relaxed) {
+                                        if cancel.load(Ordering::Relaxed)
+                                            || child_exited.load(Ordering::Relaxed)
+                                            || attempt_winner.load(Ordering::Acquire) == 2
+                                        {
+                                            let _ = tx.send(TransferMsg::CrocSasWithdraw {
+                                                session: prompt_session,
+                                            });
                                             break false;
                                         }
                                         match resp_rx.recv_timeout(Duration::from_millis(50)) {
@@ -1533,7 +1566,14 @@ where
                                             match outcome {
                                                 EsmFallbackOutcome::Found { .. }
                                                 | EsmFallbackOutcome::SasRejected(_)
-                                                    if !peer_joined.load(Ordering::Acquire) =>
+                                                    if attempt_winner
+                                                        .compare_exchange(
+                                                            0,
+                                                            2,
+                                                            Ordering::AcqRel,
+                                                            Ordering::Acquire,
+                                                        )
+                                                        .is_ok() =>
                                                 {
                                                     esm_fallback_outcome = Some(outcome);
                                                     untrack_child_pid(child.id());
@@ -1544,8 +1584,8 @@ where
                                                     break child.wait();
                                                 }
                                                 EsmFallbackOutcome::Found { .. }
-                                                | EsmFallbackOutcome::SasRejected(_)
-                                                | EsmFallbackOutcome::Miss => {
+                                                | EsmFallbackOutcome::SasRejected(_) => {}
+                                                EsmFallbackOutcome::Miss => {
                                                     if let Some(deadline) = &mut receive_deadline {
                                                         *deadline += probe_started.elapsed();
                                                     }

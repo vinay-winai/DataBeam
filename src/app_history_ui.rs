@@ -17,51 +17,61 @@ impl DataBeamApp {
         let mut resend_entry: Option<croc_history::SendEntry> = None;
 
         card_frame(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(
-                    &mut self.history_tab,
-                    croc_history::HistoryDirection::Receive,
-                    "Receive",
-                );
-                ui.selectable_value(
-                    &mut self.history_tab,
-                    croc_history::HistoryDirection::Send,
-                    "Send",
-                );
-            });
-            if !is_basic {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for status in [
-                    croc_history::HistoryStatusFilter::All,
-                    croc_history::HistoryStatusFilter::Partial,
-                    croc_history::HistoryStatusFilter::Complete,
-                ] {
+            let info = p.tone(SemanticTone::Info);
+            ui.scope(|ui| {
+                let style = ui.style_mut();
+                style.visuals.selection.bg_fill = info.fill;
+                style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, info.text);
+                style.visuals.widgets.active.bg_fill = info.fill;
+                style.visuals.widgets.active.weak_bg_fill = info.fill;
+                style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, info.border);
+                style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, info.text);
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(
-                        &mut self.history_status_filter,
-                        status,
-                        status.label(),
+                        &mut self.history_tab,
+                        croc_history::HistoryDirection::Receive,
+                        "Receive",
                     );
-                }
-                ui.separator();
-                egui::ComboBox::from_id_salt("history_engine_filter")
-                    .selected_text(self.history_engine_filter.label())
-                    .show_ui(ui, |ui| {
-                        for engine in [
-                            croc_history::HistoryEngineFilter::All,
-                            croc_history::HistoryEngineFilter::Croc,
-                            croc_history::HistoryEngineFilter::Sendme,
-                            croc_history::HistoryEngineFilter::EasySendMe,
+                    ui.selectable_value(
+                        &mut self.history_tab,
+                        croc_history::HistoryDirection::Send,
+                        "Send",
+                    );
+                });
+                if !is_basic {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for status in [
+                            croc_history::HistoryStatusFilter::All,
+                            croc_history::HistoryStatusFilter::Partial,
+                            croc_history::HistoryStatusFilter::Complete,
                         ] {
                             ui.selectable_value(
-                                &mut self.history_engine_filter,
-                                engine,
-                                engine.label(),
+                                &mut self.history_status_filter,
+                                status,
+                                status.label(),
                             );
                         }
+                        ui.separator();
+                        egui::ComboBox::from_id_salt("history_engine_filter")
+                            .selected_text(self.history_engine_filter.label())
+                            .show_ui(ui, |ui| {
+                                for engine in [
+                                    croc_history::HistoryEngineFilter::All,
+                                    croc_history::HistoryEngineFilter::Croc,
+                                    croc_history::HistoryEngineFilter::Sendme,
+                                    croc_history::HistoryEngineFilter::EasySendMe,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.history_engine_filter,
+                                        engine,
+                                        engine.label(),
+                                    );
+                                }
+                            });
                     });
+                }
             });
-            }
         });
         ui.add_space(6.0);
 
@@ -940,6 +950,7 @@ impl DataBeamApp {
             };
             match Self::show_history_confirm_modal(ctx, "Remove transfer", prompt, "Remove", busy) {
                 Some(false) => self.history_discard = None,
+                Some(true) if busy => {}
                 Some(true) => match croc_history::discard(&directory, &entry) {
                     Err(error) => self.show_toast(error.to_string(), ERROR),
                     Ok(()) => {
@@ -1143,9 +1154,11 @@ impl DataBeamApp {
                 if ui.button("Cancel").clicked() {
                     choice = Some(false);
                 }
-                if widgets::destructive_button(ui, confirm_label, busy).clicked() {
-                    choice = Some(true);
-                }
+                ui.add_enabled_ui(!busy, |ui| {
+                    if widgets::destructive_button(ui, confirm_label, false).clicked() {
+                        choice = Some(true);
+                    }
+                });
             });
         });
         choice

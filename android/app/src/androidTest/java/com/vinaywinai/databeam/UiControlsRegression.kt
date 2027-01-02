@@ -50,13 +50,15 @@ object UiControlsRegression {
                     check(find(drawer.window!!.decorView){it is TextView && it.text==title}!!.let{((it.parent as? View)?.parent as? View) ?: it}.performClick())
                 }
                 fun primaryColor():Int?{
-                    val bg=(field("primary") as Button).background
-                    val shape=(if(bg is android.graphics.drawable.RippleDrawable)bg.getDrawable(0) else bg) as? android.graphics.drawable.GradientDrawable
+                    val raw=(field("primary") as Button).background
+                    val content=if(raw is android.graphics.drawable.RippleDrawable)raw.getDrawable(0) else raw
+                    val shape=(if(content is android.graphics.drawable.StateListDrawable)content.current else content) as? android.graphics.drawable.GradientDrawable
                     return shape?.color?.defaultColor
                 }
                 quick(1)
                 check((field("mode") as Spinner).selectedItem=="Croc" && (field("message") as View).visibility==View.VISIBLE)
-                check(primaryColor()==android.graphics.Color.rgb(87,214,36))
+                check(!(field("primary") as Button).isEnabled && primaryColor()==ThemeTokens.bgPanel)
+                check((field("accent") as Int)==android.graphics.Color.rgb(87,214,36))
                 check((field("sendPanel") as View).visibility==View.VISIBLE)
                 quick(2)
                 check((field("mode") as Spinner).selectedItem=="Sendme" && (field("broadcastChoice") as CheckBox).isChecked)
@@ -473,6 +475,9 @@ object UiControlsRegression {
                     val browserUrl=(activity as MainActivity).browserShareUrl(TransferService.state(c))
                     check(browserUrl.startsWith("https://getcroc.com/?code=amber-river-cloud&relay=")){"Unexpected Copy link URL: $browserUrl"}
                     TransferService.saveState(c,JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud"),sync=true)
+                    (activity as MainActivity).render()
+                    check(sharingRow.visibility==View.GONE && (field("ticket") as View).visibility==View.GONE){"Regular Croc send code should stay hidden until Waiting for receiver starts"}
+                    TransferService.saveState(c,JSONObject().put("id","browser-link-off-$nonce").put("action","send").put("mode","Croc").put("status","running").put("browserSend",false).put("code","amber-river-cloud").put("phase","Waiting for receiver"),sync=true)
                     (activity as MainActivity).render()
                     check(sharingRow.visibility==View.VISIBLE && (field("ticket") as View).visibility==View.VISIBLE && copyCodeButton.visibility==View.VISIBLE && copyLinkButton.visibility==View.GONE){"Copy code/Copy link visibility wrong for regular Croc send"}
                 } finally {

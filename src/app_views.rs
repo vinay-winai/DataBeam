@@ -2954,6 +2954,22 @@ impl DataBeamApp {
                             SUCCESS,
                         );
                     }
+                    if let Some(link) = &browser_link {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Code: {code}"))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(p.text_muted),
+                            );
+                            if ui.small_button("Copy code").clicked() {
+                                ui.ctx().copy_text(code.clone());
+                                self.show_toast("Code copied".to_string(), SUCCESS);
+                            }
+                        });
+                        let _ = link;
+                    }
                     ui.add_space(4.0);
                     let guidance = if browser_send {
                         "Open this link in any web browser on the other device."

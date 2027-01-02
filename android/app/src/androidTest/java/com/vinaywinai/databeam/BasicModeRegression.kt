@@ -139,7 +139,7 @@ object BasicModeRegression {
                 check(texts.any { it.contains("switch anytime in Settings", ignoreCase = true) }) {
                     "Onboarding chooser should mention switching later in Settings: $texts"
                 }
-                check(texts.contains("Basic") && texts.contains("Recommended") && texts.contains("Advanced")) {
+                check(texts.contains("Basic") && texts.contains("Recommended default") && texts.contains("Advanced")) {
                     "Onboarding cards missing expected labels: $texts"
                 }
                 val basicCard = find(gate) { v ->
@@ -510,8 +510,8 @@ object BasicModeRegression {
                 val outside = field("basicTransferActions") as LinearLayout
                 val openBtn = field("openReceived") as Button
                 val newBtn = field("newTransfer") as Button
-                check(openBtn.parent === outside && openBtn.visibility == View.VISIBLE && openBtn.text.toString() == "Open") {
-                    "Completed receive Open button must sit outside transferCard"
+                check(openBtn.parent === outside && openBtn.visibility == View.VISIBLE && openBtn.text.toString() == "Open folder") {
+                    "Completed receive Open folder button must sit outside transferCard (got '${openBtn.text}' vis=${openBtn.visibility})"
                 }
                 check(newBtn.parent === outside && newBtn.visibility == View.VISIBLE && newBtn.text.toString() == "New transfer") {
                     "Completed receive New transfer button must sit outside transferCard"

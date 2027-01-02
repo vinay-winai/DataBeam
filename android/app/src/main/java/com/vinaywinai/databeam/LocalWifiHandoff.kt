@@ -25,7 +25,7 @@ import java.util.concurrent.Executors
 
 /**
  * Optional cross-platform direct Wi-Fi handoff helper using Android's `LocalOnlyHotspot`
- * (host) and `WifiNetworkSpecifier` (Android 10+ client).
+ * (host) and `WifiNetworkSpecifier` (Android 13+ required for both host and client).
  *
  * Passphrases are never logged or persisted to disk.
  */
@@ -65,17 +65,13 @@ object LocalWifiHandoff {
 
     private enum class ProxyStartResult { READY, STALE, FAILED }
 
-    fun requiredHostPermissions(): Array<String> = when {
-        Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-        Build.VERSION.SDK_INT >= 31 -> arrayOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-        )
-        else -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-    }
+    fun isHotspotSupported(): Boolean = Build.VERSION.SDK_INT >= 33
+
+    fun requiredHostPermissions(): Array<String> =
+        if (isHotspotSupported()) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES) else emptyArray()
 
     fun hasHostPermission(ctx: Context): Boolean =
-        requiredHostPermissions().all {
+        isHotspotSupported() && requiredHostPermissions().all {
             ctx.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
         }
 
@@ -361,6 +357,10 @@ object LocalWifiHandoff {
         onReady: (Info) -> Unit,
         onError: (String) -> Unit,
     ) {
+        if (!isHotspotSupported()) {
+            onError("Direct Wi-Fi hotspot requires Android 13 or newer.")
+            return
+        }
         if (!hasHostPermission(ctx)) {
             onError("Nearby Wi-Fi permission is required to start a direct hotspot.")
             return
@@ -501,8 +501,8 @@ object LocalWifiHandoff {
         onConnected: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        if (Build.VERSION.SDK_INT < 29) {
-            onError("Direct Wi-Fi auto-join requires Android 10 or newer. Connect to ${info.ssid} manually.")
+        if (!isHotspotSupported()) {
+            onError("Direct Wi-Fi auto-join requires Android 13 or newer. Accept without hotspot to use regular internet.")
             return
         }
         if (!hasHostPermission(ctx)) {

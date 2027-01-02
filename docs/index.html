@@ -91,13 +91,27 @@
         </main>
 
         <section class="preview-section" aria-label="App preview">
-            <div class="preview-stage">
-                <figure class="preview-frame">
-                    <img src="screenshots/preview/desktop-home.png" alt="DataBeam Desktop home screen showing Croc, Sendme, EasySendMe, Quick actions, and paired-device discovery" loading="lazy" width="618" height="848">
-                </figure>
-                <figure class="preview-frame preview-phone">
-                    <img src="screenshots/preview/mobile-send.jpg" alt="DataBeam Android send screen showing EasySendMe, custom code, 2FA toggle, and Send to device" loading="lazy" width="897" height="2000">
-                </figure>
+            <div class="preview-group">
+                <p class="preview-label">Basic mode</p>
+                <div class="preview-stage">
+                    <figure class="preview-frame">
+                        <img src="screenshots/preview/basic-desktop.png" alt="DataBeam Desktop Basic mode send screen showing Files and Text, Send to multiple people, custom code toggle, and drop area" loading="lazy" width="999" height="1321">
+                    </figure>
+                    <figure class="preview-frame preview-phone">
+                        <img src="screenshots/preview/basic-mobile.png" alt="DataBeam Android Basic mode send screen showing Files and Text, custom code with automatic -esm suffix chip, and Add button" loading="lazy" width="1080" height="2408">
+                    </figure>
+                </div>
+            </div>
+            <div class="preview-group">
+                <p class="preview-label">Advanced mode</p>
+                <div class="preview-stage">
+                    <figure class="preview-frame">
+                        <img src="screenshots/preview/advanced-desktop.png" alt="DataBeam Desktop Advanced mode home screen showing Croc, Sendme, EasySendMe, Ticket, Quick actions, and paired-device discovery" loading="lazy" width="999" height="1321">
+                    </figure>
+                    <figure class="preview-frame preview-phone">
+                        <img src="screenshots/preview/advanced-mobile.png" alt="DataBeam Android Advanced mode send screen showing Croc transfer engine selector, Files and Text switch, custom code, and 2FA toggle" loading="lazy" width="1080" height="2408">
+                    </figure>
+                </div>
             </div>
             <p class="preview-caption">Native Rust (<code>egui</code>) on Desktop and native Kotlin on Android — zero WebView or Electron overhead. <a href="https://github.com/vinay-winai/DataBeam#screenshot-gallery" target="_blank" rel="noopener noreferrer">Browse full screenshot gallery →</a></p>
         </section>

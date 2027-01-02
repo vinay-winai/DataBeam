@@ -1087,15 +1087,16 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         pairingState.incomingExpiresView = expiresView
         body.addView(expiresView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(if (customRelayWarn || browserPublicOverride || localWifi != null) 10 else 16) })
         val needsHotspotJoin = localWifi != null && !LocalWifiHandoff.isJoinedTo(localWifi)
+        val canUseHotspotJoin = needsHotspotJoin && LocalWifiHandoff.isHotspotSupported()
         val hasDirectRelayPass = localWifi?.relayPass != null
         if (customRelayWarn) {
             body.addView(TextView(this).apply {
                 text = when {
-                    needsHotspotJoin && hasDirectRelayPass && isBasic ->
+                    canUseHotspotJoin && hasDirectRelayPass && isBasic ->
                         "Direct Wi-Fi works automatically. For regular internet, ask the sender to turn off their custom relay."
-                    needsHotspotJoin && hasDirectRelayPass ->
+                    canUseHotspotJoin && hasDirectRelayPass ->
                         "Warning: Sender uses a custom Croc relay. For regular internet, select the matching relay in Settings → Relays first — direct Wi-Fi works with any relay."
-                    needsHotspotJoin && !isBasic ->
+                    canUseHotspotJoin && !isBasic ->
                         "Warning: Sender uses a custom Croc relay. Select the matching relay (same password) in Settings → Relays — even for direct Wi-Fi."
                     isBasic ->
                         "The sender is using a custom relay. Ask them to turn it off and send again, or switch to Advanced in Settings."
@@ -1119,7 +1120,19 @@ private fun MainActivity.renderNextIncomingOfferIfIdle() {
         }
         var joinBtnRef: Button? = null
         var acceptBtnRef: Button? = null
-        if (needsHotspotJoin) {
+        if (needsHotspotJoin && !LocalWifiHandoff.isHotspotSupported()) {
+            body.addView(TextView(this).apply {
+                text = if (isBasic) {
+                    "Direct Wi-Fi requires Android 13 or newer. Tap Use regular internet to continue."
+                } else {
+                    "Direct Wi-Fi auto-join requires Android 13 or newer. Tap Accept without hotspot to use regular internet."
+                }
+                textSize = 12.5f
+                setTextColor(ThemeTokens.textMuted)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = cardSurface(ThemeTokens.bgInput, radiusDp = 10)
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        } else if (needsHotspotJoin) {
             val joinLabel = if (isBasic) "Use fast direct Wi-Fi" else "Join direct Wi-Fi"
             body.addView(TextView(this).apply {
                 val base = if (isBasic) {
@@ -2141,6 +2154,7 @@ internal data class HotspotCardControls(
     val subtitle: TextView,
     val toggle: Switch,
     val staApConcurrent: Boolean,
+    val supported: Boolean = LocalWifiHandoff.isHotspotSupported(),
     var updating: Boolean = false,
 ) {
     fun applyUi(
@@ -2151,19 +2165,22 @@ internal data class HotspotCardControls(
         customRelayNote: Boolean = false,
     ) {
         updating = true
-        toggle.isChecked = checked
-        toggle.isEnabled = !starting
-        card.alpha = if (starting) 0.72f else 1f
+        val effectiveChecked = supported && checked
+        val effectiveStarting = supported && starting
+        toggle.isChecked = effectiveChecked
+        toggle.isEnabled = supported && !effectiveStarting
+        card.alpha = if (!supported) 0.6f else if (effectiveStarting) 0.72f else 1f
         title.text = if (isBasic) "Fast direct Wi-Fi" else "Direct Wi-Fi hotspot"
         toggle.contentDescription = title.text
-        title.setTextColor(if (checked && !starting) ThemeTokens.successText else ThemeTokens.textPrimary)
+        title.setTextColor(if (effectiveChecked && !effectiveStarting) ThemeTokens.successText else ThemeTokens.textPrimary)
         val base = when {
-            starting -> if (isBasic) "Starting direct Wi-Fi…" else if (viaCrocNote) "Starting hotspot (via Croc)…" else "Starting hotspot…"
-            checked -> if (isBasic) "Ready — pick a nearby device below to send" else if (viaCrocNote) "Ready (via Croc) — pick a proximate device below to send" else "Ready — pick a proximate device below to send"
+            !supported -> "Requires Android 13 or newer"
+            effectiveStarting -> if (isBasic) "Starting direct Wi-Fi…" else if (viaCrocNote) "Starting hotspot (via Croc)…" else "Starting hotspot…"
+            effectiveChecked -> if (isBasic) "Ready — pick a nearby device below to send" else if (viaCrocNote) "Ready (via Croc) — pick a proximate device below to send" else "Ready — pick a proximate device below to send"
             !staApConcurrent -> if (isBasic) "May briefly pause Wi-Fi for nearby devices" else if (viaCrocNote) "Via Croc · may drop Wi-Fi before sending to unpaired devices" else "May drop Wi-Fi before sending to unpaired devices"
             else -> if (isBasic) "Optional faster link for nearby devices" else if (viaCrocNote) "Via Croc · optional faster link for proximate devices" else "Optional faster link for proximate devices"
         }
-        subtitle.text = if (!isBasic && customRelayNote) {
+        subtitle.text = if (supported && !isBasic && customRelayNote) {
             "$base\nReceiver must match your custom relay. To share with any device, turn hotspot on before sending."
         } else {
             base
@@ -2241,7 +2258,7 @@ private fun MainActivity.buildDirectWifiHotspotControls(
         )
     }
     toggle.setOnCheckedChangeListener { _, checked ->
-        if (controls.updating) return@setOnCheckedChangeListener
+        if (controls.updating || !controls.supported) return@setOnCheckedChangeListener
         val curBasic = AppSettings.isBasicProfile(this)
         if (!checked) {
             LocalWifiHandoff.stopHost()

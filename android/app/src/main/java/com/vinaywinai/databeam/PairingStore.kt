@@ -202,10 +202,13 @@ object PairingStore {
         val lower = cleaned.lowercase()
         for (i in 0 until peers.length()) {
             val p = peers.optJSONObject(i) ?: continue
-            if (p.optString("id") == peerId) {
-                if (p.optString("name").trim().lowercase() == lower) return null to null
-                continue
+            if (p.optString("id") == peerId && p.optString("name").trim().lowercase() == lower) {
+                return null to null
             }
+        }
+        for (i in 0 until peers.length()) {
+            val p = peers.optJSONObject(i) ?: continue
+            if (p.optString("id") == peerId) continue
             val otherDisplay = peerDisplayName(p).trim().lowercase()
             val otherNick = p.optString("nickname").trim().lowercase()
             if (otherDisplay == lower || (otherNick.isNotEmpty() && otherNick == lower)) {

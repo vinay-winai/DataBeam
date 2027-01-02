@@ -115,4 +115,13 @@ class PairingStoreTest {
         assertEquals("unpaired:Guest|sendme|tok|h:h1", incomingOfferDedupKey(unpairedNull))
         assertEquals(incomingOfferDedupKey(unpairedNull), incomingOfferDedupKey(unpairedUpdatedSize))
     }
+
+    @Test fun validateNicknameAllowsOwnNameResetEvenWhenAnotherPeerSharesOriginalName() {
+        val p1 = peerJson("p1", "Laptop", "psk1", false, 100, 100)
+        val p2 = peerJson("p2", "Laptop", "psk2", false, 101, 101).put("nickname", "Travel")
+        val peers = JSONArray().put(p1).put(p2)
+
+        assertEquals(null to null, PairingStore.validateNickname(peers, "p2", "Laptop"))
+        assertEquals(null to "Another paired device already uses that name.", PairingStore.validateNickname(peers, "p1", "Travel"))
+    }
 }

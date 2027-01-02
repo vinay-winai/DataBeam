@@ -1653,8 +1653,17 @@ class TransferService : Service() {
                                     }
                                     if (!claimed) return@forEach
                                     probeInSas.set(true)
+                                    var installed = false
                                     try {
-                                        awaitPromptDecision(probeProc, "crocSasPrompt", prompt, "Verify 2FA code words", "Compare the two code words on both devices", latch) {
+                                        installed = awaitPromptDecision(
+                                            probeProc,
+                                            "crocSasPrompt",
+                                            prompt,
+                                            "Verify 2FA code words",
+                                            "Compare the two code words on both devices",
+                                            latch,
+                                            shouldInstall = { !shouldAbort() && sasLatch === latch && activeProbeSasLatch === latch },
+                                        ) {
                                             synchronized(this@TransferService) {
                                                 if (sasLatch === latch) sasLatch = null
                                                 if (activeProbeSasLatch === latch) activeProbeSasLatch = null
@@ -1664,7 +1673,7 @@ class TransferService : Service() {
                                         probeSasResetTimer.set(true)
                                         probeInSas.set(false)
                                     }
-                                    if (shouldAbort()) {
+                                    if (!installed || shouldAbort()) {
                                         probeProc.destroy()
                                         return@forEach
                                     }
@@ -2897,13 +2906,21 @@ class TransferService : Service() {
         phase:String,
         message:String,
         latch:java.util.concurrent.CountDownLatch,
+        shouldInstall:()->Boolean={true},
         clearLatch:()->Unit,
-    ) {
-        synchronized(this){
-            state.put(key,prompt)
-            if(!(state.optBoolean("connectionRetained") && state.optString("status")=="paused")){
-                state.put("phase",phase).put("message",message)
+    ):Boolean {
+        val installed=synchronized(this){
+            if(!shouldInstall())false else {
+                state.put(key,prompt)
+                if(!(state.optBoolean("connectionRetained") && state.optString("status")=="paused")){
+                    state.put("phase",phase).put("message",message)
+                }
+                true
             }
+        }
+        if(!installed){
+            clearLatch()
+            return false
         }
         persist()
         try {
@@ -2915,6 +2932,7 @@ class TransferService : Service() {
             clearLatch()
             persist()
         }
+        return true
     }
     private fun abortProcessAndLatches():java.lang.Process? {
         stopping.set(true)

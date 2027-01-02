@@ -239,7 +239,6 @@ def run_device_matrix(adb: str, py: str, serial: str, custom_relay: str, custom_
                 run_step(results, f"{serial} device_smoke {mode}:{direction} basic", script_cmd("device_smoke.py", mode, direction, "--basic"), env=base_env)
         run_step(results, f"{serial} routing_smoke", script_cmd("routing_smoke.py"), env=base_env)
         run_step(results, f"{serial} folder_smoke", script_cmd("folder_smoke.py"), env=base_env)
-        run_step(results, f"{serial} background_smoke", script_cmd("background_smoke.py"), env=base_env)
         run_step(results, f"{serial} pause_resume_smoke", script_cmd("pause_resume_smoke.py"), env=base_env)
         run_step(results, f"{serial} croc_pause_smoke", script_cmd("croc_pause_smoke.py"), env=base_env)
         run_step(results, f"{serial} changed_ticket_smoke", script_cmd("changed_ticket_smoke.py"), env=base_env)
@@ -300,6 +299,9 @@ def run_device_matrix(adb: str, py: str, serial: str, custom_relay: str, custom_
             input(f"[{serial}] Switch phone back to regular Wi-Fi, then press Enter... ")
         else:
             results.append({"label": f"{serial} croc_matrix cellular public", "status": "OPTED-OUT", "elapsed_s": 0.0, "detail": "user declined"})
+
+        # 5. Lock/doze background smoke last so screen-off doesn't disturb earlier tests.
+        run_step(results, f"{serial} background_smoke", script_cmd("background_smoke.py"), env=base_env)
     finally:
         cleanup_preview_storage(adb, serial)
         if not restore_settings_xml(adb, serial, settings_bak):

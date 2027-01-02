@@ -865,9 +865,13 @@ class MainActivity:ComponentActivity() {
         setColor(color);cornerRadius=dp(radiusDp).toFloat();setStroke(dp(1),ThemeTokens.borderSubtle)
     }
     internal fun rippleRounded(color:Int,radiusDp:Int=12,strokeColor:Int?=null):android.graphics.drawable.Drawable{
-        val content=android.graphics.drawable.GradientDrawable().apply{
+        fun shape(strokePx:Int,stroke:Int?)=android.graphics.drawable.GradientDrawable().apply{
             setColor(color);cornerRadius=dp(radiusDp).toFloat()
-            if(strokeColor!=null)setStroke(dp(1),strokeColor)
+            if(stroke!=null)setStroke(strokePx,stroke)
+        }
+        val content=android.graphics.drawable.StateListDrawable().apply{
+            addState(intArrayOf(android.R.attr.state_focused),shape(dp(2).coerceAtLeast(2),ThemeTokens.textPrimary))
+            addState(intArrayOf(),shape(dp(1),strokeColor))
         }
         val mask=android.graphics.drawable.GradientDrawable().apply{
             setColor(Color.WHITE);cornerRadius=dp(radiusDp).toFloat()
@@ -1472,7 +1476,7 @@ class MainActivity:ComponentActivity() {
         val transfer=card(transferPanel);transferCard=transfer
         transferDirection=label(transfer,"",12f).apply{setTextColor(ThemeTokens.textSecondary)}
         status=label(transfer,"",20f).apply{setTextIsSelectable(true)}
-        route=label(transfer,"",12f).apply{setTextColor(accent)}
+        route=label(transfer,"",12f).apply{setTextColor(ThemeTokens.textMuted)}
         peerVpnBadge=label(transfer,"",12f).apply{
             setTextColor(ThemeTokens.warningText);visibility=View.GONE
         }
@@ -1607,6 +1611,9 @@ class MainActivity:ComponentActivity() {
         fun filterSpinner(labels:List<String>,onSelect:(Int)->Unit)=Spinner(this).apply{
             adapter=spinnerAdapter(labels)
             styleSpinnerPopup(this)
+            background=filterSpinnerBackground()
+            minimumHeight=dp(44)
+            setPadding(dp(12),dp(6),dp(30),dp(6))
             onItemSelected{pos->onSelect(pos);renderedHistorySignature="";refreshHistoryPanel(true)}
         }
         historyStatusSpinner=filterSpinner(HistoryStatusFilter.entries.map{it.label}){historyStatusFilter=HistoryStatusFilter.entries[it]}
@@ -1806,7 +1813,8 @@ class MainActivity:ComponentActivity() {
         val recvEmpty=tab=="receive" && code.text.isNullOrBlank()
         val blocked=(tab=="send" && sendErr!=null) || (tab=="receive" && recvErr!=null)
         primary.isEnabled=!panelLocked && !blocked && !sendMissingPayload && !recvEmpty
-        primary.alpha=if(primary.isEnabled)1f else .45f
+        primary.alpha=1f
+        applyPrimaryButtonStyle()
         if(tab=="send" && !panelLocked){
             val blockKey="${sendErr==null}:${!sendMissingPayload}"
             if(lastPairingBlockKey!=blockKey){
@@ -2231,7 +2239,7 @@ class MainActivity:ComponentActivity() {
         if(transferAccent==color)return
         transferAccent=color
         val textAccent=ThemeTokens.accentText(color)
-        route.setTextColor(textAccent)
+        route.setTextColor(ThemeTokens.textMuted)
         ticket.setTextColor(ink)
         if(::ticketCaption.isInitialized)ticketCaption.setTextColor(textAccent)
         if(::ticketCard.isInitialized){
@@ -2257,24 +2265,79 @@ class MainActivity:ComponentActivity() {
         receiveTextTicket.setPadding(dp(14), insetY, dp(14), insetY)
         styleTransferActionButton(openReceived, ButtonTone.SUCCESS, R.drawable.ic_folder, external, accentColor = color)
         newTransferToneKey = ""
+        if(tab=="transfer")refreshBottomNavColors()
+    }
+    private fun refreshBottomNavColors(){
+        val navAccent=if(tab=="transfer")(transferAccent ?: accent) else accent
+        val navTextAccent=ThemeTokens.accentText(navAccent)
+        for((page,button) in navigationTabs){
+            val selectedPage=tab==page
+            val bgKey=if(selectedPage)navTextAccent else 0
+            if(button.isSelected!=selectedPage || button.tag!=bgKey){
+                button.isSelected=selectedPage
+                button.tag=bgKey
+                button.background=rippleRounded(if(selectedPage)ThemeTokens.bgWindow else Color.TRANSPARENT,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=if(selectedPage)ThemeTokens.borderSubtle else null)
+            }
+            val tabColor=if(selectedPage)navTextAccent else ThemeTokens.textSecondary
+            button.setTextColor(tabColor)
+            button.compoundDrawables[1]?.setTint(tabColor)
+        }
+    }
+    private var primaryStyleKey=""
+    private fun applyPrimaryButtonStyle(){
+        if(!::primary.isInitialized)return
+        val enabled=primary.isEnabled
+        val key="$enabled|$accent|${ThemeTokens.isDark}"
+        if(primaryStyleKey==key)return
+        primaryStyleKey=key
+        primary.background=if(enabled){
+            rippleRounded(accent,radiusDp=ThemeTokens.BUTTON_RADIUS_DP+2)
+        }else{
+            rippleRounded(ThemeTokens.bgPanel,radiusDp=ThemeTokens.BUTTON_RADIUS_DP+2,strokeColor=ThemeTokens.borderSubtle)
+        }
+        primary.setPadding(dp(20),primary.paddingTop,dp(20),primary.paddingBottom)
+        primary.setTextColor(if(enabled)contrastInk(accent) else ThemeTokens.textMuted)
+    }
+    private fun filterSpinnerBackground():android.graphics.drawable.Drawable {
+        val bg=rippleRounded(ThemeTokens.bgInput,radiusDp=10,strokeColor=ThemeTokens.borderSubtle)
+        val chevron=object:android.graphics.drawable.Drawable(){
+            private val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{
+                style=android.graphics.Paint.Style.STROKE
+                strokeCap=android.graphics.Paint.Cap.ROUND
+                strokeJoin=android.graphics.Paint.Join.ROUND
+                color=ThemeTokens.textSecondary
+            }
+            override fun setAlpha(alpha:Int){paint.alpha=alpha}
+            override fun setColorFilter(cf:android.graphics.ColorFilter?){paint.colorFilter=cf}
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity()=android.graphics.PixelFormat.TRANSLUCENT
+            override fun draw(canvas:android.graphics.Canvas){
+                val s=resources.displayMetrics.density
+                val cx=bounds.right-16f*s
+                val cy=bounds.exactCenterY()
+                paint.strokeWidth=1.8f*s
+                canvas.drawLine(cx-4.5f*s,cy-2.2f*s,cx,cy+2.5f*s,paint)
+                canvas.drawLine(cx,cy+2.5f*s,cx+4.5f*s,cy-2.2f*s,paint)
+            }
+        }
+        return android.graphics.drawable.LayerDrawable(arrayOf(bg,chevron))
     }
     private fun updateAccent(mode:String){
         val color=engineAccent(mode)
         if(appliedAccent==color)return
         appliedAccent=color
         accent=color
-        val tint=tintOf(color)
         val textAccent=ThemeTokens.accentText(color)
-        primary.background=rippleRounded(color,radiusDp=ThemeTokens.BUTTON_RADIUS_DP+2)
-        primary.setPadding(dp(20),primary.paddingTop,dp(20),primary.paddingBottom)
-        primary.setTextColor(contrastInk(color))
+        val strokeAccent=if(ThemeTokens.isDark)color else textAccent
+        val strokeTint=tintOf(strokeAccent)
+        applyPrimaryButtonStyle()
         listOf(browserGuidance,saveLocation,settingsFolder).forEach{it?.setTextColor(textAccent)}
         browserGuidance.setLinkTextColor(textAccent)
-        broadcastChoice.buttonTintList=tint
-        verifySasSendChoice.buttonTintList=tint
-        verifySasReceiveChoice.buttonTintList=tint
+        broadcastChoice.buttonTintList=strokeTint
+        verifySasSendChoice.buttonTintList=strokeTint
+        verifySasReceiveChoice.buttonTintList=strokeTint
         val highlight=Color.argb(110,Color.red(color),Color.green(color),Color.blue(color))
-        val subtleBorder=Color.argb(140,Color.red(color),Color.green(color),Color.blue(color))
+        val subtleBorder=Color.argb(140,Color.red(strokeAccent),Color.green(strokeAccent),Color.blue(strokeAccent))
         listOf(receiveCodeRow,sendCodeRow).forEach{
             (it.background as? android.graphics.drawable.GradientDrawable)?.setStroke(dp(1),subtleBorder)
         }
@@ -2282,7 +2345,7 @@ class MainActivity:ComponentActivity() {
             it.highlightColor=highlight
         }
         if(::quickEdgeBar.isInitialized){
-            (quickEdgeBar.background as? android.graphics.drawable.GradientDrawable)?.setColor(color)
+            (quickEdgeBar.background as? android.graphics.drawable.GradientDrawable)?.setColor(strokeAccent)
         }
         refreshSelection()
     }
@@ -2333,18 +2396,7 @@ class MainActivity:ComponentActivity() {
             codeMode=selected;setSendCodeQuietly(AppSettings.code(this,selected))
         }
         navigationTabs["transfer"]?.visibility=if(isBasic)View.GONE else View.VISIBLE
-        val navTextAccent=ThemeTokens.accentText(accent)
-        for((page,button) in navigationTabs){
-            val selectedPage=tab==page
-            if(button.isSelected!=selectedPage || button.tag!=navTextAccent){
-                button.isSelected=selectedPage
-                button.tag=navTextAccent
-                button.background=rippleRounded(if(selectedPage)ThemeTokens.bgWindow else Color.TRANSPARENT,radiusDp=ThemeTokens.BUTTON_RADIUS_DP,strokeColor=if(selectedPage)ThemeTokens.borderSubtle else null)
-            }
-            val tabColor=if(selectedPage)navTextAccent else ThemeTokens.textSecondary
-            button.setTextColor(tabColor)
-            button.compoundDrawables[1]?.setTint(tabColor)
-        }
+        refreshBottomNavColors()
         engineDescription.text=EngineOptions.summary(selected)
         receiveInputTitle.text=if(isBasic)"Enter code" else if(selected=="Sendme")"Enter the sender’s ticket" else "Enter the sender’s code"
         code.hint=if(isBasic)"Paste or type a code" else if(selected=="Sendme")"Paste a Sendme ticket" else "Paste ${if(selected=="EasySendMe")"an" else "a"} $selected code"
@@ -3280,8 +3332,18 @@ class MainActivity:ComponentActivity() {
         }
         ticketCard.visibility=if(rawShareValue.isNotEmpty())View.VISIBLE else View.GONE
         ticket.visibility=ticketCard.visibility
-        esmCodeNote.text=if(s.optString("mode")=="EasySendMe")"Only works with DataBeam apps · tap to copy" else "Tap to copy"
-        esmCodeNote.visibility=if(rawShareValue.isNotEmpty() && !browserSendActive)View.VISIBLE else View.GONE
+        val browserCode=s.optString("code").takeIf{browserSendActive && it.isNotEmpty()}
+        esmCodeNote.text=when{
+            browserCode!=null -> "Code: $browserCode · tap to copy"
+            s.optString("mode")=="EasySendMe" -> "Only works with DataBeam apps · tap to copy"
+            else -> "Tap to copy"
+        }
+        esmCodeNote.gravity=if(browserCode!=null)Gravity.START else Gravity.CENTER_HORIZONTAL
+        esmCodeNote.visibility=if(rawShareValue.isNotEmpty())View.VISIBLE else View.GONE
+        esmCodeNote.setOnClickListener{
+            if(browserCode!=null)copyTextToClipboard("DataBeam code",browserCode,"Code copied")
+            else ticketCard.performClick()
+        }
         sharing.visibility=if(rawShareValue.isNotEmpty())View.VISIBLE else View.GONE
         sendToPairedDevice.visibility=if(rawShareValue.isNotEmpty() && !browserSendActive && PairingStore.load(this).discoveryMode!=PairingStore.DiscoveryMode.OFF)View.VISIBLE else View.GONE
         copyCode.visibility=if(browserSendActive)View.GONE else View.VISIBLE

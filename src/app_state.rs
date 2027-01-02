@@ -409,6 +409,15 @@ impl DataBeamApp {
     }
 
     pub(crate) fn update_send_history(&mut self, complete: bool, error: Option<String>) {
+        self.update_send_history_inner(complete, error, true);
+    }
+
+    pub(crate) fn update_send_history_inner(
+        &mut self,
+        complete: bool,
+        error: Option<String>,
+        record_peer_hint: bool,
+    ) {
         if !self.active_transfer_is_send() {
             return;
         }
@@ -433,6 +442,8 @@ impl DataBeamApp {
         if let Some(start) = self.transfer_payload_start_time {
             entry.elapsed_ms = Some(((self.animation_time - start).max(0.0) * 1000.0) as u64);
         }
+        let was_complete = entry.complete;
+        let has_error = error.is_some();
         if complete {
             entry.complete = true;
             entry.completed_at.get_or_insert_with(|| {
@@ -448,6 +459,18 @@ impl DataBeamApp {
                 entry.error = err;
             }
         }
+        let hint_outcome = (record_peer_hint && ((complete && !was_complete) || (has_error && !was_complete))).then(|| {
+            let bytes = if complete {
+                (entry.total > 0).then_some(entry.total)
+            } else {
+                self.transfer_done_bytes.filter(|&b| b > 0)
+            };
+            let avg_bps = match (bytes, entry.elapsed_ms) {
+                (Some(b), Some(ms)) if ms > 0 => Some(((b as f64) / (ms as f64 / 1000.0)).round() as u64),
+                _ => None,
+            };
+            (entry.route, avg_bps)
+        });
         if let Some(dir) = Self::send_history_path() {
             let _ = croc_history::save_send(&dir, entry);
             if history_cap {
@@ -455,6 +478,17 @@ impl DataBeamApp {
                 croc_history::cap_sends(&dir, HISTORY_CAP_PER_DIRECTION, Some(keep_id.as_str()));
             }
             self.invalidate_history_cache();
+        }
+        if let Some((route, avg_bps)) = hint_outcome {
+            let tool = self.selected_tool;
+            let slow = self.slow_relay_croc_hint;
+            let peer_ids: Vec<String> = self
+                .pairing
+                .last_paired_offers
+                .iter()
+                .map(|o| o.peer_id.clone())
+                .collect();
+            self.record_mcp_peer_outcomes_batch(&peer_ids, tool, route, avg_bps, slow);
         }
     }
 
@@ -754,6 +788,7 @@ impl DataBeamApp {
 
         // NOTE: selected_tool is intentionally NOT persisted — startup resolves `default_engine`.
         self.default_engine = settings.default_engine;
+        self.mcp_allowed_paths = settings.mcp_allowed_paths;
         self.receive_output_dir = settings
             .receive_output_dir
             .as_ref()
@@ -1182,6 +1217,7 @@ impl DataBeamApp {
             send_thirty_sec_transfers_remaining: self.send_thirty_sec_transfers_remaining.min(3),
             default_engine: self.default_engine,
             window_inner_size: sanitize_window_inner_size(self.last_good_inner),
+            mcp_allowed_paths: self.mcp_allowed_paths.clone(),
         };
         if let Some(parent) = path.parent() {
             if secure_storage::write_encrypted_json_atomic(

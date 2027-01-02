@@ -42,9 +42,10 @@ impl DataBeamApp {
         self.eazy_retry_count = 0;
         self.eazy_next_retry_time = None;
         self.pending_after_aged_cleanup = None;
+        self.eazysendme_force_random_once = false;
         self.transfer_end_time = Some(self.animation_time);
         self.transfer_state = TransferState::Failed("Transfer cancelled".to_string());
-        self.update_send_history(false, Some("Transfer cancelled".to_string()));
+        self.update_send_history_inner(false, Some("Transfer cancelled".to_string()), false);
         self.invalidate_history_cache();
     }
 
@@ -437,7 +438,7 @@ impl DataBeamApp {
             };
             self.transfer_log.push(retry_msg.clone());
             self.transfer_state = TransferState::Failed(retry_msg.clone());
-            self.update_send_history(false, Some(retry_msg));
+            self.update_send_history_inner(false, Some(retry_msg), false);
         } else {
             self.eazy_retry_count = 0;
             self.eazy_next_retry_time = None;
@@ -599,6 +600,7 @@ impl DataBeamApp {
             return;
         }
         self.refresh_vpn_status();
+        self.respond_croc_sas_prompt(false);
         self.eazysendme_ticket = Some(ticket.clone());
         self.easy_receive_attempt = attempt;
         self.ticket_verification_deadline = Some(Instant::now() + self.connection_wait_duration());
@@ -1545,12 +1547,17 @@ impl DataBeamApp {
         words: [String; 2],
         session: String,
         responder: std::sync::Arc<std::sync::Mutex<Option<mpsc::Sender<bool>>>>,
+        is_probe: bool,
     ) {
+        if is_probe && self.croc_sas_prompt.as_ref().is_some_and(|p| !p.is_probe) {
+            return;
+        }
         self.clear_verification_deadlines();
         self.croc_sas_prompt = Some(CrocSasPromptState {
             words,
             session,
             responder,
+            is_probe,
         });
     }
 
@@ -1603,8 +1610,9 @@ impl DataBeamApp {
                                 words,
                                 session,
                                 responder,
+                                is_probe,
                             } => {
-                                self.handle_croc_sas_prompt(words, session, responder);
+                                self.handle_croc_sas_prompt(words, session, responder, is_probe);
                             }
                             TransferMsg::CrocSasWithdraw { session } => {
                                 if self
@@ -1724,6 +1732,7 @@ impl DataBeamApp {
                                 }
                             }
                             TransferMsg::EasySendMeFallback { esm_code, ticket, peer_vpn } => {
+                                self.respond_croc_sas_prompt(false);
                                 let is_basic = self.is_basic_mode();
                                 let extra_wait_secs = self
                                     .transfer_start_time
@@ -2107,7 +2116,10 @@ impl DataBeamApp {
                                                 let opts = CrocSendOptions {
                                                     paths: Vec::new(),
                                                     custom_code: Some({
-                                                        let selected = if self.is_basic_mode() {
+                                                        let force_random = std::mem::take(&mut self.eazysendme_force_random_once);
+                                                        let selected = if force_random {
+                                                            None
+                                                        } else if self.is_basic_mode() {
                                                             self.eazysendme_active_custom_code.as_deref()
                                                         } else if !self.eazysendme_random_code {
                                                             Some(self.eazysendme_custom_code.as_str())
@@ -2620,8 +2632,9 @@ impl DataBeamApp {
                                 words,
                                 session,
                                 responder,
+                                is_probe,
                             } => {
-                                self.handle_croc_sas_prompt(words, session, responder);
+                                self.handle_croc_sas_prompt(words, session, responder, is_probe);
                             }
                             TransferMsg::CrocSasWithdraw { session } => {
                                 if self

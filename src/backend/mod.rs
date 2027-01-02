@@ -370,6 +370,7 @@ pub enum TransferMsg {
         words: [String; 2],
         session: String,
         responder: Arc<std::sync::Mutex<Option<mpsc::Sender<bool>>>>,
+        is_probe: bool,
     },
     /// Withdraws an abandoned SAS prompt matching `session` (e.g. when a
     /// fallback probe loses a race to the main transfer).

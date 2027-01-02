@@ -1,0 +1,266 @@
+name: Upstream Sendme / Iroh Compatibility
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      sendme_tag:
+        description: 'Optional n0-computer/sendme tag to test (defaults to latest release)'
+        required: false
+        type: string
+      force:
+        description: 'Run checks even when sendme, iroh, and iroh-blobs match pinned versions'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-sendme-compat
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  check:
+    name: Check latest sendme, iroh, and iroh-blobs releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      pinned_sendme: ${{ steps.check.outputs.pinned_sendme }}
+      target_sendme_tag: ${{ steps.check.outputs.target_sendme_tag }}
+      sendme_is_new: ${{ steps.check.outputs.sendme_is_new }}
+      pinned_iroh: ${{ steps.check.outputs.pinned_iroh }}
+      latest_iroh: ${{ steps.check.outputs.latest_iroh }}
+      iroh_is_new: ${{ steps.check.outputs.iroh_is_new }}
+      pinned_iroh_blobs: ${{ steps.check.outputs.pinned_iroh_blobs }}
+      latest_iroh_blobs: ${{ steps.check.outputs.latest_iroh_blobs }}
+      iroh_blobs_is_new: ${{ steps.check.outputs.iroh_blobs_is_new }}
+      should_run: ${{ steps.check.outputs.should_run }}
+      issue_title: ${{ steps.check.outputs.issue_title }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Check upstream versions
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SENDME_TAG: ${{ inputs.sendme_tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ARGS=(check)
+          if [ -n "${INPUT_SENDME_TAG}" ]; then
+            ARGS+=(--sendme-tag "${INPUT_SENDME_TAG}")
+          fi
+          if [ "${INPUT_FORCE}" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          python3 scripts/check_upstream_sendme_compat.py "${ARGS[@]}"
+          TITLE="$(grep '^issue_title=' "${GITHUB_OUTPUT}" | tail -n 1 | cut -d= -f2-)"
+          SHOULD_RUN="$(grep '^should_run=' "${GITHUB_OUTPUT}" | tail -n 1 | cut -d= -f2-)"
+          if [ "${SHOULD_RUN}" = "true" ] && [ "${INPUT_FORCE}" != "true" ]; then
+            EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state all --search "in:title \"${TITLE}\"" --json title --jq ".[] | select(.title == \"${TITLE}\") | .title" | head -n 1 || true)"
+            if [ -n "${EXISTING}" ]; then
+              echo "Issue '${TITLE}' already exists; skipping duplicate scheduled run."
+              echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            fi
+          fi
+
+  patch-check:
+    name: iroh-blobs patch dry-run
+    needs: check
+    if: needs.check.outputs.should_run == 'true' && (needs.check.outputs.iroh_blobs_is_new == 'true' || inputs.force == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Dry-run iroh-blobs patches against latest crate
+        env:
+          LATEST_IROH_BLOBS: ${{ needs.check.outputs.latest_iroh_blobs }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_upstream_sendme_compat.py patch-check \
+            --version "${LATEST_IROH_BLOBS}" \
+            --report-dir patch-report
+
+      - name: Upload patch report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: sendme-patch-report
+          path: patch-report/patch-report.md
+          if-no-files-found: ignore
+
+  interop:
+    name: Sendme CLI interop (ubuntu-24.04)
+    needs: check
+    if: needs.check.outputs.should_run == 'true' && (needs.check.outputs.sendme_is_new == 'true' || inputs.force == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.x'
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "android/native -> target"
+          shared-key: sendme-compat-peer
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Download upstream sendme CLI and build DataBeam peer
+        shell: bash
+        env:
+          TARGET_SENDME_TAG: ${{ needs.check.outputs.target_sendme_tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_upstream_sendme_compat.py download-upstream \
+            --tag "${TARGET_SENDME_TAG}" \
+            --output "${RUNNER_TEMP}/upstream-sendme"
+          cargo build --manifest-path android/native/Cargo.toml --example peer --locked
+
+      - name: Run bidirectional Sendme CLI vs DataBeam interop
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_upstream_sendme_compat.py interop \
+            --upstream-sendme "${RUNNER_TEMP}/upstream-sendme" \
+            --databeam-peer "android/native/target/debug/examples/peer"
+
+  notify:
+    name: Open or update tracking issue
+    needs: [check, patch-check, interop]
+    if: always() && needs.check.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether failures are capacity-only
+        id: capacity
+        if: >-
+          github.run_attempt == '1' &&
+          ((needs.patch-check.result != 'success' && needs.patch-check.result != 'skipped') ||
+           (needs.interop.result != 'success' && needs.interop.result != 'skipped'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/retry_ci_capacity.py check-capacity-only "${{ github.run_id }}" "Open or update tracking issue"
+
+      - name: Download patch report
+        if: steps.capacity.outputs.capacity_only != 'true'
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        continue-on-error: true
+        with:
+          name: sendme-patch-report
+          path: patch-report
+
+      - name: Create or update upstream tracking issue
+        if: steps.capacity.outputs.capacity_only != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ needs.check.outputs.issue_title }}
+          PINNED_SENDME: ${{ needs.check.outputs.pinned_sendme }}
+          TARGET_SENDME: ${{ needs.check.outputs.target_sendme_tag }}
+          PINNED_IROH: ${{ needs.check.outputs.pinned_iroh }}
+          LATEST_IROH: ${{ needs.check.outputs.latest_iroh }}
+          IROH_IS_NEW: ${{ needs.check.outputs.iroh_is_new }}
+          PINNED_BLOBS: ${{ needs.check.outputs.pinned_iroh_blobs }}
+          LATEST_BLOBS: ${{ needs.check.outputs.latest_iroh_blobs }}
+          BLOBS_IS_NEW: ${{ needs.check.outputs.iroh_blobs_is_new }}
+          PATCH_RESULT: ${{ needs.patch-check.result }}
+          INTEROP_RESULT: ${{ needs.interop.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IROH_STATUS="unchanged"
+          if [ "${IROH_IS_NEW}" = "true" ]; then
+            IROH_STATUS="update available (not runtime-tested; manual bump required)"
+          fi
+          STATUS="PASS"
+          if { [ "${PATCH_RESULT}" != "success" ] && [ "${PATCH_RESULT}" != "skipped" ]; } || { [ "${INTEROP_RESULT}" != "success" ] && [ "${INTEROP_RESULT}" != "skipped" ]; }; then
+            STATUS="ACTION NEEDED"
+          elif [ "${IROH_IS_NEW}" = "true" ] || { [ "${BLOBS_IS_NEW}" = "true" ] && [ "${PATCH_RESULT}" = "success" ]; }; then
+            STATUS="REVIEW NEEDED"
+          fi
+          PATCH_MD=""
+          if [ -f patch-report/patch-report.md ]; then
+            PATCH_MD="$(cat patch-report/patch-report.md)"
+          fi
+          BODY="$(cat <<EOF
+          Automated weekly compatibility check for upstream \`sendme\` / \`iroh\` / \`iroh-blobs\`.
+
+          **Overall:** ${STATUS}
+
+          | Component | Pinned | Latest |
+          | --- | --- | --- |
+          | \`sendme\` CLI | \`${PINNED_SENDME}\` | \`${TARGET_SENDME}\` |
+          | \`iroh\` | \`${PINNED_IROH}\` | \`${LATEST_IROH}\` |
+          | \`iroh-blobs\` | \`${PINNED_BLOBS}\` | \`${LATEST_BLOBS}\` |
+
+          | Check | Result |
+          | --- | --- |
+          | \`iroh-blobs\` patch dry-run | \`${PATCH_RESULT}\` |
+          | Bidirectional Sendme CLI interop | \`${INTEROP_RESULT}\` (tests \`${TARGET_SENDME}\` vs locked DataBeam peer) |
+          | \`iroh\` crate release | ${IROH_STATUS} |
+
+          Workflow run: ${RUN_URL}
+
+          ${PATCH_MD}
+          EOF
+          )"
+          gh label create upstream-sendme --repo "${GITHUB_REPOSITORY}" --color "1D76DB" --description "Upstream sendme/iroh/iroh-blobs release compatibility tracking" --force >/dev/null 2>&1 || true
+          EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state all --search "in:title \"${TITLE}\"" --json number,title --jq ".[] | select(.title == \"${TITLE}\") | .number" | head -n 1 || true)"
+          if [ -n "${EXISTING}" ]; then
+            gh issue edit "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
+            gh issue comment "${EXISTING}" --repo "${GITHUB_REPOSITORY}" --body "${BODY}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --label upstream-sendme --body "${BODY}"
+          fi

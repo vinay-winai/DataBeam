@@ -1042,7 +1042,8 @@ pub fn accent_button_sized(
         let text_color = if enabled {
             contrast_text_color(bg)
         } else {
-            Palette::for_ui(ui).text_muted
+            let p = Palette::for_ui(ui);
+            if p.dark { p.text_secondary } else { p.text_primary }
         };
         ui.painter().text(
             draw_rect.center(),

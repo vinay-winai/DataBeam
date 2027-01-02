@@ -145,7 +145,7 @@ pub(crate) struct IncomingOfferPrompt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OfferAcceptOutcome {
+pub(crate) enum OfferAcceptOutcome {
     Started,
     Deferred,
     Rejected,
@@ -622,7 +622,7 @@ impl DataBeamApp {
         }
     }
 
-    fn record_accepted_offer(&mut self, prompt: &IncomingOfferPrompt) {
+    pub(crate) fn record_accepted_offer(&mut self, prompt: &IncomingOfferPrompt) {
         let key = prompt.dedup_key();
         self.pairing.accepted_offer_keys.retain(|(k, _, _)| k != &key);
         self.pairing.accepted_offer_keys.push_back((
@@ -640,7 +640,7 @@ impl DataBeamApp {
             || self.pairing.incoming_queue.iter().any(|p| p.dedup_key() == key)
     }
 
-    fn prune_expired_incoming_offers(&mut self) {
+    pub(crate) fn prune_expired_incoming_offers(&mut self) {
         let before = self.pairing.incoming_queue.len();
         self.pairing
             .incoming_queue
@@ -1036,7 +1036,7 @@ impl DataBeamApp {
         )
     }
 
-    fn accept_incoming_offer(
+    pub(crate) fn accept_incoming_offer(
         &mut self,
         prompt: IncomingOfferPrompt,
         auto: bool,
@@ -1330,7 +1330,6 @@ impl DataBeamApp {
                 let name_counts = peer_name_counts(&self.pairing.store.peers);
                 let peer_snapshot_for_validation: Vec<crate::pairing::identity::PairedPeer> = self.pairing.store.peers.clone();
                 let mut saved_nickname = None;
-                let mut prev_nickname: Option<(String, Option<String>)> = None;
                 for peer in &mut self.pairing.store.peers {
                     let on_lan = self.pairing.snapshot.as_ref().is_some_and(|s| {
                         s.lan_peers.iter().any(|lp| lp.paired_peer_id.as_deref() == Some(peer.id.as_str()))
@@ -1409,7 +1408,6 @@ impl DataBeamApp {
                                 {
                                     match live {
                                         Ok(next_nick) => {
-                                            prev_nickname = Some((peer.id.clone(), peer.nickname.clone()));
                                             peer.nickname = next_nick.clone();
                                             saved_nickname = Some(next_nick.unwrap_or_else(|| peer.name.clone()));
                                             peer_changed = true;
@@ -1418,7 +1416,6 @@ impl DataBeamApp {
                                     }
                                 }
                                 if has_nickname && widgets::tone_button(ui, "Reset", None, theme::SemanticTone::Ghost, widgets::ButtonSize::Small).clicked() {
-                                    prev_nickname = Some((peer.id.clone(), peer.nickname.clone()));
                                     peer.nickname = None;
                                     saved_nickname = Some(peer.name.clone());
                                     peer_changed = true;
@@ -1477,11 +1474,7 @@ impl DataBeamApp {
                             }
                         }
                         Err(err) => {
-                            if let Some((pid, old_nick)) = prev_nickname {
-                                if let Some(p) = self.pairing.store.peers.iter_mut().find(|p| p.id == pid) {
-                                    p.nickname = old_nick;
-                                }
-                            }
+                            self.pairing.store.peers = peer_snapshot_for_validation;
                             if saved_nickname.is_some() {
                                 self.pairing.rename_error = Some(err.clone());
                             }
